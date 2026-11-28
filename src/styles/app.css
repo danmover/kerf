@@ -6342,3 +6342,91 @@ button.mp-stat:hover {
   color: var(--text);
   font-weight: 500;
 }
+
+/* where a focused finding is, pinned in the 3D view (FindingPin.tsx) */
+.finding-pin {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 4;
+  pointer-events: none;
+  will-change: transform;
+  --pin: var(--fail);
+  --pin-rgb: var(--fail-rgb);
+}
+.finding-pin.warn {
+  --pin: var(--warn);
+  --pin-rgb: var(--warn-rgb);
+}
+.finding-pin-dot {
+  position: absolute;
+  left: -4px;
+  top: -4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--pin);
+  box-shadow: 0 0 0 2px rgb(var(--bg-1-rgb) / 0.9);
+}
+.finding-pin-ring {
+  position: absolute;
+  left: -14px;
+  top: -14px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2px solid rgb(var(--pin-rgb) / 0.9);
+  animation: finding-pin-ping 1.8s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
+}
+.finding-pin-tag {
+  position: absolute;
+  left: 16px;
+  top: -30px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  white-space: nowrap;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  background: rgb(var(--bg-1-rgb) / 0.94);
+  border: 1px solid rgb(var(--pin-rgb) / 0.55);
+  box-shadow: var(--shadow);
+  animation: finding-pin-in 0.22s ease-out;
+}
+@keyframes finding-pin-ping {
+  0% {
+    transform: scale(0.45);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.35);
+    opacity: 0;
+  }
+}
+@keyframes finding-pin-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .finding-pin-ring,
+  .finding-pin-tag {
+    animation: none;
+  }
+}
+.check-item .check-where {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  vertical-align: 1px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.check-item.focused .check-where {
+  color: var(--text-2);
+}

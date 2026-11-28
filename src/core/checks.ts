@@ -76,6 +76,12 @@ export interface CheckItem {
   action?: CheckAction;
   /** the ids of the same finding on the other parts it was found on, made one item (reportPasses.ts groupSame) */
   also?: string[];
+  /** where it is: a point in the assembly as drawn, or as posed at `deg` for a motion finding (the 3D view pins it) */
+  at?: V3;
+  /** a motion finding: the drive's angle it happens at (as motionPose takes it), where the 3D view poses the mechanism */
+  deg?: number;
+  /** the number that matters, short, against its limit where it has one: "0.8 mm in", "0.83 mm wall, 1.2 needed" */
+  figure?: string;
 }
 
 /** One-click fixes: for now, a setting of a part's manufacturing process (print upside down, add a setup). */
@@ -431,6 +437,8 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
           parts: [i.a, i.b],
           span: turned.in.span ?? turned.nut.span,
           margin: -i.depth,
+          at: i.center,
+          figure: `turned ${deg}°, corners ${fmtNum(turned.by, 2)} mm in`,
           basis: "geometry",
         });
         continue;
@@ -449,6 +457,8 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
           parts: [i.a, i.b],
           span: tip.screw.span,
           margin: -i.depth,
+          at: i.center,
+          figure: `${by} mm too long`,
           basis: "geometry",
         });
         continue;
@@ -465,6 +475,8 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
           parts: [i.a, i.b],
           span: partsById.get(i.a)?.span,
           margin: -i.depth,
+          at: i.center,
+          figure: `${fmtNum(i.depth, 2)} mm in, touching is under ${fmtNum(limits.touch, 2)}`,
           basis: "geometry",
         });
         continue;
@@ -479,6 +491,8 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
         parts: [i.a, i.b],
         span: partsById.get(i.a)?.span,
         margin: Number.isFinite(i.depth) ? -i.depth : undefined,
+        at: i.center,
+        ...(Number.isFinite(i.depth) ? { figure: `${fmtNum(i.depth, 2)} mm in, ${fmtNum(limits.clash, 2)} at most` } : {}),
         basis: "geometry",
       });
     }
@@ -549,6 +563,7 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
           : {}),
         parts: [a.id, ...a.blockedBy],
         span: p?.span,
+        ...(a.blockedBy.length && p?.fastener ? { at: p.fastener.headTop, figure: "no room for the tool" } : {}),
         basis: "geometry",
       });
     }

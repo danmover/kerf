@@ -57,7 +57,8 @@ const BASIS_LABEL: Record<string, string> = {
 function fixRequest(i: CheckItem, model: Model | null) {
   const part = i.category === "process" ? model?.parts.find((p) => p.id === i.parts?.[0]) : undefined;
   const how = part?.process ? ` for ${PROCESSES[part.process.id].label}` : "";
-  return `Fix this ${i.status === "fail" ? "failing check" : "warning"}${how}: ${i.title} (${i.detail}).${i.fix ? ` Suggested fix: ${i.fix}` : ""}`;
+  const at = i.at && !/near \(/.test(i.detail) ? ` It is at (${i.at.map((v) => fmtNum(v, 1)).join(", ")})${i.deg !== undefined ? " with the mechanism at that moment" : ""}.` : "";
+  return `Fix this ${i.status === "fail" ? "failing check" : "warning"}${how}: ${i.title} (${i.detail}).${at}${i.fix ? ` Suggested fix: ${i.fix}` : ""}`;
 }
 
 export function ChecksPanel() {
@@ -172,6 +173,12 @@ export function ChecksPanel() {
                     <div className="title">
                       {i.title}
                       {i.level === "soft" && <span className="chip" style={{ marginLeft: 6, height: 16, fontSize: 9.5 }}>soft</span>}
+                      {i.at && (i.status === "fail" || i.status === "warn") && (
+                        <span className="check-where" data-tip="Shows where in the 3D view">
+                          <Icon.Pin size={11} />
+                          {i.figure && <span className="mono">{i.figure}</span>}
+                        </span>
+                      )}
                     </div>
                     <div className="detail">{i.detail}</div>
                     {i.fix && <CheckFix item={i} />}

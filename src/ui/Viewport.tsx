@@ -51,6 +51,7 @@ import { MeasureButton, MeasureTool, measuring } from "./viewport/MeasureTool";
 import { PickFilterMenu, PickLayer } from "./viewport/PickLayer";
 import { HandlesLayer } from "./viewport/HandlesLayer";
 import { DragLayer } from "./viewport/DragLayer";
+import { FindingPin } from "./viewport/FindingPin";
 import { usePicks } from "../app/picks";
 import { SimLayer } from "./sim/SimLayer";
 import { WiringLayer } from "./WiringLayer";
@@ -634,6 +635,9 @@ export function Viewport() {
       </LayerBoundary>
       <LayerBoundary label="Wiring" retry={model}>
         {scene && !inSketch && hasWires && <WiringLayer scene={scene} />}
+      </LayerBoundary>
+      <LayerBoundary label="Finding" retry={model}>
+        {scene && !inSketch && <FindingPin scene={scene} />}
       </LayerBoundary>
       <LayerBoundary label="Let go" retry={model}>
         {scene && !inSketch && <LetGoLayer scene={scene} />}

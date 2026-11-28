@@ -2657,13 +2657,25 @@ export class SceneController {
     return { axis: (["x", "y", "z"] as const)[ax], t, flip: this.camera.position.getComponent(ax) < point[ax] };
   }
 
-  /** Frame the given parts from the current viewing direction. */
-  focusOn(ids: string[]) {
-    const box = new THREE.Box3();
+  /**
+   * Frame the given parts from the current viewing direction. With a point (a finding's place), the smallest of them
+   * and some room round the point: the place is not lost in a large part (a pod a propeller's tip hits, not the whole
+   * propeller).
+   */
+  focusOn(ids: string[], also?: [number, number, number]) {
+    const boxes: THREE.Box3[] = [];
     for (const id of ids) {
       const p = this.parts.get(id);
-      if (p && !p.removing) box.expandByObject(p.group);
+      if (p && !p.removing) boxes.push(new THREE.Box3().expandByObject(p.group));
     }
+    const size = (b: THREE.Box3) => (b.isEmpty() ? Infinity : b.getSize(new THREE.Vector3()).length());
+    const box = new THREE.Box3();
+    if (also) {
+      const smallest = boxes.reduce<THREE.Box3 | null>((s, b) => (size(b) < (s ? size(s) : Infinity) ? b : s), null);
+      if (smallest) box.copy(smallest);
+      const p = new THREE.Vector3(...also);
+      box.union(new THREE.Box3(p.clone().subScalar(8), p.clone().addScalar(8)));
+    } else for (const b of boxes) box.union(b);
     if (box.isEmpty()) return;
     this.fit("current", true, box);
   }

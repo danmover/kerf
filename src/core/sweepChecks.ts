@@ -1687,6 +1687,9 @@ function rollItem(A: Body, B: Body, r: PairResult, why: Meant, overlapped: boole
         ? `Move ${w} at least ${fmtNum(depth - allowed, 1)} mm away from ${t} there (a tyre pressed in 0.5 to ${fmtNum(Math.max(0.5, allowed), 1)} mm grips well), or make its rolling surface that much smaller.`
         : `Move ${w} ${fmtNum(depth, 1)} mm away from ${t} there so they only touch, or give ${w} a rubber tyre (material: "TPU" or "Natural rubber") to be pressed in.`,
       margin: allowed - depth,
+      at: deepAt,
+      ...(moving ? { deg: r.deg } : {}),
+      figure: `${fmtNum(depth, 1)} mm in, ${fmtNum(allowed, 1)} gives`,
     };
   }
   let closest = Math.min(r.gap, r.rest);
@@ -1992,6 +1995,9 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
       parts: [...new Set([...names.flatMap((n) => model.parts.filter((p) => p.name === n).map((p) => p.id)), B.p.id])],
       span: A.p.span,
       margin: -r.depth,
+      at: r.at,
+      deg: r.deg,
+      figure: `${fmtNum(r.depth, 1)} mm in`,
       basis: "geometry",
     });
   }
@@ -2005,6 +2011,8 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
       fix: `Open the gap where they pass to at least 0.5 mm for printed parts (0.2 mm machined): move ${B.p.name} out of ${A.p.name}'s path or trim ${A.p.name}. The motion preview at that angle shows where.${meantHint(A, B, 0)}`,
       parts: [A.p.id, B.p.id],
       span: A.p.span,
+      ...(r.gapAt ? { at: r.gapAt, deg: r.gapDeg } : {}),
+      figure: "touching, 0.5 mm wanted",
       basis: "geometry",
     });
   }
