@@ -37,7 +37,7 @@ import { kindsFor } from "./analysisKinds";
 import { useAirflow, showAirflow, yawMean, type AirflowRun } from "../analysis/aeroRuntime";
 import { useFlow, showFlow, type FlowRun } from "../analysis/flowRuntime";
 import { flowHottest } from "../analysis/flowSummary";
-import { fmtNum } from "../lang/values";
+import { fmtNum, fmtSig } from "../lang/values";
 import "../styles/analysis.css";
 
 type Status = "pass" | "warn" | "fail" | "pending" | "info";
@@ -128,7 +128,7 @@ function Pick({ spec, active, run, dt, items, air, flow, study }: { spec: Analys
     } else if (air?.result && air.status === "done") {
       const cda = yawMean(air.result, (y) => y.cda);
       status = spec.maxCda !== undefined ? (cda <= spec.maxCda ? "pass" : "fail") : "info";
-      val = `CdA ${fmtNum(cda, 3)}`;
+      val = `CdA ${fmtSig(cda, 3)}`;
     } else val = air?.status === "running" ? `${Math.round(air.frac * 100)}%` : air ? "waiting" : "";
   } else if (spec.kind === "flow") {
     if (flow?.status === "error") {

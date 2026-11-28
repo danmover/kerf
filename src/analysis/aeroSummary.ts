@@ -3,7 +3,7 @@
 // from (pressure on fronts, suction behind backs, friction), and how it
 // moved between versions.
 
-import { fmtNum } from "../lang/values";
+import { fmtNum, fmtSig } from "../lang/values";
 import type { AirflowSpec, V3 } from "./spec";
 import type { AirflowRun, AirflowVersion } from "./aeroRuntime";
 import type { YawResult } from "./aero/types";
@@ -96,7 +96,7 @@ export function dragHotSpots(y: YawResult, forward: V3, q: number, cell = 60, n 
 
 function spotText(h: HotSpot): string {
   const kind = h.back > h.front && h.back > h.friction ? `suction behind it (Cp ${fmtNum(h.cp, 2)}: the air separates and leaves a wake; a longer, tapered tail or a smoother back helps)` : h.front >= h.friction ? `pressure on its front (Cp ${fmtNum(h.cp, 2)}: a blunt face stops the air; round or point it into the wind)` : "skin friction (smooth already; a smaller wetted area helps)";
-  return `${h.part} near ${p3(h.at)}: ${fmtNum(h.drag, 2)} N, mostly ${kind}`;
+  return `${h.part} near ${p3(h.at)}: ${fmtSig(h.drag, 2)} N, mostly ${kind}`;
 }
 
 /** The analysis's results for the assistant: numbers, breakdown, hot spots and the trend over versions. */
@@ -109,9 +109,9 @@ export function airflowSummary(spec: AirflowSpec, run: AirflowRun | undefined, v
   const lines = [`${head}, ${r.yaws.length} yaw angle(s), cells ${fmtNum(r.h, 1)} mm on the ${r.backend.toUpperCase()}:`];
   for (const y of r.yaws)
     lines.push(
-      `  yaw ${fmtNum(y.yaw, 1)}°: CdA ${fmtNum(y.cda, 4)} m² (±${fmtNum((100 * y.stderr) / Math.max(1e-9, Math.abs(y.drag)), 1)} %${y.converged ? "" : ", not settled"}), drag ${fmtNum(y.drag, 2)} N, side force ${fmtNum(y.side, 2)} N, lift ${fmtNum(y.lift, 2)} N, ${fmtNum(y.watts, 0)} W; frontal area ${fmtNum(y.area, 3)} m², Cd ${fmtNum(y.cd, 3)}`,
+      `  yaw ${fmtNum(y.yaw, 1)}°: CdA ${fmtSig(y.cda, 4)} m² (±${fmtNum((100 * y.stderr) / Math.max(1e-9, Math.abs(y.drag)), 1)} %${y.converged ? "" : ", not settled"}), drag ${fmtNum(y.drag, 2)} N, side force ${fmtNum(y.side, 2)} N, lift ${fmtNum(y.lift, 2)} N, ${fmtNum(y.watts, 0)} W; frontal area ${fmtNum(y.area, 3)} m², Cd ${fmtNum(y.cd, 3)}`,
     );
-  if (r.yaws.length > 1) lines.push(`  mean CdA over the yaws ${fmtNum(mean(r.yaws.map((y) => y.cda)), 4)} m², mean ${fmtNum(mean(r.yaws.map((y) => y.watts)), 0)} W`);
+  if (r.yaws.length > 1) lines.push(`  mean CdA over the yaws ${fmtSig(mean(r.yaws.map((y) => y.cda)), 4)} m², mean ${fmtNum(mean(r.yaws.map((y) => y.watts)), 0)} W`);
   const zero = r.yaws.find((y) => y.yaw === 0) ?? r.yaws[0];
   const total = zero.parts.reduce((a, p) => a + p.drag, 0) || 1;
   lines.push(`Drag by part at ${fmtNum(zero.yaw, 1)}° (share, CdA, friction share):`);

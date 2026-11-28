@@ -9,7 +9,7 @@ import { AirflowOverlay, LiveFlowOverlay } from "./viewport/airflowOverlay";
 import { showAirflow, useAirflow } from "../analysis/aeroRuntime";
 import { gradientCss } from "../analysis/colormap";
 import { useSettings } from "../app/settings";
-import { fmtNum } from "../lang/values";
+import { fmtNum, fmtSig } from "../lang/values";
 import { Icon } from "./icons";
 import "../styles/analysis.css";
 
@@ -145,7 +145,7 @@ export function AirflowLayer({ scene }: { scene: SceneController }) {
             )}
             <div className="res-meta mono">
               {shown}
-              {y ? ` · CdA ${fmtNum(y.cda, 3)} m² · ${fmtNum(y.drag, 1)} N at ${fmtNum(y.yaw, 1)}°` : run?.progress?.drag !== undefined ? ` · ${run.stage.toLowerCase()} · ${fmtNum(run.progress.drag, 1)} N so far` : ""}
+              {y ? ` · CdA ${fmtSig(y.cda, 3)} m² · ${fmtSig(y.drag, 1)} N at ${fmtNum(y.yaw, 1)}°` : run?.progress?.drag !== undefined ? ` · ${run.stage.toLowerCase()} · ${fmtNum(run.progress.drag, 1)} N so far` : ""}
             </div>
           </motion.div>
         )}

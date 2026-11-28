@@ -10,7 +10,7 @@ import type { AirflowSpec } from "../analysis/spec";
 import type { AirflowResult } from "../analysis/aero/types";
 import { Segmented } from "./common";
 import { Icon } from "./icons";
-import { fmtNum } from "../lang/values";
+import { fmtNum, fmtSig } from "../lang/values";
 
 const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length);
 
@@ -173,8 +173,8 @@ function Live({ run, updating }: { run: AirflowRun; updating: boolean }) {
         <span className="mono dim" style={{ fontSize: 11 }}>
           {run.status === "waiting" ? "waiting for the design to settle" : run.stage.toLowerCase()}
           {p?.yaw !== undefined ? ` · yaw ${fmtNum(p.yaw, 1)}°` : ""}
-          {p?.drag !== undefined ? ` · drag ${fmtNum(p.drag, 2)} N` : ""}
-          {p?.cda !== undefined ? ` · CdA ${fmtNum(p.cda, 3)} m²` : ""}
+          {p?.drag !== undefined ? ` · drag ${fmtSig(p.drag, 2)} N` : ""}
+          {p?.cda !== undefined ? ` · CdA ${fmtSig(p.cda, 3)} m²` : ""}
           {p?.mlups ? ` · ${fmtNum(p.mlups, 0)} M cells/s` : ""} · {fmtNum(secs, 0)} s
         </span>
       </div>
@@ -199,15 +199,15 @@ function Cards({ spec, r }: { spec: AirflowSpec; r: AirflowResult }) {
       <div className={`an-stat ${st(spec.maxCda === undefined ? undefined : cda <= spec.maxCda)}`}>
         <div className="k">Drag area {many ? "(mean)" : ""}</div>
         <div className="v">
-          {fmtNum(cda, 3)}
+          {fmtSig(cda, 3)}
           <small>m² CdA</small>
         </div>
-        <div className="s">{spec.maxCda !== undefined ? `target ${fmtNum(spec.maxCda, 3)} m² · ` : ""}Cd {fmtNum(yawMean(r, (y) => y.cd), 3)} on {fmtNum(yawMean(r, (y) => y.area), 3)} m² frontal</div>
+        <div className="s">{spec.maxCda !== undefined ? `target ${fmtSig(spec.maxCda, 3)} m² · ` : ""}Cd {fmtNum(yawMean(r, (y) => y.cd), 3)} on {fmtSig(yawMean(r, (y) => y.area), 3)} m² frontal</div>
       </div>
       <div className={`an-stat ${st(spec.maxDrag === undefined ? undefined : drag <= spec.maxDrag)}`}>
         <div className="k">Drag</div>
         <div className="v">
-          {fmtNum(drag, 1)}
+          {fmtSig(drag, 1)}
           <small>N</small>
         </div>
         <div className="s">at {fmtNum(r.speed * 3.6, 0)} km/h of air</div>
@@ -223,11 +223,11 @@ function Cards({ spec, r }: { spec: AirflowSpec; r: AirflowResult }) {
       <div className="an-stat">
         <div className="k">{many ? "Side force (mean)" : "Side force"}</div>
         <div className="v">
-          {fmtNum(side, 1)}
+          {fmtSig(side, 1)}
           <small>N</small>
         </div>
         <div className="s">
-          {lift < 0 ? `${fmtNum(-lift, 1)} N downforce` : `${fmtNum(lift, 1)} N lift`}
+          {lift < 0 ? `${fmtSig(-lift, 1)} N downforce` : `${fmtSig(lift, 1)} N lift`}
         </div>
       </div>
     </div>
@@ -270,11 +270,11 @@ function YawBox({ r }: { r: AirflowResult }) {
               <tr key={i} className={`an-mode ${i === yawIdx ? "active" : ""}`} style={{ cursor: "pointer" }} onClick={() => useAirflow.setState({ yaw: i })} aria-pressed={i === yawIdx}>
                 <td className="mono">{fmtNum(y.yaw, 1)}°</td>
                 <td className="mono">
-                  {fmtNum(y.cda, 4)}
+                  {fmtSig(y.cda, 4)}
                   {!y.converged && <span className="warn"> ±{fmtNum((100 * y.stderr) / Math.max(1e-9, y.drag), 1)}%</span>}
                 </td>
-                <td className="mono">{fmtNum(y.drag, 2)}</td>
-                <td className="mono">{fmtNum(y.side, 2)}</td>
+                <td className="mono">{fmtSig(y.drag, 2)}</td>
+                <td className="mono">{fmtSig(y.side, 2)}</td>
                 <td className="mono">{fmtNum(y.watts, 0)}</td>
               </tr>
             ))}
@@ -302,7 +302,7 @@ function PartsBox({ r }: { r: AirflowResult }) {
         </span>
       </h4>
       {parts.map((p) => (
-        <div key={p.id} className="an-bar-row" data-tip={`${fmtNum(p.cda, 4)} m² CdA · ${fmtNum(100 * p.friction, 0)} % skin friction`}>
+        <div key={p.id} className="an-bar-row" data-tip={`${fmtSig(p.cda, 4)} m² CdA · ${fmtNum(100 * p.friction, 0)} % skin friction`}>
           <span className="an-bar-name">{p.name}</span>
           <span className="an-bar">
             <span style={{ width: `${Math.max(0, (100 * p.drag) / top)}%` }} />
@@ -335,7 +335,7 @@ function VersionsBox({ versions }: { versions: AirflowVersion[] }) {
               return (
                 <tr key={v.at}>
                   <td className="mono">{i + 1}</td>
-                  <td className="mono">{fmtNum(c, 4)} m²</td>
+                  <td className="mono">{fmtSig(c, 4)} m²</td>
                   <td className={`mono ${i ? (d < 0 ? "pass" : "fail") : "dim"}`}>{i ? `${d < 0 ? "−" : "+"}${fmtNum(Math.abs(d) * 100, 1)} %` : ""}</td>
                   <td className="dim">{v.note}</td>
                 </tr>

@@ -11,7 +11,7 @@ import { registerReportPass, type ReportContext } from "../core/reportPasses";
 import { turns, type EvalPart, type Model } from "../core/model";
 import { xformMatrix } from "../kernel/recipe";
 import type { MeshData } from "../kernel/build";
-import { fmtNum } from "../lang/values";
+import { fmtNum, fmtSig } from "../lang/values";
 import type { AirflowSpec, V3 } from "./spec";
 import type { AeroBody, AirflowInput, AirflowProgress, AirflowResult, YawResult } from "./aero/types";
 import type { AeroRequest, AeroResponse } from "./protocol";
@@ -422,7 +422,7 @@ export function airflowItems(spec: AirflowSpec, run: AirflowRun | undefined, mod
   const drag = yawMean(r, (y) => y.drag);
   const watts = yawMean(r, (y) => y.watts);
   const kmh = fmtNum(r.speed * 3.6, 0);
-  const perYaw = r.yaws.map((y) => `${fmtNum(y.cda, 3)} m² at ${fmtNum(y.yaw, 1)}°`).join(", ");
+  const perYaw = r.yaws.map((y) => `${fmtSig(y.cda, 3)} m² at ${fmtNum(y.yaw, 1)}°`).join(", ");
   const zero = r.yaws.find((y) => y.yaw === 0) ?? r.yaws[0];
   const total = zero.parts.reduce((a, p) => a + Math.max(0, p.drag), 0) || 1;
   const top = [...zero.parts].sort((a, b) => b.drag - a.drag).slice(0, 4).map((p) => `${p.name} ${fmtNum((100 * Math.max(0, p.drag)) / total, 0)} %`);
@@ -432,8 +432,8 @@ export function airflowItems(spec: AirflowSpec, run: AirflowRun | undefined, mod
   const unsure = r.yaws.some((y) => !y.converged);
   const verdict = (ok: boolean) => (ok ? (unsure ? "warn" : "pass") : "fail") as CheckItem["status"];
   const detail =
-    `Drag area (CdA) ${perYaw}${r.yaws.length > 1 ? `; mean ${fmtNum(cda, 3)} m²` : ""}. ` +
-    `Drag ${fmtNum(drag, 1)} N at ${kmh} km/h of air, ${fmtW(watts)} to push through it. ` +
+    `Drag area (CdA) ${perYaw}${r.yaws.length > 1 ? `; mean ${fmtSig(cda, 3)} m²` : ""}. ` +
+    `Drag ${fmtSig(drag, 1)} N at ${kmh} km/h of air, ${fmtW(watts)} to push through it. ` +
     `Most drag at 0°: ${top.join(", ")}.${vs}`;
   const status: CheckItem["status"] = spec.maxCda !== undefined ? verdict(cda <= spec.maxCda) : spec.maxDrag !== undefined ? verdict(drag <= spec.maxDrag) : "info";
   out.push({

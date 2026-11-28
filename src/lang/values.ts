@@ -181,6 +181,12 @@ export function fmtNum(n: number, digits = 2): string {
   return Object.is(r, -0) ? "0" : String(r);
 }
 
+/** fmtNum, but a small value keeps three significant figures instead of rounding away (0.012 N, not 0 N). */
+export function fmtSig(n: number, digits = 2, sig = 3): string {
+  if (!Number.isFinite(n) || n === 0) return fmtNum(n, digits);
+  return fmtNum(n, Math.max(digits, sig - 1 - Math.floor(Math.log10(Math.abs(n)))));
+}
+
 export function show(v: Value): string {
   if (typeof v === "number") return fmtNum(v, 3);
   if (typeof v === "string") return JSON.stringify(v);
