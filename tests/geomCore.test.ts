@@ -194,3 +194,70 @@ require "Room between them": min_distance(left, right) >= 10
     }
   }, 120_000);
 });
+
+describe("answers kept between sessions", () => {
+  // the geometry core is left out, so every close pair, tool path and distance goes to the exact kernel
+  const SRC = `design "opened again"
+part base {
+  body box(30, 30, 6, at: (0, 0, 0))
+  cut hole(M3, depth: 5, at: (0, 0, 6), dir: -Z)
+}
+part cover { body box(30, 30, 3, at: (0, 0, 20)) }
+part post { body box(6, 6, 14, at: (10, 10, 6)) }
+component screw = lib.screw(M3, 6) { at: (0, 0, 8), axis: -Z }
+part ball { body sphere(8, at: (POS, 0, 5)) }
+require "Room for the ball": min_distance(base, ball) >= 5
+`;
+  const session = (src: string, kept?: ReturnType<KernelCore["learnt"]>) => {
+    const model = evaluate(src);
+    expect(model.diagnostics.filter((d) => d.severity === "error").map((d) => d.message)).toEqual([]);
+    const core = new KernelCore();
+    core.useGeomCore = false;
+    if (kept) core.recall(kept);
+    const built = new Set<string>();
+    for (const p of model.parts) {
+      if (built.has(p.hash)) continue;
+      core.build({ hash: p.hash, recipe: p.recipe, label: p.label });
+      built.add(p.hash);
+    }
+    const result = core.checks(buildChecksRequest(model, built));
+    return { core, result };
+  };
+  const same = (r: ChecksResult) => ({ interferences: r.interferences.map((i) => [i.a, i.b]), access: r.access, geo: r.geo });
+
+  it("a design opened again is answered from what the kernel worked out before", () => {
+    const src = SRC.replace("POS", "45");
+    const first = session(src);
+    expect(first.result.settled!.exact).toBeGreaterThan(0);
+    const kept = first.core.learnt();
+    expect(new Set(kept.map((k) => k.kind))).toEqual(new Set(["o", "g", "s"]));
+    // handed out once
+    expect(first.core.learnt()).toEqual([]);
+
+    const tool = vi.spyOn(R.DistanceTool.prototype, "distanceBetween");
+    try {
+      const again = session(src, kept);
+      expect(again.result.settled!.exact).toBe(0);
+      expect(tool).not.toHaveBeenCalled();
+      expect(same(again.result)).toEqual(same(first.result));
+      // nothing new to keep
+      expect(again.core.learnt()).toEqual([]);
+    } finally {
+      tool.mockRestore();
+    }
+  }, 120_000);
+
+  it("what was moved is worked out again", () => {
+    const first = session(SRC.replace("POS", "45"));
+    const tool = vi.spyOn(R.DistanceTool.prototype, "distanceBetween");
+    try {
+      const moved = session(SRC.replace("POS", "50"), first.core.learnt());
+      // the ball is elsewhere: its distance is asked for again; the rest is as it was
+      expect(tool).toHaveBeenCalledTimes(1);
+      expect(Object.values(moved.result.geo)[0]).toBeCloseTo(Object.values(first.result.geo)[0] + 5, 6);
+      expect(moved.core.learnt().map((k) => k.kind)).toEqual(["g"]);
+    } finally {
+      tool.mockRestore();
+    }
+  }, 120_000);
+});

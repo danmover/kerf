@@ -6,6 +6,7 @@ import wasmUrl from "replicad-opencascadejs/wasm?url";
 import geomUrl from "../geom/kerf_geom.wasm?url";
 import * as R from "replicad";
 import { KernelCore } from "./core";
+import { keepAnswers, keptAnswers } from "./checkMemory";
 import { startGeomCore } from "../geom/core";
 import { measure as measurePick, projectView } from "./drawing";
 import { dropImport, errMsg, isTrap, registerImport } from "./build";
@@ -36,10 +37,13 @@ const post = (m: FromWorker, transfer: Transferable[] = []) => (self as unknown 
 const core = new KernelCore();
 const cancelled = new Set<number>();
 let ready: Promise<void> | null = null;
+/** what the exact kernel answered in earlier sessions, read while the kernel starts and handed to it before the first check */
+let recalled: Promise<void> | null = null;
 
 function init() {
   if (!ready) {
     const t0 = performance.now();
+    recalled = keptAnswers().then((answers) => core.recall(answers));
     ready = (opencascade as unknown as (o: { locateFile: () => string }) => Promise<unknown>)({ locateFile: () => wasmUrl })
       .then(async (OC) => {
         R.setOC(OC as never);
@@ -197,7 +201,9 @@ async function run(msg: ToWorker) {
       }
       case "checks": {
         try {
+          await recalled;
           const result = core.checks(msg.req);
+          keepAnswers(core.learnt());
           const transfer: Transferable[] = [];
           for (const i of result.interferences) if (i.mesh) transfer.push(i.mesh.positions.buffer, i.mesh.normals.buffer, i.mesh.indices.buffer, i.mesh.edges.buffer);
           post({ type: "checks", jobId: msg.jobId, result }, transfer);

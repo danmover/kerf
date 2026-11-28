@@ -19,6 +19,7 @@ import { CONTACT_GAP, apart, closedSurface, placeSurface, touching, type PlacedS
 import { geomCore, poseKey, type GeomCore } from "../geom/core";
 import { exactFaces } from "./exactFaces";
 import { overlapDepth } from "./overlapDepth";
+import type { Learnt } from "./checkMemory";
 
 /**
  * How far a preview mesh may stray from a face the kernel gives the geometry core no exact shape for, mm: twice what
@@ -105,6 +106,13 @@ export class KernelCore {
   private gaps = new Map<string, number>();
   /** whether a tool or a turning part's sweep runs into a placed solid, by the sweep and the solid's key */
   private sweeps = new Map<string, boolean>();
+  /**
+   * What the exact kernel answered in earlier sessions (checkMemory.ts), by kind and the key of the memory above that
+   * it belongs in: asked when that memory has nothing, so a design opened again is not cut again.
+   */
+  private kept = new Map<string, number>();
+  /** what the exact kernel has answered since the answers were last handed out to be kept */
+  private fresh: Learnt[] = [];
   /** sweep cylinders in the geometry core, by radius and length */
   private cylinders = new Map<string, number>();
   private tick = 0;
@@ -291,6 +299,23 @@ export class KernelCore {
         map.delete(h);
       }
     }
+  }
+
+  /** Answers the exact kernel gave in an earlier session (from `learnt`), used in place of working them out again. */
+  recall(answers: Learnt[]) {
+    for (const a of answers) this.kept.set(`${a.kind}:${a.key}`, a.value);
+  }
+
+  /** What the exact kernel has answered since the last call, for later sessions. */
+  learnt(): Learnt[] {
+    const out = this.fresh;
+    this.fresh = [];
+    return out;
+  }
+
+  private learn(kind: Learnt["kind"], key: string, value: number) {
+    // (a core whose answers nobody collects, as in a test, keeps only so many)
+    if (this.fresh.length < 5000) this.fresh.push({ kind, key, value });
   }
 
   placed(p: { hash: string; xf: Xform[] }, key = p.hash + "|" + recipeHash(p.xf)) {
@@ -517,6 +542,10 @@ export class KernelCore {
   private sweepHits(sweep: Sweep, w: World, limit: number, stats: Settled): boolean {
     const key = `${sweep.key}#${w.key}`;
     let hit = this.sweeps.get(key);
+    if (hit === undefined) {
+      const kept = this.kept.get(`s:${key}`);
+      if (kept !== undefined) hit = kept === 1;
+    }
     if (hit !== undefined) stats.reused++;
     else {
       hit = false;
@@ -562,6 +591,7 @@ export class KernelCore {
           hit = x.volume > limit;
           safeDelete(x.solid);
         }
+        this.learn("s", key, hit ? 1 : 0);
       }
     }
     this.sweeps.delete(key);
@@ -571,22 +601,23 @@ export class KernelCore {
 
   /** How much two placed solids overlap: exactly, unless their meshes show they are well apart. */
   private overlap(A: World, B: World, surfaceOf: (w: World) => PlacedSurface | null, stats: Settled): PairResult {
+    // the pair by its two solids (in order) and how the second sits as the first sees it
+    const flip = A.item.hash > B.item.hash;
+    const P = flip ? B : A;
+    const Q = flip ? A : B;
+    const pose = `${P.item.hash}#${Q.item.hash}#${poseKey(P.mat, Q.mat)}`;
+    // two copies of one solid can be told either way round
+    const turned = P.item.hash === Q.item.hash ? `${P.item.hash}#${P.item.hash}#${poseKey(Q.mat, P.mat)}` : undefined;
+    const known =
+      this.posed.get(pose) ?? (turned === undefined ? undefined : this.posed.get(turned)) ?? this.kept.get(`o:${pose}`) ?? (turned === undefined ? undefined : this.kept.get(`o:${turned}`));
+    if (known !== undefined) {
+      stats.reused++;
+      return { volume: known };
+    }
     const core = this.geomCore();
     const ga = core && this.geomOf(core, A.item.hash);
     const gb = core && ga?.closed ? this.geomOf(core, B.item.hash) : null;
-    // the pair by its two solids (in order) and how the second sits as the first sees it
-    let pose: string | undefined;
     if (core && ga?.closed && gb?.closed) {
-      const flip = A.item.hash > B.item.hash;
-      const P = flip ? B : A;
-      const Q = flip ? A : B;
-      pose = `${P.item.hash}#${Q.item.hash}#${poseKey(P.mat, Q.mat)}`;
-      // two copies of one solid can be told either way round
-      const known = this.posed.get(pose) ?? (P.item.hash === Q.item.hash ? this.posed.get(`${P.item.hash}#${P.item.hash}#${poseKey(Q.mat, P.mat)}`) : undefined);
-      if (known !== undefined) {
-        stats.reused++;
-        return { volume: known };
-      }
       // proved clear, or proved to overlap nowhere deeper than a film: however wide the film, the parts only touch
       const v = core.classify(ga.handle, gb.handle, A.mat, B.mat);
       if (v.atMost !== null && v.depth <= TOUCH_DEPTH) {
@@ -630,7 +661,10 @@ export class KernelCore {
         }
       }
       // (an overlap that counts is kept with its mesh by the pair, in this.pairs)
-      if (pose && measured && !out.center) this.remember(pose, volume);
+      if (measured && !out.center) {
+        this.remember(pose, volume);
+        this.learn("o", pose, volume);
+      }
       safeDelete(inter);
       return out;
     } catch {
@@ -654,10 +688,11 @@ export class KernelCore {
     const P = flip ? b : a;
     const Q = flip ? a : b;
     const key = `${P.item.hash}#${Q.item.hash}#${poseKey(P.mat, Q.mat)}`;
-    const known = this.gaps.get(key);
+    const known = this.gaps.get(key) ?? this.kept.get(`g:${key}`);
     if (known !== undefined) return known;
     const d = tool.distanceBetween(a.shape, b.shape);
     this.gaps.set(key, d);
+    this.learn("g", key, d);
     if (this.gaps.size > 5000) for (const k of [...this.gaps.keys()].slice(0, 1000)) this.gaps.delete(k);
     return d;
   }
