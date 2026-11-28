@@ -12,8 +12,7 @@ import type { ChecksResult } from "../kernel/protocol";
 import type { MeshData } from "../kernel/build";
 import { xformMatrix, type V3 } from "../kernel/recipe";
 import { applyMat, identity, motionPose, type Mat4 } from "./kinematics";
-import { materialDensity } from "../library/standards";
-import { catalogPart } from "../machine/catalog";
+import { weigher } from "./weights";
 import { fmtNum } from "../lang/values";
 import { isFastener, motionOfPart, type Holds, type MeshLookup } from "./holds";
 import { sweepAngles } from "./sweepChecks";
@@ -103,19 +102,21 @@ export interface MassBody {
 }
 
 /**
- * Each part's mass and centre, as drawn. A bought part weighs what the catalog says, shared over its solids by
- * volume; a made part weighs its volume times its material's density (or the mass: it is given).
+ * Each part's mass and centre, as drawn, weighed as the mass report weighs it (core/weights.ts): a bought part what
+ * the catalog says, shared over all its solids by volume; a made part its mass:, else its volume times its
+ * material's density, a printed part as printed.
  */
 export function massBodies(parts: EvalPart[], boxes: NonNullable<ChecksResult["boxes"]>, mesh: MeshLookup, volume: (p: EvalPart) => number | undefined): MassBody[] {
-  const instance = (p: EvalPart) => p.id.split(".")[0];
-  const instVol = new Map<string, number>();
-  for (const p of parts) instVol.set(instance(p), (instVol.get(instance(p)) ?? 0) + (volume(p) ?? 0));
+  const weigh = weigher(parts, (p) => {
+    const v = volume(p);
+    return v === undefined ? undefined : { volume: v, mesh: mesh(p.hash) };
+  });
   const bodies: MassBody[] = [];
   for (const p of parts) {
     const v = volume(p);
     if (!v) continue;
-    const spec = p.bom?.catalogId ? catalogPart(p.bom.catalogId)?.specs.mass_g : undefined;
-    const g = typeof spec === "number" && instVol.get(instance(p)) ? (spec * v) / instVol.get(instance(p))! : (materialDensity(p.material) * v) / 1000;
+    const g = weigh(p);
+    if (g === undefined) continue;
     const m = mesh(p.hash);
     const local = m && centroid(m);
     const b = boxes[p.id];

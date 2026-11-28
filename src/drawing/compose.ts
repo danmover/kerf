@@ -3,10 +3,11 @@
 // planes, balloons, the title block, parts list and notes. Pure and
 // synchronous: views whose projection has not arrived yet show placeholders.
 
-import { partMass, type EvalPart, type Model } from "../core/model";
+import type { EvalPart, Model } from "../core/model";
+import { weigher } from "../core/weights";
 import type { Edge2, ViewResult } from "../kernel/drawing";
 import { recipeHash, vcross, vdot, vnorm, type V3 } from "../kernel/recipe";
-import { MATERIALS, materialDensity } from "../library/standards";
+import { MATERIALS } from "../library/standards";
 import { FINISHES, resolveFinish } from "../library/materials";
 import { buildDims, dimStyle, edgeExtents, inkDim, stackDims, type DatumMark, type DimDef, type DimStyle, type Finish, type HoleTable } from "./dims";
 import { finishText as textureText, generalFinish, inkGeneralFinish, generalFinishSize, weldText } from "./annotate";
@@ -298,7 +299,7 @@ export function composeSheet(inp: ComposeInput): Sheet {
     material: spec.material ?? (plan.assembly ? "SEE PARTS LIST" : (MATERIALS[plan.parts[0]?.material]?.label ?? plan.parts[0]?.material ?? "")),
     finish: spec.finish ?? finishText(plan.parts),
     tolerance: spec.tolerance,
-    mass: massText(plan.parts, inp.volumeOf),
+    mass: massText(plan.parts, inp.volumeOf, inp.meshOf),
     drawn: spec.author ?? "Kerf",
     checked: spec.checked ?? "",
     date: spec.date ?? inp.today ?? new Date().toISOString().slice(0, 10),
@@ -1461,11 +1462,15 @@ function finishText(parts: EvalPart[]): string {
   return FINISHES[id]?.label ?? id;
 }
 
-/** The parts' mass as the design's mass report gives it: a stated mass: where there is one (bought parts, hollow parts), else the solid's volume times its material's density. */
-function massText(parts: EvalPart[], volumeOf?: (p: EvalPart) => number | undefined): string {
+/** The parts' mass as the design's mass report gives it (core/weights.ts): a stated mass:, a bought part's catalogue weight, else the solid's volume times its material's density, a printed part's as printed. */
+function massText(parts: EvalPart[], volumeOf?: (p: EvalPart) => number | undefined, meshOf?: MeshOf): string {
   let g = 0;
+  const weigh = weigher(parts, (p) => {
+    const v = volumeOf?.(p);
+    return v === undefined ? undefined : { volume: v, mesh: meshOf?.(p) };
+  });
   for (const p of parts) {
-    const m = partMass(p, volumeOf?.(p), materialDensity(p.material));
+    const m = weigh(p);
     if (m === undefined) return "";
     g += m;
   }

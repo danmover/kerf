@@ -23,7 +23,7 @@ import { Icon } from "./icons";
 import { desktop } from "../app/desktop";
 import { Menu, MenuItem } from "./common";
 import { fmtNum } from "../lang/values";
-import { materialDensity } from "../library/standards";
+import { weigher } from "../core/weights";
 import { useChatDraft } from "./chatDraft";
 import { LightingMenu } from "./LightingMenu";
 import { MaterialButton } from "./MaterialPicker";
@@ -936,7 +936,11 @@ function SelectionCard({ ids, gap }: { ids: string[]; gap: Gap | null }) {
   const p = parts[0];
   const entry = meshes.get(p.hash);
   const vol = parts.reduce((s, q) => s + (meshes.get(q.hash)?.volume ?? 0), 0);
-  const mass = parts.reduce((s, q) => s + ((meshes.get(q.hash)?.volume ?? 0) / 1000) * materialDensity(q.material), 0);
+  const weigh = weigher(model?.parts ?? parts, (q) => {
+    const e = meshes.get(q.hash);
+    return e && { volume: e.volume, mesh: e.preview };
+  });
+  const mass = parts.reduce((s, q) => s + (weigh(q) ?? 0), 0);
   // an imported part has no material until the design gives it one
   const massKnown = parts.every((q) => q.material);
   const issues = report?.items.filter((i) => (i.status === "fail" || i.status === "warn") && i.parts?.some((x) => ids.includes(x))) ?? [];

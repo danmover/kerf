@@ -545,8 +545,10 @@ function resolveInner(spec: MechSpec, scn: ScenarioSpec, model: Model, geom: (ha
       if (!pr) continue;
       const cat = compMass.get(p.name);
       // grams
-      // a part's own mass: when given (a printed part's infill), else its solid's volume times its material's density
-      const g = cat !== undefined && Number.isFinite(cat) ? (cat * pr.volume) / Math.max(1e-9, compVol.get(p.name)!) : partMass(p, pr.volume, materialDensity(p.material))!;
+      // a part's own mass: when given, else its solid's volume times its material's density (a printed part's as
+      // printed: its walls, skins and infill)
+      const e = geom(p.hash);
+      const g = cat !== undefined && Number.isFinite(cat) ? (cat * pr.volume) / Math.max(1e-9, compVol.get(p.name)!) : partMass(p, pr.volume, materialDensity(p.material), e?.preview ?? e?.final)!;
       const k = g / Math.max(1e-9, pr.volume);
       items.push({ m: g, c: pr.com, cov: pr.cov.map((x) => x * k) as M3 });
       mass += g;

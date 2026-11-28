@@ -6,8 +6,8 @@ import { z } from "zod";
 import { evaluate } from "../lang/evaluator";
 import { applySpanEdits, paramEdits, type SetMap } from "../core/decisions";
 import { showConfig } from "../core/configs";
-import { partMass, type Model } from "../core/model";
-import { materialDensity } from "../library/standards";
+import type { Model } from "../core/model";
+import { weigher } from "../core/weights";
 import { designStats, type MeshInfo } from "../app/designStats";
 import type { CheckReport } from "../core/checks";
 import type { MeshData } from "../kernel/build";
@@ -175,11 +175,15 @@ export function summarise(read: DesignRead): DesignSummary {
   const stats = designStats(m, (h) => read.geom(h));
   const parts: PartSummary[] = [];
   const seen = new Map<string, PartSummary>();
+  const weigh = weigher(m.parts, (p) => {
+    const g = read.geom(p.hash);
+    return g && { volume: g.volume, mesh: g.preview };
+  });
   for (const p of m.parts) {
     if (p.hidden) continue;
     const key = p.kind === "component" ? p.id.split(".")[0] : p.id;
     const g = read.geom(p.hash);
-    const mass = g ? (partMass(p, g.volume, materialDensity(p.material)) ?? null) : null;
+    const mass = g ? (weigh(p) ?? null) : null;
     const have = seen.get(key);
     if (have) {
       have.mass = have.mass !== null && mass !== null ? round(have.mass + mass) : null;

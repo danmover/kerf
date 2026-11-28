@@ -5,7 +5,7 @@
 // confirmed contacts) and mfg/dfaRuntime feeds that from the live engine.
 
 import type { CheckItem } from "../core/checks";
-import { turns, type EvalPart, type Model } from "../core/model";
+import { partMass, turns, type EvalPart, type Model } from "../core/model";
 import { applyXforms, applyXformsToDir, frameAt, framePoint, vadd, vdot, vlen, vnorm, vscale, vsub, type Frame, type ShapeRecipe, type V2, type V3, type Xform } from "../kernel/recipe";
 import { THREADS, materialDensity } from "../library/standards";
 import { materialRecord } from "../library/materialDb";
@@ -557,7 +557,7 @@ export function dfaReport(model: Model, facts: DfaFacts = {}): DfaReport {
     const known = g.every((x) => x && x.volume !== undefined);
     const volume = known ? g.reduce((s, x) => s + (x!.volume ?? 0), 0) : undefined;
     // bought parts are modelled as solid blocks, so only a made part's mass is worth anything
-    const mass = known && main.kind === "part" ? solids.reduce((s, x, i) => s + ((g[i]!.volume ?? 0) / 1000) * materialDensity(x.material), 0) : undefined;
+    const mass = known && main.kind === "part" ? solids.reduce((s, x, i) => s + (partMass(x, g[i]!.volume ?? 0, materialDensity(x.material)) ?? 0), 0) : undefined;
     const thread = main.fastener?.size ?? (fastener ? threadName(main.bom?.description ?? main.label) : undefined);
     items.push({
       id,

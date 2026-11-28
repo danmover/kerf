@@ -10,7 +10,7 @@
 import type { Model } from "../core/model";
 import type { MeasuredResult } from "../agents/isolated";
 import { withValues } from "../core/decisions";
-import { materialDensity } from "../library/standards";
+import { weigher } from "../core/weights";
 import { fmtNum } from "../lang/values";
 import type { StructuralResult } from "./fe/structural";
 import type { StructuralSpec, StudyGoal, StudyLimit, StudyMeasure, StudySpec } from "./spec";
@@ -257,11 +257,12 @@ const made = (m: Model) => m.parts.filter((p) => p.kind === "part");
 export function designMass(model: Model, built: MeasuredResult, of?: string): number | null {
   const parts = made(model).filter((p) => !of || p.name === of);
   if (!parts.length) return null;
+  const weigh = weigher(model.parts, (p) => built.parts.get(p.hash));
   let g = 0;
   for (const p of parts) {
-    const v = built.parts.get(p.hash)?.volume;
-    if (v === undefined) return null;
-    g += (v / 1000) * materialDensity(p.material);
+    const w = weigh(p);
+    if (w === undefined) return null;
+    g += w;
   }
   return g;
 }
