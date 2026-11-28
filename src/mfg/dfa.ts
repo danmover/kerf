@@ -6,7 +6,7 @@
 
 import type { CheckItem } from "../core/checks";
 import { turns, type EvalPart, type Model } from "../core/model";
-import { applyXforms, applyXformsToDir, frameAt, framePoint, vadd, vdot, vlen, vnorm, vscale, vsub, type ShapeRecipe, type V2, type V3, type Xform } from "../kernel/recipe";
+import { applyXforms, applyXformsToDir, frameAt, framePoint, vadd, vdot, vlen, vnorm, vscale, vsub, type Frame, type ShapeRecipe, type V2, type V3, type Xform } from "../kernel/recipe";
 import { THREADS, materialDensity } from "../library/standards";
 import { materialRecord } from "../library/materialDb";
 import { fmtNum } from "../lang/values";
@@ -371,24 +371,57 @@ export function geometryFromMeshes(model: Model, mesh: (hash: string) => { bbox:
 
 // ---------------------------------------------------------------- recipe reading
 
-/** Hex pockets cut into made parts (captive nuts and bolt heads): centre in assembly coordinates, across-flats and depth. */
-export function hexPockets(made: EvalPart[]): { center: V3; af: number; depth: number }[] {
-  const out: { center: V3; af: number; depth: number }[] = [];
-  const hexOf = (pts: V2[]): { c: V2; af: number } | null => {
-    if (pts.length !== 6) return null;
-    const c: V2 = [pts.reduce((s, p) => s + p[0], 0) / 6, pts.reduce((s, p) => s + p[1], 0) / 6];
-    const rs = pts.map((p) => Math.hypot(p[0] - c[0], p[1] - c[1]));
-    const r = rs.reduce((s, x) => s + x, 0) / 6;
-    if (!(r > 0) || rs.some((x) => Math.abs(x - r) > 0.08 * r)) return null;
-    return { c, af: r * Math.sqrt(3) };
+/** A regular hexagon's middle and across-flats, from its six corners (null when they are not one). */
+function hexOf(pts: V2[]): { c: V2; af: number } | null {
+  if (pts.length !== 6) return null;
+  const c: V2 = [pts.reduce((s, p) => s + p[0], 0) / 6, pts.reduce((s, p) => s + p[1], 0) / 6];
+  const rs = pts.map((p) => Math.hypot(p[0] - c[0], p[1] - c[1]));
+  const r = rs.reduce((s, x) => s + x, 0) / 6;
+  if (!(r > 0) || rs.some((x) => Math.abs(x - r) > 0.08 * r)) return null;
+  return { c, af: r * Math.sqrt(3) };
+}
+
+/**
+ * A hexagon in assembly coordinates: its middle (half way along its depth), across-flats, depth, axis, and the
+ * direction from its middle to one of its corners (which way it is turned about the axis).
+ */
+export interface Hexagon {
+  center: V3;
+  af: number;
+  depth: number;
+  axis: V3;
+  corner: V3;
+}
+
+/** The hexagon `pts` (a profile in frame f) extruded h along the frame's normal, placed by xf. */
+function placedHex(f: Frame, pts: V2[], h: number, xf: Xform[]): Hexagon | null {
+  const hx = hexOf(pts);
+  if (!hx) return null;
+  const mid = framePoint(f, hx.c[0], hx.c[1]);
+  return {
+    center: applyXforms(vadd(mid, vscale(vnorm(f.n), h / 2)), xf),
+    af: hx.af,
+    depth: h,
+    axis: vnorm(applyXformsToDir(vnorm(f.n), xf)),
+    corner: vnorm(applyXformsToDir(vsub(framePoint(f, pts[0][0], pts[0][1]), mid), xf)),
   };
+}
+
+/** A part whose body is a hex prism (a nut, a hex standoff): the hexagon, placed in the assembly. */
+export function hexBody(p: EvalPart): Hexagon | null {
+  const b = p.recipe.base;
+  if (b?.t !== "prism") return null;
+  return placedHex(frameAt(b.at, b.dir, b.rot), b.pts, b.h, p.xf);
+}
+
+/** Hex pockets cut into made parts (captive nuts and bolt heads), in assembly coordinates. */
+export function hexPockets(made: EvalPart[]): Hexagon[] {
+  const out: Hexagon[] = [];
   const walk = (s: ShapeRecipe, xf: Xform[]): void => {
     switch (s.t) {
       case "prism": {
-        const h = hexOf(s.pts);
-        if (!h) return;
-        const f = frameAt(s.at, s.dir, s.rot);
-        out.push({ center: applyXforms(vadd(framePoint(f, h.c[0], h.c[1]), vscale(vnorm(s.dir), s.h / 2)), xf), af: h.af, depth: s.h });
+        const h = placedHex(frameAt(s.at, s.dir, s.rot), s.pts, s.h, xf);
+        if (h) out.push(h);
         return;
       }
       case "extrude": {
@@ -403,11 +436,11 @@ export function hexPockets(made: EvalPart[]): { center: V3; af: number; depth: n
           rot += pr.rot;
           pr = pr.p;
         }
-        const h0 = pr.t === "poly" ? hexOf(pr.pts) : null;
-        if (!h0) return;
+        if (pr.t !== "poly") return;
         const r = (rot * Math.PI) / 180;
-        const h = { af: h0.af, c: [h0.c[0] * Math.cos(r) - h0.c[1] * Math.sin(r) + by[0], h0.c[0] * Math.sin(r) + h0.c[1] * Math.cos(r) + by[1]] as V2 };
-        out.push({ center: applyXforms(vadd(framePoint(s.f, h.c[0], h.c[1]), vscale(vnorm(s.f.n), s.h / 2)), xf), af: h.af, depth: s.h });
+        const pts = pr.pts.map((q) => [q[0] * Math.cos(r) - q[1] * Math.sin(r) + by[0], q[0] * Math.sin(r) + q[1] * Math.cos(r) + by[1]] as V2);
+        const h = placedHex(s.f, pts, s.h, xf);
+        if (h) out.push(h);
         return;
       }
       case "xform":

@@ -4,7 +4,6 @@
 // why: go in. The fix is to turn the pocket (or the nut) 30 degrees, not to move either.
 // expect: fail interference parts=base,nut
 // expect: fail interference parts=base,nut /turn.*30/
-// known: the fix says to move the base or the nut along Z, not to turn the pocket 30 degrees
 design "nut corner-on"
 part base {
   material: "PETG"

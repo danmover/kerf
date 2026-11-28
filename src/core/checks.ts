@@ -5,7 +5,7 @@
 import { absRate, massVolume, partMass, type Model, type EvalPart, type ReqStatus } from "./model";
 import type { Span } from "../lang/ast";
 import type { ChecksRequest, ChecksResult, Interference, PlacedItem } from "../kernel/protocol";
-import { applyXforms, frameFor, vdot, vsub, vlen, type V2, type V3 } from "../kernel/recipe";
+import { applyXforms, frameFor, vcross, vdot, vscale, vsub, vlen, type V2, type V3 } from "../kernel/recipe";
 import { preloadOverlap } from "./preload";
 import { isSoft, rollSqueeze, squeezeAllowed } from "./rolling";
 import { overlapLimits } from "./overlapLimits";
@@ -31,7 +31,7 @@ import { sheetChecks } from "./sheetChecks";
 import { chainChecks } from "./chainChecks";
 import { uciChecks } from "./uciChecks";
 import type { SettingValue } from "../mfg/types";
-import { hexPockets } from "../mfg/dfa";
+import { hexBody, hexPockets, type Hexagon } from "../mfg/dfa";
 import { cylEnd, cylMid, lineDistance, partCylinders } from "../analysis/fits/geometry";
 
 export type CheckCategory =
@@ -326,6 +326,12 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
   const carried = carriedGroups(model, holds);
   if (kernel) {
     let clashes = 0;
+    const pocketCache = new Map<string, Hexagon[]>();
+    const pocketsOf = (p: EvalPart): Hexagon[] => {
+      let v = pocketCache.get(p.id);
+      if (!v) pocketCache.set(p.id, (v = hexPockets([p])));
+      return v;
+    };
     for (const i of kernel.interferences) {
       // a sprung blade drawn unbent, pressing on its mate by its preload
       const pre = preloadOverlap(i, (id) => partsById.get(id));
@@ -410,6 +416,25 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
       const deep = Number.isFinite(i.depth) ? `${fmtNum(i.depth, 2)} mm deep at its thickest` : undefined;
       const amount = `${fmtNum(i.volume, i.volume < 1 ? 2 : 1)} mm³ of solid overlap`;
       const limits = overlapLimits(partsById.get(i.a), partsById.get(i.b));
+      // a nut the right size for its hex pocket, but turned in it: its corners against the pocket's flats
+      const turned = turnedInPocket(partsById.get(i.a), partsById.get(i.b), pocketsOf);
+      if (turned) {
+        const deg = fmtNum(turned.turn, 0);
+        const what = turned.nut.libKind === "nut" ? "the nut" : label(turned.nut.id);
+        items.push({
+          id: `int:${i.a}|${i.b}`,
+          category: "interference",
+          status: i.depth > limits.clash ? "fail" : "warn",
+          title: `${label(turned.nut.id)} is turned ${deg}° in its hex pocket in ${label(turned.in.id)}`,
+          detail: `The pocket fits ${what} across the flats, but it is turned ${deg}° from it, so ${what}'s corners stand ${fmtNum(turned.by, 2)} mm into the pocket's walls (${amount}): ${what} will not go in.`,
+          fix: `Turn the pocket ${deg}° about its axis (${turned.rot > -29.5 && turned.rot < 0 ? `take ${deg} off` : `add ${deg} to`} the rot: of its hexagon) so its flats line up with ${what}'s, or turn ${what} ${deg}° instead. Moving either one does not help.`,
+          parts: [i.a, i.b],
+          span: turned.in.span ?? turned.nut.span,
+          margin: -i.depth,
+          basis: "geometry",
+        });
+        continue;
+      }
       // a screw longer than its hole is deep: its tip in the bottom of the hole
       const tip = screwBottoms(i, partsById.get(i.a), partsById.get(i.b), kernel);
       if (tip) {
@@ -610,6 +635,40 @@ function bottomsFix(tip: { screw: EvalPart; in: EvalPart; by: number }): string 
   const bought = tip.in.kind === "component" || tip.in.processNone || tip.in.imported;
   if (bought) return `${shorter}, or put more under its head: the thread in ${tip.in.label || tip.in.name} is as deep as it comes.`;
   return `${shorter}, or make the hole in ${tip.in.name} at least ${fmtNum(tip.by + 0.5, 1)} mm deeper: a blind hole wants half a millimetre or more past the screw's tip.`;
+}
+
+/**
+ * When an overlap is a nut (or another hex-bodied part) in a hex pocket that fits it across the flats but is turned
+ * from it, so its corners stand into the pocket's walls: the nut, the part with the pocket, the least turn that lines
+ * them up (degrees, at most 30; `rot` the same turn of the pocket about its axis, with its sign) and how far its
+ * corners stand in.
+ */
+function turnedInPocket(a: EvalPart | undefined, b: EvalPart | undefined, pocketsOf: (p: EvalPart) => Hexagon[]): { nut: EvalPart; in: EvalPart; turn: number; rot: number; by: number } | null {
+  for (const [nut, host] of [
+    [a, b],
+    [b, a],
+  ] as const) {
+    if (!nut || !host || host.kind !== "part") continue;
+    const hex = hexBody(nut);
+    if (!hex) continue;
+    for (const pk of pocketsOf(host)) {
+      if (Math.abs(vdot(pk.axis, hex.axis)) < 0.995 || pk.af < hex.af - 0.05 || pk.af > hex.af + 1.5) continue;
+      // in the pocket: on its axis, and overlapping it along the axis
+      const d = vsub(hex.center, pk.center);
+      const along = vdot(d, pk.axis);
+      if (vlen(vsub(d, vscale(pk.axis, along))) > 0.3 || Math.abs(along) >= (pk.depth + hex.depth) / 2) continue;
+      // the angle from a corner of the pocket to one of the nut's, about the axis, then to the nearest pocket corner
+      const flat = (v: V3): V3 => vsub(v, vscale(pk.axis, vdot(v, pk.axis)));
+      const c1 = flat(pk.corner);
+      const c2 = flat(hex.corner);
+      const ang = (((Math.atan2(vdot(vcross(c1, c2), pk.axis), vdot(c1, c2)) * 180) / Math.PI) % 60 + 60) % 60;
+      const turn = Math.min(ang, 60 - ang);
+      // a corner of the nut against the pocket's wall there (the pocket's flats are 30° from its corners)
+      const by = hex.af / Math.sqrt(3) - pk.af / 2 / Math.cos(((30 - turn) * Math.PI) / 180);
+      if (by > 0.02) return { nut, in: host, turn, rot: ang <= 30 ? ang : ang - 60, by };
+    }
+  }
+  return null;
 }
 
 /**
