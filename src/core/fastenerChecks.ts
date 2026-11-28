@@ -54,9 +54,11 @@ interface Holes {
   instances: string[];
 }
 
-function engagements(screw: EvalPart, shank: Cyl, holes: Holes): { threads: Engagement[]; through: EvalPart[]; short?: { host: EvalPart; gap: number } } {
+function engagements(screw: EvalPart, shank: Cyl, holes: Holes): { threads: Engagement[]; through: EvalPart[]; passes: { part: EvalPart; from: number; to: number }[]; short?: { host: EvalPart; gap: number } } {
   const threads: Engagement[] = [];
   const through: EvalPart[] = [];
+  // where each hole it passes freely starts and ends along the screw, from its seat
+  const passes: { part: EvalPart; from: number; to: number }[] = [];
   let short: { host: EvalPart; gap: number } | undefined;
   const tip = cylEnd(shank);
   const own = instanceOf(screw);
@@ -88,6 +90,9 @@ function engagements(screw: EvalPart, shank: Cyl, holes: Holes): { threads: Enga
     }
     if (!threaded) {
       if (!through.includes(h.part)) through.push(h.part);
+      const p0 = vdot(vsub(h.at, shank.at), shank.axis);
+      const p1 = vdot(vsub(cylEnd(h), shank.at), shank.axis);
+      passes.push({ part: h.part, from: Math.min(p0, p1), to: Math.max(p0, p1) });
       continue;
     }
     // along the hole: where the screw enters and where its tip is
@@ -118,7 +123,7 @@ function engagements(screw: EvalPart, shank: Cyl, holes: Holes): { threads: Enga
     }
     if (to > e.to + 1e-6) e.past = Math.min(e.past, tipAt - to);
   }
-  return { threads, through, short };
+  return { threads, through, passes, short };
 }
 
 const what = (p: EvalPart) => p.name;
@@ -160,7 +165,7 @@ export function fastenerChecks(model: Model): CheckItem[] {
     const t = shank.thread;
     const head = (HEAD_TYPES as string[]).includes(f.head ?? "") ? (f.head as HeadType) : "socket";
     const name = `${t.name}${f.length ? `×${fmtNum(f.length)}` : ""} ${s.name}`;
-    const { threads, through, short } = engagements(s, shank, allHoles);
+    const { threads, through, passes, short } = engagements(s, shank, allHoles);
     for (const e of [...threads.map((x) => x.host), ...through]) if (motorNames.has(e.name)) screwsIn.set(instanceOf(e), (screwsIn.get(instanceOf(e)) ?? new Set()).add(s.id));
 
     if (!threads.length) {
@@ -215,10 +220,43 @@ export function fastenerChecks(model: Model): CheckItem[] {
       continue;
     }
     // a thread in the part under the head: the screw holds that part where it is instead of pulling it down (a
-    // clearance hole drawn at tapping size, or tapped by mistake)
-    const held = threads.find((x) => x.under && x.host.kind !== "component");
+    // clearance hole drawn at tapping size, or tapped by mistake). An insert's pocket is not one: the insert is the
+    // thread, and it is that part's
+    const inserted = threads.filter((x) => x.host.libKind === "insert");
+    const under = threads.find((x) => x.under && x.host.kind !== "component" && !(x.into === "insert" && inserted.length));
+    const others = under ? threads.filter((x) => x.host !== under.host && !(x.host.libKind === "insert" && x.from < under.to && x.to > under.from)) : [];
+    // threaded into nothing else, it clamps nothing: a stop, lock pin or drive dog does that on purpose, so it only
+    // fails when the part after is stacked against that one (the part it was meant to clamp: the holes swapped)
+    const stacked = under && !others.length ? passes.find((x) => x.part !== under.host && Math.abs(x.from - under.to) < 0.3) : undefined;
+    const held = under && (others.length || stacked) ? under : undefined;
+    // into the end of a shaft, with its head no wider than the shaft: it keeps nothing on the shaft
+    const headCyl = partCylinders(s).find((c) => c.role === "head");
+    const shaftEnd =
+      under && !held && headCyl
+        ? partCylinders(under.host).find((c) => {
+            if (c.side !== "shaft" || Math.abs(vdot(c.axis, shank.axis)) < 0.995 || lineDistance(cylMid(c), shank.at, shank.axis) > 0.3 || c.d < headCyl.d - 0.1) return false;
+            const e0 = vdot(vsub(c.at, shank.at), shank.axis);
+            const e1 = vdot(vsub(cylEnd(c), shank.at), shank.axis);
+            return Math.abs(e0) < 0.5 || Math.abs(e1) < 0.5;
+          })
+        : undefined;
+    const bare = !!(under && shaftEnd && headCyl);
+    if (under && shaftEnd && headCyl)
+      add(
+        `bare:${s.name}:${under.host.name}`,
+        {
+          id: `fasten:bare:${s.name}`,
+          category: "assembly",
+          status: "warn",
+          title: `${name} holds nothing on ${under.host.name}`,
+          detail: (n) => `${n > 1 ? "Their heads" : "Its head"} (${fmtNum(headCyl.d, 1)} mm across) ${n > 1 ? "sit" : "sits"} wholly on the end of ${under.host.name} (${fmtNum(shaftEnd.d, 1)} mm), the part ${n > 1 ? "they thread" : "it threads"} into, so nothing else on ${under.host.name} is kept on it.`,
+          fix: `Put a washer under the head that is wider than ${under.host.name} (${t.name}, at least ${fmtNum(Math.ceil(shaftEnd.d + 3))} mm across), or a circlip in a groove near ${under.host.name}'s end, to keep what is on it.`,
+          span: s.span,
+          basis: "geometry",
+        },
+        [s.id, under.host.id],
+      );
     if (held) {
-      const others = threads.filter((x) => x.host !== held.host);
       add(
         `under:${s.name}:${held.host.name}`,
         {
@@ -227,8 +265,14 @@ export function fastenerChecks(model: Model): CheckItem[] {
           status: "fail",
           title: `${name} threads into ${held.host.name}, under its head`,
           detail: (n) =>
-            `The hole in ${held.host.name} under ${n > 1 ? "these screws' heads" : "its head"} is ${held.hole.role === "thread" ? "threaded" : `${fmtNum(held.hole.d, 1)} mm, smaller than the screw`}, so ${n > 1 ? "they thread" : "it threads"} into ${held.host.name}${others.length ? ` as well as ${[...new Set(others.map((x) => x.host.name))].join(" and ")}: ${n > 1 ? "they hold" : "it holds"} ${held.host.name} where it is instead of pulling it down` : `, the part ${n > 1 ? "they" : "it"} should clamp: ${n > 1 ? "they hold" : "it holds"} nothing to it`}.`,
-          fix: `Make the hole in ${held.host.name} a clearance hole: hole(${t.name}, through: true) (${fmtNum(t.clearance, 1)} mm), or fit: "close" (${fmtNum(t.close, 1)} mm) where it must locate.`,
+            `The hole in ${held.host.name} under ${n > 1 ? "these screws' heads" : "its head"} is ${held.hole.role === "thread" ? "threaded" : `${fmtNum(held.hole.d, 1)} mm, smaller than the screw`}${
+              others.length
+                ? `, so ${n > 1 ? "they thread" : "it threads"} into ${held.host.name} as well as ${[...new Set(others.map((x) => x.host.name))].join(" and ")}: ${n > 1 ? "they hold" : "it holds"} ${held.host.name} where it is instead of pulling it down`
+                : ` and the one in ${stacked!.part.name} beyond it is a clearance hole, so ${n > 1 ? "they thread" : "it threads"} into ${held.host.name} and ${n > 1 ? "run" : "runs"} freely through ${stacked!.part.name}: nothing pulls ${stacked!.part.name} against ${held.host.name}`
+            }.`,
+          fix: others.length
+            ? `Make the hole in ${held.host.name} a clearance hole: hole(${t.name}, through: true) (${fmtNum(t.clearance, 1)} mm), or fit: "close" (${fmtNum(t.close, 1)} mm) where it must locate.`
+            : `Swap them: make the hole in ${held.host.name} a clearance hole, hole(${t.name}, through: true) (${fmtNum(t.clearance, 1)} mm), and tap the one in ${stacked!.part.name}, hole(${t.name}, fit: "tap").`,
           span: s.span,
           basis: "geometry",
         },
@@ -242,7 +286,7 @@ export function fastenerChecks(model: Model): CheckItem[] {
     // a pilot hole in wood is counted as wood, whatever screw is in it
     const kind = e.into === "plastic" && materialRecord(e.host.material)?.family === "wood" ? "wood" : e.into;
     counts.set(kind, (counts.get(kind) ?? 0) + 1);
-    let fine = true;
+    let fine = !bare;
 
     // past the bottom of a blind hole of a made part: the overlap check says so, with the length that fits
     if (e.hole.blind && e.past > 0.25 && !blind(e.host, e.into)) fine = false;

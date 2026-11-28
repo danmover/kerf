@@ -1,0 +1,21 @@
+// A lock screw: an M3 x 12 threaded through a tower, its tip in a hole in the arm across a 1 mm gap
+// truth: good
+// why: the screw threads through the tower's tapped hole and its tip sits 3 mm into the arm's 3.2 mm hole, so the arm
+// why: cannot turn. It clamps nothing and is not meant to: a lock or stop screw is threaded into the part under its
+// why: head on purpose.
+// never: fail assembly /under its head/
+
+design "Lock screw"
+part arm {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(40, 20, 6)
+  cut hole(M3, fit: "close", through: true, at: (0, 0, 6), dir: -Z)
+}
+part tower {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(40, 20, 8, at: (0, 0, 7))
+  cut hole(M3, fit: "tap", through: true, at: (0, 0, 15), dir: -Z)
+}
+component lock = lib.screw(M3, 12) { at: (0, 0, 15), axis: -Z }

@@ -1,0 +1,20 @@
+// An M4 x 12 screw down through a cover into a base, with the holes swapped: the cover's tapped, the base's clear
+// truth: bad
+// why: the screw threads into the cover under its head and runs freely through the base's 4.5 mm hole, so nothing
+// why: pulls the base against the cover. The cover wants the clearance hole and the base the thread.
+// expect: fail assembly parts=screw,cover /under its head/
+
+design "Swapped holes"
+part base {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(40, 40, 10)
+  cut hole(M4, through: true, at: (0, 0, 10), dir: -Z)
+}
+part cover {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(40, 40, 5, at: (0, 0, 10))
+  cut hole(M4, fit: "tap", through: true, at: (0, 0, 15), dir: -Z)
+}
+component screw = lib.screw(M4, 12) { at: (0, 0, 15), axis: -Z }

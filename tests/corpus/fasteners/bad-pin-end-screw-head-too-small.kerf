@@ -1,0 +1,21 @@
+// A 12 mm pin through a link, held at its end by an M5 button screw whose head is narrower than the pin
+// truth: bad
+// why: the button head is 9.5 mm across and sits wholly on the end of the 12 mm pin, so it keeps nothing on the pin:
+// why: the link slides off over it. A washer wider than the pin under the head is what keeps the link on.
+// expect: warn assembly parts=pin_screw,pin /holds nothing/
+
+design "Pin end screw"
+part pin {
+  material: "Steel"
+  process: mfg.cnc_lathe(axis: Z)
+  body cylinder(d: 12, h: 30)
+  add cylinder(d: 18, h: 3, at: (0, 0, -3)) as head
+  cut cylinder(d: 4.2, h: 10, at: (0, 0, 30.01), dir: -Z) as tap
+}
+part link {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(30, 30, 6, at: (0, 0, 24))
+  cut cylinder(d: 12.1, h: 6, at: (0, 0, 24)) as pin_bore
+}
+component pin_screw = lib.screw(M5, 10, head: "button") { at: (0, 0, 30), axis: -Z }
