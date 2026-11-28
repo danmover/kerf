@@ -10,6 +10,7 @@ import type { ProcessProbe, ProcessResult } from "../mfg/types";
 import type { PickMeasure, PickRef, ViewRequest, ViewResult } from "./drawing";
 import type { ImportMeta } from "./imports";
 import type { MeasureResult } from "./core";
+import type { StageRequest, StageResult } from "./stages";
 
 export type KernelStatus = "loading" | "ready" | "error";
 
@@ -43,6 +44,8 @@ export const STALL_MS = {
   project: 120_000,
   measure: 60_000,
   import: 180_000,
+  /** one stage of a part built a step at a time: one step's booleans and a coarse mesh */
+  stage: 60_000,
 } as const;
 
 type ValueKind = Exclude<keyof typeof STALL_MS, MeshQuality>;
@@ -341,7 +344,8 @@ export class KernelClient {
       case "faces":
       case "part-inspected":
       case "imported":
-      case "measured": {
+      case "measured":
+      case "staged": {
         const job = this.jobs.get(m.jobId);
         this.trapStreak = 0;
         if (job?.kind === "value") job.resolve(m.type === "exported" ? m.data : m.type === "imported" ? m.meta : m.type === "process" ? m.results : m.result);
@@ -510,6 +514,28 @@ export class KernelClient {
 
   dropImport(hash: string) {
     this.post({ type: "drop-import", hash });
+  }
+
+  /**
+   * One stage of a part built a step at a time (the feature tree's pictures): the part up to a step, carried on from
+   * the stage before when the worker still has it. Waits behind builds and checks. `cancel` drops it if not started.
+   */
+  stage(req: StageRequest) {
+    let id = 0;
+    const promise = this.value<StageResult>(
+      "stage",
+      (s) => `Building the part a step at a time ran for more than ${s} s, so Kerf stopped it.`,
+      { key: req.key, prev: req.prev?.key ?? null, detail: req.detail },
+      (jobId) => ({ type: "stage", jobId, req }),
+      [],
+      (jobId) => (id = jobId),
+    );
+    return {
+      promise,
+      cancel: () => {
+        if (id) this.post({ type: "cancel", jobId: id });
+      },
+    };
   }
 
   /** Smallest gap between two groups of placed solids (the gap readout for two selected parts). */

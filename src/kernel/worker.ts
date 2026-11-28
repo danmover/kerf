@@ -10,6 +10,7 @@ import { keepAnswers, keptAnswers } from "./checkMemory";
 import { startGeomCore } from "../geom/core";
 import { measure as measurePick, projectView } from "./drawing";
 import { dropImport, errMsg, isTrap, registerImport } from "./build";
+import { buildStage } from "./stages";
 import { readStep } from "./stepImport";
 import { meshFormat, readMesh } from "./meshImport";
 import type { FromWorker, ToWorker } from "./protocol";
@@ -109,7 +110,7 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
   }
   const jobId = "jobId" in msg ? msg.jobId : undefined;
   if (jobId !== undefined) live.add(jobId);
-  const later = msg.type === "project";
+  const later = msg.type === "project" || msg.type === "stage";
   enqueue(async () => {
     try {
       // the client times the job the worker is running, and jobs can run out of order
@@ -137,6 +138,26 @@ async function run(msg: ToWorker) {
         try {
           const result = projectView(msg.req, (p) => core.placed(p), (h) => core.mesh(h, "preview"));
           post({ type: "projected", jobId: msg.jobId, result });
+        } catch (e) {
+          if (isTrap(e)) return fatal(msg.jobId, e);
+          post({ type: "job-error", jobId: msg.jobId, message: errMsg(e) });
+        }
+        return;
+      }
+      case "stage": {
+        if (cancelled.delete(msg.jobId)) {
+          post({ type: "job-error", jobId: msg.jobId, message: "cancelled" });
+          return;
+        }
+        try {
+          await ensureFonts(fontsIn(msg.req.recipe));
+          const result = buildStage(msg.req);
+          const m = result.mesh;
+          const transfer: Transferable[] = [m.positions.buffer, m.normals.buffer, m.indices.buffer, m.edges.buffer];
+          if (m.faceGroups) transfer.push(m.faceGroups.buffer);
+          if (m.edgeGroups) transfer.push(m.edgeGroups.buffer);
+          if (m.faceStray) transfer.push(m.faceStray.buffer);
+          post({ type: "staged", jobId: msg.jobId, result }, transfer);
         } catch (e) {
           if (isTrap(e)) return fatal(msg.jobId, e);
           post({ type: "job-error", jobId: msg.jobId, message: errMsg(e) });

@@ -3,9 +3,17 @@
 // and the usual feature-tree edits: suppress, move up or down, delete, roll
 // back to a step, pattern or mirror a step. Every edit is one ordinary,
 // undoable change to the design text (core/features), made without Claude.
+//
+// Each step of an open part has a picture of the part as it is after it,
+// with what the step made lit (app/stages, StepPictures), and the part's
+// build can be scrubbed or played in the 3D view.
 
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { endScrub, planStages, scrubTo, stageResult, useScrub, useStages, wantStages, type PartPlan } from "../../app/stages";
+import { meshes } from "../../core/engine";
+import { StepScrub, StepThumb, stepFrame, usePlanFrame } from "./StepPictures";
+import type { ThumbFrame } from "../../kernel/stagePicture";
 import { useChat } from "../../ai/chat";
 import { isLive, useAgents } from "../../agents/progress";
 import { commitSource, endPreview, previewSource, realSource, useProject } from "../../app/project";
@@ -69,10 +77,43 @@ export function FeaturesTab({ filter }: { filter: string }) {
   // a part picked in the 3D view opens here
   useEffect(() => setToggled((t) => (t.size ? new Map([...t].filter(([b]) => !selectedBlocks.has(b))) : t)), [selectedBlocks]);
 
+  // each part's stages, for its pictures and for scrubbing through its build
+  const plans = useMemo(() => {
+    const out = new Map<string, PartPlan>();
+    for (const ps of parts) {
+      const part = model?.parts.find((p) => p.name === ps.block);
+      const plan = part && planStages(part, ps.steps);
+      if (plan && plan.stages.length > 1) out.set(ps.block, plan);
+    }
+    return out;
+  }, [parts, model]);
+  const isOpenNow = (b: string) => toggled.get(b) ?? (selectedBlocks.size ? selectedBlocks.has(b) : parts.length <= 3);
+  const openPlans = parts.filter((ps) => isOpenNow(ps.block) || !!q).map((ps) => plans.get(ps.block)).filter((p): p is PartPlan => !!p);
+  const openKey = openPlans.map((p) => `${p.block}:${p.hash}`).join("|");
+  // the open parts' stages are built behind every build and check; none while Claude is changing the design
+  useEffect(() => wantStages(working ? [] : openPlans), [openKey, working]);
+  useEffect(() => () => wantStages([]), []);
+  // a scrub ends when its part changes, when the tree closes, or on Escape
+  const scrub = useScrub((s) => s.plan);
+  useEffect(() => {
+    if (scrub && plans.get(scrub.block)?.hash !== scrub.hash) endScrub();
+  }, [scrub, plans]);
+  useEffect(() => () => endScrub(), []);
+  useEffect(() => {
+    if (!scrub) return;
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (e.key !== "Escape" || t?.closest("input, textarea, [contenteditable=true], .cm-editor")) return;
+      endScrub();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [scrub]);
+
   if (!model) return <div className="lp-empty">The design is still loading.</div>;
   if (!parts.length) return <div className="lp-empty">No parts yet. Make one with the modelling tools (Tools above the 3D view), a sketch, or by describing it to Claude, and its steps show here.</div>;
 
-  const isOpen = (b: string) => toggled.get(b) ?? (selectedBlocks.size ? selectedBlocks.has(b) : parts.length <= 3);
+  const isOpen = isOpenNow;
   const run = (key: string, r: StepEdit) => {
     const err = commitStepEdit(r);
     setWhy(err ? { key, text: err } : null);
@@ -124,25 +165,30 @@ export function FeaturesTab({ filter }: { filter: string }) {
             <AnimatePresence initial={false}>
               {expanded && (
                 <motion.div className="lp-group-body" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.2, ease: [0.2, 0.8, 0.2, 1] }}>
-                  {steps.map((s, i) => {
-                    const key = `${ps.block}:${s.index}:${s.kind}`;
-                    return (
-                      <StepRow
-                        key={key}
-                        ps={ps}
-                        step={s}
-                        n={i + 1}
-                        model={model}
-                        q={q}
-                        open={open === key}
-                        onOpen={() => setOpen(open === key ? null : key)}
-                        why={why?.key === key ? why.text : null}
-                        run={(r) => run(key, r)}
-                        working={working}
-                        partId={ids[0]}
-                      />
-                    );
-                  })}
+                  <PartPictures plan={plans.get(ps.block) ?? null} partHash={part.hash} color={part.color} steps={steps}>
+                    {(pics) =>
+                      steps.map((s, i) => {
+                        const key = `${ps.block}:${s.index}:${s.kind}`;
+                        return (
+                          <StepRow
+                            key={key}
+                            ps={ps}
+                            step={s}
+                            n={i + 1}
+                            model={model}
+                            q={q}
+                            open={open === key}
+                            onOpen={() => setOpen(open === key ? null : key)}
+                            why={why?.key === key ? why.text : null}
+                            run={(r) => run(key, r)}
+                            working={working}
+                            partId={ids[0]}
+                            picture={pics(s)}
+                          />
+                        );
+                      })
+                    }
+                  </PartPictures>
                 </motion.div>
               )}
             </AnimatePresence>
@@ -151,6 +197,51 @@ export function FeaturesTab({ filter }: { filter: string }) {
       })}
       <div className="ft-foot dim">Each step is a line of the design. Edits here are undoable (Ctrl Z) and Claude sees them like any other change.</div>
     </div>
+  );
+}
+
+/** A step's picture, and where it stands in a scrub of the part's build. */
+interface StepPicture {
+  /** the picture, once its stage is built and the part's pictures have a frame */
+  thumb: ReactNode;
+  /** the step changed nothing (a cut that misses the part) */
+  idle: boolean;
+  /** scrubbing: this step is the one shown, or comes after it */
+  current: boolean;
+  after: boolean;
+  /** show the part as it is after this step (again: back to the part as it is) */
+  scrub: () => void;
+}
+
+/**
+ * An open part's pictures and its scrub bar: the stages are matched to the steps they follow (a step that changes
+ * nothing about the solid, like a let, has none), and every picture of the part is drawn from one frame.
+ */
+function PartPictures({ plan, partHash, color, steps, children }: { plan: PartPlan | null; partHash: string; color: string; steps: Step[]; children: (pics: (s: Step) => StepPicture | null) => ReactNode }) {
+  useStages((s) => s.v);
+  const scrub = useScrub();
+  const box = meshes.get(partHash)?.bbox;
+  const frame = usePlanFrame(plan, box);
+  if (!plan) return <>{children(() => null)}</>;
+  const on = !!scrub.plan && scrub.plan.block === plan.block && scrub.plan.hash === plan.hash;
+  const at = on ? scrub.at : -1;
+  const stageOf = new Map(plan.stages.map((s, i) => [s.step, i]));
+  const titleOf = new Map(steps.map((s) => [s.index, s.title]));
+  const pics = (s: Step): StepPicture | null => {
+    const i = stageOf.get(s.index);
+    // with no stage of its own, a step belongs with the stage before it
+    const owner = i ?? [...plan.stages.keys()].reverse().find((k) => plan.stages[k].step < s.index) ?? 0;
+    const after = on && plan.stages[at] !== undefined && s.index > plan.stages[at].step && s.kind !== "place";
+    if (i === undefined) return on ? { thumb: null, idle: false, current: false, after, scrub: () => scrubTo(plan, owner) } : null;
+    const r = stageResult(plan.stages[i].key);
+    const thumb = r && frame ? <StepThumb stageKey={plan.stages[i].key} frame={stepFrame(frame as ThumbFrame, i > 0 ? r.views : null)} color={color} mark={i > 0} label={`The part after step: ${s.title}`} /> : null;
+    return { thumb, idle: !!r && i > 0 && r.changedShare === 0, current: on && at === i, after, scrub: () => (on && at === i ? endScrub() : scrubTo(plan, i)) };
+  };
+  return (
+    <>
+      <StepScrub plan={plan} titles={plan.stages.map((s) => titleOf.get(s.step) ?? "")} />
+      {children(pics)}
+    </>
   );
 }
 
@@ -166,6 +257,7 @@ function StepRow({
   run,
   working,
   partId,
+  picture,
 }: {
   ps: PartSteps;
   step: Step;
@@ -178,19 +270,20 @@ function StepRow({
   run: (r: StepEdit) => boolean;
   working: boolean;
   partId: string;
+  picture: StepPicture | null;
 }) {
   const preview = useProject((s) => s.preview?.key ?? null);
   const rollKey = `rollback:${ps.block}`;
   const rolled = preview?.startsWith(`${rollKey}:`) ? Number(preview.slice(rollKey.length + 1)) : null;
-  const after = rolled !== null && step.index > rolled && step.kind !== "place";
+  const after = (rolled !== null && step.index > rolled && step.kind !== "place") || !!picture?.after;
   const [form, setForm] = useState<"pattern" | "mirror" | null>(null);
   const err = model.diagnostics.find((d) => d.severity === "error" && d.start >= step.span.start && d.end <= step.span.end);
   const src = () => realSource();
   const canRoll = step.kind !== "place" && step.kind !== "library";
   return (
-    <div className={`ft-step ${open ? "open" : ""} ${step.suppressed ? "is-off" : ""} ${after ? "is-after" : ""}`}>
+    <div className={`ft-step ${open ? "open" : ""} ${step.suppressed ? "is-off" : ""} ${after ? "is-after" : ""} ${picture?.current ? "is-scrubbed" : ""}`}>
       <div
-        className={`lp-row ft-row ${open ? "selected" : ""} ${err ? "is-failing" : ""}`}
+        className={`lp-row ft-row ${open ? "selected" : ""} ${err ? "is-failing" : ""} ${picture?.thumb ? "has-thumb" : ""}`}
         role="button"
         tabIndex={0}
         aria-expanded={open}
@@ -201,7 +294,23 @@ function StepRow({
         onMouseLeave={() => useView.setState({ hovered: null })}
       >
         <span className="ft-n mono">{n}</span>
-        <span className="lp-kind">{iconOf(step)}</span>
+        {picture?.thumb ? (
+          <span
+            className="ft-pic"
+            role="button"
+            tabIndex={-1}
+            data-tip={picture.current ? "Back to the part as it is" : "Show the part as it is after this step"}
+            onClick={(e) => {
+              e.stopPropagation();
+              picture.scrub();
+            }}
+          >
+            {picture.thumb}
+            <span className="ft-pic-kind">{iconOf(step, 10)}</span>
+          </span>
+        ) : (
+          <span className="lp-kind">{iconOf(step)}</span>
+        )}
         <span className="lp-row-text">
           <span className="lp-row-desc ft-title">
             <Highlight text={step.title} q={q} />
@@ -210,6 +319,11 @@ function StepRow({
         <span className="lp-row-badges">
           {err && <span className="lp-dot fail" data-tip={err.message} data-tip-pos="left" />}
           {step.suppressed && <span className="ft-off">off</span>}
+          {picture?.idle && !step.suppressed && (
+            <span className="ft-off" data-tip="This step leaves the solid as it was: what it adds is already there, or what it cuts misses the part" data-tip-pos="left">
+              no change
+            </span>
+          )}
         </span>
         <span className="lp-row-actions">
           {step.editable && (

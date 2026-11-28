@@ -279,6 +279,8 @@ export interface EvalPart {
   finish?: string;
   recipe: PartRecipe;
   hash: string;
+  /** how many of the recipe's ops the part has after each item of its block (by item index), for the feature tree's step-by-step pictures */
+  stepOps?: number[];
   xf: Xform[];
   /** set on a part a drawing shows squared up (src/drawing/square.ts): where it really sits */
   worldXf?: Xform[];

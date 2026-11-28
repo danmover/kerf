@@ -6,6 +6,7 @@ import { SceneController, type PhotoStatus, type RopeDraw } from "./viewport/sce
 import { ProcessOverlay } from "./viewport/processOverlay";
 import { useMfgView } from "./mfgView";
 import { meshes, meshOf, useDesign } from "../core/engine";
+import { stagedParts, useScrub, useStages } from "../app/stages";
 import { turns, type Motion } from "../core/model";
 import { findHolds, prepareHolds } from "../core/holds";
 import { ropeParts } from "../core/ropeChecks";
@@ -103,6 +104,9 @@ export function Viewport() {
   const processPreview = useMfgView((s) => s.preview);
   const model = useDesign((s) => s.model);
   const meshVersion = useDesign((s) => s.meshVersion);
+  // scrubbing through a part's build (the feature tree): the part as it was after the step scrubbed to
+  const scrubAt = useScrub((s) => (s.plan ? `${s.plan.block}:${s.plan.hash}:${s.at}` : ""));
+  const stagesV = useStages((s) => s.v);
   const interferences = useDesign((s) => s.interferences);
   const kernelStatus = useDesign((s) => s.kernelStatus);
   const kernelError = useDesign((s) => s.kernelError);
@@ -315,8 +319,10 @@ export function Viewport() {
   const building = stage === "building";
   useEffect(() => {
     boardDecor.current?.setModel(model);
-    if (model) during("3D view: taking in the parts", () => ctl.current?.setParts(model.parts, meshes, { building }));
-  }, [model, meshVersion, scene, building]);
+    if (!model) return;
+    const shown = scrubAt ? stagedParts(model.parts, meshes) : { parts: model.parts, meshes };
+    during("3D view: taking in the parts", () => ctl.current?.setParts(shown.parts, shown.meshes, { building }));
+  }, [model, meshVersion, scene, building, scrubAt, scrubAt ? stagesV : 0]);
 
   // the exploded view: which way each part comes off and in what order, worked out when first needed
   const [explodeSteps, setExplodeSteps] = useState(0);

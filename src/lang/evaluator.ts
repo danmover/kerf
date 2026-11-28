@@ -3226,8 +3226,13 @@ class Evaluator {
     }
     const outerSteps = this.stepNames;
     this.stepNames = new Map();
+    // how many ops the part has after each of its items: the feature tree builds a part up to a step from these
+    const stepOps: number[] = [];
     try {
-      this.items(s.items, scope, state, 0);
+      s.items.forEach((it, i) => {
+        this.items([it], scope, state, 0);
+        stepOps[i] = state.ops.length;
+      });
     } finally {
       this.stepNames = outerSteps;
     }
@@ -3328,6 +3333,7 @@ class Evaluator {
       materialSpan: state.propSpans.material,
       recipe,
       hash: recipeHash(recipe),
+      stepOps,
       xf,
       locked: state.flags.has("locked"),
       hidden: state.flags.has("hidden"),

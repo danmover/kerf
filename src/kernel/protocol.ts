@@ -9,6 +9,7 @@ import type { PartInspection } from "./inspect";
 import type { FaceCatalogue } from "../core/mates";
 import type { ImportMeta } from "./imports";
 import type { MeasureResult } from "./core";
+import type { StageRequest, StageResult } from "./stages";
 
 export interface ExportItem {
   hash: string;
@@ -189,7 +190,9 @@ export type ToWorker =
   /** read a STEP file or a mesh (by the file's extension) and keep its bodies for "import" recipes; `analyse` false skips the hole search for a file analysed before */
   | { type: "import-step"; jobId: number; hash: string; file: string; data: ArrayBuffer; analyse: boolean }
   | { type: "drop-import"; hash: string }
-  | { type: "measure"; jobId: number; a: { hash: string; xf: Xform[] }[]; b: { hash: string; xf: Xform[] }[] };
+  | { type: "measure"; jobId: number; a: { hash: string; xf: Xform[] }[]; b: { hash: string; xf: Xform[] }[] }
+  /** one stage of a part built a step at a time, for the feature tree's pictures (stages.ts); waits behind other work */
+  | { type: "stage"; jobId: number; req: StageRequest };
 
 export type FromWorker =
   | { type: "ready"; ms: number }
@@ -211,6 +214,7 @@ export type FromWorker =
   | { type: "imported"; jobId: number; hash: string; meta: ImportMeta }
   | { type: "import-error"; jobId: number; hash: string; message: string }
   | { type: "measured"; jobId: number; result: MeasureResult }
+  | { type: "staged"; jobId: number; result: StageResult }
   | { type: "measure-error"; jobId: number; message: string }
   | { type: "part-inspected"; jobId: number; result: InspectResult }
   | { type: "inspect-part-error"; jobId: number; message: string }

@@ -389,23 +389,47 @@ export function buildPart(p: PartRecipe, opts: BuildOptions = {}): Shape3D {
   return buildPartFull(p, opts).shape;
 }
 
-/** Build a part step by step, keeping named feature tools for edge and face selection. */
-export function buildPartFull(p: PartRecipe, opts: BuildOptions = {}): PartBuild {
-  if (opts.threads === undefined || opts.threads === realThreads) return buildPartSteps(p, opts);
+/** Run f with real threads on or off (as opts.threads says), and put the setting back after. */
+function withThreads<T>(threads: boolean | undefined, f: () => T): T {
+  if (threads === undefined || threads === realThreads) return f();
   const before = realThreads;
-  realThreads = opts.threads;
+  realThreads = threads;
   try {
-    return buildPartSteps(p, opts);
+    return f();
   } finally {
     realThreads = before;
   }
 }
 
-function buildPartSteps(p: PartRecipe, opts: BuildOptions): PartBuild {
-  const detail = !!opts.detail;
+/** Build a part step by step, keeping named feature tools for edge and face selection. */
+export function buildPartFull(p: PartRecipe, opts: BuildOptions = {}): PartBuild {
+  return withThreads(opts.threads, () => {
+    const so = startPart(p, !!opts.detail);
+    runOps(p, so, 0, p.ops.length, !!opts.detail);
+    return so;
+  });
+}
+
+/** A part partly built: its solid after the body and the ops so far, the named feature tools, and what was left out. */
+export type PartSoFar = PartBuild;
+
+/**
+ * A part built up to (not including) op `to`, or carried on from `from`: the part as it was after `from.ops` ops,
+ * left as it is. The feature tree's pictures build a part this way, a step at a time (stages.ts).
+ */
+export function buildPartTo(p: PartRecipe, to: number, opts: BuildOptions = {}, from?: { ops: number; so: PartSoFar }): PartSoFar {
+  return withThreads(opts.threads, () => {
+    const detail = !!opts.detail;
+    // the tools named so far are copied: the steps carried on with add to their own lists, not to the earlier part's
+    const so: PartSoFar = from ? { shape: from.so.shape, features: new Map([...from.so.features].map(([k, f]) => [k, { ...f, tools: [...f.tools] }])), warnings: [...from.so.warnings] } : startPart(p, detail);
+    runOps(p, so, from ? from.ops : 0, Math.min(to, p.ops.length), detail);
+    return so;
+  });
+}
+
+function startPart(p: PartRecipe, detail: boolean): PartSoFar {
   if (!p.base) throw new BuildError("Part has no body");
   const features = new Map<string, FeatureTools>();
-  const warnings: string[] = [];
   let shape: Shape3D;
   try {
     shape = buildShape(p.base, detail);
@@ -414,21 +438,27 @@ function buildPartSteps(p: PartRecipe, opts: BuildOptions): PartBuild {
     throw new BuildError(`The kernel could not build the body ${p.base.t}${p.baseName ? ` as ${p.baseName}` : ""} (step 1): ${errMsg(e)}.`);
   }
   if (p.baseName) recordTool(features, p.baseName, "body", shape);
+  return { shape, features, warnings: [] };
+}
+
+/** Apply the part's ops from `from` up to (not including) `to` to the part so far. */
+function runOps(p: PartRecipe, so: PartSoFar, from: number, to: number, detail: boolean) {
+  const { features, warnings } = so;
+  let shape = so.shape;
   let topo: Topo | null = null;
   const topoNow = () => (topo && topo.shape === shape ? topo : (topo?.dispose(), (topo = new Topo(shape, features))));
   const batchable = (op: PartOp | undefined, kind: string): op is BoolOp => !!op && op.op === kind && "shape" in op && !op.cosmetic && !runsUntil(op.shape) && (kind === "add" || !(detail && realThreads && threadEnvelope(op.shape)));
-  let skip = 0;
-  p.ops.forEach((op, i) => {
-    if (skip) return void skip--;
-    if (op.cosmetic && !detail) return;
+  for (let i = from; i < to; i++) {
+    const op = p.ops[i];
+    if (op.cosmetic && !detail) continue;
     // a run of adds (or cuts) goes through the kernel in one boolean: much faster than one at a time on curved parts
     if (op.op === "add" || op.op === "cut") {
       let n = 1;
-      while (batchable(op, op.op) && batchable(p.ops[i + n], op.op)) n++;
+      while (i + n < to && batchable(op, op.op) && batchable(p.ops[i + n], op.op)) n++;
       if (n > 1) {
         shape = applyBatch(shape, p.ops.slice(i, i + n) as BoolOp[], i, detail, features);
-        skip = n - 1;
-        return;
+        i += n - 1;
+        continue;
       }
     }
     const step = `step ${i + 2}`;
@@ -440,7 +470,7 @@ function buildPartSteps(p: PartRecipe, opts: BuildOptions): PartBuild {
       const what = opLabel(op);
       if (op.cosmetic) {
         warnings.push(`${what} (${step}) was left out: ${errMsg(e)}`);
-        return;
+        continue;
       }
       const hint =
         op.op === "fillet" || op.op === "chamfer"
@@ -456,9 +486,9 @@ function buildPartSteps(p: PartRecipe, opts: BuildOptions): PartBuild {
                 : "";
       throw new BuildError(`The kernel could not apply ${what} (${step}): ${errMsg(e)}.${hint}`);
     }
-  });
+  }
   (topo as Topo | null)?.dispose();
-  return { shape, warnings, features };
+  so.shape = shape;
 }
 
 type BoolOp = PartOp & { op: "add" | "cut"; shape: ShapeRecipe; name?: string };

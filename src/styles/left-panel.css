@@ -1525,6 +1525,170 @@ body.lp-scrubbing * {
   margin-bottom: 2px;
 }
 
+/* the step pictures: the part as it is after each step, what the step made lit (StepPictures.tsx) */
+.ft-row.has-thumb {
+  height: 40px;
+}
+.ft-pic {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 34px;
+  margin: 0 0 0 -3px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--bg-3) 75%, transparent);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  transition: box-shadow 0.16s, background 0.16s;
+}
+.ft-pic:hover {
+  background: var(--bg-4);
+  box-shadow: inset 0 0 0 1px var(--line-3);
+}
+.ft-thumb {
+  display: block;
+  opacity: 0;
+  transform: scale(0.92);
+  transition: opacity 0.24s var(--ease), transform 0.32s var(--ease);
+}
+.ft-thumb.drawn {
+  opacity: 1;
+  transform: none;
+}
+.ft-pic-kind {
+  position: absolute;
+  right: -4px;
+  bottom: -3px;
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 5px;
+  background: var(--bg-2);
+  box-shadow: 0 0 0 1px var(--line-2);
+  color: var(--text-3);
+}
+.lp-row.selected .ft-pic-kind {
+  color: var(--accent-2);
+}
+/* the step the 3D view shows while scrubbing */
+.ft-step.is-scrubbed .ft-pic {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-3));
+  box-shadow: inset 0 0 0 1.5px var(--accent), 0 0 12px var(--accent-glow);
+}
+.ft-step.is-scrubbed .ft-n,
+.ft-step.is-scrubbed .ft-title {
+  color: var(--accent-2);
+}
+.ft-step.is-after .ft-row {
+  transition: opacity 0.2s var(--ease);
+}
+
+/* the scrub bar: drag along a part's steps, or play its build, and the 3D view follows */
+.ft-scrub {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  margin: 2px 6px 2px 24px;
+  padding: 0 4px 0 2px;
+  border-radius: 8px;
+  color: var(--text-3);
+  transition: background 0.16s;
+}
+.ft-scrub:hover,
+.ft-scrub.on {
+  background: var(--bg-2);
+}
+.ft-scrub.on {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, var(--line-2));
+}
+.ft-scrub.on .lp-icon-btn:first-child {
+  color: var(--accent-2);
+}
+.ft-track {
+  position: relative;
+  flex: 1;
+  height: 22px;
+  margin: 0 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  touch-action: none;
+}
+.ft-track:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ft-rail,
+.ft-fill {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  height: 2px;
+  margin-top: -1px;
+  border-radius: 2px;
+}
+.ft-rail {
+  right: 0;
+  background: var(--line-2);
+}
+.ft-fill {
+  background: var(--line-3);
+  transition: width 0.18s var(--ease), background 0.16s;
+}
+.ft-scrub.on .ft-fill {
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent-glow);
+}
+.ft-tick {
+  position: absolute;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1.5px var(--line-3);
+  transition: background 0.2s, box-shadow 0.2s;
+}
+.ft-tick.built {
+  background: var(--text-3);
+  box-shadow: 0 0 0 1.5px var(--bg-1);
+}
+.ft-scrub.on .ft-tick.built.past {
+  background: var(--accent-2);
+}
+.ft-knob {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--text-2);
+  box-shadow: 0 0 0 2px var(--bg-1);
+  transition: left 0.18s var(--ease), background 0.16s, transform 0.16s var(--ease);
+}
+.ft-track:hover .ft-knob,
+.ft-track:focus-visible .ft-knob {
+  transform: translate(-50%, -50%) scale(1.2);
+}
+.ft-scrub.on .ft-knob {
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg-2), 0 0 10px var(--accent-glow);
+}
+.ft-scrub-at {
+  flex: none;
+  min-width: 30px;
+  font-size: 10px;
+  text-align: right;
+  color: var(--text-3);
+}
+.ft-scrub.on .ft-scrub-at {
+  color: var(--accent-2);
+}
+
 /* ---------- branches (History) ---------- */
 
 .lp-branchbar {
