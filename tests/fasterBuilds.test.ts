@@ -71,7 +71,9 @@ describe("changes that come back with their checks", () => {
     expect(text).not.toContain("call run_checks");
     // the design summary is given once, with the checks
     expect(text.match(/Design "t"/g)).toHaveLength(1);
-    expect(r.card.detail).toMatch(/lines · All 3 checks pass$/);
+    // the card says what changed; the checks come with it, shown under the step (core/checkDelta.ts)
+    expect(r.card.detail).toMatch(/lines$/);
+    expect(r.card.checks).toMatchObject({ pass: 3, fail: 0 });
   });
 
   it("says a later change carries the checks, and keeps asking for run_checks when nobody said", async () => {
