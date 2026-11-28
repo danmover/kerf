@@ -6670,3 +6670,175 @@ button.mp-stat:hover {
 .check-item.focused .check-where {
   color: var(--text-2);
 }
+
+/* two takes on a design side by side (ui/ComparePane.tsx): the right half's own view, the line between, the labels */
+.cmp-pane {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1;
+  overflow: hidden;
+}
+.cmp-host {
+  position: absolute;
+  inset: 0;
+}
+.cmp-split {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 12px;
+  margin-left: -6px;
+  z-index: 4;
+  cursor: col-resize;
+  touch-action: none;
+}
+.cmp-split::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 5px;
+  width: 2px;
+  background: var(--line-3);
+  transition: background 0.15s ease;
+}
+.cmp-split:hover::before,
+.cmp-split:focus-visible::before {
+  background: var(--accent);
+}
+.cmp-split:focus-visible {
+  outline: none;
+}
+.cmp-split-grip {
+  position: absolute;
+  top: 50%;
+  left: 1px;
+  width: 10px;
+  height: 36px;
+  margin-top: -18px;
+  border-radius: 5px;
+  background: var(--bg-3);
+  border: 1px solid var(--line-3);
+  box-shadow: var(--shadow);
+}
+.cmp-split:hover .cmp-split-grip {
+  border-color: var(--accent);
+}
+.cmp-label {
+  position: absolute;
+  top: 60px;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  padding: 3px 5px 3px 4px;
+  border-radius: 999px;
+  background: rgb(var(--bg-1-rgb) / 0.86);
+  border: 1px solid var(--line-2);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.cmp-label.right {
+  left: 50%;
+}
+.cmp-side {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  background: var(--bg-4);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.cmp-label.right .cmp-side {
+  background: var(--accent);
+  color: #fff; /* theme: same, white on the accent */
+}
+.cmp-what {
+  color: var(--text-3);
+}
+.cmp-study {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+  color: var(--text);
+  font-weight: 600;
+}
+.cmp-label.left {
+  padding-right: 10px;
+}
+.cmp-pick-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.cmp-pick-btn:hover,
+.cmp-pick-btn.open {
+  background: var(--bg-3);
+}
+.cmp-pick-btn > svg {
+  flex: none;
+  color: var(--text-3);
+}
+.cmp-status {
+  position: absolute;
+  top: 96px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgb(var(--bg-1-rgb) / 0.76);
+  color: var(--text-2);
+  font-size: 11.5px;
+  text-align: center;
+  pointer-events: none;
+}
+.cmp-status.bad {
+  color: var(--warn-ink);
+}
+.cmp-spin {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  z-index: 4;
+}
+.cmp-mark {
+  position: absolute;
+  z-index: 6;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border-radius: 50%;
+  border: 2px solid #fff; /* theme: same, a ring that shows on any colour */
+  box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.55), inset 0 0 0 1.5px rgba(0, 0, 0, 0.35); /* theme: same */
+  pointer-events: none;
+}
+.cmp-probe-other {
+  margin-top: 2px;
+  color: var(--text-2);
+}

@@ -24,6 +24,8 @@ export interface OverlayConfig {
   safetyTarget: number;
   /** a natural frequency's mode shape to draw swinging (index into result.modal.modes), instead of the static result */
   mode?: number | null;
+  /** the colour scale's span in place of the result's own: two results side by side on one scale */
+  range?: [number, number];
 }
 
 /** Parts the analysed ones carry, and how to move them in the scene (null: back where they were). */
@@ -101,6 +103,17 @@ export function fieldRange(r: StructuralResult, field: ResultField): [number, nu
   return [0, 0];
 }
 
+/**
+ * One colour scale for two results side by side, so a colour means the same value on both: the span of both together.
+ * Safety and fatigue life are drawn on fixed scales already.
+ */
+export function sharedRange(a: StructuralResult, b: StructuralResult, field: ResultField): [number, number] {
+  const [a0, a1] = fieldRange(a, field);
+  const [b0, b1] = fieldRange(b, field);
+  if (field === "safety" || field === "life") return [a0, a1];
+  return [Math.min(a0, b0), Math.max(a1, b1)];
+}
+
 /** how faintly the parts a topology shape was cut from stay in view */
 export const TOPOLOGY_GHOST = 0.13;
 
@@ -119,7 +132,7 @@ export class ResultsOverlay implements SceneOverlay {
   private uniforms = {
     uScale: { value: 0 },
     /** a new result sweeping up over the model as it lands: the lowest height (world z), how far up it runs, how far the front has got (0 to 1), on */
-    uReveal: { value: new THREE.Vector4() },
+    uReveal: { value: new THREE.Vector4(0, 0, 0, 0) },
     uMode: { value: 0 },
     uBands: { value: BANDS },
     // a section cut: the face it leaves is coloured by the field inside, read from a 3D texture of the result (the
@@ -230,7 +243,8 @@ export class ResultsOverlay implements SceneOverlay {
   configure(cfg: OverlayConfig) {
     const mode = this.modeShown(cfg);
     const modeChanged = mode !== this.modeShown();
-    const fieldChanged = cfg.field !== this.cfg.field || cfg.safetyTarget !== this.cfg.safetyTarget || modeChanged;
+    const rangeChanged = cfg.range?.[0] !== this.cfg.range?.[0] || cfg.range?.[1] !== this.cfg.range?.[1];
+    const fieldChanged = cfg.field !== this.cfg.field || cfg.safetyTarget !== this.cfg.safetyTarget || modeChanged || rangeChanged;
     this.cfg = cfg;
     if (modeChanged || !this.filled)
       for (const p of this.parts) p.mesh.geometry.setAttribute("aDisp", new THREE.BufferAttribute(mode !== null ? this.result.parts[p.index].modes![mode] : this.result.parts[p.index].disp, 3));
@@ -275,7 +289,7 @@ export class ResultsOverlay implements SceneOverlay {
   private fill() {
     this.filled = true;
     const r = this.result;
-    const [lo, hi] = fieldRange(r, this.cfg.field);
+    const [lo, hi] = this.span();
     const mode = this.modeShown();
     for (const p of this.parts) {
       const f = r.parts[p.index];
@@ -346,7 +360,7 @@ export class ResultsOverlay implements SceneOverlay {
     const vol = this.vol;
     if (!v || !vol || this.modeShown() !== null) return;
     const field = this.cfg.field;
-    const [lo, hi] = fieldRange(this.result, field);
+    const [lo, hi] = this.span();
     const out = vol.t;
     for (let q = 0; q < out.length; q++) {
       const t = volumeT(v, field, q, lo, hi, this.cfg.safetyTarget);
@@ -361,17 +375,51 @@ export class ResultsOverlay implements SceneOverlay {
     if (c) this.uniforms.uPlane.value.set(c.normal.x, c.normal.y, c.normal.z, c.constant);
   }
 
+  /** The colour scale's span: the one asked for (two results side by side), else the result's own. */
+  private span(): [number, number] {
+    return this.cfg.range ?? fieldRange(this.result, this.cfg.field);
+  }
+
   /** The field's value at a point inside the parts, undoing the drawn displacement (x = x₀ + scale·d(x₀)). */
   valueInside(x: THREE.Vector3): number | null {
+    return this.valueAtRest(this.restPoint(x));
+  }
+
+  /** Where a point of the shape as drawn was before the load (x = x₀ + scale·d(x₀)), from the result inside the parts. */
+  restPoint(x: THREE.Vector3): THREE.Vector3 {
     const v = this.result.interior;
-    if (!v) return null;
     const k = this.uniforms.uScale.value;
     let p: [number, number, number] = [x.x, x.y, x.z];
-    if (v.disp && k)
+    if (v?.disp && k)
       for (let it = 0; it < 3; it++) {
         const d = [0, 1, 2].map((c) => sampleVolume(v, (q) => v.disp![3 * q + c], p));
         p = [x.x - k * d[0], x.y - k * d[1], x.z - k * d[2]];
       }
+    return new THREE.Vector3(...p);
+  }
+
+  /** Where a point of the parts before the load is drawn now, with the shape as drawn. */
+  drawnPoint(p: THREE.Vector3): THREE.Vector3 {
+    const v = this.result.interior;
+    const k = this.uniforms.uScale.value;
+    if (!v?.disp || !k) return p.clone();
+    const at: [number, number, number] = [p.x, p.y, p.z];
+    const d = [0, 1, 2].map((c) => sampleVolume(v, (q) => v.disp![3 * q + c], at));
+    return new THREE.Vector3(p.x + k * d[0], p.y + k * d[1], p.z + k * d[2]);
+  }
+
+  /** Whether the result covers a part (by name): another result's point on a part this one did not analyse has no value here. */
+  hasPart(name: string): boolean {
+    return this.result.parts.some((p) => p.name === name);
+  }
+
+  /** The field's value at a point of the parts before the load; null without the result inside, or well outside it. */
+  valueAtRest(x: THREE.Vector3): number | null {
+    const v = this.result.interior;
+    if (!v) return null;
+    const p: [number, number, number] = [x.x, x.y, x.z];
+    // more than a sample's spacing outside the samples: not in the parts this result covers
+    for (let d = 0; d < 3; d++) if (p[d] < v.origin[d] - v.step[d] || p[d] > v.origin[d] + v.step[d] * v.n[d]) return null;
     const f = this.cfg.field;
     if (f === "disp") {
       if (!v.disp) return null;

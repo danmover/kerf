@@ -1,6 +1,6 @@
 // Assistant tools for what the user's 3D view shows: a group of parts on its
 // own (the nozzle, the electronics), the wiring with parts solid or covers
-// see-through, and how the view is lit (set_lighting: the set, the sun at a time of day, lights of the user's own,
+// see-through, two takes side by side (another study, an earlier version, an alternative), and how the view is lit (set_lighting: the set, the sun at a time of day, lights of the user's own,
 // brightness, shadows, background and floor). These change only the view, never the design. group_parts writes
 // `group:` into the design so parts can be shown, hidden and coloured together.
 
@@ -16,6 +16,10 @@ import type { ToolOutcome } from "./tools";
 import { useSettings, updateSettings, LIGHTING_IDS, type Settings } from "../app/settings";
 import { LOOK_DEFAULTS, NEW_LIGHT, cleanLook, clockWords, isPlainLook, midMonth, monthOf, sunPosition, sunTimes, type LookPrefs, type OwnLight } from "../app/lighting";
 import { LIGHTING, MAX_CASTERS, lightingPreset } from "../ui/viewport/render/studio";
+import { compareWith, leftStudy, previousVersion, stopComparing, useCompare, versionWith, type CompareWith } from "../app/compare";
+import { alternativeSource, alternatives } from "./compare";
+import { showResults, useAnalysis } from "../analysis/runtime";
+import { branchVersions, useProject } from "../app/project";
 
 const hex = { type: "string", pattern: "^#[0-9a-fA-F]{6}$" } as const;
 
@@ -23,12 +27,24 @@ export const VIEW_TOOL_DEFS = [
   {
     name: "set_view",
     description:
-      "Change what the user's 3D view shows, without changing the design: show only some groups of parts (the rest hidden, e.g. the nozzle or the electronics), turn the wiring view on or off (with every part solid and hidden cables showing through, or with covers see-through), or put it all back. Use it when the user asks to see a group, a subassembly or the wiring. Parts are grouped by their group: property; when the parts the user means are not one group yet, call group_parts first.",
+      "Change what the user's 3D view shows, without changing the design: show only some groups of parts (the rest hidden, e.g. the nozzle or the electronics), turn the wiring view on or off (with every part solid and hidden cables showing through, or with covers see-through), set two takes side by side (compare), or put it all back. Use it when the user asks to see a group, a subassembly or the wiring, or to see two studies, the design before and after a change, or an alternative from compare_designs side by side. Side by side, the left half is the design as it is with its study shown and the right half the other take: the halves share one camera and one colour scale, a probe over either reads both, and the parts that differ are marked; the study shown on the left is solved on an earlier version or alternative too. Parts are grouped by their group: property; when the parts the user means are not one group yet, call group_parts first.",
     input_schema: {
       type: "object" as const,
       properties: {
         groups: { type: "array", items: { type: "string" }, maxItems: 20, description: "Show only these groups (names as the design writes them). An empty list shows every group again." },
         wiring: { type: "string", enum: ["off", "ghosted", "solid", "see-through"], description: "The wiring view: ghosted fades the made parts back so the whole harness stands out; solid keeps every part solid and draws cables behind parts faintly through them; see-through fades the covers over the wiring." },
+        compare: {
+          type: "object",
+          description: "Two takes side by side. Give one of study, version or alternative for the right half ({} picks: another study when one is shown, else the version before), or off: true for one view again.",
+          properties: {
+            study: { type: "string", description: "Another structural study of the design as it is, by its label" },
+            version: { type: "string", description: "\"previous\" for the newest saved version that differs from the design as it is, or a version id from the history" },
+            alternative: { type: "string", description: "One of the alternatives the last compare_designs measured, by its name" },
+            left: { type: "string", description: "The study to show on the left (default: the one shown, or for two studies the other one)" },
+            off: { type: "boolean", description: "Back to one view" },
+          },
+          additionalProperties: false,
+        },
       },
       additionalProperties: false,
     },
@@ -119,7 +135,70 @@ export const VIEW_TOOL_TITLES: Record<string, string> = { set_view: "Changing th
 const SetViewInput = z.object({
   groups: z.array(z.string().min(1).max(80)).max(20).optional(),
   wiring: z.enum(["off", "ghosted", "solid", "see-through"]).optional(),
+  compare: z
+    .object({
+      study: z.string().min(1).max(120).optional(),
+      version: z.string().min(1).max(120).optional(),
+      alternative: z.string().min(1).max(120).optional(),
+      left: z.string().min(1).max(120).optional(),
+      off: z.boolean().optional(),
+    })
+    .strict()
+    .optional(),
 });
+
+type CompareAsk = NonNullable<z.infer<typeof SetViewInput>["compare"]>;
+
+/** Set two takes side by side as Claude asked: what the halves now show, or an error. */
+function setCompare(c: CompareAsk): { said: string } | { error: string; title: string } {
+  if (c.off) {
+    const was = useCompare.getState().with;
+    stopComparing();
+    return { said: was ? `one view again (it was beside ${was.label})` : "one view (it was not side by side)" };
+  }
+  if ([c.study, c.version, c.alternative].filter(Boolean).length > 1) return { error: "Give one of study, version or alternative for the right half.", title: "Too many to compare" };
+  const model = useDesign.getState().model!;
+  const source = useDesign.getState().source;
+  const studies = model.analyses.filter((a) => a.kind === "structural").map((a) => a.label);
+  const named = (l: string) => studies.find((s) => s.toLowerCase() === l.trim().toLowerCase());
+  const studiesLine = studies.length ? `Its structural studies: ${studies.map((s) => `"${s}"`).join(", ")}.` : "It has no structural studies.";
+  const versions = branchVersions();
+  const shown = useAnalysis.getState().shown;
+  let w: CompareWith | null = null;
+  if (c.study) {
+    const s = named(c.study);
+    if (!s) return { error: `The design has no study called "${c.study}". ${studiesLine}`, title: "Study not found" };
+    w = { kind: "study", label: s };
+  } else if (c.version) {
+    const v = c.version.trim().toLowerCase() === "previous" ? previousVersion(versions, source) : useProject.getState().versions.find((x) => x.id === c.version!.trim());
+    if (!v) return { error: c.version.trim().toLowerCase() === "previous" ? "There is no saved version that differs from the design as it is." : `There is no version "${c.version}" in the history.`, title: "Version not found" };
+    w = versionWith(v);
+  } else if (c.alternative) {
+    const alt = alternativeSource(c.alternative, source);
+    if (alt.error || !alt.src) return { error: alt.error ?? "No such alternative.", title: "Alternative not found" };
+    const name = alternatives(source).find((a) => a.source === alt.src)?.label ?? c.alternative.trim();
+    w = { kind: "design", label: name, source: alt.src };
+  } else {
+    const leftFirst = c.left ? named(c.left) ?? null : shown;
+    const other = studies.find((s) => s !== leftFirst);
+    const v = previousVersion(versions, source);
+    w = leftFirst && other ? { kind: "study", label: other } : v ? versionWith(v) : other ? { kind: "study", label: other } : null;
+    if (!w) return { error: `There is nothing to set beside the design yet: it has one study or none and no earlier version that differs. ${studiesLine}`, title: "Nothing to compare" };
+  }
+  let left: string | null = null;
+  if (c.left) {
+    left = named(c.left) ?? null;
+    if (!left) return { error: `The design has no study called "${c.left}" to show on the left. ${studiesLine}`, title: "Study not found" };
+  }
+  left = leftStudy(w, studies, shown, left);
+  if (w.kind === "study" && left === w.label) return { error: `"${w.label}" cannot be on both sides: name another study for left or study. ${studiesLine}`, title: "Same study twice" };
+  if (left !== shown) showResults(left);
+  compareWith(w);
+  const right = w.kind === "study" ? `the study "${w.label}"` : w.version ? `the earlier version "${w.label}"` : `the alternative "${w.label}"`;
+  const leftWords = left ? `the design as it is with "${left}"` : "the design as it is";
+  const solved = w.kind === "design" && left ? `, "${left}" solved on it as well` : "";
+  return { said: `side by side: ${leftWords} on the left and ${right} on the right${solved} (one camera and one colour scale${w.kind === "design" ? "; the parts that differ are marked" : ""})` };
+}
 const Hex = z.string().regex(/^#[0-9a-fA-F]{6}$/);
 const LightingInput = z.object({
   set: z.enum(LIGHTING_IDS as [string, ...string[]]).optional(),
@@ -222,7 +301,12 @@ export async function runViewTool(name: string, input: unknown): Promise<ToolOut
           said.push(p.data.wiring === "off" ? "wiring hidden" : p.data.wiring === "solid" ? "wiring shown with every part solid (hidden cables show faintly through)" : p.data.wiring === "ghosted" ? "wiring shown with the design ghosted back" : "wiring shown with covers see-through");
         }
       }
-      if (!said.length) return err("Say what to show: groups or wiring.", "Nothing to change");
+      if (p.data.compare) {
+        const r = setCompare(p.data.compare);
+        if ("error" in r) return err(r.error, r.title);
+        said.push(r.said);
+      }
+      if (!said.length) return err("Say what to show: groups, wiring or compare.", "Nothing to change");
       const text = said.join("; ");
       return { content: `The user's view now has ${text}. This changed only the view, not the design. ${groupsLine()}`, card: { title: `View: ${text}` } };
     }

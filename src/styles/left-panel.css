@@ -1350,17 +1350,26 @@ body.lp-scrubbing * {
 .lp-ver-preview {
   position: absolute;
   top: 9px;
+  right: 64px;
+  opacity: 0;
+}
+.lp-ver-beside {
+  position: absolute;
+  top: 9px;
   right: 38px;
   opacity: 0;
 }
-.lp-ver-preview.on {
+.lp-ver-preview.on,
+.lp-ver-beside.on {
   opacity: 1;
   color: var(--accent);
 }
 .lp-ver:hover .lp-ver-restore,
 .lp-ver-restore:focus-visible,
 .lp-ver:hover .lp-ver-preview,
-.lp-ver-preview:focus-visible {
+.lp-ver-preview:focus-visible,
+.lp-ver:hover .lp-ver-beside,
+.lp-ver-beside:focus-visible {
   opacity: 1;
 }
 .lp-ver-diff {

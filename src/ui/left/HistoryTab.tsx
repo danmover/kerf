@@ -8,6 +8,7 @@ import { MAIN, branchLine, branchList, branchOf } from "../../core/branches";
 import { BranchBar, startNewBranch } from "./Branches";
 import { hoverParts } from "../../app/view";
 import { changesBetween } from "../../core/changes";
+import { compareWith, sameWith, stopComparing, useCompare, versionWith } from "../../app/compare";
 import { useChat } from "../../ai/chat";
 import { useRealModel } from "../useRealModel";
 import { lineDiff, diffStats } from "../../core/sourceEdit";
@@ -107,6 +108,7 @@ function VersionRow({ v, prev, current, open, onToggle, on }: { v: VersionRecord
   const parts = useMemo(() => (open && prev ? changesBetween(prev.source, v.source).parts : []), [open, prev, v]);
   const key = `version:${v.id}`;
   const showing = useProject((s) => s.preview?.key === key);
+  const beside = useCompare((s) => sameWith(s.with, versionWith(v)));
   // Claude edits the design on screen, so no previews while it works
   const busy = useChat((s) => s.busy);
   useEffect(() => () => endPreview(key), [key]);
@@ -143,6 +145,18 @@ function VersionRow({ v, prev, current, open, onToggle, on }: { v: VersionRecord
             data-tip-pos="left"
           >
             {showing ? <Icon.EyeOff size={13} /> : <Icon.Eye size={13} />}
+          </button>
+        )}
+        {!current && (
+          <button
+            className={`lp-icon-btn lp-ver-beside ${beside ? "on" : ""}`}
+            aria-pressed={beside}
+            onClick={() => (beside ? stopComparing() : compareWith(versionWith(v)))}
+            aria-label={beside ? "Back to one view" : "Side by side with the design as it is"}
+            data-tip={beside ? "Back to one view" : "Set this version beside the design as it is: one camera, the parts that differ marked, and the study shown solved on both"}
+            data-tip-pos="left"
+          >
+            <Icon.Compare size={13} />
           </button>
         )}
         {!current && (

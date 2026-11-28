@@ -9,7 +9,7 @@ import { clearKeptAnswers } from "../kernel/checkMemory";
 import type { BranchRecord, ProjectRecord, ScriptRecord, VersionRecord } from "../persist/db";
 import { MAX_SCRIPTS, MAX_SCRIPT_CHARS, cleanScriptName, scriptNameProblem } from "../scripts/records";
 import { MAX_OWN_BLOCKS, MAX_OWN_CHARS, MAX_OWN_FILES, MAX_OWN_FILE_CHARS, OWN_FILE, type FirmwareCodeRecord } from "../machine/firmware/ownCode";
-import { MAIN, branchList, branchNameProblem, branchOf, cleanBranchName, mainSource, merge3, mergeBase, mergedText, type MergeResult } from "../core/branches";
+import { MAIN, branchLine, branchList, branchNameProblem, branchOf, cleanBranchName, mainSource, merge3, mergeBase, mergedText, type MergeResult } from "../core/branches";
 import { loadSource, setSource, useDesign } from "../core/engine";
 import { describeChange } from "../core/sourceEdit";
 import type { Model } from "../core/model";
@@ -319,6 +319,11 @@ const when = (ts: number) => new Date(ts).toLocaleString(undefined, { month: "sh
 
 /** The id of the branch open now. */
 export const openBranch = (p: ProjectRecord | null = get().current) => branchOf(p);
+
+/** The open branch's versions, after those of the branches it was made from up to when it was (oldest first). */
+export function branchVersions(s: Pick<ProjectState, "current" | "versions"> = get()): VersionRecord[] {
+  return s.current ? branchLine(s.versions, branchList(s.current), branchOf(s.current)).versions : s.versions;
+}
 
 /** The open project's branches, main first, each with its latest design (the open one's is the design as it is). */
 export function projectBranches(p: ProjectRecord | null = get().current): BranchRecord[] {

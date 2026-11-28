@@ -99,7 +99,13 @@ const MAX_ANALYSES = 3;
 const ANALYSIS_BUDGET_MS = 240_000;
 
 /** The alternatives of the last comparison, so edit_design can apply one by its label. */
-let last: { base: string; sources: Map<string, string> } | null = null;
+let last: { base: string; sources: Map<string, string>; names?: Map<string, string> } | null = null;
+
+/** The alternatives of the last comparison while the design is as it was then, with their labels as written: to set one beside the design. */
+export function alternatives(current: string): { label: string; source: string }[] {
+  if (!last || last.base !== current) return [];
+  return [...last.sources].map(([k, source]) => ({ label: last!.names?.get(k) ?? k, source }));
+}
 
 /** The source of an alternative from the last comparison; an error when there is none or the design changed since. */
 export function alternativeSource(label: string, current: string): { src?: string; error?: string } {
@@ -115,7 +121,7 @@ export function forgetAlternatives() {
 
 /** Offer designs measured elsewhere (a design study's runs) to edit_design's alternative:, as compare_designs does. */
 export function offerAlternatives(base: string, sources: [string, string][]) {
-  last = { base, sources: new Map(sources.map(([l, src]) => [l.trim().toLowerCase(), src])) };
+  last = { base, sources: new Map(sources.map(([l, src]) => [l.trim().toLowerCase(), src])), names: new Map(sources.map(([l]) => [l.trim().toLowerCase(), l.trim()])) };
 }
 
 interface Design {
@@ -255,7 +261,8 @@ export async function compareDesigns(input: unknown, deps: CompareDeps, signal?:
     }
   }
 
-  last = { base: now.source, sources: new Map(designs.slice(1).filter((d) => !d.error).map((d) => [d.label.toLowerCase(), d.src])) };
+  const kept = designs.slice(1).filter((d) => !d.error);
+  last = { base: now.source, sources: new Map(kept.map((d) => [d.label.toLowerCase(), d.src])), names: new Map(kept.map((d) => [d.label.toLowerCase(), d.label])) };
 
   const base = designs[0];
   const lines: string[] = [];

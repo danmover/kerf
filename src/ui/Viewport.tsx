@@ -81,6 +81,8 @@ import { LayerBoundary } from "./ErrorBoundary";
 import { kernel } from "../kernel/client";
 import { during } from "../app/stalls";
 import { ViewCube } from "./viewport/ViewCube";
+import { ComparePane } from "./ComparePane";
+import { useCompare } from "../app/compare";
 import { openViewportMenu, openViewportRadial } from "./viewport/contextMenus";
 
 // While the kernel is starting, or the design is being built or checked, the graphics card is given fewer shader
@@ -159,6 +161,9 @@ export function Viewport() {
   const [hold, setHold] = useState<{ x: number; y: number; n: number } | null>(null);
   const sketching = useSketch((s) => !!s.active || s.picking);
   const inSketch = useSketch((s) => !!s.active);
+  // two takes on the design side by side (not while sketching, which needs the whole view)
+  const comparing = useCompare((s) => !!s.with) && !inSketch;
+  const split = useCompare((s) => s.split);
   const measureHost = useCallback(() => (ctl.current ? { canvas: ctl.current.renderer.domElement, camera: ctl.current.camera, scene: ctl.current.scene, controls: ctl.current.controls, hit: (x: number, y: number) => ctl.current?.hitAt(x, y) ?? null } : null), []);
   const pickHost = useCallback(() => {
     const h = measureHost();
@@ -543,7 +548,8 @@ export function Viewport() {
 
   return (
     <div className={`viewport ${inSketch ? "sketching" : ""}`} data-backdrop={lookPreset(lightingPreset(settings.lighting, theme), settings.look).light ? "light" : "dark"}>
-      <div className="vp-mount" ref={mount} />
+      {/* two takes side by side: the design as it is keeps the left part, the other one gets the rest (ComparePane) */}
+      <div className="vp-mount" ref={mount} style={comparing ? { right: `${(1 - split) * 100}%` } : undefined} />
       {hold && <div key={hold.n} className="vp-hold" style={{ left: hold.x, top: hold.y }} aria-hidden="true" />}
       {scene && <ViewCube scene={scene} />}
 
@@ -709,6 +715,9 @@ export function Viewport() {
 
       <LayerBoundary label="Analysis results" retry={model}>
         {scene && !inSketch && <ResultsLayer scene={scene} />}
+      </LayerBoundary>
+      <LayerBoundary label="Side by side" retry={model}>
+        {scene && !inSketch && <ComparePane scene={scene} />}
       </LayerBoundary>
       <LayerBoundary label="Airflow" retry={model}>
         {scene && !inSketch && <AirflowLayer scene={scene} />}

@@ -21,7 +21,7 @@ import { LIGHTING } from "./viewport/render/studio";
 import { LOOK_DEFAULTS } from "../app/lighting";
 import { openOptions, openSettings, useUi, toast, type SettingsTab } from "../app/ui";
 import { GROUPS, formatOption, optionDefs, optionValue } from "../core/options";
-import { undo, redo, closeProject, duplicateProject, flushPending, useProject, createProject, openProject, openBranch, projectBranches } from "../app/project";
+import { undo, redo, closeProject, duplicateProject, flushPending, useProject, createProject, openProject, openBranch, projectBranches, branchVersions } from "../app/project";
 import { openBranchNamed, startMerge, startNewBranch } from "./left/Branches";
 import { currentTheme, setTheme } from "../app/theme";
 import { EXPORT_FORMATS, EXPORT_GROUPS, runExport } from "../app/exportFormats";
@@ -70,6 +70,9 @@ import { exitSketch, setTool, startPicking, useSketch } from "./sketch/session";
 import { STEP_ACCEPT } from "./ImportsPanel";
 import { FIX_IT_UP, MAKE_BUILDABLE, openModelTool } from "./ModelTools";
 import { askClaude, REVIEW_ASK } from "./chatDraft";
+import { compareWith, leftStudy, previousVersion, sameWith, stopComparing, useCompare, versionWith, type CompareWith } from "../app/compare";
+import { alternatives } from "../ai/compare";
+import { showResults, useAnalysis } from "../analysis/runtime";
 import { Icon } from "./icons";
 import { timeAgo } from "./common";
 import { openViewportMenu } from "./viewport/contextMenus";
@@ -485,6 +488,42 @@ export function findItems(ctx: FindContext): FindItem[] {
       { id: "view:edges", group: "View", title: "Edges", detail: "Outline every edge of the model", keywords: "outline lines wireframe", icon: <Icon.Box size={14} />, tag: s.edges ? "on" : undefined, run: () => updateSettings({ edges: !s.edges }) },
     );
     if (model) {
+      // two takes side by side: another study, the version before, or an alternative Claude compared
+      const studies = model.analyses.filter((a) => a.kind === "structural").map((a) => a.label);
+      const beside = useCompare.getState().with;
+      const shownStudy = useAnalysis.getState().shown;
+      const cmpWords = "compare comparison side by side split screen two views beside versus vs difference differences before after";
+      const besideItem = (id: string, w: CompareWith, title: string, detail: string, keywords: string, left: string | null): FindItem => ({
+        id: `view:beside:${id}`,
+        group: "View",
+        title,
+        detail,
+        keywords: `${cmpWords} ${keywords}`,
+        icon: <Icon.Compare size={14} />,
+        tag: sameWith(beside, w) ? "on" : undefined,
+        run: () => {
+          if (left !== shownStudy) showResults(left);
+          compareWith(w);
+        },
+      });
+      for (const st of studies) {
+        if (st === shownStudy) continue;
+        const w: CompareWith = { kind: "study", label: st };
+        const left = leftStudy(w, studies, shownStudy);
+        if (left) push(besideItem(`study:${st}`, w, `Side by side: ${left} and ${st}`, "The two studies on one colour scale, one camera, and a probe that reads both", `study studies analysis results ${st} ${left}`, left));
+      }
+      const before = previousVersion(branchVersions(), d.source);
+      if (before) {
+        const w = versionWith(before);
+        push(besideItem("previous", w, "Side by side with the version before", `${before.message || "An earlier version"} (${timeAgo(before.ts)}): the parts that differ marked${shownStudy ? `, ${shownStudy} solved on it too` : ""}`, "version versions history earlier previous last old change changes what changed", shownStudy));
+      }
+      for (const a of alternatives(d.source)) {
+        const w: CompareWith = { kind: "design", label: a.label, source: a.source };
+        push(besideItem(`alt:${a.label}`, w, `Side by side with ${a.label}`, `One of the alternatives Claude compared: the parts that differ marked${shownStudy ? `, ${shownStudy} solved on it too` : ""}`, `alternative alternatives option options variant ${a.label}`, shownStudy));
+      }
+      if (beside)
+        push({ id: "view:beside:off", group: "View", title: "Back to one view", detail: `Close the side by side view (now beside ${beside.label})`, keywords: `${cmpWords} close stop end single one view`, icon: <Icon.X size={14} />, run: () => stopComparing() });
+
       const shownGroups = v.soloGroups;
       for (const g of partGroups(model.parts))
         push({
