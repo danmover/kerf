@@ -1,0 +1,20 @@
+// A metal servo horn held on the spline by an M3 x 6 centre screw
+// truth: good
+// why: the screw passes the horn's 1 mm top and runs 5 mm into the spline, whose tapped hole carries on down into
+// why: the servo's output shaft, so it clamps the horn well short of the bottom. That is how servo horns are held.
+// never: fail assembly /bottoms out/
+
+design "Servo horn screw"
+component servo = lib.servo("dfrobot_ser0063") { at: (0, 0, 0), axis: Z }
+part horn {
+  label: "Metal disc horn 25 T"
+  material: "Aluminum 6061"
+  process: false
+  mass: 2g
+  held: "pressed onto the spline and held by its centre screw"
+  body cylinder(d: 9, h: 2.1, at: (0, 0, 2))
+  add cylinder(d: 20, h: 2.85, at: (0, 0, 4.1))
+  cut extrude(ngon(25, 5.95), 3.95, at: (0, 0, 1.99)) as spline_bore
+  cut cylinder(d: 3.4, h: 1.2, at: (0, 0, 5.9)) as centre_hole
+}
+component horn_screw = lib.screw(M3, 6) { at: (0, 0, 6.95), axis: -Z }

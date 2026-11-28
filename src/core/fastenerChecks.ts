@@ -27,6 +27,9 @@ interface Engagement {
   past: number;
   /** the hole runs past where the head seats: its part is the one under the head */
   under: boolean;
+  /** where the hole starts and ends along the screw, from its seat, mm */
+  from: number;
+  to: number;
 }
 
 /** What a threaded hole is: a nut, an insert, a standoff, a tapped hole or a pilot in plastic. */
@@ -97,7 +100,23 @@ function engagements(screw: EvalPart, shank: Cyl, holes: Holes): { threads: Enga
     const s0 = vdot(vsub(h.at, shank.at), shank.axis);
     const s1 = vdot(vsub(cylEnd(h), shank.at), shank.axis);
     const under = Math.min(s0, s1) < 0.5 && Math.max(s0, s1) > 0.5;
-    threads.push({ hole: h, host: h.part, into: intoOf(h.part, h), engaged: Math.min(overlap, h.length - 2 * over), past, under });
+    threads.push({ hole: h, host: h.part, into: intoOf(h.part, h), engaged: Math.min(overlap, h.length - 2 * over), past, under, from: Math.min(s0, s1), to: Math.max(s0, s1) });
+  }
+  // a threaded hole that runs on into another on its axis in the same part (a servo's spline into its case) ends
+  // where the deepest of them does: the tip is only past the bottom past that
+  const tipAt = vdot(vsub(tip, shank.at), shank.axis);
+  for (const e of threads) {
+    let to = e.to;
+    const inst = instanceOf(e.host);
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const x of threads)
+        if (x !== e && instanceOf(x.host) === inst && x.from <= to + 0.3 && x.to > to + 1e-6) {
+          to = x.to;
+          grew = true;
+        }
+    }
+    if (to > e.to + 1e-6) e.past = Math.min(e.past, tipAt - to);
   }
   return { threads, through, short };
 }
@@ -238,7 +257,7 @@ export function fastenerChecks(model: Model): CheckItem[] {
           category: "assembly",
           status: "fail",
           title: `${name} bottoms out in ${e.host.name}`,
-          detail: (n) => `${n > 1 ? `These ${n} screws reach` : "It reaches"} ${fmtNum(e.past, 1)} mm past the bottom of ${e.host.name}'s ${fmtNum(e.hole.length, 1)} mm deep threaded hole${n > 1 ? "s" : ""}, so ${n > 1 ? "they" : "it"} stop before clamping${e.host.libKind === "bldc" ? " and can reach the windings" : ""}.`,
+          detail: (n) => `${n > 1 ? `These ${n} screws reach` : "It reaches"} ${fmtNum(e.past, 1)} mm past the bottom of ${e.host.name}'s ${fmtNum(e.hole.length, 1)} mm deep threaded hole${n > 1 ? "s" : ""}, so ${n > 1 ? "they stop" : "it stops"} before clamping${e.host.libKind === "bldc" ? " and can reach the windings" : ""}.`,
           fix: fit ? `Use a screw ${fmtNum(fit)} mm long (or thicken the plate by ${fmtNum(e.past, 1)} mm). calc.fastener(depth: motor.screw_depth) picks the length.` : "Use a shorter screw or a thicker plate.",
           span: s.span,
           basis: "geometry",
