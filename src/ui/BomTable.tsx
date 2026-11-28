@@ -135,7 +135,9 @@ export function BomTable() {
                 <td>{r.material}</td>
                 <td className="mono dim">{r.standard}</td>
                 <td className="bom-price" data-tip={r.priceNote}>
-                  {r.onHand ? (
+                  {r.included ? (
+                    <span className="dim">{r.included.how === "box" ? r.included.text : "in a pack"}</span>
+                  ) : r.onHand ? (
                     <span className="dim" style={{ textDecoration: "line-through" }}>
                       {r.price !== undefined ? money(r.price * r.qty) : ""}
                     </span>

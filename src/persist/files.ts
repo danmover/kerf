@@ -428,6 +428,59 @@ export interface BomRow {
   onHand?: boolean;
   /** what to add to the on-hand list for this row ("M3x10 socket 12.9", "17HS4401") */
   haveAs?: string;
+  /**
+   * It has no price of its own because it comes with something else on the list: "in the ESC's box" (a catalogue
+   * part priced 0), or in a pack the design buys on a line of its own ("M3 x 16 low-head sets"). Not counted, and
+   * not "no price" either.
+   */
+  included?: { how: "box" | "pack"; text: string };
+}
+
+/** How a catalogue part priced 0 comes: "in the ESC's box", "with the air unit". */
+function boxText(cp: CatalogPart): string {
+  const vendor = cp.buy?.[0]?.vendor ?? "";
+  const paren = /\(((?:in|with)\b[^)]*)\)\s*$/i.exec(vendor)?.[1];
+  const tail = /,\s*((?:in|with)\b.*)$/i.exec(vendor)?.[1];
+  const note = (cp.notes ?? []).map((n) => /\b(?:comes?|come)\s+((?:in|with)\b[^.;]*)/i.exec(n)?.[1]).find(Boolean);
+  return paren ?? tail ?? note ?? "with another part on the list";
+}
+
+const HW_TYPES: Record<string, Record<string, string>> = {
+  nut: { nyloc: "nyloc", lock: "nyloc", "nylon-insert": "nyloc", flange: "flange", thin: "thin", jam: "thin", hex: "hex", plain: "hex", "t-slot": "tslot20", tslot: "tslot20", hammer: "tslot20" },
+  washer: { flat: "flat", plain: "flat", large: "large", penny: "large", fender: "large", repair: "large" },
+};
+
+/**
+ * What drawn hardware a buy line for packs names, as a test on parts-list keys (see screwKey): "M3 x 16 and M3 x 12
+ * low-head sets" covers M3 × 16 and M3 × 12 screws, "two 6-packs of M8 nyloc nuts" M8 nyloc nuts, "Zenith M8 flat
+ * washers" M8 flat washers, "M3 heat-set inserts" M3 inserts. Undefined when it names none.
+ */
+export function packCovers(label: string): ((key: string) => boolean) | undefined {
+  const t = label.replace(/×/g, "x").replace(/\b(?:t-|tee\s+|hammer\s+)(nuts?)\b/gi, "tslot $1");
+  const size = (s: string) => s.replace(/^m/, "M").replace(/^(\d+)g$/i, "$1G");
+  const screws: [string, number][] = [];
+  for (const m of t.matchAll(/\b(M\d+(?:\.\d+)?|\d+G)\s*x\s*(\d+(?:\.\d+)?)(?:\s*mm)?\b/gi)) screws.push([size(m[1]), Number(m[2])]);
+  const named = (what: "nut" | "washer" | "insert") => {
+    const out: [string, string | undefined][] = [];
+    const re = new RegExp(`\\b(M\\d+(?:\\.\\d+)?)\\s+((?:[a-z-]+\\s+){0,2})${what}s?\\b`, "gi");
+    for (const m of t.matchAll(re)) {
+      const words = m[2].toLowerCase().trim().split(/\s+/).filter(Boolean);
+      out.push([size(m[1]), words.map((w) => HW_TYPES[what]?.[w]).find(Boolean)]);
+    }
+    return out;
+  };
+  const nuts = named("nut");
+  const washers = named("washer");
+  const inserts = named("insert");
+  if (!screws.length && !nuts.length && !washers.length && !inserts.length) return undefined;
+  return (key) => {
+    const [kind, sz, a] = key.split("|");
+    if (kind === "screw") return screws.some(([s, l]) => s === sz && Math.abs(l - Number(a)) < 1e-6);
+    if (kind === "nut") return nuts.some(([s, ty]) => s === sz && (!ty || ty === a));
+    if (kind === "washer") return washers.some(([s, ty]) => s === sz && (!ty || ty === a));
+    if (kind === "insert") return inserts.some(([s]) => s === sz);
+    return false;
+  };
 }
 
 /** The on-hand line for a library hardware key (see screwKey): what "I have it" adds. */
@@ -478,6 +531,8 @@ function hardwareStore(key: string | undefined): boolean {
  */
 export function bomRows(model: Model, have: readonly string[] = []): BomRow[] {
   const rows = new Map<string, BomRow>();
+  // the parts-list key of each row of drawn hardware, for the buy lines that buy it by the pack
+  const hardwareKey = new Map<BomRow, string>();
   const seenInstance = new Set<string>();
   const comps = new Map((model.machine?.components ?? []).map((c) => [c.name, c]));
   for (const p of model.parts) {
@@ -494,10 +549,18 @@ export function bomRows(model: Model, have: readonly string[] = []): BomRow[] {
     let price: number | undefined;
     let priceNote: string | undefined;
     let links: ShopLink[] = [];
+    let included: BomRow["included"];
     if (cp) {
       const c = catalogPrice(cp, p.bom?.length);
       price = mc?.price ?? c.price;
       priceNote = mc?.price !== undefined ? undefined : c.note;
+      // priced 0: it comes in another part's box (or the design says it costs nothing more)
+      if (price === 0) {
+        const given = mc?.price === 0;
+        included = { how: "box", text: given ? "included" : boxText(cp) };
+        price = undefined;
+        priceNote = given ? "price: 0 in the design: it comes with something else on the list" : `Comes ${included.text}`;
+      }
       links = shopLinks(cp);
       if (mc?.buyUrl) links = [{ vendor: "Design link", url: mc.buyUrl, direct: true }, ...links.filter((l) => l.url !== mc.buyUrl)];
     } else if (p.bom?.price !== undefined) {
@@ -516,8 +579,19 @@ export function bomRows(model: Model, have: readonly string[] = []): BomRow[] {
     if (row) row.qty++;
     else {
       const haveAs = kind === "Make" ? undefined : cp ? (cp.mpn ?? cp.id) : p.bom?.key ? haveText(p.bom.key) : undefined;
-      rows.set(key, { qty: 1, item: made ? p.name : p.imported ? p.imported.file : (cp?.kind ?? p.libKind ?? p.name), description, standard: p.bom?.standard ?? "", material, kind, price, priceNote, link, links, catalogId: cp?.id, length: p.bom?.length, onHand: onHand || undefined, haveAs });
+      const added: BomRow = { qty: 1, item: made ? p.name : p.imported ? p.imported.file : (cp?.kind ?? p.libKind ?? p.name), description, standard: p.bom?.standard ?? "", material, kind, price, priceNote, link, links, catalogId: cp?.id, length: p.bom?.length, onHand: onHand || undefined, haveAs, ...(included ? { included } : {}) };
+      rows.set(key, added);
+      if (!cp && p.bom?.key && kind === "Buy") hardwareKey.set(added, p.bom.key);
     }
+  }
+  // drawn hardware the design also buys by the pack on a line of its own: the pack is what is bought, once
+  const packs = (model.machine?.items ?? []).map((it) => ({ it, covers: packCovers(it.label) })).filter((x) => x.covers);
+  for (const [row, k] of hardwareKey) {
+    const pack = packs.find((x) => x.covers!(k));
+    if (!pack) continue;
+    row.included = { how: "pack", text: pack.it.label };
+    row.price = undefined;
+    row.priceNote = `In the pack bought on its own line: ${pack.it.label}`;
   }
   const norm = (x: string) => x.toLowerCase().replace(/[^a-z0-9]/g, "");
   for (const it of model.machine?.items ?? []) {
@@ -534,7 +608,7 @@ export function bomTotal(rows: BomRow[]): { total: number; unpriced: number; sav
   let unpriced = 0;
   let saved = 0;
   for (const r of rows) {
-    if (r.kind !== "Buy") continue;
+    if (r.kind !== "Buy" || r.included) continue;
     if (r.onHand) saved += (r.price ?? 0) * r.qty;
     else if (r.price === undefined) unpriced++;
     else total += r.price * r.qty;
