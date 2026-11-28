@@ -6,6 +6,7 @@ import { evaluate } from "../src/lang/evaluator";
 import { boardSpecs } from "../src/machine/boards";
 import { bareBoard, boardProblems, capCode, partGroups, boardParts } from "../src/machine/boardPack";
 import { buildPack, type PackFile } from "../src/machine/pack";
+import { unzip as readZip, zip as deflateZip } from "../src/persist/zip";
 import { routeBoard, type RoutedBoard } from "../src/machine/pcb";
 
 // The Practice Amp template: one through-hole board of 58 parts. It is evaluated
@@ -72,6 +73,17 @@ describe("build pack: circuit boards", () => {
     expect(routed.unrouted).toEqual([]);
     expect(routed.drc).toEqual([]);
     expect(boardProblems(routed.spec, routed)).toEqual([]);
+  });
+
+  it("zips deflated, as the pack downloads: well under half its size, every file intact", async () => {
+    const entries = files.map((f) => ({ name: `Practice amp build pack/${f.path}`, data: f.data }));
+    const size = entries.reduce((n, e) => n + (typeof e.data === "string" ? new TextEncoder().encode(e.data).length : e.data.length), 0);
+    const data = await deflateZip(entries);
+    expect(data.length).toBeLessThan(size / 2);
+    const back = await readZip(data);
+    expect(back.size).toBe(files.length);
+    const readme = files.find((f) => f.path === "README.md")!;
+    expect(new TextDecoder().decode(back.get("Practice amp build pack/README.md"))).toBe(readme.data);
   });
 
   it("writes Gerbers and drill files for every layer, loose and zipped", () => {

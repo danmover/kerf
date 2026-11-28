@@ -115,11 +115,14 @@ export async function planPart(block: string, opts: PlanOptions = {}): Promise<P
   return { plan: planManufacturing({ ...req, fits }), fits };
 }
 
-/** Part blocks that are made (not bought), once each, in source order. */
+/**
+ * Part blocks that are made, once each, in source order: not bought, and not marked process: false (bought stock
+ * or made by hand, which the parts list and the build pack count as bought too).
+ */
 export function madeBlocks(model: Model | null = useDesign.getState().model): { name: string; label: string; count: number }[] {
   const out = new Map<string, { name: string; label: string; count: number }>();
   for (const p of model?.parts ?? []) {
-    if (p.kind !== "part" || p.imported || p.hidden || p.id.startsWith(`${p.name}.`)) continue;
+    if (p.kind !== "part" || p.imported || p.processNone || p.hidden || p.id.startsWith(`${p.name}.`)) continue;
     const e = out.get(p.name);
     if (e) e.count++;
     else out.set(p.name, { name: p.name, label: p.label.replace(/ #\d+$/, "") || p.name, count: 1 });

@@ -24,7 +24,7 @@ import type { ViewPreset } from "./view";
 import type { EvalPart } from "../core/model";
 import type { MeshData } from "../kernel/build";
 import { xformMatrix } from "../kernel/recipe";
-// as zipFiles, so it can sit beside the build pack's own zip() from machine/zip
+// as zipFiles (it deflates), beside machine/zip's zip() that the Gerbers are stored with
 import { zip as zipFiles } from "../persist/zip";
 import { threeMfFiles, writeObj, type PlacedMesh } from "../persist/meshFormats";
 import { platePrinter, printJob } from "./printPlates";
@@ -160,7 +160,8 @@ async function makeBuildPack() {
     const firmware = model.machine?.firmware.some((f) => f.settings.code === "own") ? generateFirmware(withOwnCode(model.machine), model.name || name) : undefined;
     const files = buildPack(model, report, { name, step, boards, routed, use: simUse(model), firmware, meshFor: (p) => meshes.get(p.hash)?.final ?? meshes.get(p.hash)?.preview });
     const folder = `${packName(name)} build pack`;
-    const data = zip(files.map((f) => ({ path: `${folder}/${f.path}`, data: f.data })));
+    // deflated: a design's STEP and STL files shrink to a fifth or less (the two-arm robot's 272 MB STEP)
+    const data = await zipFiles(files.map((f) => ({ name: `${folder}/${f.path}`, data: f.data })));
     download(data, `${folder}.zip`, "application/zip");
     const stl = files.filter((f) => f.path.endsWith(".stl")).length;
     toast({ kind: "success", title: "Build pack downloaded", detail: `${files.length} files${stl ? `, ${stl} to print or make` : ""}. Start with README.md.${stepNote}` }, stepNote ? 9000 : undefined);

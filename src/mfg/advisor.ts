@@ -9,7 +9,7 @@
 // so the same plan feeds the make panel and Claude's plan_manufacturing tool.
 
 import { MATERIAL_DB, materialRecord } from "../library/materialDb";
-import { adviseMaterials, money, type BriefFacts, type MaterialOption, type Need, type PartFacts } from "../materials/advise";
+import { adviseMaterials, money, suits, type BriefFacts, type MaterialOption, type Need, type PartFacts } from "../materials/advise";
 import { PROCESSES, PROCESS_IDS } from "./profiles";
 import { summarize } from "./report";
 import { crossover, estimateCost, fmtDays, logQuantities, type CostEstimate, type CostGeometry } from "./cost";
@@ -71,6 +71,8 @@ export interface Route {
   /** the material advisor's score for this material made this way, 0..1 */
   materialScore: number;
   materialVerdict: MaterialOption["verdict"] | "none";
+  /** where the material falls short for the part, in a few words each, worst first */
+  materialCons: string[];
   /** the material differs from the part's */
   materialChange: boolean;
   finish: string;
@@ -203,8 +205,8 @@ function wanted(m: (typeof MATERIAL_DB)[number], req: PlanRequest): boolean {
 const ORIGIN = new Set<string>(["die_cast", "sand_cast", "investment_cast", "metal_print"]);
 const offered = (m: (typeof MATERIAL_DB)[number], p: ProcessId) => !ORIGIN.has(m.processes[0]) || ORIGIN.has(p);
 
-/** Materials Kerf would make this way without a caution. */
-const materialsFor = (p: ProcessId, req: PlanRequest) => MATERIAL_DB.filter((m) => m.processes.includes(p) && !m.processNotes?.[p] && offered(m, p) && wanted(m, req)).map((m) => m.name);
+/** Materials Kerf would make this way without a caution (on the part's own cutter, when it is cut on a named one). */
+const materialsFor = (p: ProcessId, req: PlanRequest) => MATERIAL_DB.filter((m) => suits(m, p, req.part) && offered(m, p) && wanted(m, req)).map((m) => m.name);
 
 /**
  * The material advisor's pick for the part made this way. The part's own
@@ -269,6 +271,7 @@ export function planManufacturing(req: PlanRequest): ManufacturingPlan {
       materialLabel: option?.label ?? materialRecord(material)?.label ?? material,
       materialScore: option ? Math.max(0, option.score) : 0,
       materialVerdict: option?.verdict ?? "none",
+      materialCons: option?.cons ?? [],
       materialChange: !!option && option.name !== part.material,
       finish: option?.finish ?? "matte",
       color: option?.color ?? part.color,
@@ -317,15 +320,23 @@ export function planManufacturing(req: PlanRequest): ManufacturingPlan {
 
   for (const r of routes) describe(r, routes, req);
 
+  // the part's own material at its best, made any way that keeps it, and what kind of material it is
+  const kind = materialRecord(part.material)?.category;
+  const kept = Math.max(-Infinity, ...routes.filter((r) => !r.materialChange && r.materialVerdict !== "none").map((r) => r.materialScore));
+  const sameKind = (r: Route) => !kind || materialRecord(r.material)?.category === kind;
+
   // only routes checked against the shape are picked, unless none has been checked yet
   const checked = usable.filter((r) => r.fit);
   const pickable = checked.length ? checked : usable;
   const tiers: TierPlan[] = req.tiers.map((t, ti) => {
     const ok = pickable.filter((r) => r.costs[ti]);
     const by = (list: Route[], f: (r: Route) => number) => [...list].sort((a, b) => f(b) - f(a))[0];
-    const recommended = by(ok, (r) => r.scores[ti]);
-    // the cheapest way that still makes a fair part: a weak material only when nothing else is cheaper
-    const fair = ok.filter((r) => r.materialVerdict !== "poor");
+    // a material the advisor rates poor for the part (a machined 7075 crank printed in PC), or another kind of
+    // material that it rates below the part's own (a carbon plate cast in steel), is neither recommended nor the
+    // cheapest while a way of making it in a fair one is open: it is a different part, not the same part made
+    // another way. (The advisor's top pick for a process is labelled "recommended" whatever its score.)
+    const fair = ok.filter((r) => r.materialVerdict !== "poor" && r.materialScore >= 0.5 && (sameKind(r) || r.materialScore >= kept));
+    const recommended = by(fair.length ? fair : ok, (r) => r.scores[ti]);
     const cheapest = by(fair.length ? fair : ok, (r) => -(r.costs[ti]!.unit));
     // the best part money buys, within reach of the recommended route's cost
     const unit = recommended?.costs[ti]?.unit ?? Infinity;
@@ -369,8 +380,9 @@ function describe(r: Route, all: Route[], req: PlanRequest) {
   if (r.fit?.fail) cons.push(`${r.fit.fail} check${r.fit.fail > 1 ? "s" : ""} fail${r.fit.fail > 1 ? "" : "s"}: ${r.fit.issues[0]?.toLowerCase() ?? "the shape needs changes"}`);
   else if (r.fit?.warn) cons.push(`${r.fit.warn} warning${r.fit.warn > 1 ? "s" : ""}`);
   else if (r.fit) pros.push("the shape suits it");
-  if (r.materialVerdict === "recommended" || r.materialVerdict === "good") pros.push(`${r.materialLabel} suits the use`);
-  else if (r.materialVerdict === "poor") cons.push(`${r.materialLabel} is a weak fit for the use`);
+  // by its score: the advisor's best material for a process is labelled "recommended" however weak it is
+  if (r.materialVerdict !== "none" && r.materialScore >= 0.7) pros.push(`${r.materialLabel} suits the use`);
+  else if (r.materialVerdict !== "none" && r.materialScore < 0.5) cons.push(`${r.materialLabel} is a weak fit for the use${r.materialCons.length ? ` (${r.materialCons.slice(0, 2).join(", ")})` : ""}`);
   const tooling = r.costs.find((c) => c && c.tooling > 0);
   if (tooling) cons.push(`${money(tooling.tooling)} tooling`);
   else pros.push("no tooling");

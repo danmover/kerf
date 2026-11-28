@@ -14,6 +14,7 @@ import { fmtNum } from "../lang/values";
 import type { V3 } from "../kernel/recipe";
 import type { ProcessId } from "../mfg/types";
 import { PROCESSES } from "../mfg/profiles";
+import { cutterFit } from "../mfg/materials";
 
 // ---------- what the advisor is told ----------
 
@@ -70,11 +71,15 @@ export interface PartFacts {
   /** instances of the block (a for loop makes several) */
   count: number;
   material: string;
+  /** the part names its material itself, rather than taking its process's usual one */
+  materialOwn?: boolean;
   finish?: string;
   color: string;
   process?: ProcessId;
   /** the part sets process: itself (the brief's default does not count) */
   processOwn: boolean;
+  /** what cuts the part when it is cut from plate and names its cutter (laser_cut source: "waterjet", "co2"...) */
+  cutter?: string;
   /** a library component or an imported body: bought, not made */
   bought?: boolean;
   /** mm³, all instances together */
@@ -250,6 +255,8 @@ export function needsFromName(name: string): Need[] {
 // ---------- helpers ----------
 
 const n0 = (v: number) => fmtNum(v, 0);
+/** A share as a percentage: "12 %", "0.4 %". */
+const pct = (r: number) => `${fmtNum(r * 100, r < 0.1 ? 1 : 0)} %`;
 const n1 = (v: number) => fmtNum(v, Math.abs(v) < 10 ? 1 : 0);
 const gpa = (mpa: number) => (mpa >= 1000 ? `${fmtNum(mpa / 1000, mpa >= 10000 ? 0 : 1)} GPa` : `${n0(mpa)} MPa`);
 // thousands grouped: the make tab's batch totals run to $84,039
@@ -274,8 +281,23 @@ function median(xs: number[]): number {
   return s[Math.floor(s.length / 2)];
 }
 
-/** Can this material be made by this process? */
-const suits = (m: MaterialRecord, p: ProcessId) => m.processes.includes(p) && !m.processNotes?.[p];
+/** The part's own cutter, when it is cut from plate on a named one: that cutter's rule replaces the laser's cautions. */
+const ownCutter = (p: ProcessId, part: PartFacts | undefined) => (p === "laser_cut" && part?.process === "laser_cut" && part.cutter && part.cutter !== "any" ? part.cutter : undefined);
+
+/** Can this material be made by this process? A waterjet cuts the carbon plate a laser would char. */
+export const suits = (m: MaterialRecord, p: ProcessId, part?: PartFacts) => {
+  if (!m.processes.includes(p)) return false;
+  const cutter = ownCutter(p, part);
+  return cutter ? cutterFit(cutter, m.name).status !== "fail" : !m.processNotes?.[p];
+};
+
+/** The caution on making this material this way, if any: the material database's, or the part's own cutter's. */
+function caution(m: MaterialRecord, p: ProcessId, part: PartFacts | undefined): string | undefined {
+  const cutter = ownCutter(p, part);
+  if (!cutter) return m.processNotes?.[p];
+  const fit = cutterFit(cutter, m.name);
+  return fit.status === "pass" ? undefined : fit.why.charAt(0).toUpperCase() + fit.why.slice(1);
+}
 
 function plateLike(bbox: [V3, V3] | undefined, m: MaterialRecord): boolean {
   if (!bbox || m.laserMaxT === undefined) return false;
@@ -309,11 +331,11 @@ function naturalProcess(m: MaterialRecord, part: PartFacts | undefined, brief: B
 function processFor(m: MaterialRecord, part: PartFacts | undefined, brief: BriefFacts | null): { process?: ProcessId; change?: ProcessChange; blocked?: string } {
   if (part?.bought) return {};
   const now = homeProcess(part, brief);
-  if (now && suits(m, now)) return { process: now };
+  if (now && suits(m, now, part)) return { process: now };
   const to = naturalProcess(m, part, brief);
   if (!to) return {};
   if (!now || to === now) return { process: to };
-  const change: ProcessChange = { from: now, to, why: m.processNotes?.[now] ?? `${PROCESS_LABEL[now]} cannot make ${m.label}` };
+  const change: ProcessChange = { from: now, to, why: caution(m, now, part) ?? `${PROCESS_LABEL[now]} cannot make ${m.label}` };
   if (part?.processOwn) return { process: to, change, blocked: `${part.label} is set to be made by ${PROCESS_LABEL[now]}, which cannot make ${m.label}` };
   return { process: to, change };
 }
@@ -335,6 +357,28 @@ const PROCESS_FINISH: Partial<Record<ProcessId, string[]>> = {
   cnc_lathe: ["machined", "polished", "brushed"],
   sheet_metal: ["brushed", "bead-blasted", "powder-coated"],
 };
+
+/** A noun's singular, for matching a look's "covers" to a cover: feet, bodies, boxes, covers. */
+const singular = (w: string) => (w === "feet" ? "foot" : w.replace(/ies$/, "y").replace(/(sh|ch|x|ss)es$/, "$1").replace(/([^s])s$/, "$1"));
+
+/**
+ * The brief's look for a part, lower case: the clauses that name it ("white printed covers" for the top cover, in
+ * "black anodised body with white printed covers, carbon shanks"), else the whole look. Clear coatings ("clear
+ * anodised", "clear coat") read as the coating, not as a see-through part.
+ */
+function lookOf(b: BriefFacts | null, part?: PartFacts): string {
+  const look = (b?.look ?? "").toLowerCase().replace(/\bclear[\s-]*(?=anodi[sz]|coat|lacquer|varnish|powder|seal|zinc|passivat)/g, "");
+  if (!look || !part) return look;
+  const words = new Set(`${part.name} ${part.label}`.toLowerCase().split(/[^a-z]+/).filter((w) => w.length > 2).map(singular));
+  const mine = look
+    .split(/[,;.]|\b(?:with|and|over|plus)\b/)
+    .map((c) => c.trim())
+    .filter((c) => {
+      const noun = c.split(/[^a-z]+/).filter(Boolean).at(-1);
+      return !!noun && noun.length > 2 && words.has(singular(noun));
+    });
+  return mine.length ? mine.join(", ") : look;
+}
 
 /** The finish a material would get here: the current one when unchanged, a protective one when wet, a clear one when the look asks, else what the process leaves. */
 function finishFor(m: MaterialRecord, part: PartFacts | undefined, c: Conditions, process: ProcessId | undefined, look: string): string {
@@ -399,10 +443,14 @@ interface Shared {
   c: Conditions;
   needs: Set<Need>;
   inferred: Set<Need>;
+  /** needs read from the material the part is drawn in (soft, for a rubber part): weighed as stated, never ruling out */
+  fromMaterial: Set<Need>;
   w: ReturnType<typeof priorityWeights>;
   /** reference values the relative criteria compare against */
   ref: { allow: number; E: number; mass: number; cost: number };
   loaded: boolean;
+  /** the material the part is drawn in, which a part with no stated loads is held to (the reference values are its) */
+  drawn?: MaterialRecord;
 }
 
 function allowableFor(m: MaterialRecord, cycles: number | undefined, printed: boolean): { value: number; text: string } {
@@ -420,7 +468,7 @@ function evaluateOne(m: MaterialRecord, s: Shared): MaterialOption {
   const add = (k: Criterion) => crit.push(k);
   const made = processFor(m, part, brief);
   const printed = made.process === "fdm";
-  const finish = finishFor(m, part, c, made.process, brief?.look?.toLowerCase() ?? "");
+  const finish = finishFor(m, part, c, made.process, lookOf(brief, part));
   const cycles = part?.loads.reduce<number | undefined>((mx, l) => (l.cycles && (!mx || l.cycles > mx) ? l.cycles : mx), undefined) ?? part?.analysis?.cycles;
 
   // ---- heat and cold ----
@@ -499,11 +547,32 @@ function evaluateOne(m: MaterialRecord, s: Shared): MaterialOption {
   } else {
     const al = allowableFor(m, cycles, printed);
     const sw = Math.max(w.strength, loaded ? 1.5 : 0, needs.has("strong") ? 2.5 : 0);
-    const sc = enough(al.value, s.ref.allow);
-    add({ key: "strength", label: "Strength", value: `${n0(al.value)} MPa`, grade: sw ? gradeOf(sc) : "info", why: `${m.label}: ${al.text}${loaded ? ". Run an analysis to see the safety factor in each material" : ""}`, weight: sw, score: sc });
     const kw = Math.max(w.stiffness, w.precision * 0.6, loaded ? 0.8 : 0, needs.has("stiff") ? 2.5 : 0);
-    const ks = enough(m.mech.E, s.ref.E);
-    add({ key: "stiffness", label: "Stiffness", value: gpa(m.mech.E), grade: kw ? gradeOf(ks) : "info", why: `${m.label} has a stiffness (Young's modulus) of ${gpa(m.mech.E)}`, weight: kw, score: ks });
+    // with nothing said about what the part carries, the material it is drawn in says what it needs: a part
+    // drawn in 7075 is not as good printed in PC with a tenth of the strength. Falling short of it counts against
+    // a material, more the further short; being stronger than it earns nothing.
+    const drawn = s.drawn;
+    // the share of the drawn material's value, its score, and its weight: 1.5 (stiffness 1) at the drawn value,
+    // rising to four times that as the share falls to nothing
+    const held = (v: number, ref: number, base: number) => {
+      const r = v > 0 && ref > 0 ? Math.min(1, v / ref) : 1;
+      return { r, score: r ** 1.5, weight: base * (1 + 3 * (1 - r)) };
+    };
+    const share = (v: number, ref: number, as: string) => (drawn!.name === m.name ? "" : v >= ref ? `, at least as ${as} as the ${drawn!.label} it is drawn in` : `, ${pct(v / ref)} of the ${drawn!.label} it is drawn in`);
+    if (sw) {
+      const sc = enough(al.value, s.ref.allow);
+      add({ key: "strength", label: "Strength", value: `${n0(al.value)} MPa`, grade: gradeOf(sc), why: `${m.label}: ${al.text}${loaded ? ". Run an analysis to see the safety factor in each material" : ""}`, weight: sw, score: sc });
+    } else if (drawn) {
+      const h = held(al.value, s.ref.allow, 1.5);
+      add({ key: "strength", label: "Strength", value: `${n0(al.value)} MPa`, grade: gradeOf(h.score), why: `${m.label}: ${al.text}${share(al.value, s.ref.allow, "strong")}${h.score < 0.7 ? ". Nothing says what the part carries, so it is held to the strength it was drawn with" : ""}`, weight: h.weight, score: h.score });
+    } else add({ key: "strength", label: "Strength", value: `${n0(al.value)} MPa`, grade: "info", why: `${m.label}: ${al.text}`, weight: 0 });
+    if (kw) {
+      const ks = enough(m.mech.E, s.ref.E);
+      add({ key: "stiffness", label: "Stiffness", value: gpa(m.mech.E), grade: gradeOf(ks), why: `${m.label} has a stiffness (Young's modulus) of ${gpa(m.mech.E)}`, weight: kw, score: ks });
+    } else if (drawn) {
+      const h = held(m.mech.E, s.ref.E, 1);
+      add({ key: "stiffness", label: "Stiffness", value: gpa(m.mech.E), grade: gradeOf(h.score), why: `${m.label} has a stiffness (Young's modulus) of ${gpa(m.mech.E)}${share(m.mech.E, s.ref.E, "stiff")}`, weight: h.weight, score: h.score });
+    } else add({ key: "stiffness", label: "Stiffness", value: gpa(m.mech.E), grade: "info", why: `${m.label} has a stiffness (Young's modulus) of ${gpa(m.mech.E)}`, weight: 0 });
   }
 
   // ---- creep under a load that stays on ----
@@ -530,9 +599,12 @@ function evaluateOne(m: MaterialRecord, s: Shared): MaterialOption {
   let costForm: CostForm | undefined;
   if (part?.volume !== undefined) {
     mass = (part.volume / 1000) * m.density;
-    const mw = Math.max(w.mass, needs.has("light") ? 2.5 : 0, 0.5);
+    // heavier than the material it is drawn in counts for more, the heavier the more: a plate drawn in carbon was
+    // drawn to be light (as strength and stiffness above, from 1× to 4× as it gets heavier)
+    const heavier = s.drawn && s.ref.mass > 0 && mass > s.ref.mass ? 0.5 * (1 + 3 * (1 - s.ref.mass / mass)) : 0;
+    const mw = Math.max(w.mass, needs.has("light") ? 2.5 : 0, 0.5, heavier);
     let grade = gradeOf(relative(mass, s.ref.mass, false));
-    let why = `${grams(mass)}${part.count > 1 ? ` for all ${part.count}` : ""} at ${fmtNum(m.density, 2)} g/cm³`;
+    let why = `${grams(mass)}${part.count > 1 ? ` for all ${part.count}` : ""} at ${fmtNum(m.density, 2)} g/cm³${heavier && s.drawn!.name !== m.name ? `, ${fmtNum(mass / s.ref.mass, 1)} times the ${s.drawn!.label} it is drawn in` : ""}`;
     if (brief?.maxMass && part.otherMass !== undefined && part.otherMass + mass > brief.maxMass) {
       grade = "fail";
       why += `, which takes the design to ${grams(part.otherMass + mass)}, over its ${grams(brief.maxMass)} limit`;
@@ -574,7 +646,7 @@ function evaluateOne(m: MaterialRecord, s: Shared): MaterialOption {
       if (from && PRINTING.includes(from) !== PRINTING.includes(made.change.to)) g = "poor";
       if (from && TOOLED.includes(from) && !TOOLED.includes(made.change.to) && (brief?.quantity ?? 1) >= TOOLING_QTY) g = "poor";
     }
-    const caveat = m.processNotes?.[made.process];
+    const caveat = caution(m, made.process, part);
     if (caveat && g !== "fail") {
       g = "poor";
       why += `. ${caveat}`;
@@ -591,7 +663,7 @@ function evaluateOne(m: MaterialRecord, s: Shared): MaterialOption {
 
   // ---- what the part needs ----
   const needRow = (need: Need, ok: Grade, why: string) => {
-    const critical = CRITICAL.includes(need) && !s.inferred.has(need);
+    const critical = CRITICAL.includes(need) && !s.inferred.has(need) && !s.fromMaterial.has(need);
     add({ key: `need:${need}`, label: need.charAt(0).toUpperCase() + need.slice(1), value: ok === "good" ? "yes" : ok === "ok" ? "partly" : "no", grade: ok === "poor" && critical ? "fail" : ok, why, weight: s.inferred.has(need) ? 1.5 : 3 });
   };
   for (const need of needs) {
@@ -627,13 +699,26 @@ function evaluateOne(m: MaterialRecord, s: Shared): MaterialOption {
   }
 
   // ---- the look the brief asks for ----
-  const look = brief?.look?.toLowerCase() ?? "";
+  const look = lookOf(brief, part);
   if (look) {
     let g: Grade | null = null;
     let why = "";
-    if (/clear|transparent|see.through/.test(look)) [g, why] = m.finishes.includes("clear") ? ["good", `${m.label} can be clear, as the brief's look asks`] : ["poor", `The brief asks for a clear look; ${m.label} is not transparent`];
-    else if (/metal|alumin|steel|brass|chrome|anodi/.test(look)) [g, why] = m.category === "metal" ? ["good", `A real ${m.label} finish, as the brief's look asks`] : ["ok", `The brief's look is metallic; ${m.label} would only imitate it`];
-    else if (/wood/.test(look)) [g, why] = m.family === "wood" ? ["good", "Real wood, as the brief's look asks"] : ["ok", "The brief's look is wood"];
+    // a look can name several materials ("black anodised body ... carbon shanks"): each one it names is the look
+    // asked for; a material it does not name only imitates them, and a clear look rules out an opaque one
+    const clear = /clear|transparent|see.through/.test(look);
+    const metal = /metal|alumin|steel|brass|chrome|anodi|titanium/.test(look);
+    const wood = /wood|timber|plywood/.test(look);
+    const carbon = /carbon(?![\s-]+steel)/.test(look);
+    const print = /\b(?:3d[\s-]*)?printed\b/.test(look);
+    const rubber = /rubber|silicone|soft[\s-]touch/.test(look);
+    if (clear && m.finishes.includes("clear")) [g, why] = ["good", `${m.label} can be clear, as the brief's look asks`];
+    else if (print && made.process && PRINTING.includes(made.process)) [g, why] = ["good", `Printed in ${m.label}, as the brief's look asks`];
+    else if (metal && m.category === "metal") [g, why] = ["good", `A real ${m.label} finish, as the brief's look asks`];
+    else if (wood && m.family === "wood") [g, why] = ["good", "Real wood, as the brief's look asks"];
+    else if (carbon && m.name === "Carbon fiber") [g, why] = ["good", "Real carbon fibre, as the brief's look asks"];
+    else if (rubber && m.mech.E < 100) [g, why] = ["good", `${m.label} is rubbery, as the brief's look asks`];
+    else if (clear && !metal && !wood && !carbon && !print && !rubber) [g, why] = ["poor", `The brief asks for a clear look; ${m.label} is not transparent`];
+    else if (metal || wood || carbon || print || rubber) [g, why] = ["ok", `The brief's look is ${[metal && "metallic", wood && "wood", carbon && "carbon fibre", print && "printed", rubber && "rubber"].filter(Boolean).join(" and ")}; ${m.label} ${(print || rubber) && !metal && !wood && !carbon ? "would look different" : "would only imitate it"}`];
     if (g) add({ key: "look", label: "Look", value: g === "good" ? "matches" : "differs", grade: g, why, weight: Math.max(1.5, w.looks) });
   }
 
@@ -722,7 +807,11 @@ function summaryLine(pros: string[], cons: string[], change?: ProcessChange): st
 export function adviseMaterials(req: AdviceRequest): Advice {
   const part = req.part;
   const inferred = new Set<Need>(part ? needsFromName(part.name).filter((n) => !(req.needs ?? []).includes(n)) : []);
-  const needs = new Set<Need>([...(req.needs ?? []), ...inferred]);
+  // a part drawn in a rubbery material (a TPU foot, a silicone seal) was drawn soft: a rigid one is not the same part
+  const drawnIn = part ? materialRecord(part.material) : undefined;
+  const fromMaterial = new Set<Need>(drawnIn && drawnIn.mech.E < 100 && !(req.needs ?? []).includes("soft") ? ["soft"] : []);
+  for (const n of fromMaterial) inferred.delete(n);
+  const needs = new Set<Need>([...(req.needs ?? []), ...inferred, ...fromMaterial]);
   const c = conditions(req.brief, needs);
   const w = priorityWeights(req.brief);
   const loaded = !!part && (part.loads.length > 0 || !!part.analysis || !!part.designLoads);
@@ -760,7 +849,13 @@ export function adviseMaterials(req: AdviceRequest): Advice {
     ? { allow: allowOf(cur), E: cur.mech.E, mass: massOf(cur), cost: costOf(cur) }
     : { allow: median(pool.map(allowOf)), E: median(pool.map((m) => m.mech.E)), mass: median(pool.map(massOf)), cost: median(pool.map(costOf)) };
 
-  const shared: Shared = { req, c, needs, inferred, w, ref, loaded };
+  // the material the part is drawn in, when someone chose it (the part's own, or the brief's for the whole design) and
+  // nobody asks for a soft or flexible part, which no rigid material it was drawn in can speak for (a guess from the
+  // name does not count: a titanium hinge leaf is no living hinge)
+  const chosen = !!part && (!!part.materialOwn || part.material === req.brief?.material);
+  const asksGive = (["soft", "flexible"] as Need[]).some((n) => needs.has(n) && !inferred.has(n));
+  const drawn = part && cur && cur.name === part.material && chosen && !asksGive ? cur : undefined;
+  const shared: Shared = { req, c, needs, inferred, fromMaterial, w, ref, loaded, drawn };
   const options = pool.map((m) => evaluateOne(m, shared));
   // materials that keep the part's process come first; the rest are "if made another way"
   const rank = (o: MaterialOption) => (o.verdict === "unsuitable" ? 2 : o.otherWay ? 1 : 0);
@@ -779,7 +874,7 @@ export function adviseMaterials(req: AdviceRequest): Advice {
   const pr = homeProcess(part, b);
   if (pr) basis.push(`${PROCESS_LABEL[pr]}${part?.processOwn ? "" : b?.process === pr ? ` (from the brief${b.processAssumed ? ", assumed" : ""})` : ""}`);
   if (b?.priorities.length) basis.push(`priorities: ${b.priorities.slice(0, 3).join(", ")}`);
-  if (needs.size) basis.push(`needs: ${[...needs].map((n) => (inferred.has(n) ? `${n} (from the name)` : n)).join(", ")}`);
+  if (needs.size) basis.push(`needs: ${[...needs].map((n) => (inferred.has(n) ? `${n} (from the name)` : fromMaterial.has(n) ? `${n} (from its material)` : n)).join(", ")}`);
   if (b?.quantity && b.quantity > 1) basis.push(`quantity ${b.quantity}`);
 
   return { subject: part ? part.label : "the design", basis, options, recommended: best?.name };

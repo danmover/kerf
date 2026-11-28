@@ -233,6 +233,10 @@ export function cutterFit(source: string, material: string): { status: "pass" | 
   const metal = info.family === "metal";
   const m = material.toLowerCase();
   const pass = (why: string) => ({ status: "pass" as const, why });
+  // a laser burns the resin out of a fibre laminate (carbon fibre plate, FR4, fibreglass) and fills the room with
+  // toxic fumes: shops waterjet or route it
+  const laminate = /carbon|cfrp|\bfr-?4\b|\bg-?10\b|fib(?:re|er)\s*glass|\bgrp\b/.test(m) && !/carbon steel/.test(m);
+  if (laminate && (source === "co2" || source === "diode" || source === "fiber")) return { status: "fail", why: `a laser chars the resin in ${material} and gives off toxic fumes; a waterjet cuts it, or it can be routed on a CNC` };
   switch (source) {
     case "co2":
       if (metal) return { status: "fail", why: `a CO2 laser does not cut ${material}; a fiber laser, waterjet or plasma does` };
