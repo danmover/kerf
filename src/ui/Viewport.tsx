@@ -414,13 +414,19 @@ export function Viewport() {
   useEffect(() => {
     if (view.assemblyRequest) ctl.current?.playAssembly();
   }, [view.assemblyRequest]);
-  useEffect(() => ctl.current?.setInterferences(interferences, view.focusCheck), [interferences, view.focusCheck, scene]);
+  // the focused check, and the same finding at the other copies it stands for (checks.ts groupRepeats, reportPasses.ts)
+  const focusIds = useMemo(() => {
+    const id = view.focusCheck;
+    if (!id) return null;
+    return [id, ...(report?.items.find((i) => i.id === id)?.also ?? [])];
+  }, [view.focusCheck, report]);
+  useEffect(() => ctl.current?.setInterferences(interferences, focusIds), [interferences, focusIds, scene]);
   // after setParts above, so overlays attach to the current part groups
   useEffect(() => {
     // a route hovered in the make tab shows only that process's issues on its part
-    if (model) mfgOverlay.current?.update(model.parts, processPreview ?? processResults, view.focusCheck, showProcessIssues || !!processPreview, reduceMotion);
+    if (model) mfgOverlay.current?.update(model.parts, processPreview ?? processResults, focusIds, showProcessIssues || !!processPreview, reduceMotion);
     ctl.current?.setProcessMarks(!!mfgOverlay.current?.size);
-  }, [model, meshVersion, processResults, processPreview, view.focusCheck, showProcessIssues, reduceMotion, scene]);
+  }, [model, meshVersion, processResults, processPreview, focusIds, showProcessIssues, reduceMotion, scene]);
   const gap = useGap(view.selected);
   useEffect(() => ctl.current?.setMeasure(gap ? { a: gap.a, b: gap.b } : null), [gap, scene]);
   useEffect(() => {

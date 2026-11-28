@@ -162,6 +162,35 @@ component screw${n} = lib.screw(M3, ${screw}) { at: (${x}, 0, ${15 + lid}), axis
     expect(just.detail).toMatch(/It is 0\.1 mm longer than its hole is deep/);
     expect(of(3)).toBeUndefined();
   }, 60_000);
+
+  it("says the same overlap at every copy of a part once", async () => {
+    // four posts, a lid over them and a screw too long for each; and a fifth post, shorter, on its own
+    const at = [0, 40, 80, 120].map((x) => `(${x}, 0, 0)`).join(", ");
+    const top = [0, 40, 80, 120].map((x) => `(${x}, 0, 17)`).join(", ");
+    const { report } = await fullCheck(`design "four alike"
+component posts = lib.standoff(M3, 15, type: "MF") { at: [${at}], axis: Z }
+part lid {
+  body box(160, 20, 2, at: (60, 0, 15))
+  cut hole(M3, through: true, at: [${top}], dir: -Z)
+}
+component screws = lib.screw(M3, 10) { at: [${top}], axis: -Z }
+component odd_post = lib.standoff(M3, 12, type: "MF") { at: (200, 0, 0), axis: Z }
+part odd_lid {
+  body box(20, 20, 2, at: (200, 0, 12))
+  cut hole(M3, through: true, at: (200, 0, 14), dir: -Z)
+}
+component odd_screw = lib.screw(M3, 10) { at: (200, 0, 14), axis: -Z }
+`);
+    const bottoms = report.items.filter((i) => i.category === "interference" && /bottoms out/.test(i.title));
+    // (the shorter one is another finding: it is said on its own)
+    expect(bottoms.map((i) => i.title).sort()).toEqual(["M3×10 bottoms out in M3×12 standoff", "M3×10 bottoms out in M3×15 standoff (4 places)"]);
+    const four = bottoms.find((i) => i.parts!.length > 2)!;
+    expect(four.parts!.sort()).toEqual(["posts#1", "posts#2", "posts#3", "posts#4", "screws#1", "screws#2", "screws#3", "screws#4"]);
+    expect(four.id).toBe("int:posts#1|screws#1");
+    expect(four.also!.sort()).toEqual(["int:posts#2|screws#2", "int:posts#3|screws#3", "int:posts#4|screws#4"]);
+    expect(four.detail).toMatch(/ The same at each of the 4 copies\.$/);
+    expect(`${four.detail} ${four.fix}`).not.toMatch(/#\d/);
+  }, 60_000);
 });
 
 describe("wiring that only fails once it runs", () => {

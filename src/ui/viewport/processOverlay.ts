@@ -43,9 +43,10 @@ export class ProcessOverlay {
     return this.drawn.size;
   }
 
-  update(parts: EvalPart[], results: Record<string, ProcessResult>, focus: string | null, showAll: boolean, reduceMotion: boolean) {
+  /** `focus`: the focused check's ids (a finding grouped from several parts has one for each) */
+  update(parts: EvalPart[], results: Record<string, ProcessResult>, focus: string[] | null, showAll: boolean, reduceMotion: boolean) {
     const want = new Map<string, { part: string; finding: ProcessFinding; emphasis: boolean }>();
-    const ref = focus ? parseFindingId(focus) : null;
+    const refs = (focus ?? []).map(parseFindingId).filter((r) => !!r);
     for (const p of parts) {
       const r = results[p.id];
       // results for older geometry would mark faces that have moved: wait for this shape's
@@ -55,7 +56,7 @@ export class ProcessOverlay {
         const n = count.get(f.rule) ?? 0;
         count.set(f.rule, n + 1);
         if (f.status === "pass" || (!f.marks?.length && !f.lines?.length)) return;
-        const focused = !!ref && ref.part === p.id && ref.rule === f.rule && ref.n === n;
+        const focused = refs.some((ref) => ref.part === p.id && ref.rule === f.rule && ref.n === n);
         if (!focused && !showAll) return;
         want.set(`${p.id}|${r.key}|${i}|${focused ? 1 : 0}`, { part: p.id, finding: f, emphasis: focused });
       });

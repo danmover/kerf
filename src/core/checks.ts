@@ -73,6 +73,8 @@ export interface CheckItem {
   fix?: string;
   /** a change the app can make in one click */
   action?: CheckAction;
+  /** the ids of the same finding on the other parts it was found on, made one item (reportPasses.ts groupSame) */
+  also?: string[];
 }
 
 /** One-click fixes: for now, a setting of a part's manufacturing process (print upside down, add a setup). */
@@ -588,14 +590,6 @@ const dirName = (d: V3) => {
   return Math.abs(d[k]) > 0.97 ? `${d[k] > 0 ? "+" : "-"}${"XYZ"[k]}` : pt(d);
 };
 
-/**
- * What to do about an overlap, worked out from where the parts overlap: the same part twice, one part sunk
- * wholly in another (a pocket or bore not cut), or a slab of overlap whose thinnest side says how far to move.
- */
-/**
- * When an overlap is the tip of a screw in the bottom of its hole: the screw, what it is in and how much too long it is.
- * The overlap starts at the screw's tip and is short beside the screw.
- */
 /** What to do about a screw that bottoms out: the length that fits, and a deeper hole where the hole is ours to make. */
 function bottomsFix(tip: { screw: EvalPart; in: EvalPart; by: number }): string {
   const f = tip.screw.fastener;
@@ -617,6 +611,10 @@ function bottomsFix(tip: { screw: EvalPart; in: EvalPart; by: number }): string 
   return `${shorter}, or make the hole in ${tip.in.name} at least ${fmtNum(tip.by + 0.5, 1)} mm deeper: a blind hole wants half a millimetre or more past the screw's tip.`;
 }
 
+/**
+ * When an overlap is the tip of a screw in the bottom of its hole: the screw, what it is in and how much too long it is.
+ * The overlap starts at the screw's tip and is short beside the screw.
+ */
 function screwBottoms(i: Interference, a: EvalPart | undefined, b: EvalPart | undefined, kernel: NonNullable<ReportInputs["kernel"]>): { screw: EvalPart; in: EvalPart; by: number } | null {
   const P = i.mesh?.positions;
   if (!a || !b || !P || P.length < 9) return null;
@@ -657,6 +655,10 @@ function softSqueeze(a: EvalPart | undefined, b: EvalPart | undefined, geom: Geo
   return { soft, on, allowed: Math.min(squeezeAllowed(a, b, undefined), 0.25 * least) };
 }
 
+/**
+ * What to do about an overlap, worked out from where the parts overlap: the same part twice, one part sunk
+ * wholly in another (a pocket or bore not cut), or a slab of overlap whose thinnest side says how far to move.
+ */
 function overlapFix(i: Interference, a: EvalPart | undefined, b: EvalPart | undefined, kernel: NonNullable<ReportInputs["kernel"]>, geom: GeomLookup): string | undefined {
   if (!a || !b) return undefined;
   const va = geom(a.hash)?.volume;

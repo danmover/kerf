@@ -483,7 +483,8 @@ export class SceneController {
   private bounds = new THREE.Box3(new THREE.Vector3(-50, -50, 0), new THREE.Vector3(50, 50, 40));
   private hasFitted = false;
   private interferences: { obj: THREE.Mesh; id: string }[] = [];
-  private focusCheck: string | null = null;
+  /** the focused check's ids (a finding grouped from several copies has one for each), or null */
+  private focusCheck: Set<string> | null = null;
   private ro: ResizeObserver;
   private raycaster = new THREE.Raycaster();
   private selAmt = 0;
@@ -2491,14 +2492,14 @@ export class SceneController {
     this.changed = true;
   }
 
-  setInterferences(list: Interference[], focus: string | null) {
+  setInterferences(list: Interference[], focus: string[] | null) {
     for (const i of this.interferences) {
       this.interGroup.remove(i.obj);
       i.obj.geometry.dispose();
       (i.obj.material as THREE.Material).dispose();
     }
     this.interferences = [];
-    this.focusCheck = focus;
+    this.focusCheck = focus ? new Set(focus) : null;
     for (const it of list) {
       if (!it.mesh) continue;
       const g = new THREE.BufferGeometry();
@@ -2526,7 +2527,7 @@ export class SceneController {
   private updateInterferenceLook() {
     for (const i of this.interferences) {
       const m = i.obj.material as THREE.MeshBasicMaterial;
-      m.opacity = !this.focusCheck || this.focusCheck === i.id ? 0.85 : 0.25;
+      m.opacity = !this.focusCheck || this.focusCheck.has(i.id) ? 0.85 : 0.25;
     }
   }
 
@@ -3525,7 +3526,7 @@ export class SceneController {
       const pulse = 0.55 + 0.35 * Math.sin(now / 220);
       for (const i of this.interferences) {
         const mm = i.obj.material as THREE.MeshBasicMaterial;
-        if (!this.focusCheck || this.focusCheck === i.id) mm.opacity = pulse;
+        if (!this.focusCheck || this.focusCheck.has(i.id)) mm.opacity = pulse;
       }
     }
     this.pipe.composite(null, { mask: true, selAmt: this.selAmt, selFill: this.selFill, hoverAmt: this.hoverAmt, time: now / 1000 });
