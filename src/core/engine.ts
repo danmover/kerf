@@ -15,11 +15,11 @@ import { assembleReport, buildChecksRequest, reportAhead, type CheckItem, type C
 import { composeReport, registerReportPass, type ReportContext } from "./reportPasses";
 import { during } from "../app/stalls";
 import { prepareFits } from "../analysis/fits/report";
-import { prepareHolds } from "./holds";
+import { motionOfPart, prepareHolds } from "./holds";
 import { sweepChecks, type SweepInputs } from "./sweepChecks";
 import { awaiting, breathe, inSlices, pacer } from "./slices";
 import type { Conflict } from "./feasibility";
-import type { EvalPart, Model } from "./model";
+import { turns, type EvalPart, type Model } from "./model";
 import type { SolveRequest, SolveResponse } from "./solver.worker";
 import { processProbes } from "../mfg/report";
 import { userMachines } from "../mfg/userMachines";
@@ -352,9 +352,18 @@ export async function trialReport(src: string, wanted: () => boolean): Promise<{
   const swept: CheckItem[] = [];
   const s = sweep as SweepInputs | null;
   if (s) {
+    // only the pairs the change touches are swept again; what the design's own sweep found for the rest stands
+    const live = get();
+    const changed = changedParts(live.model, model);
+    const moved = changed && model.parts.some((p) => changed.has(p.id) && turns(motionOfPart(p, s.holds)));
+    const only = changed && !moved ? changed : undefined;
+    if (only && live.report) {
+      const gone = new Set((live.model?.parts ?? []).filter((p) => !model.parts.some((q) => q.id === p.id)).map((p) => p.id));
+      swept.push(...live.report.items.filter((i) => i.id.startsWith("sweep:") && i.id !== "sweep:ok" && i.id !== "sweep:partial" && !(i.parts ?? []).some((id) => only.has(id) || gone.has(id))));
+    }
     for (;;) {
       if (!still()) return null;
-      const items = sweepChecks(s.model, s.holds, s.kernel, s.mesh, s.ignore, TRIAL_SLICE_MS);
+      const items = sweepChecks(s.model, s.holds, s.kernel, s.mesh, s.ignore, TRIAL_SLICE_MS, only);
       if (!items.some((i) => i.id === "sweep:partial")) {
         swept.push(...items);
         break;
@@ -368,6 +377,22 @@ export async function trialReport(src: string, wanted: () => boolean): Promise<{
   const report = pace.step(() => during("checks: a fix tried", () => composeReport({ ...base, items: [...base.items, ...swept] }, ctx)));
   mark("passes");
   return { report, model: geoModel ?? model, steps };
+}
+
+/**
+ * The parts of a design tried with a change that differ from the design's own: new, or changed in shape or place.
+ * Undefined when the motion itself may differ (the mechanism changed), so that everything is swept again.
+ */
+function changedParts(live: Model | null, tried: Model): Set<string> | undefined {
+  if (!live || live.driveRange !== tried.driveRange) return undefined;
+  const was = new Map(live.parts.map((p) => [p.id, p]));
+  const out = new Set<string>();
+  for (const p of tried.parts) {
+    const q = was.get(p.id);
+    if (q && JSON.stringify(q.motion ?? null) !== JSON.stringify(p.motion ?? null)) return undefined;
+    if (!q || q.hash !== p.hash || JSON.stringify(q.xf) !== JSON.stringify(p.xf) || q.hidden !== p.hidden) out.add(p.id);
+  }
+  return out;
 }
 
 /** The kernel's lists of built solids' faces, by geometry hash (the mate tool asks before any mate needs them). */

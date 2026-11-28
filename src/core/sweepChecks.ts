@@ -1859,9 +1859,10 @@ export const sweepInputs = () => stashed;
 
 /**
  * The sweep's findings. With a budget, pairs it has no time for are left for a later call (their results are
- * kept as they are found) and an info item says how many are left.
+ * kept as they are found) and an info item says how many are left. With `only`, just the pairs with one of those
+ * parts in them are swept (a design tried with a change, the rest as it was) and nothing is said of the others.
  */
-export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, mesh: MeshLookup, ignore: [string, string][] = [], budgetMs = Infinity): CheckItem[] {
+export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, mesh: MeshLookup, ignore: [string, string][] = [], budgetMs = Infinity, only?: Set<string>): CheckItem[] {
   const t0 = performance.now();
   const built = kernel.boxes;
   if (!built) return [];
@@ -1909,6 +1910,7 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
   for (const A of movers) {
     for (const B of bodies) {
       if (A === B || B.motion === A.motion || instanceOf(A.p) === instanceOf(B.p)) continue;
+      if (only && !only.has(A.p.id) && !only.has(B.p.id)) continue;
       // each pair of moving parts once
       if (turns(B.motion) && movers.indexOf(B) < movers.indexOf(A)) continue;
       if (skip.has(pairKey(A.p, B.p)) || meshes(A.p, B.p)) continue;
@@ -2027,7 +2029,7 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
   if (left) {
     out.push({ id: "sweep:partial", category: "motion", status: "pending", title: "Sweeping the moving parts", detail: `${left} pair${left === 1 ? "" : "s"} of parts still to sweep through the motion: the report updates when they are done.`, basis: "geometry" });
   }
-  if (!hits.size && !rubs.size && swept.size && !rolling.some((i) => i.status === "fail")) {
+  if (!only && !hits.size && !rubs.size && swept.size && !rolling.some((i) => i.status === "fail")) {
     out.push({ id: "sweep:ok", category: "motion", status: "pass", title: "Moving parts clear through their motion", detail: `${movers.length} moving part${movers.length === 1 ? "" : "s"} swept through ${model.driveRange ? "their whole travel" : "a full cycle"} (${angles} positions, and every ${NEAR_STEP} mm of travel between them wherever parts pass close) against the ${swept.size} part${swept.size === 1 ? "" : "s"} that do not move with ${movers.length === 1 ? "it" : "them"}: nothing collides or rubs.`, basis: "geometry" });
   }
   return out;

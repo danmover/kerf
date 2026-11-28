@@ -235,4 +235,23 @@ part arm { body box(100, 10, 8, at: (50, 0, 20))  spin: 1  axis: Z }
     expect(items.map((i) => `${i.status} ${i.id} ${i.detail}`)).toEqual(whole);
     expect(whole.some((x) => x.startsWith("fail sweep:hit:arm|post"))).toBe(true);
   }, 120_000);
+
+  it("sweeps only the pairs with a changed part in them, for a design tried with a change", async () => {
+    const r = await fullCheck(`
+design "arm"
+part base { body box(240, 240, 10, at: (0, 0, -10)) }
+part post { body box(10, 10, 60, at: (60, 40, 0)) }
+part block { body box(10, 10, 60, at: (-60, -40, 0)) }
+part arm { body box(100, 10, 8, at: (50, 0, 20))  spin: 1  axis: Z }
+`);
+    const mesh = (h: string) => (r.core.get(h) ? r.core.mesh(h, "preview") : undefined);
+    const holds = findHolds(r.model, mesh);
+    const id = (name: string) => r.model.parts.find((p) => p.name === name)!.id;
+    const ids = (items: { id: string }[]) => items.map((i) => i.id).sort();
+    const whole = sweepChecks(r.model, holds, r.kernel, mesh);
+    expect(ids(whole)).toEqual(["sweep:hit:arm|block", "sweep:hit:arm|post"]);
+    // the post changed: its pair is swept, the block's is not, and the summary is left to the design's own sweep
+    expect(ids(sweepChecks(r.model, holds, r.kernel, mesh, [], Infinity, new Set([id("post")])))).toEqual(["sweep:hit:arm|post"]);
+    expect(sweepChecks(r.model, holds, r.kernel, mesh, [], Infinity, new Set([id("base")]))).toEqual([]);
+  }, 120_000);
 });
