@@ -34,8 +34,12 @@ interface Row {
 const DB_NAME = "kerf-checks";
 const DB_VERSION = 1;
 const BUILD = typeof __BUILD_ID__ === "string" ? __BUILD_ID__ : "dev";
-/** Answers kept at most. Each was a kernel cut of 10 ms to a few seconds; read back all at once, they take well under 0.1 s. */
-const MAX_ROWS = 20000;
+/**
+ * Answers kept at most. Each was a kernel cut of 10 ms to a few seconds, and a design keeps a few dozen (the bicycle
+ * 16). They are read back all at once while the first parts build: 5,000 in about 0.2 s on a slow machine (20,000
+ * took 0.7 s, which a small design's first check would wait for).
+ */
+const MAX_ROWS = 5000;
 const KINDS = new Set(["o", "g", "s"]);
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
