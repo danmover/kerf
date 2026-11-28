@@ -2,7 +2,7 @@
 // Recovers at statement boundaries so the editor can show several errors.
 
 import type { Arg, BriefItem, BriefProp, ConfigRowNode, DecisionOptionNode, DefParam, Expr, Item, Program, SketchEntityKind, ScenarioItem, SketchItem, Span, Stmt } from "./ast";
-import { lex, LexError, type Token } from "./lexer";
+import { endLine, lex, LexError, type Token } from "./lexer";
 
 export interface Diagnostic {
   message: string;
@@ -121,7 +121,7 @@ class Parser {
     if (this.i === startIdx) this.i++;
     // look again from the start of the line that went wrong: a statement there (fn twice(v) = ...) may have been read
     // as part of the unfinished one above
-    while (this.i > startIdx + 1 && this.t[this.i - 1].line === this.peek().line) this.i--;
+    while (this.i > startIdx + 1 && endLine(this.t[this.i - 1]) === this.peek().line) this.i--;
     let depth = 0;
     // re-scan from statement start to compute depth correctly
     for (let j = startIdx; j < this.i; j++) {
@@ -139,7 +139,7 @@ class Parser {
   }
   atLineStart() {
     const prev = this.t[this.i - 1];
-    return !prev || prev.line < this.peek().line;
+    return !prev || endLine(prev) < this.peek().line;
   }
 
   /** `drawing <name> {` starts a drawing block; elsewhere "drawing" is an ordinary name. */
@@ -560,7 +560,7 @@ class Parser {
 
   /** After a bad entry: move to the next line inside the brief, or to its closing brace. */
   skipBriefEntry(from: number) {
-    const line = this.t[from].line;
+    const line = endLine(this.t[from]);
     let depth = 0;
     if (this.i === from) this.i++;
     for (let j = from; j < this.i; j++) {
@@ -580,7 +580,7 @@ class Parser {
 
   /** A trailing flag word such as `assumed`, only when it sits on the same line as what it marks. */
   sameLineFlag(word: string): boolean {
-    if (this.is("ident", word) && this.peek().line === this.t[this.i - 1]?.line) {
+    if (this.is("ident", word) && this.t[this.i - 1] !== undefined && this.peek().line === endLine(this.t[this.i - 1])) {
       this.next();
       return true;
     }
@@ -619,7 +619,7 @@ class Parser {
           const value = this.expr();
           const valueSpan = { start: vStart, end: this.prevEnd() };
           let desc: string | undefined;
-          if (this.is("str") && this.peek().line === this.t[this.i - 1].line) desc = this.next().value;
+          if (this.is("str") && this.peek().line === endLine(this.t[this.i - 1])) desc = this.next().value;
           const assumed = this.sameLineFlag("assumed");
           return { k: "given", name: nameTk.value, value, desc, assumed, span: { start, end: this.prevEnd() }, nameSpan: { start: nameTk.start, end: nameTk.end }, valueSpan };
         }
@@ -1112,7 +1112,7 @@ class Parser {
         if (nameTk.kind !== "ident" && nameTk.kind !== "kw") this.expect("ident", undefined, "a field name after \".\"");
         this.next();
         e = { k: "member", obj: e, name: nameTk.value, span: { start: e.span.start, end: nameTk.end } };
-      } else if (this.isOp("[") && this.peek().line === this.t[this.i - 1].line) {
+      } else if (this.isOp("[") && this.peek().line === endLine(this.t[this.i - 1])) {
         this.next();
         const index = this.expr();
         this.expect("op", "]");

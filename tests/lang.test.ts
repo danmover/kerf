@@ -42,6 +42,27 @@ describe("design language", () => {
   it("lexes every token of the demos", () => {
     for (const d of ["enclosure", "reducer", "canister", "blank", "bracket", "shelf"]) expect(() => lex(demo(d))).not.toThrow();
   });
+
+  it("counts the lines of a text block, and knows the line it ends on", () => {
+    const src = `let a = """\n  one\n  two\n""" assumed\nlet b = 2`;
+    const t = lex(src);
+    const text = t.find((x) => x.kind === "str")!;
+    // the whole block, quotes and all
+    expect(src.slice(text.start, text.end)).toBe(`"""\n  one\n  two\n"""`);
+    expect(text.value).toBe("one\ntwo");
+    expect([text.line, text.endLine]).toEqual([1, 4]);
+    // what follows is on the line the block ends on, in the column it stands in
+    const flag = t.find((x) => x.value === "assumed")!;
+    expect([flag.line, flag.col]).toEqual([4, 5]);
+    expect(t.find((x) => x.value === "b")!.line).toBe(5);
+    // a block on one line ends where it starts
+    expect(lex(`let c = """x"""`).find((x) => x.kind === "str")!.endLine).toBeUndefined();
+  });
+
+  it("reads a statement after a text block as a new statement", () => {
+    const m = evaluate('design "x"\nlet w = 4\nnote """\n  first\n  second\n"""\nlet h = w * 2\nnote "h is ${h}"');
+    expect(m.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+  });
 });
 
 describe("limits on hostile source", () => {

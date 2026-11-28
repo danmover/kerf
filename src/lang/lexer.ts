@@ -22,7 +22,12 @@ export interface Token {
   end: number;
   line: number;
   col: number;
+  /** the line it ends on, when that is not the one it starts on (a """ text block) */
+  endLine?: number;
 }
+
+/** The line a token ends on: what follows it on that line is on the same line as it. */
+export const endLine = (t: Token) => t.endLine ?? t.line;
 
 export const KEYWORDS = new Set([
   "design",
@@ -272,8 +277,15 @@ export function lex(src: string): Token[] {
     if (src.startsWith('"""', i)) {
       const end = src.indexOf('"""', i + 3);
       if (end < 0) throw new LexError('Unterminated text: a """ needs a closing """', start, n);
-      push("str", dedent(src.slice(i + 3, end)), start);
+      const at = { line, col: start - lineStart + 1 };
+      // the lines inside it count: whatever follows the block is on its own line, not the block's first
+      for (let k = i + 3; k < end; k++)
+        if (src.charCodeAt(k) === 10) {
+          line++;
+          lineStart = k + 1;
+        }
       i = end + 3;
+      tokens.push({ kind: "str", value: dedent(src.slice(start + 3, end)), start, end: i, ...at, ...(line > at.line ? { endLine: line } : {}) });
       continue;
     }
     if (c === '"') {
