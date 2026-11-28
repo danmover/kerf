@@ -50,6 +50,7 @@ export const KEY_COMMANDS: KeyCommand[] = [
   { id: "filter.back", label: "Selection filter, the other way", group: "Tools", keys: ["shift+q"] },
   { id: "box", label: "Box select: dragging draws a box instead of turning the view", group: "Tools", keys: ["b"] },
   { id: "handles", label: "Drag handles on a selected part: pull its sizes, slide it along X, Y or Z", group: "Tools", keys: ["h"] },
+  { id: "radial", label: "Radial menu: hold over the 3D view, flick toward an action and let go", group: "Tools", keys: ["z"] },
 ];
 
 const BY_ID = new Map(KEY_COMMANDS.map((c) => [c.id, c]));

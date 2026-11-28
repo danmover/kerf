@@ -38,6 +38,7 @@ import { FloorMirror, Ground, mirrorPlane, shadowCatcher } from "./render/ground
 import { StudioEnvironments, concentricDisc, dirFrom, fitShadowMap, halton, lightSteps, lightingPreset, type LightingPreset } from "./render/studio";
 import type { PhotoRenderer, PhotoPart, PhotoQuality, PhotoStage } from "./render/photoreal";
 import { MOUSE_SCHEMES, sketchButtons, type MouseAction, type MouseScheme } from "../../app/mouse";
+import { HOLD_MS as RADIAL_HOLD_MS, STILL as RADIAL_STILL } from "../../app/radial";
 import { MeasureOverlay } from "./measure";
 
 const ACCENT = new THREE.Color("#6d8bff");
@@ -466,6 +467,8 @@ export class SceneController {
   private zoomGlide: { left: number; x: number; y: number } | null = null;
   /** the mouse scheme (see app/mouse) and which way the wheel zooms (-1: reversed) */
   private mouseScheme: MouseScheme = "kerf";
+  /** holding the right button still opens the radial menu (Settings → Mouse and keys) */
+  private radialHold = true;
   private wheelSign = 1;
   private display: DisplayState = { hidden: new Set(), selected: new Set(), hovered: null, focus: new Set(), isolate: false, xray: false, edges: true, grid: true, reduceMotion: false };
   private section = { on: false, axis: "x" as "x" | "y" | "z", t: 0.5, flip: false };
@@ -544,6 +547,8 @@ export class SceneController {
   onDoublePick: (id: string | null) => void = () => undefined;
   /** a right-click without dragging: what is under the pointer, and where on screen */
   onContext: (hit: Hit | null, clientX: number, clientY: number) => void = () => undefined;
+  /** the right button held still, or pressed with a mouse scheme whose right button does nothing else: the radial menu */
+  onRadial: (hit: Hit | null, clientX: number, clientY: number) => void = () => undefined;
   /** a finger or pen held still on the view, in client pixels, and null when it lifts, moves or completes */
   onHold: (at: { x: number; y: number } | null) => void = () => undefined;
   onFirstFrame: () => void = () => undefined;
@@ -713,6 +718,38 @@ export class SceneController {
       if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > 8) endHold();
     });
     el.addEventListener("pointercancel", endHold);
+    // Holding the right button still for a moment opens the radial menu (ui/RadialMenu.tsx) instead of panning or
+    // turning the view; with a mouse scheme whose right button does nothing else (Fusion), a right press opens it at
+    // once. Letting go picks in the menu, so that press ends there: no right-click menu after it.
+    let radial: { timer: number; x: number; y: number; open: boolean } | null = null;
+    const endRadial = () => {
+      if (!radial) return false;
+      clearTimeout(radial.timer);
+      const open = radial.open;
+      radial = null;
+      if (open) this.controls.enabled = true;
+      return open;
+    };
+    el.addEventListener("pointerdown", (e) => {
+      endRadial();
+      if (e.pointerType !== "mouse" || e.button !== 2 || !this.radialHold || this.sketching || e.altKey) return;
+      const { clientX: x, clientY: y } = e;
+      const r = { timer: 0, x, y, open: false };
+      radial = r;
+      const open = () => {
+        if (radial !== r) return;
+        r.open = true;
+        // the pan or turn the press began stops here
+        this.controls.enabled = false;
+        this.onRadial(this.hitAt(x, y), x, y);
+      };
+      if (MOUSE_SCHEMES[this.mouseScheme].right === "none") open();
+      else r.timer = window.setTimeout(open, RADIAL_HOLD_MS);
+    });
+    el.addEventListener("pointermove", (e) => {
+      if (radial && !radial.open && Math.hypot(e.clientX - radial.x, e.clientY - radial.y) > RADIAL_STILL) endRadial();
+    });
+    el.addEventListener("pointercancel", () => void endRadial());
     el.addEventListener("pointerdown", (e) => {
       down = { x: e.clientX, y: e.clientY };
       // nothing is hovered while the view turns: that saves drawing the hover outline's passes every frame
@@ -720,6 +757,10 @@ export class SceneController {
     });
     el.addEventListener("pointerup", (e) => {
       endHold();
+      if (endRadial()) {
+        down = null;
+        return;
+      }
       if (this.lightDrag) {
         this.lightDrag = null;
         this.controls.enabled = true;
@@ -1086,6 +1127,11 @@ export class SceneController {
     // draw once more so a new overlay sees the camera as it is now, even if nothing moves again
     this.needComposite = true;
     return () => void this.renderListeners.delete(fn);
+  }
+
+  /** Whether holding the right button still opens the radial menu (Settings → Mouse and keys). */
+  setRadialHold(on: boolean) {
+    this.radialHold = on;
   }
 
   /** In sketch mode the left button belongs to the sketch tools; the others turn and pan the view as the mouse scheme has them. */
@@ -2866,6 +2912,44 @@ export class SceneController {
     const front = v.clone().sub(this.camera.position).dot(this.camera.getWorldDirection(new THREE.Vector3())) > 0;
     v.project(this.camera);
     return { x: ((v.x + 1) / 2) * this.container.clientWidth, y: ((1 - v.y) / 2) * this.container.clientHeight, front };
+  }
+
+  /**
+   * Where parts show in the viewport, as a box in CSS pixels from its top left, following the camera, explode and
+   * motion: the corners of their boxes that are in front of the camera. Null when none of them shows.
+   */
+  screenBox(ids: string[]): { x0: number; y0: number; x1: number; y1: number } | null {
+    const w = this.container.clientWidth;
+    const h = this.container.clientHeight;
+    const look = this.camera.getWorldDirection(new THREE.Vector3());
+    const eye = this.camera.position;
+    const v = new THREE.Vector3();
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    // a big selection is judged by its first few hundred parts
+    for (const id of ids.slice(0, 400)) {
+      const obj = this.parts.get(id);
+      if (!obj || obj.removing || !obj.group.visible) continue;
+      const g = obj.mesh.geometry;
+      if (!g.boundingBox) g.computeBoundingBox();
+      const b = g.boundingBox!;
+      if (b.isEmpty()) continue;
+      for (let i = 0; i < 8; i++) {
+        v.set(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, i & 4 ? b.max.z : b.min.z).applyMatrix4(obj.mesh.matrixWorld);
+        // a corner behind the camera would project mirrored
+        if ((v.x - eye.x) * look.x + (v.y - eye.y) * look.y + (v.z - eye.z) * look.z <= this.camera.near) continue;
+        v.project(this.camera);
+        const x = ((v.x + 1) / 2) * w;
+        const y = ((1 - v.y) / 2) * h;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
+    return x0 <= x1 ? { x0, y0, x1, y1 } : null;
   }
 
   /** The view exactly as it is on screen, as a PNG data URL. */

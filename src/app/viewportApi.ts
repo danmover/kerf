@@ -130,6 +130,8 @@ export interface ViewportApi {
   canvas(): HTMLCanvasElement;
   /** called straight after each frame is drawn, while the canvas still holds it (the build film records this way); returns the way to stop */
   onRendered(fn: () => void): () => void;
+  /** where parts show in the 3D view, as a box in CSS px from its top left; null when none of them shows */
+  screenBox(ids: string[]): { x0: number; y0: number; x1: number; y1: number } | null;
 }
 
 let api: ViewportApi | null = null;

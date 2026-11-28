@@ -76,6 +76,10 @@ export interface Settings {
   reviewRounds: number;
   /** a change of Claude's that moves geometry shows over the design as it was, to keep or discard (app/proposal.ts) */
   changesFirst: boolean;
+  /** a small toolbar beside the selection in the 3D view (ui/SelectionBar.tsx) */
+  selectionBar: boolean;
+  /** holding the right button still over the 3D view opens the radial menu (ui/RadialMenu.tsx) */
+  radialHold: boolean;
   termsAccepted: string | null;
   onboarded: boolean;
   /** the user allowed the browser's online speech service, for when the device cannot recognise speech itself */
@@ -178,6 +182,8 @@ const DEFAULTS: Settings = {
   selfReview: "auto",
   reviewRounds: 2,
   changesFirst: true,
+  selectionBar: true,
+  radialHold: true,
   termsAccepted: null,
   onboarded: false,
   voiceOnline: false,

@@ -79,7 +79,7 @@ describe("key presses", () => {
   });
 
   it("keeps only sound keys from storage", () => {
-    expect(cleanKeys({ fit: ["z"], nosuch: ["k"], xray: ["mod+k", "shift+mod+1", 7, "x"], measure: ["z"] })).toEqual({ fit: ["z"], measure: [] });
+    expect(cleanKeys({ fit: ["j"], nosuch: ["k"], xray: ["mod+k", "shift+mod+1", 7, "x"], measure: ["j"] })).toEqual({ fit: ["j"], measure: [] });
     // a key someone moved is off the command it started on
     expect(cleanKeys({ measure: ["f"] })).toEqual({ measure: ["f"], fit: [] });
     expect(cleanKeys("nonsense")).toEqual({});

@@ -21,7 +21,9 @@ import { toggleMarkup } from "../Markup";
 import { toggleMeasure } from "./MeasureTool";
 import { openCam } from "../../cam/job";
 import { openSheets } from "../../cam/sheetJob";
-import { openContextMenu, type CtxEntry } from "../ContextMenu";
+import type { ReactNode } from "react";
+import { openContextMenu, type CtxEntry, type CtxItem } from "../ContextMenu";
+import { openRadial, type RadialItem } from "../RadialMenu";
 
 export interface MenuHit {
   id: string;
@@ -47,7 +49,7 @@ const anyHidden = () => {
   return v.hiddenIds.length > 0 || v.isolate || v.soloGroups.length > 0;
 };
 
-function lockItem(part: EvalPart): CtxEntry {
+function lockItem(part: EvalPart): CtxItem {
   return {
     label: part.locked ? "Unlock" : "Lock (Claude keeps it as it is)",
     icon: part.locked ? <Icon.Unlock size={14} /> : <Icon.Lock size={14} />,
@@ -177,5 +179,124 @@ export function partRowMenuEntries(ids: string[]): CtxEntry[] {
     { label: "Copy its name", icon: <Icon.Copy size={14} />, run: () => void navigator.clipboard?.writeText(part.name).catch(() => undefined) },
     "sep",
     { label: "Delete", icon: <Icon.Trash size={14} />, danger: true, run: () => (select(ids), quick({ k: "delete", target: part.name }, { partId: ids[0], label: part.label })) },
+  ];
+}
+
+const spotOf = (hit: MenuHit, label: string): SpotRef => ({ partId: hit.id, label, local: hit.local, point: hit.point, normal: hit.normal, localNormal: hit.localNormal });
+
+/**
+ * The radial menu on a part (north first, then clockwise): ask Claude, sketch on the face, a hole and a fillet there
+ * (on the user's own parts), the full menu, move, hide, show only. The places stay put, empty where one does not apply.
+ */
+export function partRadialItems(hit: MenuHit, x: number, y: number): (RadialItem | null)[] {
+  const part = partOf(hit.id);
+  if (!part) return [];
+  const spot = spotOf(hit, part.label);
+  const ids = targetsFor(hit.id);
+  const n = ids.length;
+  const own = part.kind === "part" && !part.imported && !part.insert;
+  const face = planeForFace(hit.point, hit.normal);
+  return [
+    { label: "Ask Claude about this spot", short: "Ask Claude", icon: <Icon.Chat size={14} />, run: () => openSpot(spot) },
+    { label: "Sketch on this face", short: "Sketch here", icon: <T.Sketch size={14} />, run: () => createSketch(face.plane, face.offset) },
+    own ? { label: "Hole here…", short: "Hole", icon: <Icon.Hole size={14} />, run: () => openModelTool("hole", spot) } : null,
+    own ? { label: "Fillet the edge here…", short: "Fillet", icon: <Icon.Fillet size={14} />, run: () => openModelTool("fillet", spot) } : null,
+    { label: "Everything else you can do here", short: "More", icon: <Icon.More size={14} />, run: () => openViewportMenu(hit, x, y) },
+    { label: n > 1 ? `Move the ${n} selected…` : "Move it…", short: "Move", icon: <Icon.Move size={14} />, run: () => (select(ids), openModelTool("move")) },
+    { label: n > 1 ? `Hide the ${n} selected` : "Hide it", short: "Hide", icon: <Icon.EyeOff size={14} />, run: () => hide(ids) },
+    { label: n > 1 ? "Show only the selection" : "Show only this", short: "Show only", icon: <Icon.Eye size={14} />, run: () => showOnly(ids) },
+  ];
+}
+
+/** The radial menu on empty space: fit, section, explode, x-ray, the full menu, measure, show everything, a new sketch. */
+export function spaceRadialItems(x: number, y: number): (RadialItem | null)[] {
+  const v = useView.getState();
+  return [
+    { label: "Fit the model in view", short: "Fit", icon: <Icon.Fit size={14} />, run: () => requestCamera("fit") },
+    { label: v.section.on ? "Turn the section view off" : "Section view", short: "Section", on: v.section.on, icon: <Icon.Scissors size={14} />, run: () => useView.setState({ section: { ...v.section, on: !v.section.on } }) },
+    { label: v.explode > 0 ? "Put it back together" : "Exploded view", short: v.explode > 0 ? "Assemble" : "Explode", on: v.explode > 0, icon: <Icon.Explode size={14} />, run: () => useView.setState({ explode: v.explode > 0 ? 0 : 1 }) },
+    { label: v.xray ? "Turn x-ray off" : "X-ray", short: "X-ray", on: v.xray, icon: <Icon.Xray size={14} />, run: () => useView.setState({ xray: !v.xray }) },
+    { label: "Everything else you can do here", short: "More", icon: <Icon.More size={14} />, run: () => openContextMenu({ x, y }, spaceMenuEntries()) },
+    { label: "Measure faces, edges and corners", short: "Measure", icon: <Icon.Dimension size={14} />, run: () => toggleMeasure() },
+    anyHidden() ? { label: "Show everything", short: "Show all", icon: <Icon.Eye size={14} />, run: showAll } : null,
+    { label: "New sketch", short: "Sketch", icon: <T.Sketch size={14} />, run: () => startPicking() },
+  ];
+}
+
+/** Open the radial menu at a press over the 3D view: on a part (selecting it, as a right-click does), or on empty space. */
+export function openViewportRadial(hit: MenuHit | null, x: number, y: number, via: "key" | "mouse", key?: string) {
+  const area = viewport()?.canvas().getBoundingClientRect();
+  const part = hit && partOf(hit.id);
+  if (!hit || !part) return openRadial({ x, y, title: "View", items: spaceRadialItems(x, y), via, key }, area);
+  if (!useView.getState().selected.includes(hit.id)) select([hit.id]);
+  const n = targetsFor(hit.id).length;
+  const spot = spotOf(hit, part.label);
+  openRadial({ x, y, title: n > 1 ? `${n} parts` : part.label, items: partRadialItems(hit, x, y), via, key, onType: (text) => openSpot({ ...spot, draft: text }) }, area);
+}
+
+/** One button of the toolbar beside the selection. */
+export interface BarItem {
+  id: string;
+  label: string;
+  icon: ReactNode;
+  /** `at`: below the button, for a menu it opens */
+  run: (at: { x: number; y: number }) => void;
+  /** a toggle that is on */
+  on?: boolean;
+  danger?: boolean;
+}
+
+/** The toolbar beside the selection (ui/SelectionBar.tsx): only what applies to what is selected. */
+export function selectionBarItems(ids: string[]): (BarItem | "sep")[] {
+  const parts = ids.map(partOf).filter((p): p is EvalPart => !!p);
+  if (!parts.length) return [];
+  const n = parts.length;
+  const one = n === 1 ? parts[0] : null;
+  const own = !!one && one.kind === "part" && !one.imported && !one.insert;
+  const made = parts.every((p) => p.kind === "part");
+  const it = one ? "it" : `the ${n}`;
+  const out: (BarItem | "sep")[] = [];
+  if (one) out.push({ id: "ask", label: `Ask Claude about ${one.label}`, icon: <Icon.Chat size={14} />, run: () => openSpot({ partId: one.id, label: one.label }) }, "sep");
+  out.push(
+    { id: "zoom", label: one ? "Zoom to it" : `Zoom to the ${n}`, icon: <Icon.Target size={14} />, run: () => viewport()?.focus(ids) },
+    { id: "only", label: one ? "Show only this" : `Show only the ${n}`, icon: <Icon.Eye size={14} />, run: () => showOnly(ids) },
+    { id: "hide", label: one ? "Hide it" : `Hide the ${n}`, icon: <Icon.EyeOff size={14} />, run: () => hide(ids) },
+    "sep",
+    { id: "move", label: `Move ${it}…`, icon: <Icon.Move size={14} />, run: () => openModelTool("move") },
+    own ? { id: "mirror", label: "Mirror it…", icon: <Icon.Mirror size={14} />, run: () => openModelTool("mirror") } : { id: "copy", label: `Copy ${it}…`, icon: <Icon.Copy size={14} />, run: () => openModelTool("copy") },
+    { id: "pattern", label: `Pattern ${it}…`, icon: <Icon.Pattern size={14} />, run: () => openModelTool("pattern") },
+  );
+  if (made || one) out.push("sep");
+  if (made) out.push({ id: "material", label: "Material…", icon: <Icon.Material size={14} />, run: () => askMaterialPicker() });
+  if (one) {
+    const lock = lockItem(one);
+    out.push({ id: "lock", label: one.locked ? "Locked: Claude keeps it as it is. Click to unlock" : "Lock it, so Claude keeps it as it is", icon: <Icon.Lock size={14} />, on: !!one.locked, run: () => lock.run() });
+  }
+  out.push({ id: "more", label: "More", icon: <Icon.More size={14} />, run: (at) => openContextMenu(at, selectionMenuEntries(ids)) });
+  return out;
+}
+
+/** The rest of what can be done with the selection (the toolbar's More). */
+export function selectionMenuEntries(ids: string[]): CtxEntry[] {
+  const parts = ids.map(partOf).filter((p): p is EvalPart => !!p);
+  if (!parts.length) return [];
+  // copies of one part: the parts list's menu for them
+  if (parts.every((p) => p.name === parts[0].name)) return partRowMenuEntries(ids);
+  const n = parts.length;
+  return [
+    { heading: `${n} parts selected` },
+    { label: "Zoom to the selection", icon: <Icon.Target size={14} />, run: () => viewport()?.focus(ids) },
+    "sep",
+    { label: "Hide the selection", icon: <Icon.EyeOff size={14} />, run: () => hide(ids) },
+    { label: "Show only the selection", icon: <Icon.Eye size={14} />, hint: "I", run: () => showOnly(ids) },
+    ...(anyHidden() ? [{ label: "Show everything", icon: <Icon.Eye size={14} />, run: showAll }] : []),
+    "sep",
+    { label: `Move the ${n} selected…`, icon: <Icon.Move size={14} />, run: () => openModelTool("move") },
+    { label: `Copy the ${n} selected…`, icon: <Icon.Copy size={14} />, run: () => openModelTool("copy") },
+    { label: `Pattern the ${n} selected…`, icon: <Icon.Pattern size={14} />, run: () => openModelTool("pattern") },
+    "sep",
+    { label: "Material…", icon: <Icon.Material size={14} />, run: () => askMaterialPicker() },
+    "sep",
+    { label: `Delete the ${n} selected`, icon: <Icon.Trash size={14} />, danger: true, run: () => quick({ k: "delete" }, null) },
   ];
 }

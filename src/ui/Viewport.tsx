@@ -19,7 +19,7 @@ import { useChat } from "../ai/chat";
 import { useTheme } from "../app/theme";
 import { lightingPreset } from "./viewport/render/studio";
 import { buildsYieldTo } from "./viewport/render/shaderQueue";
-import { registerViewport } from "../app/viewportApi";
+import { registerViewport, viewport } from "../app/viewportApi";
 import { openFind } from "../app/ui";
 import { Icon } from "./icons";
 import { desktop } from "../app/desktop";
@@ -60,6 +60,9 @@ import { WiringLayer } from "./WiringLayer";
 import { FitLayer, playFitting, useFitView } from "./FitLayer";
 import { ProposalLayer } from "./ProposalLayer";
 import { BuildFilmBar } from "./BuildFilmBar";
+import { SelectionBar } from "./SelectionBar";
+import { RadialMenuHost, useRadial } from "./RadialMenu";
+import { commandOf } from "../app/shortcuts";
 import { useBuildFilm } from "../app/buildFilm";
 import { PmiButton, PmiLayer } from "./PmiLayer";
 import { hasFitting } from "../analysis/fitting";
@@ -76,7 +79,7 @@ import { LayerBoundary } from "./ErrorBoundary";
 import { kernel } from "../kernel/client";
 import { during } from "../app/stalls";
 import { ViewCube } from "./viewport/ViewCube";
-import { openViewportMenu } from "./viewport/contextMenus";
+import { openViewportMenu, openViewportRadial } from "./viewport/contextMenus";
 
 // While the kernel is starting, or the design is being built or checked, the graphics card is given fewer shader
 // builds at once: with more, its builds take the processor from that work (see shaderQueue.ts).
@@ -272,6 +275,12 @@ export function Viewport() {
       closeSpot();
       openViewportMenu(hit, x, y);
     };
+    c.onRadial = (hit, x, y) => {
+      const sk = useSketch.getState();
+      if (sk.active || sk.picking) return;
+      closeSpot();
+      openViewportRadial(hit, x, y, "mouse");
+    };
     registerViewport({
       capture: (o) => c.capture(o),
       captureBetweenFrames: (o) => c.captureBetweenFrames(o),
@@ -293,6 +302,7 @@ export function Viewport() {
       skipEffects: () => c.skipEffects(),
       canvas: () => c.renderer.domElement,
       onRendered: (fn) => c.onRendered(fn),
+      screenBox: (ids) => c.screenBox(ids),
     });
     setScene(c);
     return () => {
@@ -421,6 +431,34 @@ export function Viewport() {
 
   // while Claude builds, the camera goes to see a change out of view and comes back
   useEffect(() => ctl.current?.setFollowChanges(claudeBusy || filmOn), [claudeBusy, filmOn, scene]);
+  useEffect(() => ctl.current?.setRadialHold(settings.radialHold), [settings.radialHold, scene]);
+  // the radial menu's key (Z): held over the 3D view, it rings the likely next actions around the pointer
+  useEffect(() => {
+    if (!scene) return;
+    let at: { x: number; y: number } | null = null;
+    const move = (e: PointerEvent) => void (at = { x: e.clientX, y: e.clientY });
+    const key = (e: KeyboardEvent) => {
+      if (e.repeat || !at || useRadial.getState().open || commandOf(e) !== "radial") return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      const sk = useSketch.getState();
+      if (sk.active || sk.picking) return;
+      const api = viewport();
+      const over = document.elementFromPoint(at.x, at.y);
+      // over the 3D view itself (its drawing, or labels drawn on it), not over a panel, bar or button on it
+      if (!api || !over || !api.canvas().closest(".viewport")?.contains(over)) return;
+      if (over.closest("button, input, textarea, select, [role='dialog'], [role='menu'], [role='toolbar'], .vp-float, .vp-toolbar")) return;
+      e.preventDefault();
+      closeSpot();
+      openViewportRadial(api.hitAt(at.x, at.y), at.x, at.y, "key", e.key);
+    };
+    window.addEventListener("pointermove", move, { passive: true });
+    window.addEventListener("keydown", key);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("keydown", key);
+    };
+  }, [scene]);
 
   // a check's result lands on its parts: a new failure pulses red, one put right green (not the first report of a design)
   const lastFails = useRef<{ project: string | undefined; fails: Map<string, string[]> } | null>(null);
@@ -685,6 +723,10 @@ export function Viewport() {
       <LayerBoundary label="Claude's change" retry={model}>
         {scene && !inSketch && <ProposalLayer scene={scene} />}
         {scene && !inSketch && <BuildFilmBar />}
+      </LayerBoundary>
+      <LayerBoundary label="Selection toolbar" retry={model}>
+        {scene && !inSketch && <SelectionBar />}
+        {scene && !inSketch && <RadialMenuHost />}
       </LayerBoundary>
       <LayerBoundary label="Dimensions" retry={model}>
         {scene && !inSketch && <PmiLayer scene={scene} />}

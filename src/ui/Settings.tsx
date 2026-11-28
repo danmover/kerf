@@ -642,6 +642,12 @@ function AppSettings() {
         <Row t="Reverse wheel zoom" d="Rolling the wheel towards you zooms in instead of out.">
           <Toggle on={s.wheelReverse} onChange={(v) => updateSettings({ wheelReverse: v })} label="Reverse wheel zoom" />
         </Row>
+        <Row t="Toolbar beside the selection" d="A small bar over what you select in the 3D view, with only what applies to it: ask Claude, zoom, show only, hide, move, mirror or copy, pattern, material and lock. It steps aside while the view moves.">
+          <Toggle on={s.selectionBar} onChange={(v) => updateSettings({ selectionBar: v })} label="Toolbar beside the selection" />
+        </Row>
+        <Row t="Radial menu on a held right button" d="Hold the right button still for a moment over the 3D view (or hold Z) and the likely next actions ring the pointer: flick toward one and let go, or let go first and click one. A quick right-click still opens the full menu. With the Fusion mouse, a right press opens the radial at once.">
+          <Toggle on={s.radialHold} onChange={(v) => updateSettings({ radialHold: v })} label="Radial menu on a held right button" />
+        </Row>
         <Row t="Keyboard shortcuts" d={Object.keys(s.keys).length ? `You moved ${Object.keys(s.keys).length === 1 ? "one key" : `${Object.keys(s.keys).length} keys`}. The sheet puts any key, or all of them, back.` : "Move any single-key shortcut to the key you are used to, or take the standard view keys of SolidWorks or Onshape."}>
           <button className="btn" onClick={() => (closeSettings(), useUi.setState({ shortcutsOpen: true }))}>
             <Icon.Keyboard size={14} /> Change keys
