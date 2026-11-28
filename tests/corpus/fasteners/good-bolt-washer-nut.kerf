@@ -1,0 +1,21 @@
+// Two machined plates clamped by an M5 x 30 socket screw, a washer and a nut
+// truth: good
+// why: The screw passes 5.5 mm clearance holes in both 10 mm plates and shows about five threads past the nut,
+// why: and a socket head on aluminium needs no washer under it.
+// never: fail|warn *
+design "bolted plates"
+part lower {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(60, 40, 10)
+  cut hole(M5, through: true, at: (0, 0, 10), dir: -Z)
+}
+part upper {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(60, 40, 10, at: (0, 0, 10))
+  cut hole(M5, through: true, at: (0, 0, 20), dir: -Z)
+}
+component screw = lib.screw(M5, 30) { at: (0, 0, 20), axis: -Z }
+component washer = lib.washer(M5) { at: (0, 0, 0), axis: -Z }
+component nut = lib.nut(M5) { at: (0, 0, -1), axis: -Z }

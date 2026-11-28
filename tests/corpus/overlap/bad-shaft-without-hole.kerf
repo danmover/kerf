@@ -1,0 +1,15 @@
+// A shaft drawn through a plate that has no hole for it
+// truth: bad
+// why: The plate is solid where the 10 mm shaft passes: it needs a hole.
+// expect: fail interference parts=shaft,plate
+design "no hole"
+part plate {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(60, 60, 8)
+}
+part shaft {
+  material: "Steel"
+  process: mfg.cnc_lathe(axis: Z)
+  body cylinder(d: 10, h: 50, at: (0, 0, -20))
+}

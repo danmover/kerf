@@ -1,0 +1,8 @@
+// A tall stand with a heavy steel arm hanging out 180 mm past its 40 mm base
+// truth: bad
+// why: Its centre of mass is far outside its feet: it falls over toward the arm the moment it is let go.
+// expect: fail * /falls|tip|topple/
+design "tower"
+part base { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  body box(40, 40, 10) }
+part tower { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  held: "welded to the base"  body box(20, 20, 300, at: (0, 0, 10)) }
+part arm { material: "Steel"  process: mfg.cnc_mill(tool_d: 6)  held: "welded to the tower"  body box(200, 40, 40, at: (90, 0, 310)) }

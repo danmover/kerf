@@ -1,0 +1,21 @@
+// A brass heat-set insert in a printed boss, a screw through a lid into it
+// truth: good
+// why: The boss has the insert's own hole, 1.3 mm deeper than the insert, and the M3 x 8 screw ends inside the
+// why: insert's thread. That is how heat-set inserts are drawn: the brass melts its way into the plastic.
+// never: fail|warn *
+design "insert"
+part box {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(40, 40, 3)
+  add cylinder(d: 8, h: 9, at: (0, 0, 3))
+  cut hole(M3, fit: "insert", depth: 7, at: (0, 0, 12), dir: -Z)
+}
+component insert = lib.insert(M3, length: 5.7) { at: (0, 0, 12), axis: -Z }
+part lid {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(40, 40, 3, at: (0, 0, 12))
+  cut hole(M3, through: true, at: (0, 0, 15), dir: -Z)
+}
+component screw = lib.screw(M3, 8) { at: (0, 0, 15), axis: -Z }

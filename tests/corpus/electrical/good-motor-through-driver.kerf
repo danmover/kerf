@@ -1,0 +1,19 @@
+// A TT gearmotor on a TB6612FNG driver, with the motor supply and the logic from one 5 V USB-C supply
+// truth: good
+// why: the driver takes the motor current (1 A a channel, 1.1 A stall within its 3 A peak) and the Nano only sends
+// why: PWM and direction; PWMA is on a PWM pin, STBY is held high and the grounds are common.
+// never: fail|warn electrical
+
+design "Motor through a driver"
+component usb = lib.psu("usb_c_power_5v") { at: (-120, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component drv = lib.motor_driver("tb6612fng") { at: (100, 0, 0) }
+component m = lib.gearmotor("tt_motor_48_6v") { at: (200, 0, 0) }
+net V5: usb.VBUS, ctrl.V5, drv.VM, drv.VCC, drv.STBY { gauge: 22 }
+net GND: usb.GND, ctrl.GND, drv.GND { gauge: 22 }
+wire ctrl.D5 -> drv.PWMA { gauge: 24 }
+wire ctrl.D7 -> drv.AIN1 { gauge: 24 }
+wire ctrl.D8 -> drv.AIN2 { gauge: 24 }
+wire drv.AO1 -> m.M_PLUS { gauge: 22 }
+wire drv.AO2 -> m.M_MINUS { gauge: 22 }
+firmware brain { board: ctrl }

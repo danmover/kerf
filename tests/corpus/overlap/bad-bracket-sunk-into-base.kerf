@@ -1,0 +1,16 @@
+// An angle bracket drawn 1 mm down into the plate it should stand on
+// truth: bad
+// why: The bracket's foot is 1 mm inside the base: the two cannot both be made like this.
+// expect: fail interference parts=bracket,base
+design "sunk bracket"
+part base {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(120, 80, 8)
+}
+part bracket {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(40, 30, 5, at: (0, 0, 7))
+  add box(40, 5, 40, at: (0, -12.5, 7))
+}

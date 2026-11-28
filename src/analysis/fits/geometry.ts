@@ -26,6 +26,8 @@ export interface Cyl {
   thread?: ThreadSpec;
   /** hole(M3, fit: …) as written */
   holeFit?: string;
+  /** a hole() that stops inside its part (given a depth, not through): a screw in it must stop short of its bottom */
+  blind?: boolean;
 }
 
 const EPS = 1e-6;
@@ -164,6 +166,7 @@ interface LocalCyl {
   role: CylRole;
   thread?: ThreadSpec;
   holeFit?: string;
+  blind?: boolean;
 }
 
 /** Turned profiles: runs of constant radius along the axis are cylinders (outside: shaft; inside a hollow: hole). */
@@ -222,7 +225,10 @@ function shapeCyls(s: ShapeRecipe, cut: boolean, out: LocalCyl[], bounds: Box | 
       }
       const thread = threadByName(s.threadName) ?? (s.thread ? ALL_THREADS.find((t) => Math.abs(t.d - s.thread!.d) < 1e-6) : undefined);
       const threaded = !!s.thread || s.fit === "thread" || s.fit === "tap" || s.fit === "insert";
-      out.push({ side: "hole", d: s.d, at, axis, length, role: threaded ? "thread" : "plain", thread, holeFit: s.fit });
+      // blind: it ends more than a little short of where its line leaves the part's material
+      const span = bounds && length <= 50 ? clipToBox(s.at, axis, 1e4, bounds) : null;
+      const blind = !!span && length < span[1] - 0.3;
+      out.push({ side: "hole", d: s.d, at, axis, length, role: threaded ? "thread" : "plain", thread, holeFit: s.fit, ...(blind ? { blind } : {}) });
       if (s.cbore) out.push({ side: "hole", d: s.cbore[0], at: s.at, axis, length: s.cbore[1], role: "plain", thread, holeFit: "cbore" });
       return;
     }
@@ -265,7 +271,7 @@ function shapeCyls(s: ShapeRecipe, cut: boolean, out: LocalCyl[], bounds: Box | 
 
 function toWorld(p: EvalPart, c: LocalCyl): Cyl {
   const xf: Xform[] = p.xf;
-  return { part: p, side: c.side, d: c.d, at: applyXforms(c.at, xf), axis: vnorm(applyXformsToDir(c.axis, xf)), length: c.length, axisLocal: c.axis, role: c.role, thread: c.thread, holeFit: c.holeFit };
+  return { part: p, side: c.side, d: c.d, at: applyXforms(c.at, xf), axis: vnorm(applyXformsToDir(c.axis, xf)), length: c.length, axisLocal: c.axis, role: c.role, thread: c.thread, holeFit: c.holeFit, ...(c.blind ? { blind: true } : {}) };
 }
 
 const threadOfLabel = (p: EvalPart): ThreadSpec | undefined => {

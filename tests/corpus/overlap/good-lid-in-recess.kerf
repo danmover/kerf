@@ -1,0 +1,19 @@
+// A printed lift-off lid sitting in a recess in the top of a box, 0.2 mm clear all round
+// truth: good
+// why: The lid's step is 0.2 mm smaller than the recess on every side and rests on the recess's floor; it is meant
+// why: to lift off. Printed top face down, neither part needs supports.
+// never: fail|warn *
+design "lid in recess"
+part box {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(60, 40, 30)
+  cut box(56, 36, 27, at: (0, 0, 3))
+}
+part lid {
+  material: "PLA"
+  process: mfg.fdm(build: -Z)
+  held: "lifts off: its step locates it in the box"
+  body box(60, 40, 2, at: (0, 0, 30))
+  add box(55.6, 35.6, 3, at: (0, 0, 27))
+}

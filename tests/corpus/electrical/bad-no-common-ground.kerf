@@ -1,0 +1,21 @@
+// A servo on a supply of its own whose ground is not joined to the Nano's
+// truth: bad
+// why: the servo reads its signal against its own ground; with the two grounds apart the pulse has no reference and
+// why: the servo twitches or does nothing. Join the grounds.
+// expect: fail electrical parts=s /common ground/
+
+design "Grounds apart"
+component usb = lib.psu("usb_c_power_5v") { at: (-120, 0, 0) }
+component batt = lib.battery("lipo_3s_2200") { at: (-150, 150, 0) }
+component fuse = lib.fuse("fuse_holder_atc") { at: (-150, 230, 0), rating: 5A }
+component reg = lib.regulator("d24v50f5") { at: (-80, 150, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component s = lib.servo("mg996r") { at: (100, 0, 0) }
+wire usb.VBUS -> ctrl.V5 { gauge: 24 }
+wire usb.GND -> ctrl.GND { gauge: 24 }
+wire batt.POS -> fuse.IN { gauge: 18 }
+wire fuse.OUT -> reg.VIN { gauge: 18 }
+net SGND: batt.NEG, reg.GND, s.GND { gauge: 18 }
+wire reg.VOUT -> s.V_PLUS { gauge: 20 }
+wire ctrl.D9 -> s.SIG { gauge: 24 }
+firmware brain { board: ctrl }

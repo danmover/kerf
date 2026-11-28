@@ -1,0 +1,12 @@
+// An injection moulded ABS knob drawn as a solid 20 mm block
+// truth: bad
+// why: ABS walls want 1.2 to about 3.5 mm: a 20 mm solid section cools unevenly, sinks and voids inside, and takes
+// why: minutes a shot. It should be cored out to an even wall.
+// expect: fail|warn process /thick|sink|wall|core/
+design "thick"
+part knob {
+  material: "ABS"
+  process: mfg.injection(pull: Z)
+  body cylinder(d: 30, h: 20)
+  draft(1.5, faces: "vertical", pull: Z)
+}

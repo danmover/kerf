@@ -1,0 +1,19 @@
+// A TB6612FNG's speed input on the Nano's D7, which has no PWM
+// truth: bad
+// why: PWMA sets the motor's speed by switching fast; D7 on a Nano can only be on or off, so the motor runs flat out
+// why: or not at all. The Nano's PWM pins are D3, D5, D6, D9, D10 and D11.
+// expect: fail electrical parts=drv /PWM/
+
+design "Speed on a plain pin"
+component usb = lib.psu("usb_c_power_5v") { at: (-120, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component drv = lib.motor_driver("tb6612fng") { at: (100, 0, 0) }
+component m = lib.gearmotor("tt_motor_48_6v") { at: (200, 0, 0) }
+net V5: usb.VBUS, ctrl.V5, drv.VM, drv.VCC, drv.STBY { gauge: 22 }
+net GND: usb.GND, ctrl.GND, drv.GND { gauge: 22 }
+wire ctrl.D7 -> drv.PWMA { gauge: 24 }
+wire ctrl.D4 -> drv.AIN1 { gauge: 24 }
+wire ctrl.D8 -> drv.AIN2 { gauge: 24 }
+wire drv.AO1 -> m.M_PLUS { gauge: 22 }
+wire drv.AO2 -> m.M_MINUS { gauge: 22 }
+firmware brain { board: ctrl }

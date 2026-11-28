@@ -1,0 +1,13 @@
+// The same ABS tray with straight sides
+// truth: bad
+// why: With no draft the tray's walls drag along the core and the cavity for their whole depth as it is pushed
+// why: out: it scuffs, sticks and needs a high ejection force.
+// expect: fail|warn process /draft/
+design "tray"
+part tray {
+  material: "ABS"
+  process: mfg.injection(pull: Z)
+  body cylinder(d: 80, h: 15)
+  cut cylinder(d: 75, h: 14, at: (0, 0, 2))
+  fillet(1.5, edges: "concave")
+}

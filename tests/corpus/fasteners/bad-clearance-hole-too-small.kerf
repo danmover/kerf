@@ -1,0 +1,19 @@
+// An M4 screw through a cover whose hole was drawn at tapping size, 3.3 mm
+// truth: bad
+// why: The screw is 4 mm across and the cover's hole 3.3 mm: it cannot pass, and if it is forced it threads into
+// why: the cover and holds it off the base instead of clamping it.
+// expect: fail|warn * parts=screw,cover
+design "small hole"
+part base {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(40, 40, 20)
+  cut hole(M4, fit: "tap", depth: 12, at: (0, 0, 20), dir: -Z)
+}
+part cover {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(40, 40, 5, at: (0, 0, 20))
+  cut hole(M4, fit: "tap", through: true, at: (0, 0, 25), dir: -Z)
+}
+component screw = lib.screw(M4, 12) { at: (0, 0, 25), axis: -Z }

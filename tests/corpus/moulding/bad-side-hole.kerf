@@ -1,0 +1,14 @@
+// The drafted ABS tray with a 6 mm hole through its side, square to the pull, and no side actions
+// truth: bad
+// why: The side hole is an undercut: the mould halves part along Z and the pin that forms the hole would be torn
+// why: out with the part. It needs a side action, or a hole drilled afterwards.
+// expect: fail|warn process /undercut|side action/
+design "side hole"
+part tray {
+  material: "ABS"
+  process: mfg.injection(pull: Z)
+  body cone(d1: 80, d2: 79.21, h: 15)
+  cut cone(d1: 74.55, d2: 75.28, h: 14, at: (0, 0, 2))
+  fillet(1.5, edges: "concave")
+  cut hole(d: 6, through: true, at: (-45, 0, 9), dir: X)
+}

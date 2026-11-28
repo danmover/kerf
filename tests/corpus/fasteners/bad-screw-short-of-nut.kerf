@@ -1,0 +1,19 @@
+// Two plates and a nut, but an M5 x 20 screw that only just reaches the nut
+// truth: bad
+// why: The plates are 20 mm thick together, so a 20 mm screw ends where the nut begins: it never engages the nut.
+// expect: fail|warn assembly /nut|thread|short/
+design "short screw"
+part lower {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(60, 40, 10)
+  cut hole(M5, through: true, at: (0, 0, 10), dir: -Z)
+}
+part upper {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(60, 40, 10, at: (0, 0, 10))
+  cut hole(M5, through: true, at: (0, 0, 20), dir: -Z)
+}
+component screw = lib.screw(M5, 20) { at: (0, 0, 20), axis: -Z }
+component nut = lib.nut(M5) { at: (0, 0, 0), axis: -Z }

@@ -1,0 +1,13 @@
+// An aluminium block with a T-slot: a 6 mm slot from the top opening into a 14 mm wide channel below it
+// truth: bad
+// why: The wide channel hangs under the slot's lips: an end mill from above cannot reach under them (it needs a
+// why: T-slot cutter, a side setup or wire EDM).
+// expect: fail|warn process /undercut|reach|cannot|hidden/
+design "t-slot"
+part block {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(80, 40, 30)
+  cut box(80, 6, 10, at: (0, 0, 20))
+  cut box(80, 14, 6, at: (0, 0, 14))
+}

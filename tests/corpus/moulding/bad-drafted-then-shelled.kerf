@@ -1,0 +1,13 @@
+// An ABS box drafted on the outside and then shelled to a 2 mm wall
+// truth: bad
+// why: The shell copies the outside's taper onto the inside, so the inside narrows toward the opening: the core
+// why: that forms it is locked in, an undercut all round. Draft the inside the other way.
+// expect: fail process /undercut/
+design "tub"
+part tub {
+  material: "ABS"
+  process: mfg.injection(pull: Z)
+  body box(60, 40, 30)
+  draft(1.5, faces: "vertical", pull: Z)
+  shell(2, open: Z)
+}

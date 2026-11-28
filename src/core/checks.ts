@@ -32,6 +32,7 @@ import { chainChecks } from "./chainChecks";
 import { uciChecks } from "./uciChecks";
 import type { SettingValue } from "../mfg/types";
 import { hexPockets } from "../mfg/dfa";
+import { cylEnd, cylMid, lineDistance, partCylinders } from "../analysis/fits/geometry";
 
 export type CheckCategory =
   | "brief"
@@ -637,9 +638,23 @@ function screwBottoms(i: Interference, a: EvalPart | undefined, b: EvalPart | un
       hi = Math.max(hi, h);
     }
     const along = hi - lo;
-    if (lo <= tip + 0.05 && along > 0 && along <= Math.max(0.5, 0.4 * (f.length ?? 0)) && along <= 1.5 * i.depth + 0.05) return { screw, in: other, by: along };
+    if (lo > tip + 0.05 || along <= 0) continue;
+    // short beside the screw, or (however long) ending at the bottom of the hole the screw is in: it ran out of hole
+    if ((along <= Math.max(0.5, 0.4 * (f.length ?? 0)) && along <= 1.5 * i.depth + 0.05) || holeEndsAt(other, screw, u, hi)) return { screw, in: other, by: along };
   }
   return null;
+}
+
+/** Whether `host` has a hole on the screw's line whose bottom is at `top` along u (where the overlap stops). */
+function holeEndsAt(host: EvalPart, screw: EvalPart, u: V3, top: number): boolean {
+  const shank = partCylinders(screw).find((c) => c.role === "screw");
+  if (!shank) return false;
+  for (const h of partCylinders(host)) {
+    if (h.side !== "hole" || Math.abs(vdot(h.axis, shank.axis)) < 0.995) continue;
+    if (lineDistance(cylMid(h), shank.at, shank.axis) > Math.max(0.3, 0.03 * h.d)) continue;
+    if (Math.abs(Math.min(vdot(h.at, u), vdot(cylEnd(h), u)) - top) < 0.3) return true;
+  }
+  return false;
 }
 
 /**

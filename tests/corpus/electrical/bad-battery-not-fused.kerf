@@ -1,0 +1,16 @@
+// A 3S LiPo wired through a switch to a regulator, with no fuse
+// truth: bad
+// why: a LiPo can push over 100 A into a short, so a pinched wire or a slipped probe would set the wiring on fire
+// why: before anything cuts out. A fuse belongs on the positive lead, right at the battery.
+// expect: warn|fail electrical parts=batt /fuse/
+
+design "Battery without a fuse"
+component batt = lib.battery("lipo_3s_2200") { at: (-150, 0, 0) }
+component sw = lib.switch("rocker_switch_20a") { at: (-80, 80, 0) }
+component reg = lib.regulator("d24v50f5") { at: (-80, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+wire batt.POS -> sw.IN { gauge: 18 }
+wire sw.OUT -> reg.VIN { gauge: 18 }
+net GND: batt.NEG, reg.GND, ctrl.GND { gauge: 18 }
+wire reg.VOUT -> ctrl.V5 { gauge: 22 }
+firmware brain { board: ctrl }

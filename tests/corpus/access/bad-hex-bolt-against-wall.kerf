@@ -1,0 +1,20 @@
+// An M8 hex bolt whose head stands 1.5 mm from a wall that rises well above it
+// truth: bad
+// why: An M8 head is 13 mm across flats and 15 mm across its corners. With its centre 9 mm from the wall, a socket
+// why: (about 18 mm round) cannot go over it and a spanner's jaw cannot get between it and the wall.
+// expect: fail|warn access
+design "bolt by a wall"
+part base {
+  material: "Steel"
+  process: false
+  body box(80, 60, 10)
+  add box(80, 10, 50, at: (0, 14, 10))
+  cut hole(M8, fit: "tap", through: true, at: (0, 0, 10), dir: -Z)
+}
+part clamp {
+  material: "Steel"
+  process: false
+  body box(30, 18, 8, at: (0, 0, 10))
+  cut hole(M8, through: true, at: (0, 0, 18), dir: -Z)
+}
+component bolt = lib.screw(M8, 16, head: "hex") { at: (0, 0, 18), axis: -Z }

@@ -1,0 +1,23 @@
+// An M3 nut in a printed hex pocket that is turned 30 degrees from the nut
+// truth: bad
+// why: The pocket's flats face the nut's corners, so the corners stand 0.28 mm into the plastic: the nut will not
+// why: go in. The fix is to turn the pocket (or the nut) 30 degrees, not to move either.
+// expect: fail interference parts=base,nut
+// expect: fail interference parts=base,nut /turn.*30/
+// known: the fix says to move the base or the nut along Z, not to turn the pocket 30 degrees
+design "nut corner-on"
+part base {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(30, 30, 10)
+  cut hole(M3, through: true, at: (0, 0, 10), dir: -Z)
+  cut extrude(ngon(6, af: 5.8), 3.8, at: (0, 0, 0))
+}
+part cover {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(30, 30, 4, at: (0, 0, 10))
+  cut hole(M3, through: true, at: (0, 0, 14), dir: -Z)
+}
+component nut = lib.nut(M3) { at: (0, 0, 3.8), axis: -Z }
+component screw = lib.screw(M3, 14) { at: (0, 0, 14), axis: -Z }

@@ -1,0 +1,14 @@
+// A TT gearmotor wired straight to a Nano pin and ground
+// truth: bad
+// why: a pin gives 20 mA and the motor wants 150 mA running and 1.1 A stalled; the pin is ruined and its inductive
+// why: kick resets the board. It needs a motor driver.
+// expect: fail electrical parts=m /driver/
+
+design "Motor on a pin"
+component usb = lib.psu("usb_c_power_5v") { at: (-120, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component m = lib.gearmotor("tt_motor_48_6v") { at: (100, 0, 0) }
+wire usb.VBUS -> ctrl.V5 { gauge: 24 }
+net GND: usb.GND, ctrl.GND, m.M_MINUS { gauge: 24 }
+wire ctrl.D5 -> m.M_PLUS { gauge: 24 }
+firmware brain { board: ctrl }

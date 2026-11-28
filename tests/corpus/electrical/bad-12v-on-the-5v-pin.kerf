@@ -1,0 +1,15 @@
+// A 12 V plug-in supply wired to the Nano's 5V pin instead of VIN
+// truth: bad
+// why: the 5V pin is the board's regulated rail, straight to the ATmega328P (6 V absolute maximum): 12 V there
+// why: destroys the board. 12 V belongs on VIN, through the board's regulator.
+// expect: fail electrical parts=ctrl /12 V/
+
+design "12 V on the 5 V pin"
+component psu = lib.psu("psu_12v_2a") { at: (-150, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component sonar = lib.sensor("hc_sr04") { at: (100, 0, 0) }
+net V12: psu.VPOS, ctrl.V5, sonar.VCC { gauge: 22 }
+net GND: psu.VNEG, ctrl.GND, sonar.GND { gauge: 22 }
+wire ctrl.D7 -> sonar.TRIG { gauge: 26 }
+wire sonar.ECHO -> ctrl.D8 { gauge: 26 }
+firmware brain { board: ctrl }

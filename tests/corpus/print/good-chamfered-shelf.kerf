@@ -1,0 +1,11 @@
+// The same shelf as the tee, but its underside slopes up at 40 degrees from vertical, supports turned off
+// truth: good
+// why: Every downward face is within 45 degrees of vertical, so each layer rests on the one below: it prints
+// why: without supports.
+// never: fail|warn process
+design "chamfered shelf"
+part shelf {
+  material: "PLA"
+  process: mfg.fdm(supports: false)
+  body extrude(polygon(points: [(-10, 0), (10, 0), (26.8, 20), (26.8, 25), (-26.8, 25), (-26.8, 20)]), 20, at: (0, -10, 0), dir: Y)
+}

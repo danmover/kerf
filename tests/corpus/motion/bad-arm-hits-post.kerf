@@ -1,0 +1,8 @@
+// A turning arm and a post standing inside the circle the arm's tip sweeps
+// truth: bad
+// why: The post's nearest face is 75 mm from the axis and the arm reaches 100 mm, so the arm hits it every turn.
+// expect: fail motion parts=arm,post
+design "arm hits post"
+part base { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  body box(280, 280, 10, at: (0, 0, -10)) }
+part post { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  held: "welded to the base"  body box(10, 10, 60, at: (0, 80, 0)) }
+part arm { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  held: "keyed to the motor's shaft"  body box(100, 10, 8, at: (50, 0, 20))  spin: 1  axis: Z }

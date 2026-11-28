@@ -1,0 +1,20 @@
+// Two PETG prints located on each other by a 5 mm steel dowel in 5.2 mm holes, glued together
+// truth: good
+// why: Printed holes come out a little small, so 5.2 mm is what takes a 5 mm dowel snugly in PETG; the dowel goes
+// why: 6 mm into each part and leaves 3 mm of plastic over the top of its hole.
+// never: fail|warn *
+design "dowelled prints"
+part lower {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(40, 30, 10)
+  cut hole(d: 5.2, depth: 7, at: (0, 0, 10), dir: -Z)
+}
+part upper {
+  material: "PETG"
+  process: mfg.fdm()
+  held: "glued to lower with epoxy"
+  body box(40, 30, 10, at: (0, 0, 10))
+  cut hole(d: 5.2, depth: 7, at: (0, 0, 10), dir: Z)
+}
+component pin = lib.dowel(d: 5, length: 12) { at: (0, 0, 4), axis: Z }

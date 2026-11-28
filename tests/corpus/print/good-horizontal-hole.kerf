@@ -1,0 +1,12 @@
+// A PETG block printed flat with a 6 mm hole running through it sideways
+// truth: good
+// why: A 6 mm round hole closes itself over: its top is a short arch that prints without support, which is how
+// why: printed parts take pins and screws across them every day.
+// never: fail|warn process
+design "cross hole"
+part block {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(40, 20, 20)
+  cut hole(d: 6, through: true, at: (0, -10, 10), dir: Y)
+}

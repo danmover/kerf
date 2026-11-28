@@ -1,0 +1,13 @@
+// A 2 mm aluminium L bracket bent from sheet, with a hole in each leg well clear of the bend
+// truth: good
+// why: The 40 mm flange is twenty times the sheet's thickness, the bend radius suits 5052, and both holes are more
+// why: than 10 mm from the bend.
+// never: fail|warn *
+design "l bracket"
+part bracket {
+  material: "Aluminum 5052"
+  process: mfg.sheet_metal()
+  body sheet(rect(60, 40), t: 2, r: 2, flanges: [flange("back", 40)])
+  cut hole(d: 5.5, through: true, at: (0, -5, 2), dir: -Z)
+  cut hole(d: 5.5, depth: 5, at: (0, 17, 25), dir: Y)
+}

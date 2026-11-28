@@ -1,0 +1,12 @@
+// A T-shaped PLA part whose top hangs 20 mm out flat on each side, printed with supports turned off
+// truth: bad
+// why: The underside of the top is flat and 20 mm out from the post: with no supports the first layers of it
+// why: print in mid-air and droop.
+// expect: fail|warn process /overhang|support/
+design "tee"
+part tee {
+  material: "PLA"
+  process: mfg.fdm(supports: false)
+  body box(20, 20, 30)
+  add box(60, 20, 5, at: (0, 0, 30))
+}

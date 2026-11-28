@@ -1,0 +1,22 @@
+// An M3 nut trapped in a printed hex pocket, a screw through a printed cover into it
+// truth: good
+// why: The pocket is 0.3 mm over the nut across its flats, lined up with the nut's flats, and the nut sits against
+// why: its ceiling. The screw passes 3.4 mm clearance holes and shows 1.4 mm past the nut, its tip flush with the
+// why: base's underside.
+// never: fail|warn *
+design "trapped nut"
+part base {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(30, 30, 10)
+  cut hole(M3, through: true, at: (0, 0, 10), dir: -Z)
+  cut extrude(ngon(6, af: 5.8, rot: 30), 3.8, at: (0, 0, 0))
+}
+part cover {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(30, 30, 4, at: (0, 0, 10))
+  cut hole(M3, through: true, at: (0, 0, 14), dir: -Z)
+}
+component nut = lib.nut(M3) { at: (0, 0, 3.8), axis: -Z }
+component screw = lib.screw(M3, 14) { at: (0, 0, 14), axis: -Z }

@@ -1,0 +1,17 @@
+// A lid whose locating lip is 0.4 mm wider than the opening it drops into
+// truth: bad
+// why: The lip is 56.4 mm across an opening of 56 mm: the lid will not go in.
+// expect: fail|warn interference parts=lid,box
+design "wide lip"
+part box {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(60, 40, 30)
+  cut box(56, 36, 28, at: (0, 0, 2))
+}
+part lid {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(60, 40, 2, at: (0, 0, 30))
+  add box(56.4, 36.4, 4, at: (0, 0, 26))
+}

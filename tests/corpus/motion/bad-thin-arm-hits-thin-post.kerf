@@ -1,0 +1,10 @@
+// A 2 mm wire arm turning past a 2 mm pin that stands in its path, between two of the angles a sampled sweep looks at
+// truth: bad
+// why: The pin is 100 mm from the axis, inside the 110 mm the arm reaches: the arm strikes it every turn, however
+// why: thin both are.
+// expect: fail motion parts=arm,pin
+// known: the sweep looks at 48 angles, 7.5 degrees apart, and the 2 mm arm passes the pin between two of them
+design "thin arm"
+part base { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  body box(260, 260, 10, at: (0, 0, -10)) }
+part pin { material: "Steel"  process: false  held: "pressed into the base"  body cylinder(d: 2, h: 40, at: (99.79, 6.54, 0)) }
+part arm { material: "Steel"  process: false  held: "clamped to the motor's shaft"  body box(110, 2, 2, at: (55, 0, 20))  spin: 1  axis: Z }

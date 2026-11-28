@@ -1,0 +1,7 @@
+// The same weight block, glued to the base plate
+// truth: good
+// why: The design says how it is held: glued with epoxy, which the drawing cannot show.
+// never: fail|warn assembly
+design "glued"
+part base { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  body box(100, 100, 8) }
+part weight { material: "Steel"  process: mfg.cnc_mill(tool_d: 6)  held: "glued to the base with epoxy"  body box(40, 40, 20, at: (0, 0, 8)) }

@@ -1,0 +1,11 @@
+// A 2 mm aluminium bracket with a 5 mm flange
+// truth: bad
+// why: A press brake needs a flange of about 4 sheet thicknesses (8 mm here) to hold on its die: 5 mm slips into
+// why: the vee and bends crooked.
+// expect: fail|warn * /flange/
+design "short flange"
+part bracket {
+  material: "Aluminum 5052"
+  process: mfg.sheet_metal()
+  body sheet(rect(60, 40), t: 2, r: 2, flanges: [flange("back", 5)])
+}

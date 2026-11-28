@@ -1,0 +1,12 @@
+// A 2 mm aluminium L bracket with a hole in its base whose edge reaches into the bend
+// truth: bad
+// why: The hole's edge is 0.8 mm from where the bend starts: bending drags it into an oval and tears the edge.
+// why: Holes want to be about 2.5 sheet thicknesses clear of the bend.
+// expect: fail|warn * /bend/
+design "hole at bend"
+part bracket {
+  material: "Aluminum 5052"
+  process: mfg.sheet_metal()
+  body sheet(rect(60, 40), t: 2, r: 2, flanges: [flange("back", 40)])
+  cut hole(d: 5.5, through: true, at: (0, 12.45, 2), dir: -Z)
+}

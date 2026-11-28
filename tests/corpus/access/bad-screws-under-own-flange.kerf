@@ -1,0 +1,23 @@
+// A bracket screwed to the floor of a frame, under the frame's own top flange, 2 mm above the screw heads
+// truth: bad
+// why: The flange is part of the frame, so it cannot come off: no hex key gets into the heads 2 mm under it, and
+// why: they sit 20 mm back from its edge, too far in for a key at an angle.
+// expect: fail access
+design "hidden screws"
+part frame {
+  material: "Steel"
+  process: false
+  body box(100, 60, 5)
+  add box(100, 5, 22, at: (0, -27.5, 0))
+  add box(100, 40, 5, at: (0, -10, 17))
+  cut hole(M4, fit: "tap", depth: 5, through: true, at: (-10, -10, 5), dir: -Z)
+  cut hole(M4, fit: "tap", depth: 5, through: true, at: (10, -10, 5), dir: -Z)
+}
+part bracket {
+  material: "Steel"
+  process: false
+  body box(30, 20, 6, at: (0, -10, 5))
+  cut hole(M4, through: true, at: (-10, -10, 11), dir: -Z)
+  cut hole(M4, through: true, at: (10, -10, 11), dir: -Z)
+}
+component screws = lib.screw(M4, 10) { at: [(-10, -10, 11), (10, -10, 11)], axis: -Z }

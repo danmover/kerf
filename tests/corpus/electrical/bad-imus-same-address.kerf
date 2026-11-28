@@ -1,0 +1,16 @@
+// Two MPU-6050 IMU boards on the Nano's one I2C bus
+// truth: bad
+// why: both GY-521 boards answer at 0x68 (their AD0 is pulled low on the board), so the Nano cannot address them
+// why: apart and every read is garbled.
+// expect: fail electrical parts=imu1,imu2 /0x68/
+
+design "Two IMUs on one bus"
+component usb = lib.psu("usb_c_power_5v") { at: (-120, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component imu1 = lib.sensor("mpu6050") { at: (100, 0, 0) }
+component imu2 = lib.sensor("mpu6050") { at: (200, 0, 0) }
+net V5: usb.VBUS, ctrl.V5, imu1.VCC, imu2.VCC { gauge: 24 }
+net GND: usb.GND, ctrl.GND, imu1.GND, imu2.GND { gauge: 24 }
+net SDA: ctrl.A4, imu1.SDA, imu2.SDA { gauge: 26 }
+net SCL: ctrl.A5, imu1.SCL, imu2.SCL { gauge: 26 }
+firmware brain { board: ctrl }

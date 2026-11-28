@@ -1,0 +1,21 @@
+// A cover held by M6 screws with only 3 mm of thread in an aluminium base
+// truth: bad
+// why: Half a diameter of thread in aluminium strips long before the screw is tight: it wants about 1.5 to 2
+// why: diameters (9 to 12 mm).
+// expect: fail|warn assembly /thread|engag|strip/
+design "short thread"
+part base {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(80, 40, 20)
+  cut hole(M6, fit: "tap", depth: 6, at: (-25, 0, 20), dir: -Z)
+  cut hole(M6, fit: "tap", depth: 6, at: (25, 0, 20), dir: -Z)
+}
+part cover {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(80, 40, 9, at: (0, 0, 20))
+  cut hole(M6, through: true, at: (-25, 0, 29), dir: -Z)
+  cut hole(M6, through: true, at: (25, 0, 29), dir: -Z)
+}
+component screws = lib.screw(M6, 12) { at: [(-25, 0, 29), (25, 0, 29)], axis: -Z }

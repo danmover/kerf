@@ -1,0 +1,20 @@
+// An MG996R servo on a 5 A regulator of its own, fed from a fused and switched 3S LiPo
+// truth: good
+// why: the servo's 2.5 A start current comes from a 5 A step-down regulator, not the Nano's; the battery is fused
+// why: at its lead and switched; the Nano takes its 5 V from the same regulator and the grounds are common.
+// never: fail|warn electrical
+
+design "Servo on its own regulator"
+component batt = lib.battery("lipo_3s_2200") { at: (-150, 0, 0) }
+component fuse = lib.fuse("fuse_holder_atc") { at: (-150, 80, 0), rating: 5A }
+component sw = lib.switch("rocker_switch_20a") { at: (-80, 80, 0) }
+component reg = lib.regulator("d24v50f5") { at: (-80, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component s = lib.servo("mg996r") { at: (100, 0, 0) }
+wire batt.POS -> fuse.IN { gauge: 18 }
+wire fuse.OUT -> sw.IN { gauge: 18 }
+wire sw.OUT -> reg.VIN { gauge: 18 }
+net GND: batt.NEG, reg.GND, ctrl.GND, s.GND { gauge: 18 }
+net V5: reg.VOUT, ctrl.V5, s.V_PLUS { gauge: 20 }
+wire ctrl.D9 -> s.SIG { gauge: 24 }
+firmware brain { board: ctrl }

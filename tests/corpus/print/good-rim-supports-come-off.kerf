@@ -1,0 +1,12 @@
+// A lid printed as drawn, its 2.2 mm rim standing 3 mm off the bed on its locating step
+// truth: good
+// why: The rim needs a little support, but that support stands in the open round the outside of the step and
+// why: snaps off from the side: nothing about it is deep or hard to reach.
+// never: fail|warn process /channel|narrow|trapped/
+design "rim"
+part lid {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(60, 40, 2, at: (0, 0, 3))
+  add box(55.6, 35.6, 3)
+}

@@ -118,8 +118,11 @@ export interface Rules {
     cutSpeed: number;
     frame: { name: string; status: "pass" | Severity; why: string };
   };
-  /** moulding and die casting: the press's clamp force (t) and shot (cm³) against the part's shadow and volume */
-  press?: { pull: V3; clamp: number; shot: number; cavities: number; pressure: number; flowRatio?: number; what: string };
+  /**
+   * moulding and die casting: the press's clamp force (t) and shot (cm³) against the part's shadow and volume; chosen:
+   * the shot was given (shot:, or a press of the user's), not a typical press's
+   */
+  press?: { pull: V3; clamp: number; shot: number; cavities: number; pressure: number; flowRatio?: number; what: string; chosen?: boolean };
   /** casting: the most metal or resin poured at once, kg, with the casting's share of the pour (yield) */
   pour?: { maxKg: number; density: number; yield: number; what: string };
   /** laser, waterjet or plasma: the cutting area (x, y), thickest plate, and whether the source cuts this material */

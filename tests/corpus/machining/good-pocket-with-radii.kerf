@@ -1,0 +1,14 @@
+// An aluminium plate with a pocket whose corners are 4 mm radii, milled with a 6 mm cutter
+// truth: good
+// why: Every inside corner is bigger than the cutter's 3 mm radius, the pocket is 6 mm deep (one diameter) and all
+// why: of it is reached from above in one setup.
+// never: fail|warn *
+design "pocket"
+part plate {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(100, 60, 12)
+  cut rrect(w: 60, h: 30, r: 4, depth: 6, at: (0, 0, 12), dir: -Z)
+  cut hole(M6, through: true, at: (-42, 0, 12), dir: -Z)
+  cut hole(M6, through: true, at: (42, 0, 12), dir: -Z)
+}

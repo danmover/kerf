@@ -1,0 +1,19 @@
+// A countersunk M4 screw sitting flush in a countersunk hole in a cover plate
+// truth: good
+// why: The 90 degree countersink is the head's own size, so the head sits flush, and the screw ends inside a
+// why: 12 mm deep tapped hole with 8 mm of thread in the aluminium.
+// never: fail|warn *
+design "flush"
+part block {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(40, 40, 20)
+  cut hole(M4, fit: "tap", depth: 12, at: (0, 0, 20), dir: -Z)
+}
+part plate {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(40, 40, 4, at: (0, 0, 20))
+  cut hole(M4, through: true, csink: true, at: (0, 0, 24), dir: -Z)
+}
+component screw = lib.screw(M4, 12, head: "flat") { at: (0, 0, 24), axis: -Z }

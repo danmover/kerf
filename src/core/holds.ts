@@ -73,6 +73,8 @@ export interface Stack {
   pivots: EvalPart[];
   /** a set screw: its tip bears on what it holds */
   set: boolean;
+  /** a made part under the head with a thread on the screw's axis: the screw holds it where it is, it cannot pull it down */
+  threadUnder?: EvalPart;
   /** measured on meshes rather than read from round holes */
   measured: boolean;
 }
@@ -550,8 +552,25 @@ function stackOf(screw: EvalPart, parts: EvalPart[], mesh: MeshLookup | undefine
     for (const p of chain) if (p !== host && !stack.pivots.includes(p) && layers.filter((l) => l.part === p).every((l) => l.a >= past)) stack.pivots.push(p);
   } else stack.gap = open[0];
   stack.clamped = chain;
-  stack.tight = reached && !open.length && !stack.hinge;
+  stack.threadUnder = threadUnderHead(sh, near);
+  stack.tight = reached && !open.length && !stack.hinge && !stack.threadUnder;
   return stack;
+}
+
+/** A made part whose threaded hole on the screw's axis runs past the seat: the part under the head is threaded. */
+function threadUnderHead(sh: Shank, near: EvalPart[]): EvalPart | undefined {
+  for (const p of near) {
+    if (p.kind === "component" || isFastener(p)) continue;
+    for (const h of cylsOf(p)) {
+      if (h.side !== "hole" || Math.abs(vdot(h.axis, sh.axis)) < 0.995) continue;
+      if (lineDistance(cylMid(h), sh.seat, sh.axis) > Math.max(0.3, 0.03 * h.d)) continue;
+      if (!(h.role === "thread" || h.d < sh.d - 0.2)) continue;
+      const a = vdot(vsub(h.at, sh.seat), sh.axis);
+      const b = vdot(vsub(cylEnd(h), sh.seat), sh.axis);
+      if (Math.min(a, b) < 0.5 && Math.max(a, b) > 0.5) return p;
+    }
+  }
+  return undefined;
 }
 
 // ---------- the whole design ----------

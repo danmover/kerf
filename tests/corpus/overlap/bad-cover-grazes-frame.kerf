@@ -1,0 +1,16 @@
+// A side cover drawn 0.08 mm into the frame it closes
+// truth: bad
+// why: 0.08 mm is too little to see but the cover will not go on without forcing, or it stands proud.
+// expect: fail|warn interference parts=cover,frame
+design "graze"
+part frame {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(100, 60, 40)
+  cut box(90, 50, 36, at: (0, 0, 4))
+}
+part cover {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(100, 60, 2, at: (0, 0, 39.92))
+}

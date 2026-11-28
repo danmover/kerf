@@ -1,0 +1,7 @@
+// A module 1 spur pair, 20 and 40 teeth, at their 30 mm centre distance
+// truth: good
+// why: Same module and pressure angle, and the shafts are exactly (20 + 40) / 2 = 30 mm apart.
+// never: fail|warn gears
+design "spur pair"
+component g1 = lib.spur_gear(m: 1, z: 20, width: 8, bore: 5) { at: (0, 0, 0), axis: Z, spin: 1 }
+component g2 = lib.spur_gear(m: 1, z: 40, width: 8, bore: 5) { at: (30, 0, 0), axis: Z, mesh: g1 }

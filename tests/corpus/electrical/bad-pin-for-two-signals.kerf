@@ -1,0 +1,18 @@
+// A servo's signal and an IMU's interrupt both on the Nano's D9
+// truth: bad
+// why: the IMU's interrupt output drives the servo's input directly, so the servo jerks whenever the IMU has data,
+// why: and the firmware cannot drive the servo on its own. A pin number was used twice.
+// expect: fail electrical parts=ctrl /two signals/
+
+design "One pin, two signals"
+component usb = lib.psu("usb_c_power_5v") { at: (-120, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component imu = lib.sensor("mpu6050") { at: (100, 0, 0) }
+component s = lib.servo("mg996r") { at: (200, 0, 0) }
+net V5: usb.VBUS, ctrl.V5, imu.VCC, s.V_PLUS { gauge: 22 }
+net GND: usb.GND, ctrl.GND, imu.GND, s.GND { gauge: 22 }
+net SDA: ctrl.A4, imu.SDA { gauge: 26 }
+net SCL: ctrl.A5, imu.SCL { gauge: 26 }
+wire ctrl.D9 -> s.SIG { gauge: 24 }
+wire ctrl.D9 -> imu.INT { gauge: 24 }
+firmware brain { board: ctrl }

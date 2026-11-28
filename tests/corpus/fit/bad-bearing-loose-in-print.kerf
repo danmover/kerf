@@ -1,0 +1,14 @@
+// A 608 bearing in a 22.6 mm seat in a PETG print
+// truth: bad
+// why: 0.6 mm over the bearing is loose even after the print shrinks: the outer ring turns in the plastic and wears
+// why: the seat out.
+// expect: fail|warn fit parts=brg
+design "loose bearing"
+part hub {
+  material: "PETG"
+  process: mfg.fdm()
+  body cylinder(d: 34, h: 10)
+  cut cylinder(d: 22.6, h: 7.5, at: (0, 0, 3))
+  cut cylinder(d: 16, h: 12, at: (0, 0, -1))
+}
+component brg = lib.bearing("608") { at: (0, 0, 3), axis: Z }

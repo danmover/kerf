@@ -1,0 +1,16 @@
+// A 12 V plug-in supply on the Nano's VIN, with an HC-SR04 on the Nano's 5 V
+// truth: good
+// why: VIN takes 7 to 12 V into the board's regulator, whose 5 V then feeds the sensor (15 mA, well within what the
+// why: regulator spares); the sensor's 5 V echo goes into a 5 V pin and the grounds are common.
+// never: fail|warn electrical
+
+design "12 V on VIN"
+component psu = lib.psu("psu_12v_2a") { at: (-150, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component sonar = lib.sensor("hc_sr04") { at: (100, 0, 0) }
+wire psu.VPOS -> ctrl.VIN { gauge: 22 }
+net GND: psu.VNEG, ctrl.GND, sonar.GND { gauge: 22 }
+wire ctrl.V5 -> sonar.VCC { gauge: 24 }
+wire ctrl.D7 -> sonar.TRIG { gauge: 26 }
+wire sonar.ECHO -> ctrl.D8 { gauge: 26 }
+firmware brain { board: ctrl }

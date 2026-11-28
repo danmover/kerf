@@ -1,0 +1,24 @@
+// A 60 A ESC and an A2212 motor fed through 14 AWG silicone wire and a 20 A fuse
+// truth: good
+// why: 14 AWG silicone carries well over the motor's 12 A peak, the 20 A fuse is under what that wire can carry,
+// why: and the Nano runs from the ESC's 5 V BEC with the grounds common.
+// never: fail|warn electrical
+
+design "Thick battery wire"
+component batt = lib.battery("lipo_3s_2200") { at: (-150, 0, 0) }
+component fuse = lib.fuse("fuse_holder_atc") { at: (-150, 80, 0), rating: 20A }
+component sw = lib.switch("rocker_switch_20a") { at: (-80, 80, 0) }
+component esc = lib.esc("skywalker_60a_v2") { at: (0, 0, 0) }
+component motor = lib.bldc("a2212_1000kv") { at: (120, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 100, 0) }
+wire batt.POS -> fuse.IN { gauge: 14, insulation: "silicone" }
+wire fuse.OUT -> sw.IN { gauge: 14, insulation: "silicone" }
+wire sw.OUT -> esc.B_PLUS { gauge: 14, insulation: "silicone" }
+wire batt.NEG -> esc.B_MINUS { gauge: 14, insulation: "silicone" }
+wire esc.PHASE_A -> motor.PHASE_A { gauge: 16, insulation: "silicone" }
+wire esc.PHASE_B -> motor.PHASE_B { gauge: 16, insulation: "silicone" }
+wire esc.PHASE_C -> motor.PHASE_C { gauge: 16, insulation: "silicone" }
+wire esc.BEC_5V -> ctrl.V5 { gauge: 24 }
+wire esc.BEC_GND -> ctrl.GND { gauge: 24 }
+wire ctrl.D9 -> esc.SIG { gauge: 26 }
+firmware brain { board: ctrl }

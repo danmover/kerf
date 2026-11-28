@@ -1,0 +1,12 @@
+// An aluminium plate with a pocket drawn with square inside corners, milled with a 6 mm cutter
+// truth: bad
+// why: An end mill leaves its own radius in every inside corner: square corners cannot be milled (it needs a 3 mm
+// why: radius, or EDM).
+// expect: fail|warn process /corner|radius/
+design "sharp pocket"
+part plate {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(100, 60, 12)
+  cut box(60, 30, 6, at: (0, 0, 6))
+}

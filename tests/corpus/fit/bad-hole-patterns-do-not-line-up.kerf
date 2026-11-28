@@ -1,0 +1,21 @@
+// A cover whose two screw holes are 40.8 mm apart, on a base tapped 40 mm apart
+// truth: bad
+// why: M3 clearance holes give 0.2 mm of play each side, so 0.8 mm of difference between the patterns means the
+// why: second screw will not go in.
+// expect: fail|warn * parts=cover
+design "patterns"
+part base {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(60, 30, 15)
+  cut hole(M3, fit: "tap", depth: 10, at: (-20, 0, 15), dir: -Z)
+  cut hole(M3, fit: "tap", depth: 10, at: (20, 0, 15), dir: -Z)
+}
+part cover {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(60, 30, 3, at: (0, 0, 15))
+  cut hole(M3, through: true, at: (-20, 0, 18), dir: -Z)
+  cut hole(M3, through: true, at: (20.8, 0, 18), dir: -Z)
+}
+component screws = lib.screw(M3, 8) { at: [(-20, 0, 18), (20, 0, 18)], axis: -Z }

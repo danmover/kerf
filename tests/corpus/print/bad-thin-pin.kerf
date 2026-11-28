@@ -1,0 +1,11 @@
+// A 1.2 mm PLA pin standing 12 mm tall on a plate
+// truth: bad
+// why: 1.2 mm across is three nozzle widths: a pin that thin and tall wobbles as it prints and snaps off in use.
+// expect: fail|warn process /pin|thin|feature|wall|slender/
+design "pin"
+part plate {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(30, 30, 3)
+  add cylinder(d: 1.2, h: 12, at: (0, 0, 3))
+}

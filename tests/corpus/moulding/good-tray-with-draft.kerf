@@ -1,0 +1,13 @@
+// An injection moulded ABS tray, 80 mm across and 15 mm deep, with 1.5 degrees of draft inside and out
+// truth: good
+// why: Its outside narrows and its inside widens toward the open top, so the cavity and the core both pull off
+// why: along Z; the walls run 2 to 2.7 mm, ABS's range, and the inside corner is rounded.
+// never: fail|warn process
+design "tray"
+part tray {
+  material: "ABS"
+  process: mfg.injection(pull: Z)
+  body cone(d1: 80, d2: 79.21, h: 15)
+  cut cone(d1: 74.55, d2: 75.28, h: 14, at: (0, 0, 2))
+  fillet(1.5, edges: "concave")
+}

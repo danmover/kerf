@@ -252,9 +252,12 @@ export function unheldParts(model: Model, holds: Holds, kernel: ChecksResult, vo
   }
   const unheld: Unheld[] = [];
   const moves = (p: EvalPart) => turns(motionOfPart(p, holds));
+  // a part a screw is threaded into under its head is held where it is by that thread, just not clamped: the screw
+  // checks tell that (fasten:under)
+  const threaded = new Set(holds.stacks.map((s) => s.threadUnder?.id));
   for (const members of clusters.values()) {
     // fasteners on their own are reported by the screw checks (loose screws hold nothing)
-    const shown = members.filter((p) => !isFastener(p) && !apart(p));
+    const shown = members.filter((p) => !isFastener(p) && !apart(p) && !threaded.has(p.id));
     if (!shown.length) continue;
     const ids = new Set(members.map((p) => p.id));
     const touches = members.flatMap((p) => (touchesOf.get(p.id) ?? []).filter((t) => !ids.has(t.other)));
@@ -273,7 +276,8 @@ function heldItems(model: Model, holds: Holds, kernel: ChecksResult, volume: (p:
   const out: CheckItem[] = [];
   for (const { why, shown, on, others, movers } of unheld) {
     const names = listOf(shown.map((p) => p.name));
-    const one = shown.length === 1;
+    // one thing, though it may be several bodies (a board and its socket: usb and usb.parts); copies (m#1, m#2) are several
+    const one = new Set(shown.map((p) => p.id.replace(/\..*$/, ""))).size === 1;
     const span = shown[0].span;
     const partIds = shown.map((p) => p.id);
     if (why === "float") {

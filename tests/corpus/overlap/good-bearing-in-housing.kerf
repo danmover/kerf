@@ -1,0 +1,19 @@
+// A 608 bearing pressed into a machined housing against a shoulder, an 8 mm shaft through it
+// truth: good
+// why: The bore is the bearing's 22 mm and the shaft its 8 mm bore: a press fit drawn at nominal size, which is
+// why: how bearing seats are drawn. The shoulder's 16 mm hole clears the inner ring.
+// never: fail|warn *
+design "bearing housing"
+part housing {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(50, 50, 10)
+  cut cylinder(d: 22, h: 7.5, at: (0, 0, 3))
+  cut cylinder(d: 16, h: 12, at: (0, 0, -1))
+}
+component brg = lib.bearing("608") { at: (0, 0, 3), axis: Z }
+part shaft {
+  material: "Steel"
+  process: mfg.cnc_lathe(axis: Z)
+  body cylinder(d: 8, h: 40, at: (0, 0, -15))
+}

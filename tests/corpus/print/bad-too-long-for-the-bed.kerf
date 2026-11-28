@@ -1,0 +1,11 @@
+// A 340 mm PLA bar for a printer whose bed is 250 x 210 mm and 210 mm tall
+// truth: bad
+// why: 340 mm is longer than the bed's 326 mm diagonal and its height: it has to be printed in pieces or on a
+// why: bigger printer.
+// expect: fail process /build volume|bed|too big|larger/
+design "long bar"
+part bar {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(340, 20, 10)
+}

@@ -1,0 +1,9 @@
+// A turning arm on a bearing and a post standing 15 mm outside the circle the arm's tip sweeps
+// truth: good
+// why: The arm reaches 100 mm from its axis; the post's nearest face is 115 mm from it, so the arm clears it all
+// why: the way round.
+// never: fail|warn motion
+design "arm and post"
+part base { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  body box(280, 280, 10, at: (0, 0, -10)) }
+part post { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  held: "welded to the base"  body box(10, 10, 60, at: (0, 120, 0)) }
+part arm { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  held: "keyed to the motor's shaft"  body box(100, 10, 8, at: (50, 0, 20))  spin: 1  axis: Z }

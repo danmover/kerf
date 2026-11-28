@@ -1,0 +1,18 @@
+// A 20 A fuse protecting the 22 AWG lead to a 5 V regulator
+// truth: bad
+// why: 22 AWG hookup wire carries a few amps, so a short in that lead overheats it long before a 20 A fuse blows;
+// why: a fuse is sized to the thinnest wire it protects.
+// expect: fail electrical parts=fuse /too big for its wires/
+
+design "Fuse too big for its wire"
+component batt = lib.battery("lipo_3s_2200") { at: (-150, 0, 0) }
+component fuse = lib.fuse("fuse_holder_atc") { at: (-150, 80, 0), rating: 20A }
+component sw = lib.switch("rocker_switch_20a") { at: (-80, 80, 0) }
+component reg = lib.regulator("d24v50f5") { at: (-80, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+wire batt.POS -> fuse.IN { gauge: 22 }
+wire fuse.OUT -> sw.IN { gauge: 22 }
+wire sw.OUT -> reg.VIN { gauge: 22 }
+net GND: batt.NEG, reg.GND, ctrl.GND { gauge: 22 }
+wire reg.VOUT -> ctrl.V5 { gauge: 22 }
+firmware brain { board: ctrl }

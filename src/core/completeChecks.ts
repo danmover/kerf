@@ -345,7 +345,7 @@ function runItems(model: Model): CheckItem[] {
   if (!m.firmware.length)
     out.push({
       id: "complete:no-sim",
-      category: "electrical",
+      category: "simulation",
       status: movers.length ? "warn" : "info",
       title: "It cannot be run in the simulator yet: no firmware and no scenario",
       detail: `${listOf(controllers.map((c) => c.name))} has no firmware block, so Kerf cannot generate its code or run the design${movers.length ? `, and ${listOf(movers.map((c) => c.name))} never ${movers.length === 1 ? "moves" : "move"}` : ""}.`,
@@ -356,7 +356,7 @@ function runItems(model: Model): CheckItem[] {
   else
     out.push({
       id: "complete:no-sim",
-      category: "electrical",
+      category: "simulation",
       status: movers.length ? "warn" : "info",
       title: "It cannot be run in the simulator yet: no scenario",
       detail: `The firmware is there, but no scenario block says what to run it against, so the Simulate tab has nothing to run${movers.length ? ` and nothing shows ${listOf(movers.map((c) => c.name))} doing ${movers.length === 1 ? "its" : "their"} job` : ""}.`,

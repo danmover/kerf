@@ -1,0 +1,16 @@
+// A thumb joystick's two axes wired to the Nano's D2 and D3
+// truth: bad
+// why: the joystick gives a voltage between 0 and 5 V for each axis; D2 and D3 can only read high or low, so the
+// why: stick reads as two buttons. The axes belong on analog pins (A0 to A7).
+// expect: fail electrical parts=stick /analog/
+
+design "Joystick on digital pins"
+component usb = lib.psu("usb_c_power_5v") { at: (-120, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component stick = lib.sensor("joystick_ky023") { at: (100, 0, 0) }
+net V5: usb.VBUS, ctrl.V5, stick.VCC { gauge: 24 }
+net GND: usb.GND, ctrl.GND, stick.GND { gauge: 24 }
+wire stick.VRX -> ctrl.D2 { gauge: 26 }
+wire stick.VRY -> ctrl.D3 { gauge: 26 }
+wire stick.SW -> ctrl.D4 { gauge: 26 }
+firmware brain { board: ctrl }

@@ -1,0 +1,12 @@
+// A circuit board drawn 2 mm lower than the tops of the standoffs it sits on
+// truth: bad
+// why: Each 10 mm standoff stands 2 mm up into the board: the board must sit on top of them.
+// expect: fail interference /standoff/
+design "board"
+part base {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(80, 60, 3, at: (0, 0, -3))
+}
+component posts = lib.standoff(M3, 10) { at: [(-31.5, -21.5, 0), (31.5, -21.5, 0), (-31.5, 21.5, 0), (31.5, 21.5, 0)], axis: Z }
+component board = lib.pcb(w: 70, d: 50, t: 1.6) { at: (0, 0, 8) }

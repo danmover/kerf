@@ -99,6 +99,47 @@ export class Ctx {
     return this._bvh;
   }
 
+  private _vtris: { start: Int32Array; tris: Int32Array } | null = null;
+
+  /**
+   * The surface's normal at triangle t: the area-weighted mean of the facets of its own face round its corners. On a
+   * curved face a single facet can lean a degree off the surface it stands for (a cone's facet spanning two rows of
+   * its mesh), which matters where a degree is the rule (draft).
+   */
+  surfaceNormal(t: number): V3 {
+    if (!this._vtris) {
+      const { idx } = this.m;
+      const nv = this.m.pos.length / 3;
+      const start = new Int32Array(nv + 1);
+      for (let i = 0; i < idx.length; i++) start[idx[i] + 1]++;
+      for (let v = 0; v < nv; v++) start[v + 1] += start[v];
+      const fill = start.slice(0, nv);
+      const tris = new Int32Array(idx.length);
+      for (let i = 0; i < idx.length; i++) tris[fill[idx[i]]++] = (i / 3) | 0;
+      this._vtris = { start, tris };
+    }
+    const { start, tris } = this._vtris;
+    const { idx, faceOf } = this.m;
+    const f = faceOf[t];
+    const tn = this.tn;
+    let x = 0,
+      y = 0,
+      z = 0;
+    for (let k = 0; k < 3; k++) {
+      const v = idx[t * 3 + k];
+      for (let j = start[v]; j < start[v + 1]; j++) {
+        const u = tris[j];
+        if (faceOf[u] !== f) continue;
+        const a = tn[u * 4 + 3];
+        x += tn[u * 4] * a;
+        y += tn[u * 4 + 1] * a;
+        z += tn[u * 4 + 2] * a;
+      }
+    }
+    const l = Math.hypot(x, y, z);
+    return l > 1e-12 ? [x / l, y / l, z / l] : [tn[t * 4], tn[t * 4 + 1], tn[t * 4 + 2]];
+  }
+
   face(t: number): FaceInfo {
     return this.m.faces[this.m.faceOf[t]];
   }
@@ -684,9 +725,11 @@ function mould(c: Ctx, rules: Rules): ProcessFinding[] {
       continue;
     }
     if (Math.abs(np) > sinSide) continue;
-    // draft relative to the side it releases to
-    const a = up[s] ? Math.asin(Math.max(-1, Math.min(1, np))) / DEG : -Infinity;
-    const b = down[s] ? Math.asin(Math.max(-1, Math.min(1, -np))) / DEG : -Infinity;
+    // draft relative to the side it releases to, from the surface's normal rather than the one facet's
+    const sn = c.surfaceNormal(t);
+    const ns = sn[0] * pull[0] + sn[1] * pull[1] + sn[2] * pull[2];
+    const a = up[s] ? Math.asin(Math.max(-1, Math.min(1, ns))) / DEG : -Infinity;
+    const b = down[s] ? Math.asin(Math.max(-1, Math.min(1, -ns))) / DEG : -Infinity;
     draftOf[s] = Math.max(a, b);
   }
   const pullName = axisName(pull);
@@ -1841,8 +1884,10 @@ function wayOut(c: Ctx, p: V3, opening: number): { r: number; depth: number } | 
     if (r >= OPEN_R[OPEN_R.length - 1]) break;
   }
   if (best && 2 * best.r < opening - 1e-6) {
-    // near a wall: the tool need not be centred on the support
+    // near a wall: the tool need not be centred on the support, and it comes the shortest way that has room (under a
+    // lid's rim that is straight out sideways, not along the rim and across the whole part)
     const r = opening / 2;
+    free.sort((a, b) => boxExit(c, p, a) - boxExit(c, p, b));
     for (const d of free) {
       const [u, v] = perpPair(d);
       const center = shiftedClear(c, p, d, u, v, r);
@@ -2404,7 +2449,9 @@ function pressFit(c: Ctx, rules: Rules, stats: ProcessStats): ProcessFinding[] {
       value: shot,
       limit: 0.8 * p.shot,
     });
-  else if (p.flowRatio && shot < 0.1 * p.shot)
+  // (too small only for a press the user has: a typical one's shot is no reason to change the part, the moulder
+  // picks a press that suits it)
+  else if (p.flowRatio && shot < 0.1 * p.shot && (p.chosen || !!rules.machine))
     out.push({
       rule: "shot",
       status: "warn",
@@ -2413,7 +2460,7 @@ function pressFit(c: Ctx, rules: Rules, stats: ProcessStats): ProcessFinding[] {
       fix: "Mould more parts per shot (cavities:) or use a smaller press.",
       value: shot,
     });
-  else out.push({ rule: "shot", status: "pass", title: `Shot about ${fmt(shot, shot < 10 ? 1 : 0)} cm³`, detail: `within ${named}'s ${fmt(p.shot, 0)} cm³` });
+  else out.push({ rule: "shot", status: "pass", title: `Shot about ${fmt(shot, shot < 10 ? 1 : 0)} cm³`, detail: shot < 0.1 * p.shot ? `small: it wants a press with a barrel of about ${fmt(Math.max(10, Math.ceil((shot * 4) / 10) * 10), 0)} cm³ (a shot under a tenth of the barrel waits in the heat and degrades)` : `within ${named}'s ${fmt(p.shot, 0)} cm³` });
   const wall = stats.nominalWall;
   if (p.flowRatio && wall && wall > 0) {
     const flow = flowLength(c, p.pull);

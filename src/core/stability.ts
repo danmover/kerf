@@ -129,12 +129,15 @@ export function stabilityChecks(model: Model, holds: Holds, kernel: ChecksResult
   const boxes = kernel.boxes;
   if (!boxes) return [];
   const moving = model.parts.some((p) => turns(motionOfPart(p, holds)));
-  if (!moving && !model.machine?.components.length) return [];
+  const still = !moving && !model.machine?.components.length;
   const parts = model.parts.filter((p) => !p.hidden && !(p.imported && p.imported.kind !== "solid") && boxes[p.id] && !p.removable);
   const solid = parts.filter((p) => !isFastener(p));
   if (solid.length < 2) return [];
   const zmin = Math.min(...solid.map((p) => boxes[p.id][0][2]));
   const ground = solid.filter((p) => boxes[p.id][0][2] <= zmin + 0.5);
+  // a design that does not move stands on its own only when what is on the floor is made for it: one whose lowest
+  // part is a bought part or the thing it fits on (a seatpost, a wall, a bench: process: false) is mounted on that
+  if (still && !ground.every((p) => p.kind !== "component" && !p.processNone && !p.imported)) return [];
   // bolted, clamped or strapped down, or not standing on a floor at all (buried, hung on a wall): it cannot tip
   const held = (p: EvalPart) => !!p.held || !!(model.machine?.components ?? []).find((c) => c.name === p.name && c.held);
   if (ground.some(held) || FIXED.test(model.brief?.setting ?? "")) return [];

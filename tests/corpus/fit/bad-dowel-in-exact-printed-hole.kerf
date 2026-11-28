@@ -1,0 +1,20 @@
+// A 5 mm steel dowel drawn in 5.0 mm holes in two PETG prints
+// truth: bad
+// why: A printed hole drawn at the pin's own size comes out smaller than it: the dowel will not go in without
+// why: drilling the holes out (or it splits the print).
+// expect: fail|warn fit parts=pin
+design "exact holes"
+part lower {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(40, 30, 10)
+  cut hole(d: 5, depth: 7, at: (0, 0, 10), dir: -Z)
+}
+part upper {
+  material: "PETG"
+  process: mfg.fdm()
+  held: "glued to lower with epoxy"
+  body box(40, 30, 8, at: (0, 0, 10))
+  cut hole(d: 5, depth: 7, at: (0, 0, 10), dir: Z)
+}
+component pin = lib.dowel(d: 5, length: 12) { at: (0, 0, 4), axis: Z }

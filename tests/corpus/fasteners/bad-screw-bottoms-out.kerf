@@ -1,0 +1,18 @@
+// An M4 x 20 screw through a 5 mm plate into a tapped hole only 10 mm deep
+// truth: bad
+// why: The screw goes 15 mm into a 10 mm hole: it bottoms out before it clamps the plate.
+// expect: fail interference /bottoms out/
+design "bottoms out"
+part block {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(40, 40, 25)
+  cut hole(M4, fit: "tap", depth: 10, at: (0, 0, 25), dir: -Z)
+}
+part plate {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(40, 40, 5, at: (0, 0, 25))
+  cut hole(M4, through: true, at: (0, 0, 30), dir: -Z)
+}
+component screw = lib.screw(M4, 20) { at: (0, 0, 30), axis: -Z }

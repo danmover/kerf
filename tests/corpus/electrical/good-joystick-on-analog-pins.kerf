@@ -1,0 +1,16 @@
+// A thumb joystick's axes on the Nano's A0 and A1 and its button on D4
+// truth: good
+// why: each axis is a 0 to 5 V voltage read by an analog pin; the push switch is a digital input; it runs from the
+// why: Nano's 5 V with a common ground.
+// never: fail|warn electrical
+
+design "Joystick on analog pins"
+component usb = lib.psu("usb_c_power_5v") { at: (-120, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component stick = lib.sensor("joystick_ky023") { at: (100, 0, 0) }
+net V5: usb.VBUS, ctrl.V5, stick.VCC { gauge: 24 }
+net GND: usb.GND, ctrl.GND, stick.GND { gauge: 24 }
+wire stick.VRX -> ctrl.A0 { gauge: 26 }
+wire stick.VRY -> ctrl.A1 { gauge: 26 }
+wire stick.SW -> ctrl.D4 { gauge: 26 }
+firmware brain { board: ctrl }

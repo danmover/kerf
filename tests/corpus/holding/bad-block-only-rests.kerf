@@ -1,0 +1,7 @@
+// A weight block sitting on a base plate with nothing fastening it
+// truth: bad
+// why: It is held only by its own weight: a knock or a tilt slides it off.
+// expect: fail assembly /rests/
+design "resting"
+part base { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  body box(100, 100, 8) }
+part weight { material: "Steel"  process: mfg.cnc_mill(tool_d: 6)  body box(40, 40, 20, at: (0, 0, 8)) }

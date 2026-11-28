@@ -1,0 +1,12 @@
+// A nut drawn inside a printed block with no pocket cut for it
+// truth: bad
+// why: The block is solid where the nut is: the nut cannot get there, the block needs a pocket or a slot for it.
+// expect: fail interference parts=nut,block
+design "buried nut"
+part block {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(30, 30, 20)
+  cut hole(M4, through: true, at: (0, 0, 20), dir: -Z)
+}
+component nut = lib.nut(M4) { at: (0, 0, 8), axis: Z }

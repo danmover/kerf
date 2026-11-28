@@ -1,0 +1,12 @@
+// An open-topped PLA box with 2 mm walls and floor, printed the way it is drawn
+// truth: good
+// why: Five lines of a 0.4 mm nozzle in every wall, a flat floor on the bed and nothing hanging over: it prints as
+// why: it is, with no supports.
+// never: fail|warn *
+design "open box"
+part box {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(60, 40, 30)
+  cut box(56, 36, 28, at: (0, 0, 2))
+}

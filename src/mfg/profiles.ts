@@ -519,7 +519,7 @@ export function resolveRules(spec: ProcessSpec, material: string): Rules {
         innerRadius: { min: 0.5, factor: 0.5, dirs: null, severity: "warn", why: "sharp inside corners concentrate stress and block the flow; use at least half the wall" },
         holes: { minD: 1, maxDepthRatio: 5, why: "thin core pins bend under injection pressure" },
         envelope: { size: [600, 500, 300], frame: null, what: "mould area of a mid-size press" },
-        press: { pull, clamp: num(s.clamp, 150), shot: num(s.shot, 300), cavities: cavities(s.cavities), pressure: mouldPressure(material), flowRatio: flowRatio(material), what: "moulding press" },
+        press: { pull, clamp: num(s.clamp, 150), shot: num(s.shot, 300), cavities: cavities(s.cavities), pressure: mouldPressure(material), flowRatio: flowRatio(material), what: "moulding press", chosen: spec.settings.shot !== undefined },
       };
     }
     case "die_cast": {

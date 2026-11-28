@@ -1,0 +1,12 @@
+// A 4 mm wide slot 30 mm deep in an aluminium block, milled from above with a 4 mm cutter
+// truth: bad
+// why: 30 mm is seven and a half cutter diameters: no standard 4 mm end mill reaches that deep, and one that did
+// why: would chatter and break.
+// expect: fail|warn process /reach|deep|depth/
+design "deep slot"
+part block {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 4)
+  body box(60, 40, 40)
+  cut slot(length: 40, width: 4, depth: 30, at: (0, 0, 40), dir: -Z)
+}

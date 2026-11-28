@@ -1,0 +1,22 @@
+// A machined plate screwed flat onto a block with two M4 screws into tapped holes
+// truth: good
+// why: The faces only touch. The screws pass clearance holes in the plate and end 3 mm short of the bottom of
+// why: their 10 mm deep tapped holes, with 7 mm of thread in the aluminium.
+// expect: pass interference
+// never: fail|warn *
+design "plate on block"
+part block {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(80, 60, 20)
+  cut hole(M4, fit: "tap", depth: 10, at: (-30, 0, 20), dir: -Z)
+  cut hole(M4, fit: "tap", depth: 10, at: (30, 0, 20), dir: -Z)
+}
+part plate {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(80, 60, 5, at: (0, 0, 20))
+  cut hole(M4, through: true, at: (-30, 0, 25), dir: -Z)
+  cut hole(M4, through: true, at: (30, 0, 25), dir: -Z)
+}
+component screws = lib.screw(M4, 12) { at: [(-30, 0, 25), (30, 0, 25)], axis: -Z }

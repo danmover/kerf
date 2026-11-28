@@ -25,6 +25,8 @@ interface Engagement {
   engaged: number;
   /** how far the tip runs past the far end of the threaded hole, mm (negative: short of it) */
   past: number;
+  /** the hole runs past where the head seats: its part is the one under the head */
+  under: boolean;
 }
 
 /** What a threaded hole is: a nut, an insert, a standoff, a tapped hole or a pilot in plastic. */
@@ -91,7 +93,11 @@ function engagements(screw: EvalPart, shank: Cyl, holes: Holes): { threads: Enga
     // a nut's thread is cut 0.1 mm past both faces
     const over = h.part.libKind === "nut" ? 0.1 : 0;
     const past = (t >= entry ? t - h.length : -t) + over;
-    threads.push({ hole: h, host: h.part, into: intoOf(h.part, h), engaged: Math.min(overlap, h.length - 2 * over), past });
+    // where the hole starts and ends along the screw, from its seat
+    const s0 = vdot(vsub(h.at, shank.at), shank.axis);
+    const s1 = vdot(vsub(cylEnd(h), shank.at), shank.axis);
+    const under = Math.min(s0, s1) < 0.5 && Math.max(s0, s1) > 0.5;
+    threads.push({ hole: h, host: h.part, into: intoOf(h.part, h), engaged: Math.min(overlap, h.length - 2 * over), past, under });
   }
   return { threads, through, short };
 }
@@ -189,6 +195,28 @@ export function fastenerChecks(model: Model): CheckItem[] {
         );
       continue;
     }
+    // a thread in the part under the head: the screw holds that part where it is instead of pulling it down (a
+    // clearance hole drawn at tapping size, or tapped by mistake)
+    const held = threads.find((x) => x.under && x.host.kind !== "component");
+    if (held) {
+      const others = threads.filter((x) => x.host !== held.host);
+      add(
+        `under:${s.name}:${held.host.name}`,
+        {
+          id: `fasten:under:${s.name}`,
+          category: "assembly",
+          status: "fail",
+          title: `${name} threads into ${held.host.name}, under its head`,
+          detail: (n) =>
+            `The hole in ${held.host.name} under ${n > 1 ? "these screws' heads" : "its head"} is ${held.hole.role === "thread" ? "threaded" : `${fmtNum(held.hole.d, 1)} mm, smaller than the screw`}, so ${n > 1 ? "they thread" : "it threads"} into ${held.host.name}${others.length ? ` as well as ${[...new Set(others.map((x) => x.host.name))].join(" and ")}: ${n > 1 ? "they hold" : "it holds"} ${held.host.name} where it is instead of pulling it down` : `, the part ${n > 1 ? "they" : "it"} should clamp: ${n > 1 ? "they hold" : "it holds"} nothing to it`}.`,
+          fix: `Make the hole in ${held.host.name} a clearance hole: hole(${t.name}, through: true) (${fmtNum(t.clearance, 1)} mm), or fit: "close" (${fmtNum(t.close, 1)} mm) where it must locate.`,
+          span: s.span,
+          basis: "geometry",
+        },
+        [s.id, held.host.id],
+      );
+      continue;
+    }
     // the main thread: a nut, insert or standoff on the axis before the hole it sits in, then the most engagement
     const rank = (x: Engagement) => (x.host.libKind === "nut" || x.host.libKind === "insert" || x.host.libKind === "standoff" ? 1000 : 0) + x.engaged;
     const e = threads.reduce((a, b) => (rank(b) > rank(a) ? b : a));
@@ -197,6 +225,8 @@ export function fastenerChecks(model: Model): CheckItem[] {
     counts.set(kind, (counts.get(kind) ?? 0) + 1);
     let fine = true;
 
+    // past the bottom of a blind hole of a made part: the overlap check says so, with the length that fits
+    if (e.hole.blind && e.past > 0.25 && !blind(e.host, e.into)) fine = false;
     if (blind(e.host, e.into) && e.past > 0.25) {
       fine = false;
       const L = f.length ?? 0;

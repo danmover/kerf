@@ -1,0 +1,15 @@
+// A carriage that travels 150 mm along a base toward an end stop 125 mm in front of it
+// truth: bad
+// why: At the end of its travel the carriage is 25 mm into the stop: it crashes into it every stroke.
+// expect: fail motion parts=carriage,stop
+design "carriage"
+part base { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  body box(400, 60, 10, at: (0, 0, -10)) }
+part stop { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  held: "bolted to the base from below"  body box(10, 60, 30, at: (150, 0, 0)) }
+part carriage {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  held: "runs on a linear rail, not drawn"
+  body box(40, 40, 20)
+  slides: X
+  travel: 150
+}

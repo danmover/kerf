@@ -1,0 +1,17 @@
+// An MG996R servo powered from the Nano's own 5 V pin
+// truth: bad
+// why: the servo draws about 2.5 A as it starts or stalls; the Nano's 5 V comes through its own small regulator
+// why: (about 0.25 A spare), which sags, so the board resets every time the servo moves hard.
+// expect: fail electrical parts=ctrl,s /resets/
+
+design "Servo on the board's 5 V"
+component batt = lib.battery("lipo_3s_2200") { at: (-150, 0, 0) }
+component fuse = lib.fuse("fuse_holder_atc") { at: (-150, 80, 0), rating: 5A }
+component ctrl = lib.controller("arduino_nano") { at: (0, 0, 0) }
+component s = lib.servo("mg996r") { at: (100, 0, 0) }
+wire batt.POS -> fuse.IN { gauge: 20 }
+wire fuse.OUT -> ctrl.VIN { gauge: 20 }
+net GND: batt.NEG, ctrl.GND, s.GND { gauge: 20 }
+wire ctrl.V5 -> s.V_PLUS { gauge: 22 }
+wire ctrl.D9 -> s.SIG { gauge: 24 }
+firmware brain { board: ctrl }

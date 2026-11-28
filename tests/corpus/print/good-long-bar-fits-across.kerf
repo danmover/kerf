@@ -1,0 +1,10 @@
+// A 300 mm PLA bar for a printer whose bed is 250 x 210 mm
+// truth: good
+// why: Laid across the bed at about 38 degrees, a 300 x 20 mm bar fits inside 250 x 210 mm with room to spare.
+// never: fail|warn process
+design "bar across"
+part bar {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(300, 20, 10)
+}

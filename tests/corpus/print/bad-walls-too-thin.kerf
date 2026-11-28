@@ -1,0 +1,11 @@
+// An open-topped PLA box with 0.6 mm walls
+// truth: bad
+// why: 0.6 mm is a line and a half of a 0.4 mm nozzle: the slicer drops part of it or prints a single weak line.
+// expect: fail|warn process /wall/
+design "thin box"
+part box {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(60, 40, 30)
+  cut box(58.8, 38.8, 28, at: (0, 0, 2))
+}

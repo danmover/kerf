@@ -1,0 +1,16 @@
+// A cover drawn 2 mm above the box it should sit on, with nothing holding it
+// truth: bad
+// why: It touches nothing: built as drawn it would fall onto the box, and nothing fastens it there either.
+// expect: fail assembly /float/
+design "floating"
+part box {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(60, 40, 30)
+  cut box(56, 36, 28, at: (0, 0, 2))
+}
+part cover {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(60, 40, 2, at: (0, 0, 32))
+}

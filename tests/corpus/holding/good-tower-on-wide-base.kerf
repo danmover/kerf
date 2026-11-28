@@ -1,0 +1,8 @@
+// The same stand on a 400 mm steel base plate that reaches out under the arm
+// truth: good
+// why: The base reaches past the arm and outweighs it: the centre of mass sits well inside its feet.
+// never: fail|warn * /falls|tip|topple/
+design "tower"
+part base { material: "Steel"  process: mfg.cnc_mill(tool_d: 6)  body box(400, 200, 15, at: (90, 0, 0)) }
+part tower { material: "Aluminum 6061"  process: mfg.cnc_mill(tool_d: 6)  held: "welded to the base"  body box(20, 20, 300, at: (0, 0, 15)) }
+part arm { material: "Steel"  process: mfg.cnc_mill(tool_d: 6)  held: "welded to the tower"  body box(200, 40, 40, at: (90, 0, 315)) }

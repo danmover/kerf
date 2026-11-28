@@ -1,0 +1,33 @@
+// A printed box with its lid screwed down at the corners into heat-set inserts, nothing above the lid
+// truth: good
+// why: Each M3 x 8 button screw is straight under open air, so a hex key goes straight in; the lid's screws run
+// why: 5 mm into 5.7 mm inserts melted into the corner bosses.
+// expect: pass access
+// never: fail|warn *
+design "box with lid"
+let corners = [(-33.5, -23.5), (33.5, -23.5), (-33.5, 23.5), (33.5, 23.5)]
+part box {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(80, 60, 40)
+  cut box(75, 55, 38, at: (0, 0, 2))
+  add cylinder(d: 8, h: 38, at: (-33.5, -23.5, 2))
+  add cylinder(d: 8, h: 38, at: (33.5, -23.5, 2))
+  add cylinder(d: 8, h: 38, at: (-33.5, 23.5, 2))
+  add cylinder(d: 8, h: 38, at: (33.5, 23.5, 2))
+  cut hole(M3, fit: "insert", depth: 7, at: (-33.5, -23.5, 40), dir: -Z)
+  cut hole(M3, fit: "insert", depth: 7, at: (33.5, -23.5, 40), dir: -Z)
+  cut hole(M3, fit: "insert", depth: 7, at: (-33.5, 23.5, 40), dir: -Z)
+  cut hole(M3, fit: "insert", depth: 7, at: (33.5, 23.5, 40), dir: -Z)
+}
+component inserts = lib.insert(M3, length: 5.7) { at: [(-33.5, -23.5, 40), (33.5, -23.5, 40), (-33.5, 23.5, 40), (33.5, 23.5, 40)], axis: -Z }
+part lid {
+  material: "PETG"
+  process: mfg.fdm()
+  body box(80, 60, 3, at: (0, 0, 40))
+  cut hole(M3, through: true, at: (-33.5, -23.5, 43), dir: -Z)
+  cut hole(M3, through: true, at: (33.5, -23.5, 43), dir: -Z)
+  cut hole(M3, through: true, at: (-33.5, 23.5, 43), dir: -Z)
+  cut hole(M3, through: true, at: (33.5, 23.5, 43), dir: -Z)
+}
+component screws = lib.screw(M3, 8, head: "button") { at: [(-33.5, -23.5, 43), (33.5, -23.5, 43), (-33.5, 23.5, 43), (33.5, 23.5, 43)], axis: -Z }

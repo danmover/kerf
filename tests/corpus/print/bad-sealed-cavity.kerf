@@ -1,0 +1,11 @@
+// A PLA block with a sealed hollow inside it whose roof is flat
+// truth: bad
+// why: The hollow's 30 mm flat roof needs support, and support printed inside a closed space can never come out.
+// expect: fail process /trapped|closed|cavity/
+design "sealed"
+part block {
+  material: "PLA"
+  process: mfg.fdm()
+  body box(40, 40, 20)
+  cut box(30, 30, 10, at: (0, 0, 5))
+}
