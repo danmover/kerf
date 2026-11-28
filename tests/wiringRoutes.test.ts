@@ -436,3 +436,22 @@ describe("a socket in the gap behind a board", () => {
     expect(leadLength(wire("W3", a, b, 1.2))).toBeCloseTo(6, 6);
   });
 });
+
+describe("a pin thinner than the router's cells", () => {
+  // a header pin, 0.64 mm square, standing between a cable's two ends: on a 2.5 mm grid it can fall between the cells
+  // where it stands near a corner of four of them, and the cable is routed through it; the grid shifted half a cell
+  // (the second try after a cut-through) has it near a cell's middle
+  const dense = (pts: V3[]) => pts.flatMap((p, i) => (i ? [0.25, 0.5, 0.75, 1].map((t) => [0, 1, 2].map((k) => pts[i - 1][k] + (p[k] - pts[i - 1][k]) * t) as V3) : [p]));
+  const route = (x: number, y: number, shift: number) => {
+    const geos = [box([-40, -20, -6], [40, 20, 0]), box([x - 0.32, y - 0.32, 0], [x + 0.32, y + 0.32, 20])];
+    const placed: RoutePlaced[] = ["plate", "pin"].map((id, geo) => ({ geo, m: IDENTITY, id }));
+    const w: RouteWire = { id: "W1", a: { p: [-30, 0, 10], dir: X }, b: { p: [30, 0, 10], dir: neg(X) }, d: 1.2 };
+    const [run] = routeWithField({ geos, placed, wires: [w], cell: 2.5, shift }, new Solids(geos, placed)).result.wires;
+    // through the pin: closer to its axis than its half width and the cable's radius
+    return dense(run.points).some((p) => Math.abs(p[0] - x) < 0.9 && Math.abs(p[1] - y) < 0.9 && p[2] > 0 && p[2] < 20);
+  };
+
+  it("is seen by one grid or the other wherever it stands", () => {
+    for (let t = 0; t < 2.5; t += 0.125) expect(route(t, t, 0) && route(t, t, 0.5), `pin at (${t}, ${t})`).toBe(false);
+  });
+});

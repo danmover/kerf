@@ -58,7 +58,18 @@ export function runWiring(input: RouteInput, wiring: WiringInput, plan: TravelPl
   let result: RouteResult = { wires: [], cell: 0, ms: 0, stages: {} };
   let field: SignedField | null = null;
   if (route.wires.length) ({ result, field } = routeWithField(route, solids));
-  const findings = harness.wires.length ? checkWiring(harness, result.wires, solids, field, plan) : undefined;
+  let findings = harness.wires.length ? checkWiring(harness, result.wires, solids, field, plan) : undefined;
+  // something thinner than a cell (a header pin, a board) can fall between the grid's cells, and the router cut a
+  // cable through it: once more on the grid shifted half a cell, which has those where the first had gaps, and the
+  // run that cuts through less is kept
+  const cut = (f: WiringFindings | undefined) => (f?.cableHits ?? []).reduce((a, c) => a + (c.through ? c.length : 0), 0);
+  if (findings && route.cell === undefined && cut(findings) > 0) {
+    const again = routeWithField({ ...route, cell: result.cell, shift: 0.5 }, solids);
+    const second = checkWiring(harness, again.result.wires, solids, again.field, plan);
+    const ms = result.ms + again.result.ms;
+    if (cut(second) < cut(findings)) ({ result, field, findings } = { result: { ...again.result, ms }, field: again.field, findings: second });
+    else result = { ...result, ms };
+  }
   if (findings) {
     findings.flow = flowHits(result, field, wiring.flow ?? []);
     findings.reach = shortLeads(harness, result);

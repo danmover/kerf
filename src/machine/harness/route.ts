@@ -85,6 +85,8 @@ export interface RouteInput {
   flow?: FlowZone[];
   /** grid cell size, mm (chosen from the region's size when left out) */
   cell?: number;
+  /** shift the grid this share of a cell along each axis: a second try sees what fell between the first one's cells */
+  shift?: number;
 }
 
 export interface RoutedWire {
@@ -861,7 +863,8 @@ export function routeWithField(input: RouteInput, solids?: Solids): { result: Ro
   const { min, max } = region(input, world);
   const vol = (max[0] - min[0]) * (max[1] - min[1]) * (max[2] - min[2]);
   const h = input.cell ?? Math.max(2.5, Math.cbrt(vol / MAX_CELLS) * 1.02);
-  const grid = new Grid(min, h, max);
+  const sh = (input.shift ?? 0) * h;
+  const grid = new Grid(sh ? [min[0] - sh, min[1] - sh, min[2] - sh] : min, h, max);
   const stages: Record<string, number> = {};
   let t = Date.now();
   const lap = (name: string) => {
