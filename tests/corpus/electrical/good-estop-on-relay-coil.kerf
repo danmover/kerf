@@ -1,0 +1,31 @@
+// A ducted fan whose e-stop drops a relay that carries the battery current
+// truth: good
+// why: capped at half thrust in the firmware, the fan draws about 24 A from the battery. That goes through a 30 A
+// why: relay, and the e-stop (rated for 10 A) only carries the relay's 80 mA coil current: pressing it drops the relay
+// why: and cuts the fan in hardware. The coil's branch has a 2 A fuse of its own at the battery, so its thin wires
+// why: are protected.
+// never: fail electrical
+// never: warn electrical /rated|rating|overloaded|blows|too thin|too big/
+
+design "E-stop on a relay coil"
+component battery = lib.battery("lipo_6s_1300_xt60") { at: (-150, 0, 0) }
+component fuse = lib.fuse("fuse_holder_blade_screw") { at: (-150, 80, 0), rating: 30A }
+component coil_fuse = lib.fuse("fuse_holder_atc") { at: (-150, 160, 0), rating: 2A }
+component relay = lib.part("narva_68040bl") { at: (-80, 80, 0) }
+component estop = lib.part("estop_22mm") { at: (-80, 160, 0) }
+component esc = lib.esc("skywalker_60a_v2") { at: (0, 0, 0) }
+component fan = lib.bldc("fms_edf_70_12b_3060_1900kv") { at: (150, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 100, 0) }
+wire battery.POS -> fuse.IN { gauge: 12, insulation: "silicone" }
+wire fuse.OUT -> relay.COM_30 { gauge: 12, insulation: "silicone" }
+wire relay.NO_87 -> esc.B_PLUS { gauge: 12, insulation: "silicone" }
+wire battery.POS -> coil_fuse.IN { gauge: 20 }
+wire coil_fuse.OUT -> estop.IN { gauge: 20 }
+wire estop.OUT -> relay.COIL_86 { gauge: 20 }
+wire battery.NEG -> esc.B_MINUS { gauge: 12, insulation: "silicone" }
+wire relay.COIL_85 -> battery.NEG { gauge: 20 }
+wire esc.MOTOR -> fan.LEADS
+wire esc.BEC_5V -> ctrl.V5 { gauge: 24 }
+wire esc.BEC_GND -> ctrl.GND { gauge: 24 }
+wire ctrl.D9 -> esc.SIG { gauge: 26 }
+firmware rig { board: ctrl, thrust_cap: 0.5 }

@@ -7,7 +7,8 @@
 import type { CheckItem } from "../core/checks";
 import type { Span } from "../lang/ast";
 import { fmtNum } from "../lang/values";
-import { awgAmpacity } from "./calcs";
+import { awgAmpacity, awgBurst, burstGauge, burstRise } from "./calcs";
+import { phaseAmps, propulsion, PUNCH_S, type Brushless, type Propulsion } from "./bldc";
 import { catalogPart } from "./catalog";
 import type { CatalogPart, MachineComponent, MachineData, PinDef, PinRef, WireInsulation } from "./types";
 
@@ -30,6 +31,8 @@ export interface NetSeg {
   label?: string;
   /** the `net` statement this branch belongs to: its branches form one bus */
   bus?: number;
+  /** a part's own lead from end to end, as its maker sized it */
+  own?: boolean;
 }
 
 export interface Net {
@@ -113,7 +116,7 @@ export function buildNetlist(m: MachineData): Netlist {
   for (const w of m.wires) {
     const a = resolve(w.a);
     const b = resolve(w.b);
-    if (a && b) join({ a, b, gauge: w.gauge, insulation: w.insulation, span: w.span, label: w.label });
+    if (a && b) join({ a, b, gauge: w.gauge, insulation: w.insulation, span: w.span, label: w.label, ...(w.own ? { own: true } : {}) });
   }
   m.nets.forEach((n, bus) => {
     const ps = n.pins.map(resolve).filter((x): x is NetPin => !!x);
@@ -163,7 +166,13 @@ interface Ctx {
   nl: Netlist;
   out: CheckItem[];
   m: MachineData;
+  /** the brushless motors and what they draw, worked out once */
+  pr?: Propulsion;
 }
+
+const prop = (c: Ctx): Propulsion => (c.pr ??= propulsion(c.m));
+/** The brushless motor a phase pin belongs to, when it is one. */
+const brushless = (c: Ctx, p: NetPin): Brushless | undefined => (p.pin.type === "motor" && p.part.kind === "bldc" ? prop(c).of(p.comp, p.index) : undefined);
 
 function item(c: Ctx, id: string, status: CheckItem["status"], title: string, detail: string, comps: string[], span?: Span, fix?: string) {
   c.out.push({ id: `erc:${id}`, category: "electrical", status, title, detail, parts: comps, span, basis: "electrical rules", ...(fix ? { fix } : {}) });
@@ -359,6 +368,8 @@ function motorChecks(c: Ctx, motorCurrent?: (comp: string) => number | undefined
     for (const d of drivers) {
       const spec = d.part.specs;
       for (const mp of motors) {
+        // a brushless motor's three phases: once for the motor, below
+        if (brushless(c, mp)) continue;
         const ms = mp.part.specs;
         const istall = typeof ms.i_stall === "number" ? ms.i_stall : undefined;
         const iop = motorCurrent?.(mp.comp) ?? (typeof ms.i_free === "number" ? ms.i_free : undefined);
@@ -385,6 +396,50 @@ function motorChecks(c: Ctx, motorCurrent?: (comp: string) => number | undefined
       if (d1 && d2 && d1.key === d2.key) item(c, `chan-short:${mp.key}`, "fail", `${mp.comp} shorted`, `Both terminals of ${mp.comp} are on ${who(d1)}.`, [mp.comp], span);
     }
   }
+  // brushless motors, each once, against the speed controller channel that drives it
+  const seen = new Set<string>();
+  for (const n of c.nl.nets) {
+    const d = n.pins.find((p) => p.pin.type === "motor_out");
+    if (!d) continue;
+    for (const mp of n.pins) {
+      const b = brushless(c, mp);
+      if (!b || seen.has(`${b.comp}[${b.index}]`)) continue;
+      seen.add(`${b.comp}[${b.index}]`);
+      escChannel(c, n, d, mp, b);
+    }
+  }
+}
+
+/**
+ * A speed controller channel carries its motor's current: the battery current over the throttle, so all of it at full
+ * throttle. A multirotor's punch-out must stay within the channel's 10 s rating; full throttle that can be held, within
+ * its continuous one.
+ */
+function escChannel(c: Ctx, n: Net, d: NetPin, mp: NetPin, b: Brushless) {
+  const pr = prop(c);
+  const name = `${mp.comp}${mp.mc.count > 1 ? `[${mp.index}]` : ""}`;
+  const channels = new Set(d.part.pins.filter((p) => p.type === "motor_out").map((p) => p.channel));
+  const esc = `${d.comp}${d.mc.count > 1 ? `[${d.index}]` : ""}${channels.size > 1 && d.pin.channel ? `'s ${d.pin.channel} channel` : ""}`;
+  const span = n.spans[0];
+  const parts = [d.comp, mp.comp];
+  const k = `${b.comp}[${b.index}]`;
+  const vsup = driverSupply(c, d);
+  if (vsup !== undefined && mp.pin.v !== undefined && vsup > mp.pin.v * 1.25)
+    item(c, `motor-v:${k}`, "warn", `${name} over-volted`, `${name} is made for up to ${fmtNum(mp.pin.v)} V and ${d.comp} runs it from ${fmtNum(vsup)} V: it spins faster than its prop or fan is made for and draws far more than its rating.`, parts, span, "Use a battery with fewer cells, or a motor made for this voltage.");
+  const imax = d.pin.imax;
+  if (imax === undefined) return;
+  const ipeak = Math.max(imax, d.pin.ipeak ?? imax);
+  const iFull = b.full / b.uFull;
+  const takes = `${esc} takes ${fmtNum(imax)} A continuously${ipeak > imax ? ` and ${fmtNum(ipeak)} A for 10 s` : ""}`;
+  const capped = pr.cap < 1 ? ` (capped at ${Math.round(pr.cap * 100)} % of full thrust by the firmware)` : "";
+  const esca = Number(b.part.specs.esc_a);
+  const fix = `Use a speed controller rated for at least ${fmtNum(Math.ceil(iFull * 1.2))} A${pr.multirotor ? " for each motor" : ""}${esca > 0 ? ` (the motor's maker asks for ${fmtNum(esca)} A)` : ""}, or cap the throttle in the firmware.`;
+  if (pr.multirotor) {
+    if (iFull > ipeak) item(c, `esc:${k}`, "fail", `${esc} too small for ${name}`, `At full throttle ${esc} carries about ${fmtNum(iFull, 1)} A to ${name}; ${takes}, so a punch-out overheats it.`, parts, span, fix);
+    else if (iFull > imax) item(c, `esc:${k}`, "warn", `${esc} past its rating at full throttle`, `At full throttle ${esc} carries about ${fmtNum(iFull, 1)} A to ${name}, more than it takes continuously (${fmtNum(imax)} A): fine for punch-outs, which it takes for 10 s (${fmtNum(ipeak)} A), not for a long climb at full throttle.`, parts, span, fix);
+    else item(c, `esc:${k}`, "pass", `${esc} sized for ${name}`, `At full throttle ${esc} carries about ${fmtNum(iFull, 1)} A to ${name} for a punch-out, about ${fmtNum(b.run / b.uRun, 1)} A hovering; ${takes}.`, parts, span);
+  } else if (iFull > imax) item(c, `esc:${k}`, "fail", `${esc} too small for ${name}`, `At full throttle${capped} ${esc} carries about ${fmtNum(iFull, 1)} A to ${name}, and full throttle can be held here; ${takes}.`, parts, span, fix);
+  else item(c, `esc:${k}`, "pass", `${esc} sized for ${name}`, `At full throttle${capped} ${esc} carries about ${fmtNum(iFull, 1)} A to ${name}; ${takes}.`, parts, span);
 }
 
 /** The supply each driven motor sees: its driver's motor-supply voltage, by component name. */
@@ -541,9 +596,10 @@ function protection(c: Ctx) {
 /**
  * What each net and each powered pin carries: the current budget behind the supply and wire checks. With
  * `peak`, motors and servos draw what they do starting or blocked (`motorCurrent` then gives stall currents),
- * and the parts that do are added to `surging`.
+ * and the parts that do are added to `surging`. Brushless motors draw what they do at work (`at` "run": hovering, for
+ * a multirotor) or at full throttle (`at` "full"); their speed controllers start them gently, so they do not surge.
  */
-function loadModel(c: Ctx, motorCurrent?: (comp: string) => number | undefined, peak = false, surging?: Set<string>) {
+function loadModel(c: Ctx, motorCurrent?: (comp: string) => number | undefined, peak = false, surging?: Set<string>, at: "run" | "full" | "none" = "run") {
   // a servo or actuator powered straight from a supply draws its stall current as it starts
   const drawOf = (p: NetPin): number => {
     const stall = p.part.specs.i_stall;
@@ -592,6 +648,8 @@ function loadModel(c: Ctx, motorCurrent?: (comp: string) => number | undefined, 
   // what a powered part passes on: its outputs and rails (linear or switching), and motors through drivers
   const downstream = (p: NetPin): number => {
     let a = 0;
+    // a brushless motor's three phases each come off the controller: count it once
+    const spun = new Set<string>();
     const siblings = c.nl.pinsOf.get(p.comp)?.filter((q) => q.index === p.index) ?? [];
     const vin = p.pin.type === "pwr_in" ? netVoltage(c.nl.netOf.get(p.key)!) : p.pin.v;
     const ins = siblings.filter((q) => q.pin.type === "pwr_in");
@@ -614,6 +672,12 @@ function loadModel(c: Ctx, motorCurrent?: (comp: string) => number | undefined, 
         for (const mp of n?.pins.filter((x) => x.pin.type === "motor" && x.pin.id === "M_PLUS") ?? []) {
           a += motorCurrent?.(mp.comp) ?? Number((peak ? mp.part.specs.i_stall : undefined) ?? mp.part.specs.i_free ?? 0.2);
           if (peak) surging?.add(mp.comp);
+        }
+        for (const mp of n?.pins ?? []) {
+          const b = brushless(c, mp);
+          if (!b || spun.has(`${b.comp}[${b.index}]`)) continue;
+          spun.add(`${b.comp}[${b.index}]`);
+          a += at === "full" ? b.full : at === "run" ? b.run : 0;
         }
       }
       if (q.pin.type === "port" && q.pin.side === "source") {
@@ -779,20 +843,100 @@ export function supplyFacts(m: MachineData, motorCurrent?: (comp: string) => num
   };
 }
 
+interface Loads {
+  load: (n: Net) => number;
+  downstream: (p: NetPin) => number;
+  drawOf: (p: NetPin) => number;
+}
+
+/** A current in words: in milliamps below 0.1 A. */
+const ampsText = (x: number) => (x < 0.1 ? `${fmtNum(x * 1000, x < 0.01 ? 1 : 0)} mA` : `${fmtNum(x, 2)} A`);
+
 function budget(c: Ctx, motorCurrent?: (comp: string) => number | undefined) {
-  const { load, downstream, drawOf } = loadModel(c, motorCurrent);
+  const run = loadModel(c, motorCurrent);
+  const pr = prop(c);
+  // a multirotor's full throttle, as a burst: what its wires and fuses must take for a punch-out
+  const full = pr.multirotor ? loadModel(c, motorCurrent, false, undefined, "full") : undefined;
+  // and with the brushless motors stopped, to tell what they draw on each net
+  const still = pr.motors.length ? loadModel(c, motorCurrent, false, undefined, "none") : undefined;
   for (const n of c.nl.nets) {
     const src = sourcesOf(n)[0];
     if (!src || src.pin.imax === undefined) continue;
     if (src.pin.type === "pwr_rail" && supplies(n).length) continue;
-    const a = load(n);
+    const a = run.load(n);
     if (a <= 0) continue;
     const pct = a / src.pin.imax;
     const name = netLabel(n);
-    if (pct > 1) item(c, `budget:${n.id}`, "fail", `${who(src)} overloaded`, `Everything on ${name} draws about ${fmtNum(a, 2)} A; ${src.part.name} supplies ${fmtNum(src.pin.imax)} A.`, [src.comp], n.spans[0], `Move the heavy loads (motors, servos, heaters, LED strips) to a supply of their own rated for at least ${fmtNum(Math.ceil(a * 1.25))} A, with its ground joined to this one, or use a bigger supply here.`);
-    else item(c, `budget:${n.id}`, pct > 0.8 ? "warn" : "pass", `Power budget: ${name}`, `About ${fmtNum(a, 2)} A of ${fmtNum(src.pin.imax)} A available from ${who(src)} (${fmtNum(pct * 100, 0)} %).`, [src.comp], n.spans[0]);
+    // what the brushless motors on this net draw: hovering, with what full throttle asks for a moment; or a full
+    // throttle that can be held, capped by the firmware
+    const spin = a - (still?.load(n) ?? a);
+    const basis = pr.motors.find((b) => b.basis)?.basis;
+    const flying = full && spin > 0.05 ? `, hovering ${basis ?? ""}. At full throttle the motors draw about ${fmtNum(full.load(n), 0)} A for the few seconds of a punch-out` : "";
+    const movers = [...new Set(pr.motors.map((b) => b.comp))];
+    const held = !full && spin > 0.05 && pr.cap < 1 ? `, with ${listOf(movers)} at full throttle, capped at ${Math.round(pr.cap * 100)} % of ${pr.motors.length === 1 ? "its" : "their"} full thrust by the firmware` : "";
+    const battery = src.part.kind === "battery";
+    if (pct > 1)
+      item(
+        c,
+        `budget:${n.id}`,
+        "fail",
+        `${who(src)} overloaded`,
+        `Everything on ${name} draws about ${ampsText(a)}${flying || held}; ${src.part.name} supplies ${ampsText(src.pin.imax)}${battery ? " continuously" : ""}.`,
+        [src.comp],
+        n.spans[0],
+        battery && pr.motors.length
+          ? `Use a battery (and plug) rated for at least ${fmtNum(Math.ceil(a * 1.25))} A continuously, or cap the motors' throttle in the firmware (thrust_cap).`
+          : `Move the heavy loads (motors, servos, heaters, LED strips) to a supply of their own rated for at least ${fmtNum(Math.ceil(a * 1.25))} A, with its ground joined to this one, or use a bigger supply here.`,
+      );
+    // a supply or regulator near its limit runs hot and sags; a battery's continuous rating (or its plug's) is
+    // where it heats to its limit, so it has room to about 90 %
+    else item(c, `budget:${n.id}`, pct > (battery ? 0.9 : 0.8) ? "warn" : "pass", `Power budget: ${name}`, `About ${ampsText(a)} of ${ampsText(src.pin.imax)} available from ${who(src)} (${fmtNum(pct * 100, 0)} %)${flying || held}.`, [src.comp], n.spans[0]);
+    if (full && battery && spin > 0.05 && pct <= 1) punchOut(c, n, src, a, full.load(n));
   }
-  wireChecks(c, load, downstream, drawOf, motorCurrent);
+  wireChecks(c, run, full, motorCurrent);
+}
+
+/**
+ * A pack's labelled bursts: its plug's (i_burst, else twice its continuous rating, as plugs are rated) and its cells'
+ * (twice the C rating on its capacity, as packs are labelled).
+ */
+function packBursts(src: NetPin): { plug: number; cells: number } {
+  const s = src.part.specs;
+  const ah = Number(s.capacity_mah ?? 0) / 1000;
+  const cr = Number(s.c_rating ?? 0);
+  return { plug: Number(s.i_burst ?? 0) || 2 * (src.pin.imax ?? 0), cells: cr > 0 && ah > 0 ? 2 * cr * ah : Infinity };
+}
+
+/** A multirotor's punch-out against its battery: the cells must give it, and the plug takes it for a few seconds. */
+function punchOut(c: Ctx, n: Net, src: NetPin, hover: number, fa: number) {
+  const s = src.part.specs;
+  const { plug, cells } = packBursts(src);
+  if (!plug) return;
+  const hovering = `Hovering, everything on it draws about ${fmtNum(hover, 1)} A.`;
+  const ah = Number(s.capacity_mah ?? 0) / 1000;
+  if (fa > cells)
+    item(
+      c,
+      `punch:${n.id}`,
+      "fail",
+      `${who(src)} can't give full throttle`,
+      `At full throttle the motors draw about ${fmtNum(fa, 0)} A for the few seconds of a punch-out, more than ${src.part.name} gives in bursts (twice its ${fmtNum(Number(s.c_rating))}C rating on ${fmtNum(ah, 2)} Ah: about ${fmtNum(cells, 0)} A): its voltage collapses, so the motors don't get the thrust, and the pack heats and swells. ${hovering}`,
+      [src.comp],
+      n.spans[0],
+      `Use a pack with a higher C rating or more capacity (at least ${fmtNum(Math.ceil(fa / 2 / ah))}C at ${fmtNum(ah, 2)} Ah), or cap the throttle in the firmware (thrust_cap).`,
+    );
+  else if (fa > plug)
+    item(
+      c,
+      `punch:${n.id}`,
+      "warn",
+      `${who(src)} past its burst rating at full throttle`,
+      `At full throttle the motors draw about ${fmtNum(fa, 0)} A for the few seconds of a punch-out, more than the ${fmtNum(plug)} A ${src.part.name} takes in bursts${s.connector && plug < cells ? ` (its ${s.connector} plug limits it, not its cells)` : ""}. It takes short punch-outs, but the plug gets hot and its contacts wear, and the voltage sags. ${hovering}`,
+      [src.comp],
+      n.spans[0],
+      `Keep punch-outs short, use a battery and plug made for at least ${fmtNum(Math.ceil(fa))} A in bursts, or cap the throttle in the firmware (thrust_cap).`,
+    );
+  else item(c, `punch:${n.id}`, "pass", `${who(src)} takes full throttle`, `At full throttle the motors draw about ${fmtNum(fa, 0)} A for the few seconds of a punch-out, within the ${fmtNum(plug)} A ${src.part.name} takes in bursts. ${hovering}`, [src.comp], n.spans[0]);
 }
 
 const isSupplyPart = (p: NetPin) => p.part.kind === "battery" || p.part.kind === "psu";
@@ -800,9 +944,14 @@ const segName = (sg: NetSeg) => (sg.label && !sg.bus ? sg.label : `${sg.label ? 
 const wireName = (sg: NetSeg) => `${fmtNum(sg.gauge!)} AWG${sg.insulation === "silicone" ? " silicone" : ""}`;
 
 /** What each pin draws from its net, and the pins each net is fed from (the supply side of every run). */
-function pinLoads(c: Ctx, downstream: (p: NetPin) => number, drawOf: (p: NetPin) => number, motorCurrent?: (comp: string) => number | undefined) {
-  // a motor lead carries the motor's working current, and at least what it can draw continuously (half stall)
-  const leadA = (mp: NetPin) => Math.max(motorCurrent?.(mp.comp) ?? Number(mp.part.specs.i_free ?? 0.2), 0.5 * Number(mp.part.specs.i_stall ?? 0));
+function pinLoads(c: Ctx, downstream: (p: NetPin) => number, drawOf: (p: NetPin) => number, motorCurrent?: (comp: string) => number | undefined, at: "run" | "full" = "run") {
+  // a motor lead carries the motor's working current, and at least what it can draw continuously (half stall); a
+  // brushless motor's phase lead, its share of the motor current
+  const leadA = (mp: NetPin) => {
+    const b = brushless(c, mp);
+    if (b) return phaseAmps(b, at);
+    return Math.max(motorCurrent?.(mp.comp) ?? Number(mp.part.specs.i_free ?? 0.2), 0.5 * Number(mp.part.specs.i_stall ?? 0));
+  };
   const wired = (p: NetPin) => c.nl.netOf.has(p.key);
   const siblings = (p: NetPin) => (c.nl.pinsOf.get(p.comp) ?? []).filter((q) => q.index === p.index);
   // what a part draws from its supplies, which its power ground returns
@@ -879,8 +1028,10 @@ export function currentModel(m: MachineData, motorCurrent?: (comp: string) => nu
  * motor and ground nets each have a source side (the supply, the driver output, the battery's negative);
  * a run carries what is on its far side. A `net` statement is a bus: each of its runs carries the bus total.
  */
-function wireChecks(c: Ctx, load: (n: Net) => number, downstream: (p: NetPin) => number, drawOf: (p: NetPin) => number, motorCurrent?: (comp: string) => number | undefined) {
-  const { pinLoad, sourcesFor } = pinLoads(c, downstream, drawOf, motorCurrent);
+function wireChecks(c: Ctx, run: Loads, full: Loads | undefined, motorCurrent?: (comp: string) => number | undefined) {
+  const { pinLoad, sourcesFor } = pinLoads(c, run.downstream, run.drawOf, motorCurrent);
+  // a multirotor at full throttle, for the few seconds of a punch-out
+  const fullPin = full && pinLoads(c, full.downstream, full.drawOf, motorCurrent, "full").pinLoad;
   // pins joined through a fuse, switch or mated connector
   const links = (n: Net) => throughLinks(c, n);
   // pins reached from `from` without crossing the skipped run or link (nor, with stop, the links through those parts)
@@ -902,14 +1053,11 @@ function wireChecks(c: Ctx, load: (n: Net) => number, downstream: (p: NetPin) =>
     return seen;
   };
 
-  for (const n of c.nl.nets) {
-    const src = sourcesFor(n);
-    if (!src.length) continue;
-    const isPower = sourcesOf(n).length > 0;
-    const total = isPower ? load(n) : n.pins.reduce((a, p) => a + pinLoad(p, n), 0);
+  // what each run of a net carries: what the pins on its far side draw
+  const carried = (n: Net, src: NetPin[], pinLoad: (p: NetPin, n: Net) => number, total: number) => {
     const srcKeys = new Set(src.map((p) => p.key));
     const busA = new Map<number, number>();
-    const current = (sg: NetSeg): number => {
+    return (sg: NetSeg): number => {
       if (sg.bus !== undefined) {
         if (!busA.has(sg.bus)) {
           const pins = n.segs.filter((x) => x.bus === sg.bus).flatMap((x) => [x.a, x.b]);
@@ -924,15 +1072,46 @@ function wireChecks(c: Ctx, load: (n: Net) => number, downstream: (p: NetPin) =>
       if (!far.length || far.some((p) => srcKeys.has(p.key))) return total;
       return far.reduce((a, p) => a + pinLoad(p, n), 0);
     };
+  };
+
+  for (const n of c.nl.nets) {
+    const src = sourcesFor(n);
+    if (!src.length) continue;
+    const isPower = sourcesOf(n).length > 0;
+    const sum = (pl: (p: NetPin, n: Net) => number) => n.pins.reduce((a, p) => a + pl(p, n), 0);
+    const current = carried(n, src, pinLoad, isPower ? run.load(n) : sum(pinLoad));
+    const burst = full && fullPin ? carried(n, src, fullPin, isPower ? full.load(n) : sum(fullPin)) : undefined;
+    // a brushless motor's leads as they come (its own, or its speed controller's): their makers sized them for it
+    const spun = n.pins.some((p) => !!brushless(c, p));
     let unsized = 0;
     n.segs.forEach((sg, i) => {
+      if (sg.own && spun) return;
       const a = current(sg);
       if (sg.gauge === undefined) {
         if (a > 3) unsized = Math.max(unsized, a);
         return;
       }
       const amp = awgAmpacity(sg.gauge, sg.insulation);
-      if (a > amp) item(c, `gauge:${n.id}:${i}`, "fail", `${segName(sg)}: wire too thin`, `${wireName(sg)} carries about ${fmtNum(amp)} A; this run carries about ${fmtNum(a, 1)} A${n.pins.some((p) => p.pin.type === "gnd") ? " (the ground return carries what the parts on it draw)" : ""}. Use thicker wire.`, [sg.a.comp, sg.b.comp], sg.span);
+      const ret = n.pins.some((p) => p.pin.type === "gnd") ? " (the ground return carries what the parts on it draw)" : "";
+      if (a > amp) {
+        item(c, `gauge:${n.id}:${i}`, "fail", `${segName(sg)}: wire too thin`, `${wireName(sg)} carries about ${fmtNum(amp)} A; this run carries about ${fmtNum(a, 1)} A${ret}${full ? " hovering" : ""}. Use thicker wire.`, [sg.a.comp, sg.b.comp], sg.span);
+        return;
+      }
+      const aF = burst?.(sg);
+      if (aF === undefined) return;
+      const lim = awgBurst(sg.gauge, sg.insulation, PUNCH_S);
+      if (aF <= lim) return;
+      const g = burstGauge(aF, sg.insulation, PUNCH_S);
+      item(
+        c,
+        `gauge-burst:${n.id}:${i}`,
+        "fail",
+        `${segName(sg)}: wire too thin for full throttle`,
+        `At full throttle this run carries about ${fmtNum(aF, 0)} A${ret} for the few seconds of a punch-out: in ${PUNCH_S} s that heats ${wireName(sg)} by about ${fmtNum(burstRise(sg.gauge, aF, PUNCH_S), 0)} °C, past what its insulation takes (about ${fmtNum(lim, 0)} A for that long). Hovering it carries about ${fmtNum(a, 1)} A.`,
+        [sg.a.comp, sg.b.comp],
+        sg.span,
+        g ? `Use ${fmtNum(g)} AWG${sg.insulation === "silicone" ? " silicone" : ""} or thicker for this run.` : "Use 10 AWG or two runs side by side.",
+      );
     });
     if (unsized) item(c, `gauge:${n.id}`, "warn", `Wire size for ${netLabel(n)}`, `This net carries about ${fmtNum(unsized, 1)} A: give its wires a gauge (gauge: 16) so the parts list and wiring diagram say what wire to use.`, [src[0].comp], n.spans[0]);
   }
@@ -971,6 +1150,92 @@ function wireChecks(c: Ctx, load: (n: Net) => number, downstream: (p: NetPin) =>
       // blade fuses carry 110 % of their rating for 100 hours (SAE J1284) and lose a little in a warm box
       if (through > rating) item(c, `fuse-load:${fname}`, "fail", `${fname} blows in normal use`, `About ${fmtNum(through, 1)} A flows through the ${fmtNum(rating)} A fuse when everything runs.`, [f.name], f.span);
       else if (through > rating * 0.9) item(c, `fuse-load:${fname}`, "warn", `${fname} close to its rating`, `About ${fmtNum(through, 1)} A flows through the ${fmtNum(rating)} A fuse when everything runs: in a warm box it may blow on a long run.`, [f.name], f.span);
+      // at 135 % they blow in anything from 0.75 s to half an hour, and at twice their rating within 5 s (SAE J1284):
+      // a punch-out can cut the motors in the air
+      const punch = fullPin ? n.pins.filter((p) => side.has(p.key)).reduce((a, p) => a + fullPin(p, n), 0) : 0;
+      if (through <= rating && punch > rating * 1.35) {
+        const sure = punch >= rating * 2;
+        item(
+          c,
+          `fuse-punch:${fname}`,
+          sure ? "fail" : "warn",
+          `${fname} ${sure ? "blows" : "can blow"} at full throttle`,
+          `At full throttle about ${fmtNum(punch, 0)} A flows through the ${fmtNum(rating)} A fuse for the few seconds of a punch-out: ${sure ? "a blade fuse at twice its rating blows within 5 s" : `a blade fuse at ${fmtNum((punch / rating) * 100, 0)} % of its rating can blow in under a second, or hold for minutes`} (SAE J1284), so a punch-out ${sure ? "cuts" : "can cut"} the motors in the air.`,
+          [f.name],
+          f.span,
+          `Fit a fuse of at least ${fmtNum(Math.ceil(punch / 1.35 / 5) * 5)} A (with wires that can carry it), or none: most multirotors leave the battery lead unfused and rely on its plug.`,
+        );
+      }
+    }
+  }
+
+  // a plug, switch, relay, lever nut or terminal is rated for what its contacts carry continuously, and a plug takes
+  // about twice that for the few seconds of a punch-out
+  for (const comp of c.m.components) {
+    const part = catalogPart(comp.catalogId);
+    const rating = Number(part?.specs.rating_a ?? 0);
+    if (!part || part.kind === "fuse" || !(rating > 0)) continue;
+    const burstA = Number(part.specs.rating_burst_a ?? 0) || 2 * rating;
+    for (let i = 0; i < comp.count; i++) {
+      const cname = `${comp.name}${comp.count > 1 ? `[${i}]` : ""}`;
+      // the pole that carries most, hovering and at full throttle: on each, what is beyond the part (a lever nut's
+      // feed clamp carries all its branches)
+      let worst: { a: number; f: number } | undefined;
+      const mine = (p: NetPin) => p.comp === comp.name && p.index === i;
+      const poles = (c.nl.pinsOf.get(comp.name) ?? []).filter((p) => p.index === i && p.pin.type === "passive" && p.pin.through);
+      for (const n of new Set(poles.map((p) => c.nl.netOf.get(p.key)).filter((x): x is Net => !!x))) {
+        const src = sourcesFor(n);
+        const own = links(n).filter((e) => mine(e.a));
+        if (!src.length || !own.length) continue;
+        const srcKeys = new Set(src.map((p) => p.key));
+        // the pins reached from the supply side without going through the part
+        const edges = [...n.segs, ...links(n).filter((e) => !mine(e.a))];
+        const near = new Set(src.map((p) => p.key));
+        for (let todo = [...src]; todo.length; ) {
+          const p = todo.pop()!;
+          for (const e of edges) {
+            const q = e.a.key === p.key ? e.b : e.b.key === p.key ? e.a : undefined;
+            if (q && !near.has(q.key)) near.add(q.key), todo.push(q);
+          }
+        }
+        const far = n.pins.filter((p) => !near.has(p.key));
+        // in a loop, or with supplies on both sides, there is no telling what it carries
+        if (!far.length || far.some((p) => srcKeys.has(p.key))) continue;
+        // the mate of a battery's own plug, rated no lower: the battery's budget and punch-out cover the pair
+        const inner = new Set(n.pins.filter((p) => mine(p) && near.has(p.key)).map((p) => p.key));
+        const mate = n.segs.map((sg) => (inner.has(sg.a.key) ? sg.b : inner.has(sg.b.key) ? sg.a : undefined)).find((p) => p?.part.kind === "battery");
+        const out = mate && (c.nl.pinsOf.get(mate.comp) ?? []).find((q) => q.index === mate.index && q.pin.imax !== undefined);
+        if (out && out.pin.imax! <= rating && packBursts(out).plug <= burstA) continue;
+        const a = far.reduce((s, p) => s + pinLoad(p, n), 0);
+        const f = fullPin ? far.reduce((s, p) => s + fullPin(p, n), 0) : 0;
+        worst = { a: Math.max(a, worst?.a ?? 0), f: Math.max(f, worst?.f ?? 0) };
+      }
+      if (!worst || worst.a < 0.05) continue;
+      const hov = full ? " hovering" : "";
+      if (worst.a > rating)
+        item(
+          c,
+          `contact:${cname}`,
+          "fail",
+          `${cname} carries more than it is rated for`,
+          `About ${fmtNum(worst.a, 1)} A flows through ${part.name}${hov} when everything runs, and it is rated for ${fmtNum(rating)} A: its contacts run hot and wear, and can soften its housing.`,
+          [comp.name],
+          comp.span,
+          `Use one rated for at least ${fmtNum(Math.ceil(worst.a * 1.25))} A${part.kind === "switch" ? ", or have it switch a relay that carries the current" : ", or split the load over two"}.`,
+        );
+      else if (worst.f > burstA)
+        item(
+          c,
+          `contact:${cname}`,
+          "warn",
+          `${cname} past its burst rating at full throttle`,
+          `At full throttle about ${fmtNum(worst.f, 0)} A flows through ${part.name} for the few seconds of a punch-out, more than the ${fmtNum(burstA)} A it takes in bursts. It takes short punch-outs, but its contacts get hot and wear. Hovering it carries about ${fmtNum(worst.a, 1)} A.`,
+          [comp.name],
+          comp.span,
+          `Keep punch-outs short, use one made for at least ${fmtNum(Math.ceil(worst.f))} A in bursts, or cap the throttle in the firmware (thrust_cap).`,
+        );
+      else
+        item(c, `contact:${cname}`, "pass", `${cname} within its rating`, `It carries about ${fmtNum(worst.a, 1)} A${hov}${full ? ` and ${fmtNum(worst.f, 0)} A at full throttle` : ""}; ${part.name} is rated for ${fmtNum(rating)} A${full ? ` (${fmtNum(burstA)} A in bursts)` : ""}.`, [comp.name], comp.span);
     }
   }
 }

@@ -159,6 +159,32 @@ function shellFacts(p: EvalPart, box: Box): Pick<Solid, "tube" | "open" | "wallT
       for (const e of ends) if (!caps.some(([lo, hi]) => e >= lo && e <= hi)) open.add(faceKey(k, side(k, e)));
     }
   }
+  // a body of plates (a box with boxes added: a strap round a battery, a frame of panels): a side of its box that no
+  // plate covers is open, so it does not shut the air in
+  if (b?.t === "box" && p.recipe.ops.every((o) => (o.op === "add" ? o.shape.t === "box" : o.op === "cut" || o.op === "fillet" || o.op === "chamfer"))) {
+    const plates = [b, ...p.recipe.ops.flatMap((o) => (o.op === "add" && o.shape.t === "box" ? [o.shape] : []))];
+    const size = (q: typeof b, k: number) => (k === 0 ? q.w : k === 1 ? q.d : q.h);
+    // a box is drawn round its middle across and stands up from `at`
+    const lo = (q: typeof b, k: number) => (k === 2 ? q.at[2] : q.at[k] - size(q, k) / 2);
+    const hi = (q: typeof b, k: number) => lo(q, k) + size(q, k);
+    const LO = [0, 1, 2].map((k) => Math.min(...plates.map((q) => lo(q, k))));
+    const HI = [0, 1, 2].map((k) => Math.max(...plates.map((q) => hi(q, k))));
+    const span = (q: typeof b, k: number) => Math.max(0, Math.min(hi(q, k), HI[k]) - Math.max(lo(q, k), LO[k]));
+    if (plates.length > 1)
+      for (let k = 0; k < 3; k++) {
+        const [i, j] = [0, 1, 2].filter((x) => x !== k);
+        for (const s of [0, 1] as const) {
+          const face = s ? HI[k] : LO[k];
+          const covered = plates
+            .filter((q) => Math.abs((s ? hi(q, k) : lo(q, k)) - face) < 1 && size(q, k) <= 0.3 * Math.min(size(q, i), size(q, j)))
+            .reduce((a, q) => a + span(q, i) * span(q, j), 0);
+          if (covered >= 0.5 * (HI[i] - LO[i]) * (HI[j] - LO[j])) continue;
+          const w = applyXformsToDir([0, 1, 2].map((x) => (x === k ? (s ? 1 : -1) : 0)) as V3, p.xf);
+          const kw = mainAxis(w);
+          if (kw !== undefined) open.add(faceKey(kw, w[kw] > 0 ? 1 : 0));
+        }
+      }
+  }
   for (const o of p.recipe.ops) {
     if (o.op !== "shell") continue;
     wallT = o.t;
@@ -385,8 +411,10 @@ function loss(mc: MachineComponent, part: CatalogPart, index: number, cx: Ctx): 
       const iout = cx.supply.out(mc.name, index);
       const cells = num(s.cells) ?? 3;
       const ah = (num(s.capacity_mah) ?? 2000) / 1000;
-      // LiPo cells: about 25 mΩ·Ah each
-      const r = (cells * 0.025) / ah;
+      // a pack's C rating is about the current that pulls each cell down by half a volt; with none given, LiPo cells
+      // run about 25 mΩ·Ah each
+      const c = num(s.c_rating);
+      const r = c ? (cells * 0.5) / (c * ah) : (cells * 0.025) / ah;
       return { w: iout * iout * r, why: `${fmtNum(iout, 1)} A through about ${fmtNum(r * 1000, 0)} mΩ inside it` };
     }
     case "amplifier": {

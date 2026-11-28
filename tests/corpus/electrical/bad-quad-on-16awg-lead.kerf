@@ -1,0 +1,36 @@
+// The same 5-inch quad with its battery leads in 16 AWG
+// truth: bad
+// why: 16 AWG silicone carries the 5 A of a hover easily, but a punch-out pulls about 190 A through it: in 5 s that
+// why: heats it by over 500 °C. A 5-inch quad's battery leads want 12 AWG.
+// expect: fail electrical /too thin for full throttle/
+// never: fail electrical /too small|overloaded/
+
+design "Five-inch quad, thin battery leads"
+component battery = lib.part("lipo_6s_1300_xt60") { at: (0, 0, 40) }
+component xt60 = lib.part("xt60_pigtail") { at: (0, 60, 20) }
+component esc = lib.part("holybro_tekko32_f4_metal_65a") { at: (0, 0, 6) }
+component fc = lib.part("holybro_kakute_h7_v15") { at: (0, 0, 18) }
+component motor_1 = lib.part("tmotor_f60pro_v_1950kv") { at: (-80, 80, 10), axis: Z }
+component motor_2 = lib.part("tmotor_f60pro_v_1950kv") { at: (-80, -80, 10), axis: Z }
+component motor_3 = lib.part("tmotor_f60pro_v_1950kv") { at: (80, 80, 10), axis: Z }
+component motor_4 = lib.part("tmotor_f60pro_v_1950kv") { at: (80, -80, 10), axis: Z }
+component prop_1 = lib.part("gemfan_51466_3_cw") { at: (-80, 80, 40), axis: Z }
+component prop_2 = lib.part("gemfan_51466_3_ccw") { at: (-80, -80, 40), axis: Z }
+component prop_3 = lib.part("gemfan_51466_3_ccw") { at: (80, 80, 40), axis: Z }
+component prop_4 = lib.part("gemfan_51466_3_cw") { at: (80, -80, 40), axis: Z }
+wire battery.LEAD -> xt60.PLUG
+wire xt60.POS_B -> esc.BAT_PLUS { gauge: 16, insulation: "silicone" }
+wire xt60.NEG_B -> esc.BAT_MINUS { gauge: 16, insulation: "silicone" }
+wire motor_1.PHASE_A -> esc.M1A
+wire motor_1.PHASE_B -> esc.M1B
+wire motor_1.PHASE_C -> esc.M1C
+wire motor_2.PHASE_A -> esc.M2A
+wire motor_2.PHASE_B -> esc.M2B
+wire motor_2.PHASE_C -> esc.M2C
+wire motor_3.PHASE_A -> esc.M3A
+wire motor_3.PHASE_B -> esc.M3B
+wire motor_3.PHASE_C -> esc.M3C
+wire motor_4.PHASE_A -> esc.M4A
+wire motor_4.PHASE_B -> esc.M4B
+wire motor_4.PHASE_C -> esc.M4C
+wire esc.FC -> fc.ESC

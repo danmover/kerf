@@ -1,0 +1,22 @@
+// A 70 mm ducted fan on a 60 A ESC, its throttle capped in the firmware at half its full thrust
+// truth: good
+// why: flat out the fan would draw 69 A, past the 60 A ESC, the 30 A fuse and the pack's XT60. Capped at half its
+// why: thrust it draws about 24 A from the battery (a fan's current goes as its thrust to the 1.5) and the ESC carries
+// why: about 35 A to it, within all of them. The jet-vane rig runs its fan this way.
+// never: fail electrical
+// never: warn electrical /wire|too small|overloaded|blows|power budget|close to its rating/
+
+design "Capped ducted fan"
+component battery = lib.battery("lipo_6s_1300_xt60") { at: (-150, 0, 0) }
+component fuse = lib.fuse("fuse_holder_blade_screw") { at: (-150, 80, 0), rating: 30A }
+component esc = lib.esc("skywalker_60a_v2") { at: (0, 0, 0) }
+component fan = lib.bldc("fms_edf_70_12b_3060_1900kv") { at: (150, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 100, 0) }
+wire battery.POS -> fuse.IN { gauge: 12, insulation: "silicone" }
+wire fuse.OUT -> esc.B_PLUS { gauge: 12, insulation: "silicone" }
+wire battery.NEG -> esc.B_MINUS { gauge: 12, insulation: "silicone" }
+wire esc.MOTOR -> fan.LEADS
+wire esc.BEC_5V -> ctrl.V5 { gauge: 24 }
+wire esc.BEC_GND -> ctrl.GND { gauge: 24 }
+wire ctrl.D9 -> esc.SIG { gauge: 26 }
+firmware rig { board: ctrl, thrust_cap: 0.5 }

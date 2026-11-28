@@ -1,0 +1,23 @@
+// A ducted fan with its e-stop wired straight into the battery lead
+// truth: bad
+// why: capped at half thrust in the firmware, the fan still draws about 24 A from the battery, and all of it goes
+// why: through an e-stop rated for 10 A: its contacts overheat and can weld shut, so pressing it may not cut the fan.
+// why: An e-stop belongs in the coil of a relay or contactor, with the relay carrying the current.
+// expect: fail electrical parts=estop /carries more than it is rated for/
+
+design "E-stop in the battery lead"
+component battery = lib.battery("lipo_6s_1300_xt60") { at: (-150, 0, 0) }
+component fuse = lib.fuse("fuse_holder_blade_screw") { at: (-150, 80, 0), rating: 30A }
+component estop = lib.part("estop_22mm") { at: (-80, 80, 0) }
+component esc = lib.esc("skywalker_60a_v2") { at: (0, 0, 0) }
+component fan = lib.bldc("fms_edf_70_12b_3060_1900kv") { at: (150, 0, 0) }
+component ctrl = lib.controller("arduino_nano") { at: (0, 100, 0) }
+wire battery.POS -> fuse.IN { gauge: 12, insulation: "silicone" }
+wire fuse.OUT -> estop.IN { gauge: 12, insulation: "silicone" }
+wire estop.OUT -> esc.B_PLUS { gauge: 12, insulation: "silicone" }
+wire battery.NEG -> esc.B_MINUS { gauge: 12, insulation: "silicone" }
+wire esc.MOTOR -> fan.LEADS
+wire esc.BEC_5V -> ctrl.V5 { gauge: 24 }
+wire esc.BEC_GND -> ctrl.GND { gauge: 24 }
+wire ctrl.D9 -> esc.SIG { gauge: 26 }
+firmware rig { board: ctrl, thrust_cap: 0.5 }

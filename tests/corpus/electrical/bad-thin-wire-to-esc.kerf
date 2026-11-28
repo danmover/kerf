@@ -3,7 +3,6 @@
 // why: the motor draws up to 12 A from the battery and 24 AWG silicone carries about 3.5 A: the leads overheat and
 // why: their insulation melts at full throttle. Battery leads for this want 16 AWG or thicker.
 // expect: fail electrical /wire too thin/
-// known: a brushless motor's current through its ESC is not counted, so the battery leads look idle; Kerf only says the 15 A fuse is too big for them and suggests a 3.5 A fuse, which would blow at a third of full throttle
 
 design "Thin battery wire"
 component batt = lib.battery("lipo_3s_2200") { at: (-150, 0, 0) }

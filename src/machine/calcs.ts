@@ -99,6 +99,30 @@ export function awgAmpacity(awg: number, insulation?: WireInsulation): number {
   return insulation === "silicone" ? row[3] : row[2];
 }
 
+// Copper's resistivity (Ω·m) and heat capacity per volume (J/(m³·K)), and how far a burst may heat a wire above where
+// it works: silicone is good to 200 °C, so 100 K leaves room for the solder joints and heat shrink; PVC to 80 to 105 °C.
+const CU_RHO = 1.72e-8;
+const CU_CV = 3.45e6;
+const BURST_RISE = { silicone: 100, pvc: 45 };
+
+/** How far a current heats a wire in a burst too short for it to shed the heat (adiabatic), K. */
+export function burstRise(awg: number, amps: number, seconds: number): number {
+  const row = AWG.find((r) => r[0] === awg) ?? AWG.reduce((a, b) => (Math.abs(b[0] - awg) < Math.abs(a[0] - awg) ? b : a));
+  // I²R heats the copper, A = ρ/R per metre of it
+  return (amps * amps * row[1] * row[1] * seconds) / (CU_RHO * CU_CV);
+}
+
+/** The thinnest gauge (AWG) that takes a burst of this current for this many seconds, or undefined past 10 AWG. */
+export function burstGauge(amps: number, insulation: WireInsulation | undefined, seconds: number): number | undefined {
+  return AWG.find((r) => awgBurst(r[0], insulation, seconds) >= amps)?.[0];
+}
+
+/** The current a wire takes for a burst of this many seconds before its insulation is at risk, A. */
+export function awgBurst(awg: number, insulation: WireInsulation | undefined, seconds: number): number {
+  const row = AWG.find((r) => r[0] === awg) ?? AWG.reduce((a, b) => (Math.abs(b[0] - awg) < Math.abs(a[0] - awg) ? b : a));
+  return Math.sqrt((BURST_RISE[insulation === "silicone" ? "silicone" : "pvc"] * CU_RHO * CU_CV) / seconds) / row[1];
+}
+
 export const CALC_FNS: Record<string, Fn> = Object.fromEntries([
   calcFn(
     "sand_stress",
