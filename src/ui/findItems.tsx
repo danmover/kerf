@@ -31,7 +31,9 @@ import { openSheets } from "../cam/sheetJob";
 import { startMatePick } from "./viewport/PickLayer";
 import { fastenFrames } from "../app/frameFasten";
 import { importStepFiles } from "../app/imports";
-import { placeDesignHere } from "../app/placeDesign";
+import { followsPath, placeDesignHere, placePartHere } from "../app/placeDesign";
+import { CATALOG } from "../machine/catalog";
+import { catalogFindable } from "../app/catalogFind";
 import { DXF_ACCEPT, importDxfFiles, insertDxfIntoSketch, pickDxf } from "../app/dxf";
 import { TEMPLATES } from "../demos/templates";
 import { openDrawings, closeDrawings, useDrawings } from "../drawing/engine";
@@ -64,16 +66,17 @@ import { STEP_ACCEPT } from "./ImportsPanel";
 import { FIX_IT_UP, MAKE_BUILDABLE, openModelTool } from "./ModelTools";
 import { askClaude, REVIEW_ASK } from "./chatDraft";
 import { Icon } from "./icons";
+import { timeAgo } from "./common";
 import { openViewportMenu } from "./viewport/contextMenus";
 import { T } from "./sketch/glyphs";
 import { LearnGlyph } from "./learn/glyph";
 import { LESSONS } from "../learn/lessons";
 import { lessonToResume, resumeLesson, startLesson } from "../learn/runtime";
 
-export type FindGroup = "Panels" | "View" | "Model" | "Analyse" | "Make" | "Machines" | "Export" | "Parts" | "Checks" | "New design" | "Learn" | "Project" | "Options" | "Settings";
+export type FindGroup = "Panels" | "View" | "Model" | "Analyse" | "Make" | "Machines" | "Export" | "Parts" | "Catalogue" | "Checks" | "New design" | "Learn" | "Project" | "Designs" | "Options" | "Settings";
 
 /** the order groups are listed in when nothing is typed */
-export const GROUP_ORDER: FindGroup[] = ["Checks", "Panels", "Model", "Analyse", "Make", "Machines", "View", "Export", "Parts", "Project", "New design", "Learn", "Options", "Settings"];
+export const GROUP_ORDER: FindGroup[] = ["Checks", "Panels", "Model", "Analyse", "Make", "Machines", "View", "Export", "Parts", "Catalogue", "Project", "Designs", "New design", "Learn", "Options", "Settings"];
 
 export interface FindItem extends Findable {
   id: string;
@@ -585,7 +588,7 @@ export function findItems(ctx: FindContext): FindItem[] {
       if (seen.has(p.name) || seen.size >= 200) continue;
       seen.add(p.name);
       const ids = model!.parts.filter((x) => x.name === p.name).map((x) => x.id);
-      push({ id: `part:${p.name}`, group: "Parts", title: p.label, detail: `${p.kind === "component" ? "Bought part" : "Part"}${ids.length > 1 ? ` · ${ids.length} of them` : ""}${p.material ? ` · ${p.material}` : ""}`, keywords: p.name.replace(/_/g, " "), icon: <span className="find-swatch" style={{ background: p.color }} />, pane: "model", run: () => (select(ids), useView.setState({ leftTab: "structure" })) });
+      push({ id: `part:${p.name}`, group: "Parts", title: p.label, detail: `${p.kind === "component" ? "Bought part" : "Part"}${ids.length > 1 ? ` · ${ids.length} of them` : ""}${p.material ? ` · ${p.material}` : ""}`, keywords: p.name.replace(/_/g, " "), boost: 0.5, icon: <span className="find-swatch" style={{ background: p.color }} />, pane: "model", run: () => (select(ids), useView.setState({ leftTab: "structure" })) });
     }
 
     // ── the project ──
@@ -597,7 +600,28 @@ export function findItems(ctx: FindContext): FindItem[] {
       { id: "proj:duplicate", group: "Project", title: "Duplicate the project", detail: "A copy to try something on", keywords: "copy clone fork branch variant", icon: <Icon.Copy size={14} />, run: duplicateOpen },
       { id: "proj:home", group: "Project", title: "All projects", detail: "Back to the projects page", keywords: "home projects open close exit", icon: <Icon.Home size={14} />, run: () => void closeProject() },
     );
+
+    // ── the parts catalogue: every part Kerf knows, found by name, maker, part number or kind, added at the origin ──
+    const have = new Set((model?.machine?.components ?? []).map((c) => c.catalogId));
+    for (const p of CATALOG)
+      push({
+        id: `cat:${p.id}`,
+        group: "Catalogue",
+        ...catalogFindable(p),
+        icon: <Icon.Chip size={14} />,
+        tag: have.has(p.id) ? "here" : followsPath(p.kind) ? "ask" : undefined,
+        pane: followsPath(p.kind) ? "chat" : "model",
+        searchOnly: true,
+        // a belt or rope runs round pulleys or a drum: Claude lays it along them
+        run: () => (followsPath(p.kind) ? askClaude(`Add a ${p.name} (${p.id}), routed round the ${p.kind === "belt" ? "pulleys" : "drum and sheaves"} it runs over.`) : placePartHere(p.id)),
+      });
   }
+
+  // ── your other designs, to open ──
+  const current = useProject.getState().current?.id;
+  for (const p of useProject.getState().projects)
+    if (p.id !== current)
+      push({ id: `open:${p.id}`, group: "Designs", title: `Open ${p.name}`, detail: `Changed ${timeAgo(p.updatedAt)}`, keywords: "open design project switch go to", boost: 0.5, icon: <Icon.Doc size={14} />, searchOnly: true, run: () => void flushPending().then(() => openProject(p.id)) });
 
   // ── starting points ──
   for (const t of TEMPLATES)

@@ -6,11 +6,11 @@
 // directly (or, outside a project, starts a new design from it).
 
 import { motion } from "framer-motion";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useUi, showPhonePane } from "../app/ui";
 import { useProject } from "../app/project";
-import { rank, readsLikeAsk } from "../app/find";
+import { prepareFindables, rank, readsLikeAsk } from "../app/find";
 import { chatKey, startDesign } from "../app/startDesign";
 import { quickCommandOf } from "../app/quickRun";
 import { sendMessage } from "../ai/chat";
@@ -23,6 +23,8 @@ import { Kbd, mod } from "./common";
 import "../styles/find.css";
 
 const ASK_ID = "ask:typed";
+/** about two lists' worth of rows: drawn with the keystroke, the rest just after */
+const FIRST_ROWS = 14;
 
 export function FindPalette() {
   const open = useUi((s) => s.findOpen);
@@ -49,6 +51,18 @@ export function FindPalette() {
     setActive(0);
     requestAnimationFrame(() => input.current?.focus());
   }, [open]);
+
+  // every item's words worked out while the palette waits for the first key, so no keystroke pays for it
+  useEffect(() => {
+    if (!items.length) return;
+    const w = window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void };
+    if (w.requestIdleCallback) {
+      const id = w.requestIdleCallback(() => prepareFindables(items), { timeout: 300 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const t = setTimeout(() => prepareFindables(items), 50);
+    return () => clearTimeout(t);
+  }, [items]);
 
   const q = query.trim();
   const rows = useMemo(() => {
@@ -78,6 +92,10 @@ export function FindPalette() {
     const at = readsLikeAsk(q, found[0]) ? 0 : Math.min(3, found.length);
     return [...found.slice(0, at), askRow, ...found.slice(at)];
   }, [q, items, inWorkspace]);
+
+  // the rows in view answer the keystroke at once; the rest follow in the render after it
+  const later = useDeferredValue(rows);
+  const drawn = later === rows ? rows : rows.slice(0, FIRST_ROWS);
 
   useEffect(() => setActive(0), [q]);
   useLayoutEffect(() => {
@@ -130,7 +148,7 @@ export function FindPalette() {
           <Kbd>Esc</Kbd>
         </div>
         <div className="find-list" id="find-list" role="listbox" ref={list}>
-          {rows.map((it, i) => {
+          {drawn.map((it, i) => {
             const head = !q && it.group !== lastGroup ? it.group : null;
             lastGroup = it.group;
             return (

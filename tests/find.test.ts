@@ -129,3 +129,60 @@ describe("starting a design from a description", () => {
     // importing startDesign loads most of the app (the chat, the project store, the templates), close to 5 s cold
   }, 30_000);
 });
+
+describe("find: the parts catalogue", () => {
+  it("adds every catalogue part as a design that still evaluates, named apart from what is there", async () => {
+    const { CATALOG } = await import("../src/machine/catalog");
+    const { withPart } = await import("../src/app/placeDesign");
+    const base = `design "bench"\npart plate { material: "PLA"  body box(40, 40, 4) }\n`;
+    const bad: string[] = [];
+    for (const p of CATALOG) {
+      // a belt or rope runs round pulleys or a drum, so it is not placed on its own
+      if (p.kind === "belt" || p.kind === "rope") {
+        if (withPart(base, p.id)) bad.push(`${p.id} (${p.kind}): placed on its own`);
+        continue;
+      }
+      const made = withPart(base, p.id)!;
+      const m = evaluate(made.src);
+      const errors = m.diagnostics.filter((d) => d.severity === "error").map((d) => d.message);
+      if (errors.length || !m.parts.some((x) => x.name === made.name)) bad.push(`${p.id} (${p.kind}): ${errors.join("; ") || "no part"}`);
+    }
+    expect(bad).toEqual([]);
+    const once = withPart(base, "arduino_nano")!;
+    expect(once.src).toContain('component arduino_nano = lib.part("arduino_nano") { at: (0, 0, 0) }');
+    expect(withPart(once.src, "arduino_nano")!.name).toBe("arduino_nano_2");
+    expect(withPart(base, "vslot_2020")!.src).toContain('lib.part("vslot_2020", length: 100)');
+    expect(withPart(base, "no_such_part")).toBeNull();
+  }, 60_000);
+
+  it("finds a part by its name, maker, part number or kind, among everything else", async () => {
+    const { CATALOG } = await import("../src/machine/catalog");
+    const { catalogFindable } = await import("../src/app/catalogFind");
+    const parts = CATALOG.map((p) => ({ ...catalogFindable(p), group: "Catalogue", id: p.id }));
+    const all = [...items.map((x) => ({ ...x, id: x.title })), ...parts];
+    const kinds = (query: string, n: number) => [...new Set(rank(query, all, n).map((x) => CATALOG.find((p) => p.id === x.id)?.kind ?? x.group))];
+    expect(rank("arduino nano", all)[0].id).toBe("arduino_nano");
+    expect(rank("17hs4401", all)[0].id).toBe("nema17_17hs4401");
+    expect(rank("mean well", all, 2).every((x) => x.title.startsWith("Add Mean Well"))).toBe(true);
+    // a part is found by what it is as well as what it is called, and what it is comes first
+    expect(kinds("stepper", 13)).toEqual(["stepper"]);
+    expect(kinds("stepper motor", 13)).toEqual(["stepper"]);
+    expect(kinds("stepper driver", 3)).toEqual(["stepper_driver"]);
+    expect(kinds("nema 17", 5)).toEqual(["stepper"]);
+    expect(kinds("power supply", 5)).toEqual(["psu"]);
+    expect(kinds("microcontroller", 5)).toEqual(["controller"]);
+    expect(kinds("servo motor", 5)).toEqual(["servo"]);
+    expect(kinds("brushless motor", 3)).toEqual(["bldc"]);
+    expect(kinds("aluminum extrusion", 2)).toEqual(["extrusion"]);
+    expect(rank("power supply", all, 5).some((x) => /panel/i.test(x.title))).toBe(false);
+    expect(kinds("motor", 20)).not.toContain("motor_driver");
+    expect(rank("sensor", all, 10).some((x) => /transceiver|transmitter/i.test(x.title))).toBe(false);
+    expect(kinds("solar panel", 3)).toEqual(["psu"]);
+    // and the app's own features still come first for their own words, as do your own designs and parts
+    expect(rank("wind tunnel", all)[0].title).toBe("Add an airflow analysis");
+    expect(rank("section", all)[0].title).toBe("Section view");
+    const mine = [...all, { title: "Open Sensor box", keywords: "open design project", boost: 0.5, group: "Designs", id: "open:1" }, { title: "NEMA 17 stepper 17HS4401 (40 mm, 1.7 A)", keywords: "x motor", boost: 0.5, group: "Parts", id: "part:x_motor" }];
+    expect(rank("sensor", mine)[0].id).toBe("open:1");
+    expect(rank("stepper", mine)[0].id).toBe("part:x_motor");
+  });
+});
