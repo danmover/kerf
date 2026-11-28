@@ -158,12 +158,112 @@ export function closestCatalog(label: string, kinds: CatalogKind[]): { part: Cat
   return best;
 }
 
+/**
+ * Things made to go with a bought part and named after it: a battery strap is a strap, a motor mount a mount.
+ */
+const ACCESSORY = new Set(
+  "strap tie band tray cradle mount mounting bracket plate cover door lid hatch clamp clip pad foam tape velcro bay compartment pocket slot guard shroud duct cowl bezel window lens diffuser knob cap boot label sticker shaft horn arm saver pulley gear pinion coupler coupling hub adapter adaptor spacer standoff screw bolt nut washer cable lead wire wiring harness extension heatsink damper isolator grommet gasket seal stand rest stop bumper frame cage rail post disc disk wheel magnet case housing enclosure box holder".split(
+    " ",
+  ),
+);
+/** A battery holder and a fuse holder have the contacts and the leads: they are the part the wiring needs. */
+const HOLDER_IS_THE_PART: CatalogKind[] = ["battery", "fuse"];
+/** Words that come after what a label names and say only where it sits or how it came. */
+const PLACE = new Set("left right front rear back top bottom upper lower inner outer side bought supplied spare".split(" "));
+/**
+ * After these a label says what the part is for or does, not what it is: "strap for the battery", "holds the motor".
+ * (Not inside a joined word: a "4-in-1 ESC" and an "on/off switch" are named whole.)
+ */
+const WHAT_FOR = /(?<![-/\w])(?:for|of|to|over|under|behind|beside|near|around|onto|on|in|at|by|from|against|hold(?:s|ing)|carr(?:ies|ying)|retain(?:s|ing)|secur(?:es|ing)|cover(?:s|ing)|protect(?:s|ing)|feed(?:s|ing)|clamp(?:s|ing)|keep(?:s|ing))(?![-/\w])/i;
+/** After these a label says what else comes with the part: looked at only when what stands before names nothing. */
+const ALONG_WITH = /\b(?:with|and|plus|incl(?:uding)?)\b|\+/i;
+/** Kinds of motor: "motor" after one of these says nothing new ("servo motor", "stepper motor"). */
+const MOTOR_TYPES: CatalogKind[] = ["servo", "stepper", "bldc", "actuator"];
+const EVERYWHERE = STAND_IN.map((k) => new RegExp(k.re.source, "gi"));
+const hasDigit = (s: string) => /\d/.test(s);
+const isAccessory = (w: string, of?: StandInKind) => {
+  const one = ACCESSORY.has(w) ? w : w.endsWith("s") && ACCESSORY.has(w.slice(0, -1)) ? w.slice(0, -1) : undefined;
+  return !!one && !(one === "holder" && of?.kinds.some((c) => HOLDER_IS_THE_PART.includes(c)));
+};
+
+interface Hit {
+  kind: StandInKind;
+  start: number;
+  end: number;
+  /** a word ("battery", "limit switch"), not a model number ("XT60", "18650") */
+  word: boolean;
+}
+/**
+ * Every bought part a stretch of text mentions, in the order they stand. Where two kinds claim the same words the more
+ * specific keeps them: a "limit switch" is one sensor, not a sensor and a switch, and a "DC motor driver" one driver.
+ */
+function hits(text: string): Hit[] {
+  const out: Hit[] = [];
+  STAND_IN.forEach((kind, k) => {
+    for (const m of text.matchAll(EVERYWHERE[k])) {
+      const h = { kind, start: m.index, end: m.index + m[0].length, word: !hasDigit(m[0]) };
+      if (!out.some((o) => h.start < o.end && o.start < h.end)) out.push(h);
+    }
+  });
+  return out.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * What a stretch of a label names: a bought part of some kind, something made to go with one, or neither. English puts
+ * the thing last and what it belongs to before it: a "battery connector" is a connector and a "motor mount" a mount.
+ * A number ends the name, and what follows it is detail: "Servo MG996R metal gear" is a servo, "3S LiPo XT60" a battery.
+ */
+function named(text: string): StandInKind | "accessory" | undefined {
+  const hs = hits(text);
+  if (!hs.length) {
+    // no bought part named: a "hook-and-loop strap" is a strap whatever the part's name says
+    const words = text.toLowerCase().split(/[^a-z]+/).filter((w) => w.length > 2 && !PLACE.has(w));
+    return words.length && isAccessory(words[words.length - 1]) ? "accessory" : undefined;
+  }
+  let head = hs[0];
+  let end = head.end;
+  for (const h of hs.slice(1)) {
+    if (hasDigit(text.slice(end, h.start))) break;
+    end = Math.max(end, h.end);
+    if (!h.word) continue;
+    if (h.kind.kinds.includes("gearmotor") && head.kind.kinds.some((c) => MOTOR_TYPES.includes(c))) continue;
+    head = h;
+  }
+  for (const w of text.slice(end).toLowerCase().split(/[^a-z0-9]+/)) {
+    if (hasDigit(w)) break;
+    if (isAccessory(w, head.kind)) return "accessory";
+  }
+  return head.kind;
+}
+
+/**
+ * What a label or a name says the part is, or "accessory" for something made to go with a bought part. Its clauses are
+ * read in turn (up to a colon, comma, bracket or dash), each up to where it starts saying what the part is for, and the
+ * first that names something decides: "Battery strap: 25 mm hook-and-loop" is a strap, "Tattu R-Line: 1550 mAh LiPo" a
+ * battery.
+ */
+function labelNames(text: string): StandInKind | "accessory" | undefined {
+  for (const clause of text.split(/[:;,()]|\s[-–—]\s/)) {
+    const is = clause.split(WHAT_FOR)[0];
+    const [main, ...rest] = is.split(ALONG_WITH);
+    const what = named(main) ?? (rest.length ? named(rest.join(" ")) : undefined);
+    if (what) return what;
+  }
+  return undefined;
+}
+
+/** The kind of bought electronic part, motor or battery a label or a name says the part is, if it says so. */
+export function namedKind(text: string): StandInKind | undefined {
+  const what = labelNames(text);
+  return what === "accessory" ? undefined : what;
+}
+
 /** What a plain part stands in for, when it is a bought electronic part, motor or battery. */
 export function standInKind(p: EvalPart): StandInKind | undefined {
   if (p.kind !== "part" || !p.processNone || p.imported || p.hidden) return undefined;
-  const text = `${p.name.replace(/_/g, " ")} ${p.label}`;
-  const k = STAND_IN.find((s) => s.re.test(text));
-  if (k) return k;
+  // the label says more than the name: "strap_1" labelled "Battery strap", "edf" labelled with its maker's name
+  const what = labelNames(`${p.label}; ${p.name.replace(/_/g, " ")}`);
+  if (what) return what === "accessory" ? undefined : what;
   if (/^fr-?4$/i.test(p.material ?? "")) return STAND_IN.find((s) => s.kinds.includes("controller"));
   return undefined;
 }
