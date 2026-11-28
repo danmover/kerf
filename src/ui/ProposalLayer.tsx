@@ -9,6 +9,8 @@ import { ProposalOverlay, type GlassPart } from "./viewport/proposalOverlay";
 import { meshes } from "../core/engine";
 import { xformMatrix } from "../kernel/recipe";
 import { discardProposal, keepProposal, useProposal, type Proposal } from "../app/proposal";
+import { openBuildFilm, useBuildFilm } from "../app/buildFilm";
+import { useChat } from "../ai/chat";
 import { checkShift } from "../core/checkDelta";
 import { hoverParts } from "../app/view";
 import { useSettings } from "../app/settings";
@@ -27,7 +29,10 @@ const meshOf = (hash: string) => {
 };
 
 export function ProposalLayer({ scene }: { scene: SceneController }) {
-  const p = useProposal((s) => s.p);
+  // a replay of the build shows its own steps: the change waits behind it, and comes back when it closes
+  const filmOn = useBuildFilm((s) => !!s.film);
+  const waiting = useProposal((s) => s.p);
+  const p = filmOn ? null : waiting;
   const reduce = useSettings((s) => s.reduceMotion);
 
   // the glass goes over the parts as they were, which the view draws while the change waits (ui/Viewport.tsx)
@@ -83,6 +88,9 @@ export function ProposalLayer({ scene }: { scene: SceneController }) {
             <span className="pp-title">Claude's change</span>
             <span className="pp-sub">over your design as it was</span>
             <div className="pp-actions">
+              <button className="btn sm ghost" onClick={() => openBuildFilm(useChat.getState().items, p.turn)} data-tip="Watch Claude build it, step by step">
+                <Icon.Play size={12} /> Replay
+              </button>
               <button className="btn sm ghost" onClick={discardProposal} data-tip="Put the design back as it was before this reply">
                 <Icon.Undo size={13} /> Discard
               </button>

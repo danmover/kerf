@@ -11,7 +11,7 @@ const typing = (t: EventTarget | null) => t instanceof HTMLElement && (t.isConte
 
 export function PreviewBanner() {
   const preview = useProject((s) => s.preview);
-  const shown = preview && !preview.quiet;
+  const shown = preview && !preview.quiet && !preview.own;
   useEffect(() => {
     if (!shown) return;
     const onKey = (e: KeyboardEvent) => {

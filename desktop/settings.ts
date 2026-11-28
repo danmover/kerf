@@ -8,8 +8,12 @@ import { dirname, join } from "node:path";
 /** How Chromium talks to the graphics card. `auto` is Chromium's own choice: Direct3D 11 on Windows. */
 export type GraphicsBackend = "auto" | "d3d11" | "vulkan" | "gl";
 
+/** The window's own material behind Kerf's bars and panels: the system's (Mica, vibrancy) where it has one, or none. */
+export type WindowMaterial = "auto" | "none";
+
 export interface DesktopSettings {
   graphics: GraphicsBackend;
+  material: WindowMaterial;
   /** Kerf's tools for the person's own Claude Code (desktop/mcp.ts): off until they turn it on in Settings → AI */
   claudeCode: {
     enabled: boolean;
@@ -28,11 +32,23 @@ export interface WindowState {
   maximized: boolean;
 }
 
-const DEFAULTS: DesktopSettings = { graphics: "auto", claudeCode: { enabled: false, port: 47615, token: "", registered: null } };
+const DEFAULTS: DesktopSettings = { graphics: "auto", material: "auto", claudeCode: { enabled: false, port: 47615, token: "", registered: null } };
 
 /** Backends worth offering: only Windows has a real choice between them. */
 export function backendsFor(platform: NodeJS.Platform): GraphicsBackend[] {
   return platform === "win32" ? ["auto", "d3d11", "vulkan", "gl"] : ["auto"];
+}
+
+/**
+ * The material the window gets: Mica on Windows 11 from 22H2 (build 22621, the first to give it to any window),
+ * vibrancy on a Mac, none anywhere else or when turned off. `release` is os.release().
+ */
+export function materialFor(platform: NodeJS.Platform, release: string, want: WindowMaterial): "mica" | "vibrancy" | null {
+  if (want === "none") return null;
+  if (platform === "darwin") return "vibrancy";
+  if (platform !== "win32") return null;
+  const build = Number(release.split(".")[2]);
+  return Number.isFinite(build) && build >= 22621 ? "mica" : null;
 }
 
 function readJson<T>(file: string): Partial<T> {
@@ -54,6 +70,7 @@ function writeJson(file: string, v: unknown) {
 export function loadSettings(dir: string, platform: NodeJS.Platform): DesktopSettings {
   const s = { ...DEFAULTS, ...readJson<DesktopSettings>(join(dir, "desktop-settings.json")) };
   if (!backendsFor(platform).includes(s.graphics)) s.graphics = "auto";
+  if (s.material !== "none") s.material = "auto";
   const cc = (s.claudeCode ?? {}) as Partial<DesktopSettings["claudeCode"]>;
   s.claudeCode = {
     enabled: cc.enabled === true,

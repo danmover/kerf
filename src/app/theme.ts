@@ -3,9 +3,10 @@
 // in styles/theme.css, and code that draws its own colours (the 3D view, the
 // code editor, canvases) reads it with useTheme() or currentTheme().
 
-import { useLayoutEffect, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { updateSettings, useSettings, type ThemePref } from "./settings";
+import { desktop } from "./desktop";
 
 export type Theme = "dark" | "light";
 
@@ -49,7 +50,10 @@ export function applyTheme(theme: Theme) {
 /** Keep <html data-theme> in step with the setting and the device. Mounted once, in App. */
 export function useThemeSync() {
   const theme = useTheme();
+  const pref = useSettings((s) => s.theme);
   useLayoutEffect(() => applyTheme(theme), [theme]);
+  // the desktop window's frame (and its Mica or vibrancy) follow the setting, not only the system
+  useEffect(() => void desktop()?.setTheme?.(pref).catch(() => {}), [pref]);
   return theme;
 }
 

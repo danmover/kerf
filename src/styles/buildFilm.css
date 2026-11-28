@@ -1,0 +1,209 @@
+/* The build as a film: the replay bar over the 3D view (BuildFilmBar.tsx) */
+
+.replay-bar {
+  --fb-glow: 255 122 26;
+  left: 50%;
+  bottom: 18px;
+  width: min(640px, calc(100% - 32px));
+  display: grid;
+  gap: 9px;
+  padding: 10px 12px 11px;
+  border-color: rgb(var(--fb-glow) / 0.38);
+  box-shadow:
+    var(--shadow),
+    0 10px 44px -14px rgb(var(--fb-glow) / 0.4);
+}
+.replay-bar .btn.icon {
+  width: 26px;
+  padding: 0;
+  justify-content: center;
+}
+.fb-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.fb-glyph {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  color: #fff;
+  background: linear-gradient(140deg, #ffa25c, #f0661a);
+  box-shadow: 0 0 14px rgb(var(--fb-glow) / 0.5);
+}
+.fb-count {
+  flex: none;
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: var(--text-3);
+}
+.fb-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.fb-building {
+  flex: none;
+  font-size: 10px;
+  color: var(--text-3);
+  animation: fb-pulse 1.1s ease-in-out infinite;
+}
+@keyframes fb-pulse {
+  50% {
+    opacity: 0.4;
+  }
+}
+.fb-close {
+  flex: none;
+  margin-left: 2px;
+}
+.fb-transport {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.fb-play {
+  flex: none;
+}
+.fb-track {
+  position: relative;
+  flex: 1;
+  min-width: 80px;
+  height: 22px;
+  cursor: pointer;
+  touch-action: none;
+  outline: none;
+}
+.fb-track:focus-visible {
+  box-shadow: 0 0 0 2px rgb(var(--fb-glow) / 0.45);
+  border-radius: 6px;
+}
+.fb-rail,
+.fb-fill {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  height: 3px;
+  margin-top: -1.5px;
+  border-radius: 2px;
+}
+.fb-rail {
+  right: 0;
+  background: var(--line-2);
+}
+.fb-fill {
+  background: rgb(var(--fb-glow));
+  transition: width 0.25s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.fb-stop {
+  position: absolute;
+  top: 50%;
+  width: 9px;
+  height: 9px;
+  margin: -4.5px 0 0 -4.5px;
+  border-radius: 50%;
+  background: var(--bg-3);
+  border: 1.5px solid var(--line-3);
+  transition:
+    transform 0.18s,
+    background 0.18s,
+    border-color 0.18s;
+}
+.fb-stop.done {
+  background: rgb(var(--fb-glow));
+  border-color: rgb(var(--fb-glow));
+}
+.fb-stop.fail {
+  border-color: var(--fail);
+}
+.fb-stop.error {
+  background: var(--fail);
+  border-color: var(--fail);
+}
+.fb-stop.at {
+  transform: scale(1.45);
+  box-shadow: 0 0 0 3px rgb(var(--fb-glow) / 0.22);
+}
+.fb-track:hover .fb-stop:not(.at) {
+  transform: scale(1.15);
+}
+.fb-speeds {
+  display: flex;
+  flex: none;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+}
+.fb-speed {
+  height: 20px;
+  min-width: 26px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--text-3);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.fb-speed:hover {
+  color: var(--text);
+}
+.fb-speed.on {
+  background: var(--bg-4, var(--bg-3));
+  color: var(--text);
+}
+.fb-checks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.fb-export {
+  display: grid;
+  gap: 7px;
+}
+.fb-export-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.fb-export-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line-2);
+  overflow: hidden;
+}
+.fb-export-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: rgb(var(--fb-glow));
+  transition: width 0.3s;
+}
+@media (max-width: 560px) {
+  .fb-speeds {
+    display: none;
+  }
+}
+.reduce-motion .fb-fill,
+.reduce-motion .fb-stop,
+.reduce-motion .fb-export-fill {
+  transition: none;
+}
+.reduce-motion .fb-building {
+  animation: none;
+}

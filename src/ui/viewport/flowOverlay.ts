@@ -4,6 +4,7 @@
 // the scene through SceneOverlay and knows nothing else about it.
 
 import * as THREE from "three";
+import { growUniforms, GROW_FRAGMENT, GROW_PARS, Landing, sweepColours } from "./landing";
 import type { SceneOverlay } from "./scene";
 import { turbo, type RGB } from "../../analysis/colormap";
 import type { FlowField, FlowLines, FlowResult, SurfaceTemps } from "../../analysis/flow/types";
@@ -121,6 +122,8 @@ export class FlowOverlay implements SceneOverlay {
   private look: FlowLook;
   private t0 = performance.now();
   private anyInner: boolean;
+  /** coming in as the result lands: the parts' colours sweeping up, the streamlines growing */
+  private land = new Landing();
 
   constructor(
     private r: FlowResult,
@@ -132,7 +135,10 @@ export class FlowOverlay implements SceneOverlay {
     const base = { vertexColors: true, metalness: 0, roughness: 0.55, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 } as const;
     this.solidMat = new THREE.MeshStandardMaterial(base);
     this.glassMat = new THREE.MeshStandardMaterial({ ...base, transparent: true, opacity: 0.26, depthWrite: false });
+    for (const m of [this.solidMat, this.glassMat]) sweepColours(m, this.land);
     this.disposables.push(this.solidMat, this.glassMat);
+    // warm air rises: the colours come in from below
+    this.land.measure([0, 0, 1], r.surfaces.map((s) => s.positions));
     const outer = outerParts(r.surfaces);
     this.anyInner = r.surfaces.some((s) => !outer.has(s.id));
     if (look.surface)
@@ -177,6 +183,7 @@ export class FlowOverlay implements SceneOverlay {
     const spd: number[] = [];
     const tmp: number[] = [];
     const arc: number[] = [];
+    const along: number[] = [];
     const box = boxOf(L.points);
     const size = Math.max(1, ...[0, 1, 2].map((a) => box.hi[a] - box.lo[a]));
     for (let k = 0; k < n; k++) {
@@ -191,14 +198,17 @@ export class FlowOverlay implements SceneOverlay {
         // an offset per line so the pulses do not march in step
         const off = ((k * 0.618034) % 1) * size;
         arc.push(s + off, s + d + off);
+        along.push(s, s + d);
         s += d;
       }
+      this.land.longest = Math.max(this.land.longest, s);
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
     g.setAttribute("aSpeed", new THREE.Float32BufferAttribute(spd, 1));
     g.setAttribute("aTemp", new THREE.Float32BufferAttribute(tmp, 1));
     g.setAttribute("aArc", new THREE.Float32BufferAttribute(arc, 1));
+    g.setAttribute("aAlong", new THREE.Float32BufferAttribute(along, 1));
     const sc = this.scales;
     this.lineMat = new THREE.ShaderMaterial({
       transparent: true,
@@ -212,19 +222,23 @@ export class FlowOverlay implements SceneOverlay {
         uVHi: { value: sc.vHi },
         uTLo: { value: sc.tLo },
         uTHi: { value: sc.tHi },
+        ...growUniforms(this.land, size),
       },
       vertexShader: /* glsl */ `
         attribute float aSpeed;
         attribute float aTemp;
         attribute float aArc;
+        attribute float aAlong;
         varying float vSpeed;
         varying float vTemp;
         varying float vArc;
+        varying float vAlong;
         #include <clipping_planes_pars_vertex>
         void main() {
           vSpeed = aSpeed;
           vTemp = aTemp;
           vArc = aArc;
+          vAlong = aAlong;
           vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
           gl_Position = projectionMatrix * mvPosition;
           #include <clipping_planes_vertex>
@@ -239,7 +253,7 @@ export class FlowOverlay implements SceneOverlay {
         uniform float uTHi;
         varying float vSpeed;
         varying float vTemp;
-        varying float vArc;
+        varying float vArc;${GROW_PARS}
         #include <clipping_planes_pars_fragment>
         vec3 turbo(float x) {
           x = clamp(x, 0.0, 1.0);
@@ -257,7 +271,9 @@ export class FlowOverlay implements SceneOverlay {
           float ph = fract(vArc / uPeriod - uTime * uMove * 0.35);
           float pulse = smoothstep(0.0, 0.12, ph) * (1.0 - smoothstep(0.12, 0.55, ph));
           vec3 c = pow(clamp(turbo(x), 0.0, 1.0), vec3(2.2));
-          gl_FragColor = vec4(c, mix(0.3, 0.95, uMove > 0.0 ? pulse : 0.7));
+          float alpha = mix(0.3, 0.95, uMove > 0.0 ? pulse : 0.7);
+${GROW_FRAGMENT}
+          gl_FragColor = vec4(c, alpha);
         }`,
     });
     this.lineObj = new THREE.LineSegments(g, this.lineMat);
@@ -351,13 +367,26 @@ export class FlowOverlay implements SceneOverlay {
     if (reslice) this.buildSlice(this.r.field);
   }
 
-  tick(now: number): boolean {
-    if (!this.lineMat || !this.look.lines || !this.look.animate) return false;
+  finishArrival(): boolean {
+    const was = this.land.landing;
+    this.land.finish();
+    return was;
+  }
+
+  /** Come in as the result lands: the parts' colours sweep up over them and the streamlines grow (not with reduced motion). */
+  landIn(dur = 1300) {
+    this.land.start(dur);
+  }
+
+  tick(now: number, dt = 0): boolean {
+    const active = this.land.step(dt);
+    if (!this.lineMat || !this.look.lines || !this.look.animate) return active;
     this.lineMat.uniforms.uTime.value = (now - this.t0) / 1000;
     return true;
   }
 
   still() {
+    this.land.hold();
     if (this.lineMat) this.lineMat.uniforms.uTime.value = 0.35;
   }
 

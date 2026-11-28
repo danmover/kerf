@@ -653,6 +653,33 @@ a:hover {
   overflow: hidden;
   white-space: nowrap;
 }
+/* The window's own material behind Kerf's chrome: Mica on Windows 11, vibrancy on a Mac (desktop/main.ts; Settings →
+   Display → See-through window). The 3D view stays solid; the bars and the panels round it let the desktop's tint
+   through, the bars more than the panels, whose text sits on cards of their own. */
+html[data-material] body,
+html[data-material] .app {
+  background: transparent;
+}
+html[data-material] .topbar {
+  background: linear-gradient(180deg, rgb(var(--bg-2-rgb) / 0.46), rgb(var(--bg-1-rgb) / 0.58));
+}
+html[data-material] .statusbar {
+  background: rgb(var(--bg-1-rgb) / 0.5);
+}
+html[data-material] .panel,
+html[data-material] .dock {
+  background: rgb(var(--bg-1-rgb) / 0.76);
+}
+html[data-material] .lp-rail {
+  background: rgb(var(--bg-1-rgb) / 0.6);
+}
+html[data-material] .topbar,
+html[data-material] .statusbar,
+html[data-material] .panel,
+html[data-material] .dock,
+html[data-material] .lp-rail {
+  transition: background-color 0.3s var(--ease);
+}
 .statusbar .seg {
   display: flex;
   align-items: center;

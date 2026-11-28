@@ -59,6 +59,8 @@ import { SimLayer } from "./sim/SimLayer";
 import { WiringLayer } from "./WiringLayer";
 import { FitLayer, playFitting, useFitView } from "./FitLayer";
 import { ProposalLayer } from "./ProposalLayer";
+import { BuildFilmBar } from "./BuildFilmBar";
+import { useBuildFilm } from "../app/buildFilm";
 import { PmiButton, PmiLayer } from "./PmiLayer";
 import { hasFitting } from "../analysis/fitting";
 import { toggleWiring, useWiringView } from "./wiringView";
@@ -110,8 +112,13 @@ export function Viewport() {
   const scrubAt = useScrub((s) => (s.plan ? `${s.plan.block}:${s.plan.hash}:${s.at}` : ""));
   const stagesV = useStages((s) => s.v);
   // a change of Claude's waiting to be kept (app/proposal.ts): the parts as they were, the change over them as glass
-  const proposing = useProposal((s) => s.p?.turn ?? "");
+  // a replay of Claude's build shows its own steps: a change waiting to be kept waits behind it
+  const filmOn = useBuildFilm((s) => !!s.film);
+  const proposingTurn = useProposal((s) => s.p?.turn ?? "");
+  const proposing = filmOn ? "" : proposingTurn;
   const proposedFor = useRef("");
+  // a part picked in the 3D view, not from a list (only a list's pick brings the camera to it)
+  const pickedInView = useRef(false);
   const interferences = useDesign((s) => s.interferences);
   const kernelStatus = useDesign((s) => s.kernelStatus);
   const kernelError = useDesign((s) => s.kernelError);
@@ -239,6 +246,8 @@ export function Viewport() {
         closeSpot();
         return select([]);
       }
+      // picked here: the camera stays (a pick from a list brings the part into view)
+      pickedInView.current = true;
       if (additive) select(s.selected.includes(id) ? s.selected.filter((x) => x !== id) : [...s.selected, id]);
       else select([id]);
       const part = useDesign.getState().model?.parts.find((p) => p.id === id);
@@ -282,6 +291,8 @@ export function Viewport() {
       sectionThrough: (point, normal) => c.sectionThrough(point, normal),
       film: (o) => c.beginFilm(o),
       skipEffects: () => c.skipEffects(),
+      canvas: () => c.renderer.domElement,
+      onRendered: (fn) => c.onRendered(fn),
     });
     setScene(c);
     return () => {
@@ -331,6 +342,13 @@ export function Viewport() {
     proposedFor.current = scrubAt ? "" : proposing;
     during("3D view: taking in the parts", () => ctl.current?.setParts(shown.parts, shown.meshes, { building, quiet }));
   }, [model, meshVersion, scene, building, scrubAt, scrubAt ? stagesV : 0, proposing]);
+  // a part picked from a list (the parts tree, the checks, find) comes into view if it is off screen or too small
+  const selectedKey = view.selected.join("|");
+  useEffect(() => {
+    const here = pickedInView.current;
+    pickedInView.current = false;
+    if (!here && selectedKey) ctl.current?.showPicked(selectedKey.split("|"));
+  }, [selectedKey]);
   // scrubbing a part's build shows the design as it is, with the change: that keeps it
   useEffect(() => {
     if (scrubAt && proposing) keepProposal();
@@ -402,7 +420,7 @@ export function Viewport() {
   }, [view.hiddenIds, soloIds, view.selected, view.hovered, view.focusParts, view.isolate, view.xray, settings.edges, settings.grid, reduceMotion, model, meshVersion, scene]);
 
   // while Claude builds, the camera goes to see a change out of view and comes back
-  useEffect(() => ctl.current?.setFollowChanges(claudeBusy), [claudeBusy, scene]);
+  useEffect(() => ctl.current?.setFollowChanges(claudeBusy || filmOn), [claudeBusy, filmOn, scene]);
 
   // a check's result lands on its parts: a new failure pulses red, one put right green (not the first report of a design)
   const lastFails = useRef<{ project: string | undefined; fails: Map<string, string[]> } | null>(null);
@@ -666,6 +684,7 @@ export function Viewport() {
       </LayerBoundary>
       <LayerBoundary label="Claude's change" retry={model}>
         {scene && !inSketch && <ProposalLayer scene={scene} />}
+        {scene && !inSketch && <BuildFilmBar />}
       </LayerBoundary>
       <LayerBoundary label="Dimensions" retry={model}>
         {scene && !inSketch && <PmiLayer scene={scene} />}

@@ -9,6 +9,10 @@ contextBridge.exposeInMainWorld("kerfDesktop", {
   setGraphics: (backend: string) => ipcRenderer.invoke("kerf:set-graphics", backend),
   relaunch: () => ipcRenderer.invoke("kerf:relaunch"),
   graphicsFailed: () => ipcRenderer.invoke("kerf:graphics-failed"),
+  /** the window's own material behind Kerf's chrome: "auto" (Mica, vibrancy) or "none"; answers the material now on */
+  setMaterial: (m: string) => ipcRenderer.invoke("kerf:set-material", m),
+  /** the window's frame follows Kerf's theme: "dark", "light" or "system" */
+  setTheme: (t: string) => ipcRenderer.invoke("kerf:set-theme", t),
   /** who is signed in (desktop/access/), signing out, and the owner's account tools */
   access: {
     info: () => ipcRenderer.invoke("kerf:access-info"),

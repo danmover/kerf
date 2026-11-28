@@ -212,6 +212,7 @@ uniform vec3 uHover;
 uniform float uSelAmt;
 uniform float uSelFill;
 uniform float uHoverAmt;
+uniform float uHalo;
 uniform float uMask;
 uniform float uPx;
 uniform float uTime;
@@ -279,6 +280,19 @@ void main() {
     outc = mix(outc, uSel, selEdge * uSelAmt);
     outc = mix(outc, uSel, hidEdge * 0.5 * uSelAmt);
     outc = mix(outc, uHover, (m.g * 0.07 + hovEdge * 0.75) * uHoverAmt * (1.0 - m.r));
+    // a soft glow round what is selected: three rings further out, turned a different way at each pixel so the glow
+    // has no steps, each counting how much of it the selection covers (so it fades with the distance from the part)
+    float haloAmt = uHalo * uSelAmt;
+    if (haloAmt > 0.003) {
+      float halo = 0.0;
+      float turn = hash(gl_FragCoord.xy) * 0.5235988;
+      for (int i = 0; i < 12; i++) {
+        float ang = float(i) * 0.5235988 + turn;
+        vec2 dir = vec2(cos(ang), sin(ang)) * px;
+        halo += texture2D(tMask, vUv + dir * 4.5).r * 0.5 + texture2D(tMask, vUv + dir * 9.0).r * 0.32 + texture2D(tMask, vUv + dir * 14.0).r * 0.18;
+      }
+      outc = mix(outc, uSel, halo / 12.0 * (1.0 - m.r) * haloAmt);
+    }
   }
 
   float v = length((vUv - 0.5) * vec2(aspect * 0.8, 1.0));
@@ -465,6 +479,7 @@ export class RenderPipeline {
     uSelAmt: { value: 0 },
     uSelFill: { value: 1 },
     uHoverAmt: { value: 0 },
+    uHalo: { value: 0 },
     uMask: { value: 0 },
     uPx: { value: 1 },
     uTime: { value: 0 },
@@ -815,7 +830,7 @@ export class RenderPipeline {
    * Draw the finished frame into `target` (null: the canvas). `transparent`
    * leaves the background clear (material swatches).
    */
-  composite(target: THREE.WebGLRenderTarget | null, opts: { mask?: boolean; selAmt?: number; selFill?: number; hoverAmt?: number; transparent?: boolean; time?: number } = {}) {
+  composite(target: THREE.WebGLRenderTarget | null, opts: { mask?: boolean; selAmt?: number; selFill?: number; hoverAmt?: number; halo?: number; transparent?: boolean; time?: number } = {}) {
     const look = this.look;
     const useBloom = look.bloom > 0.001;
     if (useBloom) this.updateBloom();
@@ -838,6 +853,7 @@ export class RenderPipeline {
     u.uSelAmt.value = opts.selAmt ?? 0;
     u.uSelFill.value = opts.selFill ?? 1;
     u.uHoverAmt.value = opts.hoverAmt ?? 0;
+    u.uHalo.value = opts.halo ?? 0;
     u.uPx.value = this.pixelRatio;
     u.uTime.value = opts.time ?? 0;
     u.uEncode.value = target?.texture.colorSpace === THREE.SRGBColorSpace ? 0 : 1;

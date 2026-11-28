@@ -126,6 +126,10 @@ export interface ViewportApi {
   film(opts: { width: number; height: number; look?: string; fine?: boolean }): FilmView;
   /** jump every 3D effect still playing (parts arriving, changes, pulses) to its end; true when one was */
   skipEffects(): boolean;
+  /** the canvas the view draws on */
+  canvas(): HTMLCanvasElement;
+  /** called straight after each frame is drawn, while the canvas still holds it (the build film records this way); returns the way to stop */
+  onRendered(fn: () => void): () => void;
 }
 
 let api: ViewportApi | null = null;

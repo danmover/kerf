@@ -113,7 +113,8 @@ export class ResultsOverlay implements SceneOverlay {
   private material: THREE.MeshStandardMaterial;
   /** the lowest and highest the result reaches (world z), for its sweep in */
   private zSpan: [number, number] = [0, 1];
-  private sweep: { t0: number; dur: number } | null = null;
+  /** ms of frames drawn so far (at most 50 a frame, so a frame held up by a shader compile slows it rather than skipping it) */
+  private sweep: { t: number; dur: number } | null = null;
   private ghostMat: THREE.LineBasicMaterial;
   private uniforms = {
     uScale: { value: 0 },
@@ -385,16 +386,19 @@ export class ResultsOverlay implements SceneOverlay {
 
   /** Sweep the result's colours up over the model, as it lands (not with reduced motion). */
   sweepIn(dur = 950) {
-    this.sweep = { t0: performance.now(), dur };
+    this.sweep = { t: 0, dur };
     const pad = (this.zSpan[1] - this.zSpan[0]) * 0.04 + 0.5;
     this.uniforms.uReveal.value.set(this.zSpan[0] - pad, this.zSpan[1] - this.zSpan[0] + 2 * pad, 0, 1);
   }
 
-  tick(now: number): boolean {
+  tick(now: number, dt = 0): boolean {
     // the section plane moves as it slides in: marks on the side it cuts away go with it
     let active = this.cut ? this.hideCutMarks() : false;
     if (this.sweep) {
-      const k = (now - this.sweep.t0) / this.sweep.dur;
+      // back on after a still picture (still)
+      this.uniforms.uReveal.value.w = 1;
+      this.sweep.t += Math.min(50, Math.max(0, dt * 1000));
+      const k = this.sweep.t / this.sweep.dur;
       if (k >= 1) {
         this.sweep = null;
         this.uniforms.uReveal.value.w = 0;
@@ -424,8 +428,16 @@ export class ResultsOverlay implements SceneOverlay {
     return active;
   }
 
-  still() {
+  /** A result still sweeping in jumps to its end (Esc); true when one was. */
+  finishArrival(): boolean {
+    const was = !!this.sweep;
     this.sweep = null;
+    this.uniforms.uReveal.value.w = 0;
+    return was;
+  }
+
+  still() {
+    // the finished look for the picture; a sweep still going carries on next frame
     this.uniforms.uReveal.value.w = 0;
     this.uniforms.uScale.value = this.modeShown() !== null ? this.modeAmp : this.cfg.scale;
     for (const s of this.spots) s.scale.setScalar(s.userData.base);

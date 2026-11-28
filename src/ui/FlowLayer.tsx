@@ -12,6 +12,7 @@ import { showAirflow, useAirflow } from "../analysis/aeroRuntime";
 import { showResults, useAnalysis } from "../analysis/runtime";
 import { gradientCss } from "../analysis/colormap";
 import { useSettings } from "../app/settings";
+import { reduceMotionNow } from "../app/motion";
 import { fmtNum } from "../lang/values";
 import { Icon } from "./icons";
 import "../styles/analysis.css";
@@ -45,9 +46,14 @@ export function FlowLayer({ scene }: { scene: SceneController }) {
   }, [shown, airShown, resShown]);
 
   const drawn = shown ? result : undefined;
+  const wasDrawn = useRef<typeof drawn>(undefined);
   useEffect(() => {
+    const was = wasDrawn.current;
+    wasDrawn.current = drawn;
     if (!drawn) return;
     const o = new FlowOverlay(drawn, { ...look });
+    // a result comes in as it lands or is shown (not again when only the parts' colouring is turned on or off)
+    if (was !== drawn && !reduceMotionNow()) o.landIn();
     ov.current = o;
     scene.addOverlay(o);
     return () => {

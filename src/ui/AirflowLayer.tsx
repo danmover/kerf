@@ -9,6 +9,7 @@ import { AirflowOverlay, LiveFlowOverlay } from "./viewport/airflowOverlay";
 import { showAirflow, useAirflow } from "../analysis/aeroRuntime";
 import { gradientCss } from "../analysis/colormap";
 import { useSettings } from "../app/settings";
+import { reduceMotionNow } from "../app/motion";
 import { fmtNum, fmtSig } from "../lang/values";
 import { Icon } from "./icons";
 import "../styles/analysis.css";
@@ -34,9 +35,14 @@ export function AirflowLayer({ scene }: { scene: SceneController }) {
   // the overlay is rebuilt when the coloured surface comes or goes (it then draws the parts instead of the solids)
   const coloured = surface !== "none";
 
+  const wasResult = useRef<typeof result>(undefined);
   useEffect(() => {
+    const was = wasResult.current;
+    wasResult.current = y ? result : undefined;
     if (!y) return;
     const o = new AirflowOverlay(y, { ...look });
+    // a result comes in as it lands or is shown (not again for another yaw angle, or when the colouring is turned on or off)
+    if (was !== result && !reduceMotionNow()) o.landIn();
     ov.current = o;
     scene.addOverlay(o);
     return () => {

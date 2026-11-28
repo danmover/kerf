@@ -76,8 +76,9 @@ export function discardProposal() {
   useProposal.setState({ p: null });
 }
 
-// the design changed some other way (an edit, a message to Claude, a preview, another design): the change stays
+// the design changed some other way (an edit, a message to Claude, a preview, another design): the change stays.
+// Replaying the build (a view of its own) only looks: the change still waits when it closes.
 useDesign.subscribe((s) => {
   const p = useProposal.getState().p;
-  if (p && s.source !== p.after) useProposal.setState({ p: null });
+  if (p && s.source !== p.after && !useProject.getState().preview?.own) useProposal.setState({ p: null });
 });

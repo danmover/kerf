@@ -6,6 +6,7 @@ import { AnimatePresence, animate, motion, useMotionValue, useTransform } from "
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useChat, revertTurn, type ChatItem } from "../ai/chat";
 import { discardProposal, keepProposal, useProposal } from "../app/proposal";
+import { openBuildFilm, useBuildFilm } from "../app/buildFilm";
 import { changesBetween, type PartChange } from "../core/changes";
 import { diffStats } from "../core/sourceEdit";
 import { evaluateOnly } from "../core/engine";
@@ -34,6 +35,7 @@ export function ChangeCard({ it, compact }: { it: TurnItem; compact?: boolean })
   // shown over the design as it was, waiting to be kept or discarded (app/proposal.ts)
   const waiting = useProposal((s) => s.p?.turn === it.id);
   const busy = useChat((s) => s.busy);
+  const filmOn = useBuildFilm((s) => s.film?.turn === it.id);
   const { model: real } = useRealModel();
   useEffect(() => () => endPreview(key), [key]);
   const live = useMemo(() => new Set(real?.parts.map((p) => p.id)), [real]);
@@ -58,6 +60,11 @@ export function ChangeCard({ it, compact }: { it: TurnItem; compact?: boolean })
         {waiting && (
           <button className="btn sm primary" onClick={keepProposal} data-tip="Keep the change: it lands in the design">
             <Icon.Check size={12} /> Keep
+          </button>
+        )}
+        {!it.reverted && (
+          <button className={`btn sm ${filmOn ? "" : "ghost"}`} disabled={busy} aria-pressed={filmOn} onClick={() => openBuildFilm(useChat.getState().items, it.id)} data-tip="Replay the build step by step in the 3D view, or save it as a clip">
+            <Icon.Play size={12} /> Replay
           </button>
         )}
         {!it.reverted && !waiting && (

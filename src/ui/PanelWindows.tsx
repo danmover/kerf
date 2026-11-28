@@ -42,16 +42,17 @@ const isTyping = (t: EventTarget | null) => t instanceof Element && !!t.closest(
 /** Makes an empty window a home for a panel: the app's styles (kept in step), its theme and a root to draw in. */
 function prepare(w: Window, title: string): { root: HTMLElement; stop: () => void } {
   const d = w.document;
-  d.title = `${title} · Kerf`;
   const html = d.documentElement;
   const syncRoot = () => {
-    for (const a of Array.from(document.documentElement.attributes)) html.setAttribute(a.name, a.value);
+    // (a window of its own has no Mica or vibrancy behind it: it stays solid)
+    for (const a of Array.from(document.documentElement.attributes)) if (a.name !== "data-material") html.setAttribute(a.name, a.value);
     d.body.className = document.body.className;
   };
   for (const n of Array.from(d.head.childNodes)) n.remove();
   const meta = d.createElement("meta");
   meta.setAttribute("charset", "utf-8");
   d.head.appendChild(meta);
+  d.title = `${title} · Kerf`;
   // the app's stylesheets: copied now, and as more load (a lazily loaded part brings its own) or change (while developing)
   const copies = new Map<Node, Node>();
   const isStyle = (n: Node): n is HTMLStyleElement | HTMLLinkElement => n.nodeName === "STYLE" || (n.nodeName === "LINK" && (n as HTMLLinkElement).rel === "stylesheet");

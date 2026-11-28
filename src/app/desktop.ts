@@ -15,7 +15,13 @@ export interface DesktopInfo {
   backends: GraphicsBackend[];
   /** the backend Kerf switched back to Auto from at this launch because it couldn't start 3D, or "" */
   resetFrom?: string;
+  /** the window's own material behind the chrome now (Windows 11's Mica, a Mac's vibrancy), or null; missing from older desktop apps */
+  material?: WindowMaterial | null;
+  /** this computer has a material to offer */
+  materials?: boolean;
 }
+
+export type WindowMaterial = "mica" | "vibrancy";
 
 /** Kerf's tools served to the person's own Claude Code (desktop/mcp.ts). */
 export interface ClaudeCodeInfo {
@@ -116,6 +122,9 @@ export interface DesktopBridge {
   relaunch(): Promise<void>;
   /** tells the app this launch has no hardware WebGL 2; with a backend chosen in Settings it goes back to Auto and restarts */
   graphicsFailed?(): Promise<{ relaunching: boolean }>;
+  /** turn the window's material on ("auto") or off; answers the material now on */
+  setMaterial?(want: "auto" | "none"): Promise<WindowMaterial | null>;
+  setTheme?(theme: "dark" | "light" | "system"): Promise<void>;
   claudeCode: ClaudeCodeBridge;
   /** missing from desktop apps built before sign-in existed */
   access?: AccessBridge;
@@ -123,6 +132,19 @@ export interface DesktopBridge {
 
 export function desktop(): DesktopBridge | null {
   return (window as unknown as { kerfDesktop?: DesktopBridge }).kerfDesktop ?? null;
+}
+
+/** Let the window's material show through Kerf's chrome (styles: html[data-material]), or stop it. */
+export function showMaterial(m: WindowMaterial | null | undefined) {
+  const root = document.documentElement;
+  if (m) root.dataset.material = m;
+  else delete root.dataset.material;
+}
+
+/** At desktop startup: the window's material, as the desktop app put it on. */
+export async function startWindowMaterial() {
+  const info = await desktop()?.info().catch(() => null);
+  showMaterial(info?.material);
 }
 
 /** WebGL 2's renderer string ("ANGLE (AMD, …)"), or null when WebGL 2 can't start at all. */

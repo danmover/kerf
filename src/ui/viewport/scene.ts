@@ -68,6 +68,8 @@ const SWEEP_FRONT_MS = 720;
 const EDGE_SWEEPS_MAX = 4;
 /** How long a check's result pulses on its parts, ms */
 const PULSE_MS = 950;
+/** How strongly the soft glow round a selected part tints what is next to it (0: none) */
+const SELECT_GLOW = 0.6;
 /** A change the camera goes to see: how long it takes to get there, stays, and comes back, ms */
 const VISIT_GO_MS = 650;
 const VISIT_STAY_MS = 1100;
@@ -267,8 +269,10 @@ export interface SceneOverlay {
   tick?(now: number, dt: number): boolean;
   /** the section planes in use, or null */
   setClipping?(planes: THREE.Plane[] | null): void;
-  /** jump to the end state of any animation, for a still image */
+  /** jump to the end state of any animation, for a still image (an arrival carries on from where it was next frame) */
   still?(): void;
+  /** a result still arriving (sweeping in, growing) jumps to its end; true when one was (Esc) */
+  finishArrival?(): boolean;
   /** parts shown faded while the overlay is on (covers over what it draws), with their opacity; they can't be picked */
   readonly ghosts?: ReadonlyMap<string, number>;
   /** what the overlay draws along a ray, so a click or hover there goes to it rather than to a part behind */
@@ -1866,8 +1870,11 @@ export class SceneController {
 
   /** Skip what is playing (Esc): every effect jumps to its end, and a camera gone to see a change comes back at once. */
   skipEffects(): boolean {
+    let arrived = false;
+    for (const o of this.overlays) if (o.finishArrival?.()) arrived = true;
+    if (arrived) this.needComposite = true;
     const any = this.effectsRunning() || !!this.visit;
-    if (!any) return false;
+    if (!any) return arrived;
     this.finishEffects();
     if (this.visit) {
       const v = this.visit;
@@ -2721,6 +2728,50 @@ export class SceneController {
     this.changed = true;
   }
 
+  /**
+   * Bring parts picked from a list (the parts tree, the checks, find) into view: when they are off screen, mostly
+   * outside it or too small to make out, the camera flies to them the way it looks now and stays there, with some of
+   * what is round them in view; when they are well in view it stays where it is.
+   */
+  showPicked(ids: string[]) {
+    if (this.filming || this.sketching || !ids.length) return;
+    const box = new THREE.Box3();
+    for (const id of ids) {
+      const p = this.parts.get(id);
+      if (p && !p.removing && p.group.visible) box.union(new THREE.Box3().expandByObject(p.group));
+    }
+    if (box.isEmpty()) return;
+    this.camera.updateMatrixWorld();
+    const v = new THREE.Vector3();
+    let x0 = Infinity,
+      x1 = -Infinity,
+      y0 = Infinity,
+      y1 = -Infinity,
+      behind = false;
+    for (let i = 0; i < 8; i++) {
+      v.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z);
+      // a corner behind the camera: not in view
+      if (v.clone().applyMatrix4(this.camera.matrixWorldInverse).z > -this.camera.near) behind = true;
+      v.project(this.camera);
+      x0 = Math.min(x0, v.x);
+      x1 = Math.max(x1, v.x);
+      y0 = Math.min(y0, v.y);
+      y1 = Math.max(y1, v.y);
+    }
+    const area = Math.max(1e-6, (x1 - x0) * (y1 - y0));
+    const shown = (Math.max(0, Math.min(x1, 0.94) - Math.max(x0, -0.94)) * Math.max(0, Math.min(y1, 0.94) - Math.max(y0, -0.94))) / area;
+    const big = Math.max(x1 - x0, y1 - y0) / 2;
+    if (!behind && shown > 0.85 && big > 0.07) return;
+    // frame it with some of what is round it: at least a fifth of the model across
+    const size = box.getSize(new THREE.Vector3()).length();
+    const whole = this.bounds.isEmpty() ? size : this.bounds.getSize(new THREE.Vector3()).length();
+    const across = Math.min(Math.max(size * 2.2, whole * 0.2), Math.max(size, whole));
+    const c = box.getCenter(new THREE.Vector3());
+    const half = (across / Math.sqrt(3)) * 0.5;
+    this.takeCamera();
+    this.fit("current", true, new THREE.Box3(c.clone().subScalar(half), c.clone().addScalar(half)));
+  }
+
   /** The user has taken the camera: stop any move towards a view, the first framing and the turntable. */
   takeCamera() {
     this.camAnim = null;
@@ -3546,7 +3597,7 @@ export class SceneController {
         if (!this.focusCheck || this.focusCheck.has(i.id)) mm.opacity = pulse;
       }
     }
-    this.pipe.composite(null, { mask: true, selAmt: this.selAmt, selFill: this.selFill, hoverAmt: this.hoverAmt, time: now / 1000 });
+    this.pipe.composite(null, { mask: true, selAmt: this.selAmt, selFill: this.selFill, hoverAmt: this.hoverAmt, halo: SELECT_GLOW * this.selFill, time: now / 1000 });
     r.setRenderTarget(null);
     const marks = this.processMarks && this.photoMix > 0;
     if (this.overlays.size || marks) this.overlayDepth();

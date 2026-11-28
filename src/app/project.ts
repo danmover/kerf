@@ -34,6 +34,8 @@ export interface Preview {
   apply?: () => void;
   /** no banner (live adjustment while dragging a value) */
   quiet?: boolean;
+  /** shown by a view with its own bar instead of the banner (the build film) */
+  own?: boolean;
 }
 
 interface ProjectState {

@@ -26,7 +26,7 @@ import { AccessEditor } from "./make/AccessEditor";
 import { MachineEditor } from "./make/MachineEditor";
 import "../styles/make.css";
 import { onStall, stallReport, stallSummary, STALL_MS } from "../app/stalls";
-import { desktop, graphicsCard, isSoftwareRenderer, type ClaudeCodeInfo, type ClaudeCodeReport, type DesktopInfo, type GraphicsBackend } from "../app/desktop";
+import { desktop, graphicsCard, isSoftwareRenderer, showMaterial, type ClaudeCodeInfo, type ClaudeCodeReport, type DesktopInfo, type GraphicsBackend } from "../app/desktop";
 import { MOUSE_SCHEMES, MOUSE_SCHEME_IDS, type MouseScheme } from "../app/mouse";
 
 const TABS: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
@@ -680,6 +680,11 @@ function GraphicsSettings() {
     await app?.setGraphics(b);
     setInfo((i) => i && { ...i, graphics: b });
   };
+  const seeThrough = async (on: boolean) => {
+    const m = (await app?.setMaterial?.(on ? "auto" : "none").catch(() => null)) ?? null;
+    showMaterial(m);
+    setInfo((i) => i && { ...i, material: m });
+  };
   return (
     <Section title="Graphics">
       <Row
@@ -697,6 +702,14 @@ function GraphicsSettings() {
       {info && info.backends.length > 1 && (
         <Row t="Graphics backend" d={BACKENDS[info.graphics].d}>
           <Segmented id="graphics-backend" value={info.graphics} options={info.backends.map((b) => ({ value: b, label: BACKENDS[b].label }))} onChange={(v) => void choose(v)} />
+        </Row>
+      )}
+      {info?.materials && app?.setMaterial && (
+        <Row
+          t="See-through window"
+          d={`Your desktop shows faintly through Kerf's bars and panels (${info.platform === "darwin" ? "vibrancy" : "Mica"}), as in the system's own apps. Off: solid colours.`}
+        >
+          <Toggle on={!!info.material} onChange={(v) => void seeThrough(v)} label="See-through window" />
         </Row>
       )}
       {info && info.graphics !== info.running && (

@@ -6,6 +6,7 @@
 // Plugs into the scene through SceneOverlay and knows nothing else about it.
 
 import * as THREE from "three";
+import { growUniforms, GROW_FRAGMENT, GROW_PARS, Landing, sweepColours } from "./landing";
 import type { SceneOverlay } from "./scene";
 import { divergingColor, turbo, type RGB } from "../../analysis/colormap";
 import type { FlowVolume, IsoSurface, Lines, SurfaceField, YawResult } from "../../analysis/aero/types";
@@ -43,6 +44,18 @@ function maxCf(y: YawResult): number {
   return Math.max(1e-6, v[Math.floor(0.97 * (v.length - 1))] ?? 1e-3);
 }
 
+/** The way the air goes: the streamlines' ends less their starts, summed (along +x when there are none). */
+function windOf(L: Lines): [number, number, number] {
+  const w = [0, 0, 0];
+  for (let k = 0; k + 1 < L.starts.length; k++) {
+    const a = 3 * L.starts[k];
+    const b = 3 * (L.starts[k + 1] - 1);
+    if (b <= a) continue;
+    for (let ax = 0; ax < 3; ax++) w[ax] += L.points[b + ax] - L.points[a + ax];
+  }
+  return Math.hypot(w[0], w[1], w[2]) > 1e-9 ? [w[0], w[1], w[2]] : [1, 0, 0];
+}
+
 export class AirflowOverlay implements SceneOverlay {
   readonly object = new THREE.Group();
   readonly replaces: Set<string>;
@@ -56,6 +69,8 @@ export class AirflowOverlay implements SceneOverlay {
   private look: AirflowLook;
   private t0 = performance.now();
   private cfMax: number;
+  /** coming in as the result lands: the parts' colours sweeping downstream, the streamlines growing */
+  private land = new Landing();
 
   constructor(
     private y: YawResult,
@@ -67,6 +82,7 @@ export class AirflowOverlay implements SceneOverlay {
     this.replaces = new Set(look.surface === "none" ? [] : y.surface.filter((s) => !s.extra).map((s) => s.id));
     const mat = new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0, roughness: 0.55, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
     const riderMat = new THREE.MeshStandardMaterial({ color: 0x8a919c, metalness: 0, roughness: 0.75 });
+    sweepColours(mat, this.land);
     this.disposables.push(mat, riderMat);
     for (const s of y.surface) {
       if (look.surface === "none" && !s.extra) continue;
@@ -86,6 +102,8 @@ export class AirflowOverlay implements SceneOverlay {
       this.disposables.push(g);
     }
     this.colourSurfaces();
+    // the colours arrive with the wind: downstream, the way the streamlines run
+    this.land.measure(windOf(y.streamlines), y.surface.map((s) => s.positions));
     this.buildLines(y.streamlines);
     this.wakeObj = this.iso(y.wake, 0.42);
     this.vortObj = this.iso(y.vortices, 0.8);
@@ -118,6 +136,9 @@ export class AirflowOverlay implements SceneOverlay {
     const pos: number[] = [];
     const spd: number[] = [];
     const arc: number[] = [];
+    const along: number[] = [];
+    let lo = [Infinity, Infinity, Infinity];
+    let hi = [-Infinity, -Infinity, -Infinity];
     for (let k = 0; k < n; k++) {
       let s = 0;
       for (let i = L.starts[k]; i + 1 < L.starts[k + 1]; i++) {
@@ -128,26 +149,37 @@ export class AirflowOverlay implements SceneOverlay {
         spd.push(L.speed[i], L.speed[i + 1]);
         // a random offset per line so the pulses do not march in step
         arc.push(s + k * 137.0, s + d + k * 137.0);
+        along.push(s, s + d);
+        for (let ax = 0; ax < 3; ax++) {
+          lo[ax] = Math.min(lo[ax], L.points[a + ax]);
+          hi[ax] = Math.max(hi[ax], L.points[a + ax]);
+        }
         s += d;
       }
+      this.land.longest = Math.max(this.land.longest, s);
     }
+    const size = Math.max(1, hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
     g.setAttribute("aSpeed", new THREE.Float32BufferAttribute(spd, 1));
     g.setAttribute("aArc", new THREE.Float32BufferAttribute(arc, 1));
+    g.setAttribute("aAlong", new THREE.Float32BufferAttribute(along, 1));
     this.lineMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
-      uniforms: { uTime: { value: 0 }, uPeriod: { value: 260 }, uMove: { value: 1 } },
+      uniforms: { uTime: { value: 0 }, uPeriod: { value: 260 }, uMove: { value: 1 }, ...growUniforms(this.land, size) },
       vertexShader: /* glsl */ `
         attribute float aSpeed;
         attribute float aArc;
+        attribute float aAlong;
         varying float vSpeed;
         varying float vArc;
+        varying float vAlong;
         #include <clipping_planes_pars_vertex>
         void main() {
           vSpeed = aSpeed;
           vArc = aArc;
+          vAlong = aAlong;
           vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
           gl_Position = projectionMatrix * mvPosition;
           #include <clipping_planes_vertex>
@@ -157,7 +189,7 @@ export class AirflowOverlay implements SceneOverlay {
         uniform float uPeriod;
         uniform float uMove;
         varying float vSpeed;
-        varying float vArc;
+        varying float vArc;${GROW_PARS}
         #include <clipping_planes_pars_fragment>
         vec3 turbo(float x) {
           x = clamp(x, 0.0, 1.0);
@@ -174,7 +206,9 @@ export class AirflowOverlay implements SceneOverlay {
           float ph = fract(vArc / uPeriod - uTime * uMove);
           float pulse = smoothstep(0.0, 0.12, ph) * (1.0 - smoothstep(0.12, 0.55, ph));
           vec3 c = pow(clamp(turbo(vSpeed / 1.5), 0.0, 1.0), vec3(2.2));
-          gl_FragColor = vec4(c, mix(0.28, 0.95, uMove > 0.0 ? pulse : 0.7));
+          float alpha = mix(0.28, 0.95, uMove > 0.0 ? pulse : 0.7);
+${GROW_FRAGMENT}
+          gl_FragColor = vec4(c, alpha);
         }`,
     });
     this.lineObj = new THREE.LineSegments(g, this.lineMat);
@@ -267,13 +301,26 @@ export class AirflowOverlay implements SceneOverlay {
     if (reslice) this.buildSlice(this.y.volume);
   }
 
-  tick(now: number): boolean {
-    if (!this.lineMat || !this.look.lines || !this.look.animate) return false;
+  finishArrival(): boolean {
+    const was = this.land.landing;
+    this.land.finish();
+    return was;
+  }
+
+  /** Come in as the result lands: the parts' colours sweep downstream and the streamlines grow (not with reduced motion). */
+  landIn(dur = 1300) {
+    this.land.start(dur);
+  }
+
+  tick(now: number, dt = 0): boolean {
+    const active = this.land.step(dt);
+    if (!this.lineMat || !this.look.lines || !this.look.animate) return active;
     this.lineMat.uniforms.uTime.value = (now - this.t0) / 1000;
     return true;
   }
 
   still() {
+    this.land.hold();
     if (this.lineMat) this.lineMat.uniforms.uTime.value = 0.35;
   }
 

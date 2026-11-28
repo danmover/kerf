@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { cardName, isSoftwareRenderer } from "../src/app/desktop";
+import { materialFor } from "../desktop/settings";
 
 describe("graphics card name", () => {
   it("reads the card from ANGLE's renderer strings", () => {
@@ -25,5 +26,21 @@ describe("software rendering", () => {
     expect(isSoftwareRenderer("ANGLE (AMD, AMD Radeon RX 7800 XT (0x0000747E) Direct3D11 vs_5_0 ps_5_0, D3D11)")).toBe(false);
     expect(isSoftwareRenderer("AMD Radeon RX 7800 XT")).toBe(false);
     expect(isSoftwareRenderer("Apple M2")).toBe(false);
+  });
+});
+
+describe("window material", () => {
+  it("is Mica on Windows 11 from 22H2 and vibrancy on a Mac", () => {
+    expect(materialFor("win32", "10.0.22621", "auto")).toBe("mica");
+    expect(materialFor("win32", "10.0.26100", "auto")).toBe("mica");
+    expect(materialFor("darwin", "24.1.0", "auto")).toBe("vibrancy");
+  });
+  it("is none on Windows 10 and older Windows 11, on Linux, and when turned off", () => {
+    expect(materialFor("win32", "10.0.19045", "auto")).toBe(null);
+    expect(materialFor("win32", "10.0.22000", "auto")).toBe(null);
+    expect(materialFor("linux", "6.8.0", "auto")).toBe(null);
+    expect(materialFor("win32", "10.0.26100", "none")).toBe(null);
+    expect(materialFor("darwin", "24.1.0", "none")).toBe(null);
+    expect(materialFor("win32", "garbage", "auto")).toBe(null);
   });
 });

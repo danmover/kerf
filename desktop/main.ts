@@ -8,12 +8,12 @@
 // accounts Kerf's owner makes can use it, each on one computer, and each
 // account's projects live in its own storage.
 
-import { app, BrowserWindow, dialog, ipcMain, Menu, protocol, screen, session, shell, type IpcMainInvokeEvent, type Session, type WebContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, protocol, screen, session, shell, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent, type Session, type WebContents } from "electron";
 import { mkdtempSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir, release, tmpdir } from "node:os";
 import { join } from "node:path";
 import { HOST, ORIGIN, SCHEME, staticHandler } from "./serve.js";
-import { backendsFor, loadSettings, loadWindowState, saveSettings, saveWindowState, type GraphicsBackend } from "./settings.js";
+import { backendsFor, loadSettings, loadWindowState, materialFor, saveSettings, saveWindowState, type GraphicsBackend, type WindowMaterial } from "./settings.js";
 import { runSmokeTest } from "./smoke.js";
 import { DEFAULT_PORT, MCP_INSTRUCTIONS, newToken, pipePath, startMcp, type RunningMcp } from "./mcp.js";
 import { Down, TOOLS_CACHE, post } from "./bridge.js";
@@ -26,6 +26,16 @@ const SMOKE = process.argv.includes("--smoke-test");
 if (SMOKE) app.setPath("userData", mkdtempSync(join(tmpdir(), "kerf-smoke-")));
 const userData = app.getPath("userData");
 const settings = loadSettings(userData, process.platform);
+/** the window's material now: Mica, vibrancy or none (Settings → Display → See-through window) */
+let material = materialFor(process.platform, release(), settings.material);
+
+/** A window's options for its material: see-through, with the system's material behind the page. */
+function materialOptions(m: typeof material): BrowserWindowConstructorOptions {
+  if (m === "mica") return { backgroundColor: "#00000000", backgroundMaterial: "mica" };
+  if (m === "vibrancy") return { backgroundColor: "#00000000", vibrancy: "under-window", visualEffectState: "followWindow" };
+  // Kerf's dark backdrop, so the window never flashes white while it loads
+  return { backgroundColor: "#0b0e14" };
+}
 
 // ---------- before Chromium starts ----------
 
@@ -78,8 +88,7 @@ function createWindow(ses: Session = session.defaultSession): Promise<void> {
     minWidth: 760,
     minHeight: 520,
     title: "Kerf",
-    // Kerf's dark backdrop, so the window never flashes white while it loads
-    backgroundColor: "#0b0e14",
+    ...materialOptions(material),
     show: false,
     autoHideMenuBar: true,
     icon: process.platform === "linux" ? join(app.getAppPath(), "icon.png") : undefined,
@@ -252,7 +261,28 @@ function bridge() {
       running: app.commandLine.getSwitchValue("use-angle") || "auto",
       backends: backendsFor(process.platform),
       resetFrom,
+      material,
+      materials: materialFor(process.platform, release(), "auto") !== null,
     };
+  });
+  // the window's material, switched at once; answers the material now on
+  ipcMain.handle("kerf:set-material", (e, want: WindowMaterial) => {
+    fromKerf(e);
+    if (want !== "auto" && want !== "none") throw new Error("unknown window material");
+    settings.material = want;
+    saveSettings(userData, settings);
+    material = materialFor(process.platform, release(), want);
+    if (win && !win.isDestroyed()) {
+      if (process.platform === "win32") win.setBackgroundMaterial(material === "mica" ? "mica" : "none");
+      if (process.platform === "darwin") win.setVibrancy(material === "vibrancy" ? "under-window" : null);
+      win.setBackgroundColor(material ? "#00000000" : "#0b0e14");
+    }
+    return material;
+  });
+  // the window's frame and material follow Kerf's theme, not only the system's
+  ipcMain.handle("kerf:set-theme", (e, theme: string) => {
+    fromKerf(e);
+    if (theme === "dark" || theme === "light" || theme === "system") nativeTheme.themeSource = theme;
   });
   // The page couldn't get hardware WebGL 2 (none at all, or only software). If
   // that's with a backend chosen in Settings, go back to Auto and restart; the
