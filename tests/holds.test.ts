@@ -70,6 +70,21 @@ component s = lib.screw(M3, 8) { at: (10, 0, 13), axis: -Z }
     expect(st.tight).toBe(true);
     expect(st.clamped.map((p) => p.name)).toEqual(["a", "base"]);
   });
+
+  it("finds a nut in a slot that its part's round holes do not show", () => {
+    // read from the recipe, the block is solid round its clearance hole from top to bottom: the nut sits in a slot
+    // cut across it (the jet-vane rig's pivots)
+    const src = `
+part a { material: "Aluminum 6061"  body box(30, 30, 3, at: (0, 0, 20))  cut hole(M3, through: true, at: (10, 0, 23)) }
+part b { material: "Aluminum 6061"  body box(30, 30, 20)  cut hole(M3, through: true, at: (10, 0, 20))  cut box(7, 30, 2.5, at: (10, 0, 8)) }
+component s = lib.screw(M3, 16) { at: (10, 0, 23), axis: -Z }
+component n = lib.nut(M3) { at: (10, 0, 10.5), axis: -Z }
+`;
+    const st = findHolds(evaluate(src)).stacks[0];
+    expect(st.host?.name).toBe("n");
+    expect(st.tight).toBe(true);
+    expect(st.clamped.map((p) => p.name)).toEqual(["a", "b", "n"]);
+  });
 });
 
 describe("motion carried by fastenings", () => {

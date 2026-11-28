@@ -70,6 +70,12 @@ function undrawnItems(model: Model, holds: Holds): CheckItem[] {
     if (isFastener(j.a) && !isFastener(j.b)) fastened.add(instanceOf(j.b));
     if (isFastener(j.b) && !isFastener(j.a)) fastened.add(instanceOf(j.a));
   }
+  // a part that turns on a drawn screw through a bearing seated in it (an arm on its pivot bolt) is held by that screw
+  for (const j of holds.joins) {
+    if (j.kind !== "fit" && j.kind !== "pivot") continue;
+    const [ring, other] = j.a.bearing ? [j.a, j.b] : j.b.bearing ? [j.b, j.a] : [undefined, undefined];
+    if (ring && other && !isFastener(other) && fastened.has(instanceOf(ring))) fastened.add(instanceOf(other));
+  }
   const comps = new Map((model.machine?.components ?? []).map((c) => [c.name, c]));
   const groups = new Map<string, { text: string; parts: EvalPart[]; what: string[] }>();
   const seen = new Set<string>();

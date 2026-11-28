@@ -1,0 +1,26 @@
+// An arm on a pivot: a 608 pressed into the arm turns on an M8 screw that clamps its inner race to a bracket's spigot
+// truth: good
+// why: the arm's held: says it turns on the M8 pivot screw in its 608 bearing, and the screw, its washer and its nyloc
+// why: nut are all drawn: the screw clamps the bearing's inner race to the spigot and the arm turns on the outer race.
+// why: The arm is held by drawn hardware, through its bearing.
+// never: fail assembly /not fastened/
+
+design "Arm on a pivot"
+part bracket {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  body box(60, 40, 10)
+  add cylinder(d: 11.5, h: 1, at: (0, 0, 10)) as spigot
+  cut hole(M8, through: true, at: (0, 0, 11), dir: -Z)
+}
+component bearing = lib.bearing("608") { at: (0, 0, 11), axis: Z }
+part arm {
+  material: "Aluminum 6061"
+  process: mfg.cnc_mill(tool_d: 6)
+  held: "turns on the M8 pivot screw in its 608 bearing"
+  body box(84, 30, 7, at: (30, 0, 11))
+  cut cylinder(d: 22, h: 7, at: (0, 0, 11)) as bearing_seat
+}
+component washer = lib.washer(M8, type: "flat") { at: (0, 0, 18), axis: Z }
+component pivot = lib.screw(M8, 30) { at: (0, 0, 19.6), axis: -Z }
+component nut = lib.nut(M8, type: "nyloc") { at: (0, 0, 0), axis: -Z }

@@ -527,9 +527,17 @@ function stackOf(screw: EvalPart, parts: EvalPart[], mesh: MeshLookup | undefine
     const at = layers.filter((l) => l.a <= x + SEAT_TOL && l.b > x + SEAT_TOL);
     if (at.length) {
       for (const l of at) if (!chain.includes(l.part)) chain.push(l.part);
+      const x0 = x;
       x = Math.max(...at.map((l) => l.b));
       lastPart = at.reduce((p, q) => (q.b > p.b ? q : p)).part;
       if (at.some((l) => ends.has(l.part) && l.a >= endA - SEAT_TOL)) reached = true;
+      // a nut that starts inside the part just walked sits in a slot or trap in it, which its round holes do not show
+      // (measured on the mesh, the pocket is there): it bears on the pocket's face
+      const inside = !reached && !mesh?.(lastPart.hash) ? endLayers.find((l) => l.a >= endA - SEAT_TOL && l.a > x0 + SEAT_TOL && l.a < x - SEAT_TOL) : undefined;
+      if (inside) {
+        if (!chain.includes(inside.part)) chain.push(inside.part);
+        reached = true;
+      }
       continue;
     }
     const ahead = layers.filter((l) => l.a > x + SEAT_TOL).sort((p, q) => p.a - q.a)[0];
