@@ -11,6 +11,7 @@ import { awgAmpacity, awgBurst, burstGauge, burstRise } from "./calcs";
 import { phaseAmps, propulsion, PUNCH_S, type Brushless, type Propulsion } from "./bldc";
 import { catalogPart } from "./catalog";
 import type { CatalogPart, MachineComponent, MachineData, PinDef, PinRef, WireInsulation } from "./types";
+import { optNum, type ResolvedOptions } from "../core/options";
 
 export interface NetPin {
   key: string;
@@ -166,6 +167,8 @@ interface Ctx {
   nl: Netlist;
   out: CheckItem[];
   m: MachineData;
+  /** the design's and the person's options: the margins the power budget and fuses are judged by */
+  o?: ResolvedOptions;
   /** the brushless motors and what they draw, worked out once */
   pr?: Propulsion;
 }
@@ -202,9 +205,9 @@ function driveLevel(c: Ctx, p: NetPin): number | undefined {
   return p.pin.v;
 }
 
-export function electricalChecks(m: MachineData, opts: { motorCurrent?: (comp: string) => number | undefined; motorStall?: (comp: string) => number | undefined } = {}): CheckItem[] {
+export function electricalChecks(m: MachineData, opts: { motorCurrent?: (comp: string) => number | undefined; motorStall?: (comp: string) => number | undefined; options?: ResolvedOptions } = {}): CheckItem[] {
   const nl = buildNetlist(m);
-  const c: Ctx = { nl, out: [], m };
+  const c: Ctx = { nl, out: [], m, o: opts.options };
   const electrical = m.components.filter((x) => (catalogPart(x.catalogId)?.pins.length ?? 0) > 0);
   if (!electrical.length) return [];
   if (!m.wires.length && !m.nets.length) {
@@ -889,8 +892,8 @@ function budget(c: Ctx, motorCurrent?: (comp: string) => number | undefined) {
           : `Move the heavy loads (motors, servos, heaters, LED strips) to a supply of their own rated for at least ${fmtNum(Math.ceil(a * 1.25))} A, with its ground joined to this one, or use a bigger supply here.`,
       );
     // a supply or regulator near its limit runs hot and sags; a battery's continuous rating (or its plug's) is
-    // where it heats to its limit, so it has room to about 90 %
-    else item(c, `budget:${n.id}`, pct > (battery ? 0.9 : 0.8) ? "warn" : "pass", `Power budget: ${name}`, `About ${ampsText(a)} of ${ampsText(src.pin.imax)} available from ${who(src)} (${fmtNum(pct * 100, 0)} %)${flying || held}.`, [src.comp], n.spans[0]);
+    // where it heats to its limit, so it has room to about 90 % (limits.supply_draw and limits.battery_draw)
+    else item(c, `budget:${n.id}`, pct > optNum(c.o, battery ? "limits.battery_draw" : "limits.supply_draw") / 100 ? "warn" : "pass", `Power budget: ${name}`, `About ${ampsText(a)} of ${ampsText(src.pin.imax)} available from ${who(src)} (${fmtNum(pct * 100, 0)} %)${flying || held}.`, [src.comp], n.spans[0]);
     if (full && battery && spin > 0.05 && pct <= 1) punchOut(c, n, src, a, full.load(n));
   }
   wireChecks(c, run, full, motorCurrent);
@@ -1149,7 +1152,7 @@ function wireChecks(c: Ctx, run: Loads, full: Loads | undefined, motorCurrent?: 
       }
       // blade fuses carry 110 % of their rating for 100 hours (SAE J1284) and lose a little in a warm box
       if (through > rating) item(c, `fuse-load:${fname}`, "fail", `${fname} blows in normal use`, `About ${fmtNum(through, 1)} A flows through the ${fmtNum(rating)} A fuse when everything runs.`, [f.name], f.span);
-      else if (through > rating * 0.9) item(c, `fuse-load:${fname}`, "warn", `${fname} close to its rating`, `About ${fmtNum(through, 1)} A flows through the ${fmtNum(rating)} A fuse when everything runs: in a warm box it may blow on a long run.`, [f.name], f.span);
+      else if (through > (rating * optNum(c.o, "limits.fuse_load")) / 100) item(c, `fuse-load:${fname}`, "warn", `${fname} close to its rating`, `About ${fmtNum(through, 1)} A flows through the ${fmtNum(rating)} A fuse when everything runs: in a warm box it may blow on a long run.`, [f.name], f.span);
       // at 135 % they blow in anything from 0.75 s to half an hour, and at twice their rating within 5 s (SAE J1284):
       // a punch-out can cut the motors in the air
       const punch = fullPin ? n.pins.filter((p) => side.has(p.key)).reduce((a, p) => a + fullPin(p, n), 0) : 0;

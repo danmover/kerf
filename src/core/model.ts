@@ -18,6 +18,7 @@ import type { BeamSection } from "../lang/frames";
 import type { ChainInfo } from "../machine/chains";
 import type { AeroTube } from "../lang/aero";
 import type { BodyFreedom, BodyMove, MateBody, MateKind, MateSpec } from "./mates";
+import type { ResolvedOptions } from "./options";
 import { printedShare, type PrintMesh } from "../mfg/printedShare";
 
 export interface Motion {
@@ -645,6 +646,8 @@ export interface Model {
   inserts?: InsertInfo[];
   /** the schematic sheet's layout (schematic { ctrl: (40, 60) }) */
   schematic?: SchematicLayout;
+  /** hole sizes, tolerances, screw preferences and check limits set by the design's options block or the person (core/options.ts); none when all are built-in */
+  options?: ResolvedOptions;
 }
 
 /** Another design placed in this one: what it was read with, and what it brought. */

@@ -1,7 +1,7 @@
 // Settings: Claude connection, display preferences, local data and about.
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { closeSettings, confirmDialog, go, openSettings, toast, useUi, type LegalDoc, type SettingsTab } from "../app/ui";
+import { closeSettings, confirmDialog, go, openOptions, openSettings, toast, useUi, type LegalDoc, type SettingsTab } from "../app/ui";
 import { useSettings, updateSettings, resetSettings, clearSettingsStorage, cleanOnHand, MODELS, KEEP_WARM_MINUTES, COMPACT_AT_TOKENS, MIN_STEPS, MAX_STEPS, SPEEDS, type Effort, type ThemePref } from "../app/settings";
 import { setTheme } from "../app/theme";
 import { clearAllData, exportAllProjects, importProject, openProject, useProject } from "../app/project";
@@ -99,6 +99,19 @@ function MakingSettings() {
           Every part is checked against the machine you pick for its process: build size, nozzle and temperature, soluble supports, a mill's axes, travel, tools and spindle, a press's tonnage, a furnace's pour, a brake's length, a cutter's bed and source. Pick a preset or make your own; with none, Kerf assumes a typical shop. A part can name another with process: mfg.fdm(machine: "…").
         </div>
         <MachineEditor />
+      </Section>
+      <Section title="Hole sizes, tolerances and limits">
+        <Row t="Options" d="The hole each screw size gets, thread play and print-in-place gaps, which screws to prefer, how closely each process holds its sizes, and the margins the checks judge by. Set your own defaults here, or a design's own.">
+          <button
+            className="btn sm"
+            onClick={() => {
+              closeSettings();
+              openOptions();
+            }}
+          >
+            <Icon.Sliders size={12} /> Open options
+          </button>
+        </Row>
       </Section>
       <Section title="Parts you have">
         <div className="d" style={{ marginBottom: 10, color: "var(--text-3)", fontSize: 12.5 }}>

@@ -15,9 +15,10 @@ import { applyXformsToDir, frameFor, vadd, vcross, vdot, vnorm, vscale, vsub, ty
 import { cylEnd, cylMid, lineDistance } from "../analysis/fits/geometry";
 import { boxNearSegment, carriedGroups, cylsOf, findHolds, isFastener, isProfile, meshIntervals, worldBox, type MeshLookup, type Shank } from "./holds";
 import { clearanceSize, heldHardware, joinGraph, joinedDirect } from "./completeChecks";
-import { engagementFor, headDims, nutDims, pickLength, washerDims, type HeadType } from "../library/fasteners";
+import { HEADS, engagementFor, headDims, nutDims, pickLength, washerDims, type Grade, type HeadType } from "../library/fasteners";
 import type { ThreadSpec } from "../library/standards";
 import type { ChecksResult } from "../kernel/protocol";
+import { optStr, type ResolvedOptions } from "./options";
 
 type Box = [V3, V3];
 
@@ -152,10 +153,10 @@ export function planFasteners(model: Model, mesh: MeshLookup, opts: FastenOption
     if (!m) continue;
     for (const h of cylsOf(p)) {
       if (h.side !== "hole" || h.holeFit === "cbore" || h.role !== "plain") continue;
-      const t = clearanceSize(h.d);
+      const t = clearanceSize(h.d, model.options);
       if (!t) continue;
       if (filled(p, h.at, h.axis, h.length, h.d)) continue;
-      const res = planHole(p, h.at, h.axis, h.length, t, parts, mesh);
+      const res = planHole(p, h.at, h.axis, h.length, t, parts, mesh, model.options);
       if ("why" in res) {
         plan.skipped.push({ part: p.name, why: res.why });
         continue;
@@ -211,6 +212,8 @@ export function planFasteners(model: Model, mesh: MeshLookup, opts: FastenOption
     used.add(n);
     return n;
   };
+  const wantGrade = optStr(model.options, "screws.grade");
+  const gradeFor = (head: HeadType) => (wantGrade !== "any" && HEADS[head].grades[0] !== wantGrade && HEADS[head].grades.includes(wantGrade as Grade) ? wantGrade : undefined);
   for (const s of placed.values()) {
     const g = new Map<string, FastenGroup>();
     const add = (kind: FastenGroup["kind"], call: string, at: V3, axis: V3, rotate?: number) => {
@@ -220,7 +223,10 @@ export function planFasteners(model: Model, mesh: MeshLookup, opts: FastenOption
       g.set(key, e);
     };
     for (const b of s.brackets) add(b.plate ? "plate" : "bracket", b.plate ? 'lib.joining_plate("L")' : `lib.corner_bracket("${b.size}")`, b.at, b.axis, b.rotate);
-    for (const sc of s.screws) add("screw", `lib.screw(${sc.t.name.replace(".", "_")}, ${r3(sc.L)}${sc.head !== "socket" ? `, head: "${sc.head}"` : ""})`, sc.at, sc.axis);
+    for (const sc of s.screws) {
+      const grade = gradeFor(sc.head);
+      add("screw", `lib.screw(${sc.t.name.replace(".", "_")}, ${r3(sc.L)}${sc.head !== "socket" ? `, head: "${sc.head}"` : ""}${grade ? `, grade: "${grade}"` : ""})`, sc.at, sc.axis);
+    }
     for (const w of s.washers) add("washer", `lib.washer(${w.t.name.replace(".", "_")})`, w.at, w.axis);
     for (const n of s.nuts) {
       const size = n.t.name.replace(".", "_");
@@ -249,10 +255,30 @@ export function planFasteners(model: Model, mesh: MeshLookup, opts: FastenOption
   return plan;
 }
 
-/** A screw through one hole: measure the material along its axis and choose what is behind it. */
-function planHole(p: EvalPart, at: V3, axis: V3, len: number, t: ThreadSpec, parts: EvalPart[], mesh: MeshLookup): Hardware | { why: string } {
+/**
+ * The heads a screw through a plain clearance hole may have: the one the options prefer first, when it sits on a
+ * face as a socket head does (a countersunk one needs a countersink cut for it), then a socket head.
+ */
+function headsFor(t: ThreadSpec, o?: ResolvedOptions): HeadType[] {
+  const want = optStr(o, "screws.head");
+  return (want === "button" || want === "low" || want === "pan" || want === "hex") && headDims(want, t) ? [want, "socket"] : ["socket"];
+}
+
+/** A screw for the hole, with the preferred head where it fits and a socket head where only that does. */
+function planHole(p: EvalPart, at: V3, axis: V3, len: number, t: ThreadSpec, parts: EvalPart[], mesh: MeshLookup, o?: ResolvedOptions): Hardware | { why: string } {
+  let res: Hardware | { why: string } = { why: "" };
+  for (const head of headsFor(t, o)) {
+    res = planHoleWith(head, p, at, axis, len, t, parts, mesh, o);
+    if ("screw" in res) return res;
+  }
+  // the reasons a socket head would not go there say what to change
+  return res;
+}
+
+/** A screw with this head through one hole: measure the material along its axis and choose what is behind it. */
+function planHoleWith(head: HeadType, p: EvalPart, at: V3, axis: V3, len: number, t: ThreadSpec, parts: EvalPart[], mesh: MeshLookup, o?: ResolvedOptions): Hardware | { why: string } {
   const R = 80;
-  const hd = headDims("socket", t);
+  const hd = headDims(head, t);
   const headD = hd?.d ?? t.head_d;
   const sh: Shank = { seat: at, axis, length: R, d: t.d, headD };
   const near = parts.filter((q) => {
@@ -273,7 +299,7 @@ function planHole(p: EvalPart, at: V3, axis: V3, len: number, t: ThreadSpec, par
   if (!own) return { why: `could not measure the material round its ${t.name} hole at ${ptText(at)}` };
   const reasons: string[] = [];
   for (const dir of [1, -1]) {
-    const res = tryDirection(p, own, layers, at, axis, dir, t, parts, mesh);
+    const res = tryDirection(head, p, own, layers, at, axis, dir, t, parts, mesh, o);
     if ("screw" in res) return res;
     reasons.push(res.why);
   }
@@ -313,7 +339,7 @@ function keyBlocker(seat: V3, axis: V3, head: HeadType, t: ThreadSpec, parts: Ev
   return undefined;
 }
 
-function tryDirection(p: EvalPart, own: { a: number; b: number }, layers: { part: EvalPart; a: number; b: number }[], at: V3, axis0: V3, dir: number, t: ThreadSpec, parts: EvalPart[], mesh: MeshLookup): Hardware | { why: string } {
+function tryDirection(head: HeadType, p: EvalPart, own: { a: number; b: number }, layers: { part: EvalPart; a: number; b: number }[], at: V3, axis0: V3, dir: number, t: ThreadSpec, parts: EvalPart[], mesh: MeshLookup, o?: ResolvedOptions): Hardware | { why: string } {
   // distances along the screw (dir), from the head's seat
   const axis = vscale(axis0, dir);
   const s = (x: number) => x * dir;
@@ -321,19 +347,19 @@ function tryDirection(p: EvalPart, own: { a: number; b: number }, layers: { part
   const ownA = Math.min(s(own.a), s(own.b));
   const ownB = Math.max(s(own.a), s(own.b));
   const point = (x: number) => vadd(at, vscale(axis, x));
-  const head = headDims("socket", t)!;
+  const hd = headDims(head, t)!;
   // room for the head: nothing else in the way just above the seat
-  const blocked = L.find((l) => l.part !== p && l.b > ownA - head.h - 0.5 && l.a < ownA - 0.05);
+  const blocked = L.find((l) => l.part !== p && l.b > ownA - hd.h - 0.5 && l.a < ownA - 0.05);
   if (blocked) return { why: `no room for the head (${blocked.part.name} is in the way)` };
   // the head's own room, out to its rim (a pocket narrower than the head, a wall beside it), in any part
-  const rim = headDims("socket", t)!.d / 2 + 0.02;
+  const rim = hd.d / 2 + 0.02;
   const crowd = parts.find((q) => {
     if (isFastener(q)) return false;
     const b = worldBox(q, mesh);
-    return !!b && boxNearSegment(b, point(ownA - head.h), axis, head.h, rim) && along(q, mesh, at, axis, rim / 0.92, ownA - head.h + 0.05, ownA - 0.05).length > 0;
+    return !!b && boxNearSegment(b, point(ownA - hd.h), axis, hd.h, rim) && along(q, mesh, at, axis, rim / 0.92, ownA - hd.h + 0.05, ownA - 0.05).length > 0;
   });
   if (crowd) return { why: `no room for the head (${crowd.name} is in the way)` };
-  const keyIn = keyBlocker(point(ownA), axis, "socket", t, parts, mesh, [], p);
+  const keyIn = keyBlocker(point(ownA), axis, head, t, parts, mesh, [], p);
   if (keyIn) return { why: `no room for a hex key (${keyIn.name} is in the way: mark it removable if it comes off to assemble)` };
   // the parts the screw passes through, each against the next
   let x = ownB;
@@ -354,11 +380,11 @@ function tryDirection(p: EvalPart, own: { a: number; b: number }, layers: { part
       // the tip a thread past the T-nut and short of the core: a window of about a millimetre, so washers under the head make up a length the shops sell
       const wh = washerDims("flat", t)?.h ?? 1;
       for (let k = 0; k <= 3; k++) {
-        const pick = pickLength("socket", t, grip + k * wh + TNUT_DEPTH + t.pitch, grip + k * wh + CORE_DEPTH);
+        const pick = pickLength(head, t, grip + k * wh + TNUT_DEPTH + t.pitch, grip + k * wh + CORE_DEPTH);
         if (!pick) continue;
         const washers = Array.from({ length: k }, (_, i) => ({ t, at: point(ownA - (i + 1) * wh), axis }));
         return {
-          screw: { t, L: pick.length, head: "socket", at: point(ownA - k * wh), axis },
+          screw: { t, L: pick.length, head, at: point(ownA - k * wh), axis },
           nut: { t, kind: "tnut", at: point(x), axis, rotate: rotateFor(axis, slotAt.line.dir, "y") },
           washers,
         };
@@ -379,9 +405,9 @@ function tryDirection(p: EvalPart, own: { a: number; b: number }, layers: { part
       if (first && first[0] < x + 0.3) return { why: `${q.name} has no hole on the screw's axis` };
       if (first && first[0] < next.b - 0.3) {
         const depth = first[0] - x;
-        const pick = pickLength("socket", t, grip + Math.min(1.5 * t.d, depth - 0.5) - 0.01, grip + depth - 0.5);
+        const pick = pickLength(head, t, grip + Math.min(1.5 * t.d, depth - 0.5) - 0.01, grip + depth - 0.5);
         if (!pick || depth < 2) return { why: `no stocked ${t.name} length to reach into ${q.name}'s ${r3(depth)} mm deep thread` };
-        return { screw: { t, L: pick.length, head: "socket", at: point(ownA), axis } };
+        return { screw: { t, L: pick.length, head, at: point(ownA), axis } };
       }
       through.push(q);
       x = next.b;
@@ -393,15 +419,15 @@ function tryDirection(p: EvalPart, own: { a: number; b: number }, layers: { part
     if (hole.role === "thread" || (hole.d < t.d - 0.2 && q.libKind !== "nut")) {
       const insert = hole.holeFit === "insert";
       // the engagement the screw checks ask for in that material and hole depth
-      const rule = engagementFor({ grip, into: insert ? "insert" : "tapped", material: q.material, depth: Math.max(depth - 0.3, 0.5) }, t, "socket");
+      const rule = engagementFor({ grip, into: insert ? "insert" : "tapped", material: q.material, depth: Math.max(depth - 0.3, 0.5), options: o }, t, head);
       const lo = rule?.min ?? Math.min(1.5 * t.d, depth - 0.5);
       const hi = Math.min(rule?.max ?? depth, depth - 0.3);
-      const pick = hi >= lo ? pickLength("socket", t, grip + lo - 0.01, grip + hi) : undefined;
+      const pick = hi >= lo ? pickLength(head, t, grip + lo - 0.01, grip + hi) : undefined;
       if (!pick) return { why: `no stocked ${t.name} length to reach into ${q.name}'s ${insert ? "insert" : "tapped hole"} (${r3(grip)} mm grip, ${r3(depth)} mm deep)` };
-      return { screw: { t, L: pick.length, head: "socket", at: point(ownA), axis }, nut: insert ? { t, kind: "insert", at: point(x), axis } : undefined };
+      return { screw: { t, L: pick.length, head, at: point(ownA), axis }, nut: insert ? { t, kind: "insert", at: point(x), axis } : undefined };
     }
     // a clearance hole the screw passes (a bought part's holes are often a size up: a blower's 4.3 mm ears take M3)
-    if (clearanceSize(hole.d)?.name === t.name || (hole.d >= t.d + 0.15 && hole.d < 0.9 * (headDims("socket", t)?.d ?? t.head_d))) {
+    if (clearanceSize(hole.d, o)?.name === t.name || (hole.d >= t.d + 0.15 && hole.d < 0.9 * hd.d)) {
       through.push(q);
       x = next.b;
       continue;
@@ -416,9 +442,9 @@ function tryDirection(p: EvalPart, own: { a: number; b: number }, layers: { part
   if (room) return { why: `no room for a nut behind ${through[through.length - 1].name} (${room.part.name} is in the way)` };
   const grip = x - ownA;
   const moves = through.some((q) => q.motion);
-  const pick = pickLength("socket", t, grip + nd.h + Math.max(0.8, 2 * t.pitch), grip + nd.h + 8);
+  const pick = pickLength(head, t, grip + nd.h + Math.max(0.8, 2 * t.pitch), grip + nd.h + 8);
   if (!pick) return { why: `no stocked ${t.name} length for a ${r3(grip)} mm grip and a nut` };
-  return { screw: { t, L: pick.length, head: "socket", at: point(ownA), axis }, nut: { t, kind: "nut", at: point(x), axis, nyloc: moves } };
+  return { screw: { t, L: pick.length, head, at: point(ownA), axis }, nut: { t, kind: "nut", at: point(x), axis, nyloc: moves } };
 }
 
 /** Is q a face of this profile, met from outside along `axis` (the screw going into the profile)? */

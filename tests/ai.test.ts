@@ -119,6 +119,22 @@ describe("catalog_lookup", () => {
     expect(useSettings.getState().lessons).toEqual(["Prints in PETG."]);
     useSettings.setState({ lessons: [] });
   });
+
+  it("reads the options and sets the person's own default", async () => {
+    const read = await runTool("get_options", { group: "screws" });
+    expect(read.isError).toBeFalsy();
+    expect(read.content).toContain("- screws.head = Any (cheapest that passes) (built in) [");
+    expect(read.card).toMatchObject({ title: "Read the options", detail: "screws" });
+    useSettings.setState({ options: {} });
+    const set = await runTool("set_option", { id: "screws.head", value: "button", scope: "default" });
+    expect(set.isError).toBeFalsy();
+    expect(set.card.title).toBe("Options: Head: Button head (your default)");
+    expect(useSettings.getState().options).toEqual({ "screws.head": "button" });
+    const bad = await runTool("set_option", { id: "screws.head", value: "torx", scope: "default" });
+    expect(bad.isError).toBe(true);
+    expect(bad.content).toMatch(/screws\.head is one of/);
+    useSettings.setState({ options: {} });
+  });
 });
 
 describe("engineering_calc", () => {

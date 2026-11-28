@@ -6,7 +6,7 @@
 import { useEffect, useState } from "react";
 import { useDesign } from "../core/engine";
 import { useProject, undo, redo, renameProject, closeProject } from "../app/project";
-import { openSettings, useUi } from "../app/ui";
+import { openOptions, openSettings, useUi } from "../app/ui";
 import { useView } from "../app/view";
 import { LogoMark } from "./Logo";
 import { Icon } from "./icons";
@@ -88,6 +88,9 @@ export function TopBar() {
         <Icon.Keyboard />
       </button>
       <ThemeSwitch />
+      <button className="icon-btn" onClick={() => openOptions()} data-tip="Options: hole sizes, tolerances, screws and check limits" aria-label="Options">
+        <Icon.Sliders />
+      </button>
       <button className="icon-btn" onClick={() => openSettings("ai")} data-tip="Settings" aria-label="Settings">
         <Icon.Settings />
       </button>

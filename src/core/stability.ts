@@ -16,8 +16,9 @@ import { weigher } from "./weights";
 import { fmtNum } from "../lang/values";
 import { isFastener, motionOfPart, type Holds, type MeshLookup } from "./holds";
 import { sweepAngles } from "./sweepChecks";
+import { optNum } from "./options";
 
-/** Freestanding equipment must not tip over when tilted this far (IEC 62368-1, 10°). */
+/** Freestanding equipment must not tip over when tilted this far (IEC 62368-1, 10°): the options' limits.tip_tilt unless set. */
 export const TILT_DEG = 10;
 
 type P2 = [number, number];
@@ -189,14 +190,15 @@ export function stabilityChecks(model: Model, holds: Holds, kernel: ChecksResult
     .sort((a, b) => b.g * (b.c[2] - zmin) - a.g * (a.c[2] - zmin))
     .slice(0, 2)
     .map((b) => `${b.p.name} (${mass(b.g)}, ${fmtNum(b.c[2] - zmin, 0)} mm up)`);
-  const need = worst.h * Math.tan((TILT_DEG * Math.PI) / 180) - worst.d;
+  const tiltDeg = optNum(model.options, "limits.tip_tilt");
+  const need = worst.h * Math.tan((tiltDeg * Math.PI) / 180) - worst.d;
   const fix = `Widen the footprint toward ${dir} by at least ${fmtNum(Math.max(need, 1), 0)} mm (feet or a wider base), move heavy parts${high.length ? ` such as ${high.join(" and ")}` : ""} lower or nearer the middle, or add ballast low down. If it is bolted or clamped down, say so with held: "bolted to the bench" on ${ground[0].name}.`;
   const com = `The centre of mass (${mass(total)} in all) is ${fmtNum(worst.h, 0)} mm up`;
   if (worst.d < 0) {
     return [{ ...base, id: "tip:falls", status: "fail", title: "It falls over", detail: `${com} and ${fmtNum(-worst.d, 0)} mm outside the footprint of the parts on the floor${when}, so it falls toward ${dir}.`, fix, margin: worst.d }];
   }
-  if (worst.tilt < TILT_DEG) {
-    return [{ ...base, id: "tip:tilt", status: "warn", title: `It tips over at ${fmtNum(worst.tilt, 0)}° of tilt`, detail: `${com} and ${fmtNum(worst.d, 0)} mm in from the edge of its footprint${when}, so tilting it ${fmtNum(worst.tilt, 0)}° toward ${dir}, or a push, tips it over. Equipment that stands on its own should take a ${TILT_DEG}° tilt.`, fix, margin: worst.tilt / TILT_DEG }];
+  if (worst.tilt < tiltDeg) {
+    return [{ ...base, id: "tip:tilt", status: "warn", title: `It tips over at ${fmtNum(worst.tilt, 0)}° of tilt`, detail: `${com} and ${fmtNum(worst.d, 0)} mm in from the edge of its footprint${when}, so tilting it ${fmtNum(worst.tilt, 0)}° toward ${dir}, or a push, tips it over. Equipment that stands on its own should take a ${fmtNum(tiltDeg, 0)}° tilt.`, fix, margin: worst.tilt / tiltDeg }];
   }
-  return [{ ...base, id: "tip:ok", status: "pass", title: "It stands steady", detail: `${com}, and it only tips past ${fmtNum(worst.tilt, 0)}° of tilt (toward ${dir}${when}).`, margin: worst.tilt / TILT_DEG }];
+  return [{ ...base, id: "tip:ok", status: "pass", title: "It stands steady", detail: `${com}, and it only tips past ${fmtNum(worst.tilt, 0)}° of tilt (toward ${dir}${when}).`, margin: worst.tilt / tiltDeg }];
 }

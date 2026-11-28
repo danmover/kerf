@@ -275,7 +275,7 @@ const ALONE = {
   links: linkChecks,
   sheets: sheetChecks,
   chains: chainChecks,
-  machine: (model: Model) => (model.machine ? machineChecks(model.machine) : []),
+  machine: (model: Model) => (model.machine ? machineChecks(model.machine, model.options) : []),
 };
 type Alone = keyof typeof ALONE;
 const ahead = new WeakMap<Model, Partial<Record<Alone, CheckItem[]>>>();
@@ -399,7 +399,7 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
         continue;
       }
       // no deeper than the looser of the two parts is made to: they touch
-      if (i.depth <= overlapLimits(partsById.get(i.a), partsById.get(i.b)).touch) continue;
+      if (i.depth <= overlapLimits(partsById.get(i.a), partsById.get(i.b), model.options).touch) continue;
       // something soft pressed against what it sits on, no deeper than rubber or foam of its size gives: a grommet in its
       // hole, a gasket under a lid, a pad under a board
       const soft = softSqueeze(partsById.get(i.a), partsById.get(i.b), geom);
@@ -438,7 +438,7 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
       }
       const deep = Number.isFinite(i.depth) ? `${fmtNum(i.depth, 2)} mm deep at its thickest` : undefined;
       const amount = `${fmtNum(i.volume, i.volume < 1 ? 2 : 1)} mm³ of solid overlap`;
-      const limits = overlapLimits(partsById.get(i.a), partsById.get(i.b));
+      const limits = overlapLimits(partsById.get(i.a), partsById.get(i.b), model.options);
       // a nut the right size for its hex pocket, but turned in it: its corners against the pocket's flats
       const turned = turnedInPocket(partsById.get(i.a), partsById.get(i.b), pocketsOf);
       if (turned) {

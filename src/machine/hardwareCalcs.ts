@@ -8,6 +8,7 @@ import type { Args } from "../lang/args";
 import { Obj, type Value } from "../lang/values";
 import { HEADS, HEAD_TYPES, INTO, chooseFastener, gradeFrom, type FastenRequest, type HeadType, type Into } from "../library/fasteners";
 import { threadSpec } from "../library/standards";
+import { optNum } from "../core/options";
 import { MOTOR_DUTY_KINDS, chooseMotor, type MotorDuty } from "./motorSelect";
 import type { CalcBody } from "./calcs";
 import type { CalcLine } from "./types";
@@ -43,7 +44,7 @@ function sizeName(a: Args, name: string): string | undefined {
 const fastener: CalcSpec = {
   name: "fastener",
   params: ["grip", "into", "material", "clamped", "depth", "load", "shear", "count", "factor", "head", "grade", "flush", "headroom", "space", "size", "min", "max", "env", "vibration", "inch", "insulated", "have"],
-  doc: `Choose the screw (and its nut, washers or insert) for a joint by running every size, head, grade and stocked length in the fastener catalogue against the joint's rules, and keep the best. grip: thickness clamped under the head (mm; for a countersunk head, from the surface); into: what it threads into: "insert" (heat-set insert in a print), "nut", "nyloc", "tapped" (a tapped hole in metal) or "plastic" (a thread-forming screw in a plain pilot hole); material: what the thread is in (the tapped metal, the plastic, or the print holding the insert; "PLA" by default for prints, "Aluminum 6061" for tapped); clamped: what the head and nut bear on (adds washers on plastic); depth: most thread depth there is below the grip (a blind hole, a motor's tapped hole); load: tension on the joint, N (total); shear: N across it (total); count: screws sharing them (1); factor: safety factor (2); head: ${HEAD_TYPES.map((h) => `"${h}"`).join(", ")} or leave out to choose; grade; flush: true for a head that must not stand proud (countersunk, or sunk in a counterbore); headroom: height a head may stand above the surface; space: widest head that fits (mm); size, min, max: a fixed size or the range to consider (M3…, or inch sizes as text); env: "indoor", "outdoor" (stainless) or "marine" (A4); vibration: true for lock nuts or threadlocker; inch: true for inch sizes; insulated: true for nylon; have: what the user has on hand (["M3x10 socket", "M3 nut"]), preferred whenever it passes. Returns size, length, head, grade, drive, nut and washer (types or ""), insert (true/false), engage, clearance, pilot (the hole the thread goes in), cbore_d, cbore_h, csink (0 when none), capacity and need (N per screw), margin, price (one joint), total_price, on_hand, name. Pass the result straight to lib.screw(j), lib.nut(j), lib.washer(j) and lib.insert(j).`,
+  doc: `Choose the screw (and its nut, washers or insert) for a joint by running every size, head, grade and stocked length in the fastener catalogue against the joint's rules, and keep the best. grip: thickness clamped under the head (mm; for a countersunk head, from the surface); into: what it threads into: "insert" (heat-set insert in a print), "nut", "nyloc", "tapped" (a tapped hole in metal) or "plastic" (a thread-forming screw in a plain pilot hole); material: what the thread is in (the tapped metal, the plastic, or the print holding the insert; "PLA" by default for prints, "Aluminum 6061" for tapped); clamped: what the head and nut bear on (adds washers on plastic); depth: most thread depth there is below the grip (a blind hole, a motor's tapped hole); load: tension on the joint, N (total); shear: N across it (total); count: screws sharing them (1); factor: safety factor (2, or the options' screws.factor); head: ${HEAD_TYPES.map((h) => `"${h}"`).join(", ")} or leave out to choose; grade; flush: true for a head that must not stand proud (countersunk, or sunk in a counterbore); headroom: height a head may stand above the surface; space: widest head that fits (mm); size, min, max: a fixed size or the range to consider (M3…, or inch sizes as text); env: "indoor", "outdoor" (stainless) or "marine" (A4); vibration: true for lock nuts or threadlocker; inch: true for inch sizes; insulated: true for nylon; have: what the user has on hand (["M3x10 socket", "M3 nut"]), preferred whenever it passes. Returns size, length, head, grade, drive, nut and washer (types or ""), insert (true/false), engage, clearance, pilot (the hole the thread goes in), cbore_d, cbore_h, csink (0 when none), capacity and need (N per screw), margin, price (one joint), total_price, on_hand, name. Pass the result straight to lib.screw(j), lib.nut(j), lib.washer(j) and lib.insert(j).`,
   impl(a) {
     const intoRaw = a.str("into", "insert");
     if (!(INTO as string[]).includes(intoRaw)) return a.ctx.error(`calc.fastener(): into: should be ${INTO.map((x) => `"${x}"`).join(", ")}`);
@@ -64,7 +65,8 @@ const fastener: CalcSpec = {
       load: a.num("load", 0),
       shear: a.num("shear", 0),
       count: a.num("count", 1),
-      factor: a.num("factor", 2),
+      // with no factor: the options' (screws.factor, 2 unless set)
+      factor: a.has("factor") ? a.num("factor") : undefined,
       head: head as HeadType | undefined,
       grade,
       flush: a.bool("flush"),
@@ -78,6 +80,7 @@ const fastener: CalcSpec = {
       inch: a.bool("inch"),
       insulated: a.bool("insulated"),
       have: textList(a.value("have")),
+      options: a.ctx.options?.(),
     };
     if (req.grip < 0) return a.ctx.error("calc.fastener(): grip: is the thickness clamped under the head, 0 or more");
     if (!((req.count ?? 1) >= 1)) return a.ctx.error("calc.fastener(): count: should be 1 or more");
@@ -137,7 +140,7 @@ const fastener: CalcSpec = {
         inputs: [
           L("Clamped thickness (grip)", req.grip, "mm"),
           L(`Threads into: ${into}${req.material ? ` (${req.material})` : ""}`, req.depth ?? best.engageMax, "mm", req.depth !== undefined ? "thread depth available" : "thread depth allowed"),
-          ...(loads ? [L("Tension on the joint", req.load ?? 0, "N"), L("Shear across it", req.shear ?? 0, "N"), L("Screws sharing it", count, ""), L("Safety factor", req.factor ?? 2, "")] : []),
+          ...(loads ? [L("Tension on the joint", req.load ?? 0, "N"), L("Shear across it", req.shear ?? 0, "N"), L("Screws sharing it", count, ""), L("Safety factor", req.factor ?? optNum(req.options, "screws.factor"), "")] : []),
           ...(req.space !== undefined ? [L("Room for the head", req.space, "mm")] : []),
           ...(req.headroom !== undefined ? [L("Head room above the surface", req.headroom, "mm")] : []),
         ],

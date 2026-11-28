@@ -17,6 +17,7 @@ import { cylEnd, cylMid, lineDistance } from "../analysis/fits/geometry";
 import { CATALOG, catalogPart } from "../machine/catalog";
 import { THREADS, type ThreadSpec } from "../library/standards";
 import type { CatalogKind, CatalogPart } from "../machine/types";
+import { holeSizes, type ResolvedOptions } from "./options";
 
 const instanceOf = (p: EvalPart) => p.id.split(".")[0];
 const listOf = (names: string[]) => {
@@ -99,7 +100,7 @@ function undrawnItems(model: Model, holds: Holds): CheckItem[] {
     const names = listOf(g.parts.map((p) => p.name));
     const one = new Set(g.parts.map((p) => p.name)).size === 1;
     const what = listOf(g.what);
-    const holes = g.parts.some((p) => cylsOf(p).some((c) => c.side === "hole" && clearanceSize(c.d)));
+    const holes = g.parts.some((p) => cylsOf(p).some((c) => c.side === "hole" && clearanceSize(c.d, model.options)));
     const profiles = g.parts.some(isProfile);
     out.push({
       id: `complete:undrawn:${g.parts[0].name}`,
@@ -376,10 +377,21 @@ function runItems(model: Model): CheckItem[] {
 // ---------- screw holes with nothing in them ----------
 
 const METRIC = Object.values(THREADS).filter((t) => /^M\d/.test(t.name) && t.d >= 2 && t.d <= 12);
-/** The metric size a round hole is a screw clearance for, if it is one. */
-export function clearanceSize(d: number): ThreadSpec | undefined {
-  const fits = METRIC.filter((t) => d >= t.d + 0.15 && d <= t.d + Math.max(0.9, 0.12 * t.d));
-  return fits.sort((a, b) => Math.abs(d - a.clearance) - Math.abs(d - b.clearance))[0];
+/** The metric size a round hole is a screw clearance for, if it is one (with the clearance holes the options give). */
+export function clearanceSize(d: number, o?: ResolvedOptions): ThreadSpec | undefined {
+  let best: ThreadSpec | undefined;
+  let off = Infinity;
+  for (const t of METRIC) {
+    const c = holeSizes(t, o).clearance;
+    // a clearance the options make wider than the usual band still counts as this size's
+    const hi = t.d + Math.max(0.9, 0.12 * t.d);
+    if (d < t.d + 0.15 || d > (c === t.clearance ? hi : Math.max(hi, c + 0.05))) continue;
+    if (Math.abs(d - c) < off) {
+      off = Math.abs(d - c);
+      best = t;
+    }
+  }
+  return best;
 }
 
 /** A held: note naming wood screws: Kerf has no wood-screw part, so the note is how they are declared. */
@@ -397,7 +409,7 @@ function emptyHoleItems(model: Model, kernel?: ChecksResult | null, mesh?: MeshL
     const empty: { d: number; t: ThreadSpec }[] = [];
     for (const h of cylsOf(p)) {
       if (h.side !== "hole" || h.holeFit === "cbore" || h.role !== "plain") continue;
-      const t = clearanceSize(h.d);
+      const t = clearanceSize(h.d, model.options);
       if (!t) continue;
       const lo = Math.min(0, h.length);
       const filled = fillers.some(({ p: q, c }) => {

@@ -1,7 +1,7 @@
 // Recursive-descent parser for the Kerf design language.
 // Recovers at statement boundaries so the editor can show several errors.
 
-import type { Arg, BriefItem, BriefProp, ConfigRowNode, DecisionOptionNode, DefParam, Expr, Item, Program, SketchEntityKind, ScenarioItem, SketchItem, Span, Stmt } from "./ast";
+import type { Arg, BriefItem, BriefProp, ConfigRowNode, DecisionOptionNode, DefParam, Expr, Item, OptionEntry, Program, SketchEntityKind, ScenarioItem, SketchItem, Span, Stmt } from "./ast";
 import { endLine, lex, LexError, type Token } from "./lexer";
 
 export interface Diagnostic {
@@ -131,7 +131,7 @@ class Parser {
     }
     while (!this.is("eof")) {
       const tk = this.peek();
-      if (depth <= 0 && ((tk.kind === "kw" && TOP_LEVEL.has(tk.value)) || this.atDrawing() || this.atFrame() || this.atMate() || this.atConfigs() || this.atSchematic() || this.atDef() || this.machineStmtAhead()) && this.atLineStart()) return;
+      if (depth <= 0 && ((tk.kind === "kw" && TOP_LEVEL.has(tk.value)) || this.atDrawing() || this.atFrame() || this.atMate() || this.atConfigs() || this.atSchematic() || this.atOptions() || this.atDef() || this.machineStmtAhead()) && this.atLineStart()) return;
       if (tk.kind === "op" && tk.value === "{") depth++;
       if (tk.kind === "op" && tk.value === "}") depth--;
       this.i++;
@@ -159,6 +159,11 @@ class Parser {
   /** `schematic {` lays out the design's schematic sheet; elsewhere "schematic" is an ordinary name. */
   atSchematic() {
     return this.is("ident", "schematic") && this.is("op", "{", 1);
+  }
+
+  /** `options {` sets the design's own hole sizes, tolerances and check limits; elsewhere "options" is an ordinary name. */
+  atOptions() {
+    return this.is("ident", "options") && this.is("op", "{", 1);
   }
 
   /** `configs "Sizes" {` (or `configs {`) starts the design's configurations; elsewhere "configs" is an ordinary name. */
@@ -390,6 +395,11 @@ class Parser {
       this.next();
       return this.schematic(start);
     }
+    if (this.atOptions()) {
+      const start = tk.start;
+      this.next();
+      return this.optionsBlock(start);
+    }
     if (this.atMate()) {
       const start = tk.start;
       this.next();
@@ -409,7 +419,7 @@ class Parser {
     if (this.machineStmtAhead()) return this.machineStmt();
     if (tk.kind !== "kw" || !TOP_LEVEL.has(tk.value)) {
       throw new ParseError(
-        `Expected a top-level statement (brief, param, let, fn, feature, component, interface, part, sketch, require, decision, analysis, drawing, frame, mate, configs, schematic, wire, net, firmware, test, buy, scenario, app) but found "${tk.value}"`,
+        `Expected a top-level statement (brief, param, let, fn, feature, component, interface, part, sketch, require, decision, analysis, drawing, frame, mate, configs, options, schematic, wire, net, firmware, test, buy, scenario, app) but found "${tk.value}"`,
         tk.start,
         Math.max(tk.end, tk.start + 1),
       );
@@ -534,6 +544,45 @@ class Parser {
       }
     }
     throw new ParseError("Unknown statement", tk.start, tk.end);
+  }
+
+  // ---- options ----
+
+  /** `options { holes.M3.clearance: 3.5 }`: dotted names, each with a value. A bad entry is reported and skipped. */
+  optionsBlock(start: number): Stmt {
+    const open = this.expect("op", "{");
+    const items: OptionEntry[] = [];
+    while (!this.isOp("}")) {
+      if (this.is("eof")) throw new ParseError('Unclosed options block: missing "}"', open.start, open.end);
+      const from = this.i;
+      try {
+        items.push(this.optionEntry());
+      } catch (e) {
+        if (!(e instanceof ParseError)) throw e;
+        this.diagnostics.push({ message: e.message, start: e.start, end: e.end, severity: "error" });
+        this.skipBriefEntry(from);
+      }
+      while (this.eat("op", ",") || this.eat("op", ";"));
+    }
+    this.expect("op", "}");
+    return { k: "options", items, span: { start, end: this.prevEnd() }, bodyStart: open.end };
+  }
+
+  optionEntry(): OptionEntry {
+    const first = this.peek();
+    if (first.kind !== "ident" && first.kind !== "kw") throw new ParseError(`Expected an option such as holes.M3.clearance: 3.5, but found "${first.value || "end of file"}"`, first.start, Math.max(first.end, first.start + 1));
+    this.next();
+    let id = first.value;
+    while (this.eat("op", ".")) {
+      const tk = this.peek();
+      if (tk.kind !== "ident" && tk.kind !== "kw") throw new ParseError(`Expected the rest of the option's name after "${id}."`, tk.start, Math.max(tk.end, tk.start + 1));
+      this.next();
+      id += `.${tk.value}`;
+    }
+    const idSpan = { start: first.start, end: this.prevEnd() };
+    this.expect("op", ":", `":" and a value after ${id}`);
+    const value = this.expr();
+    return { id, idSpan, value, span: { start: first.start, end: this.prevEnd() } };
   }
 
   // ---- the brief ----

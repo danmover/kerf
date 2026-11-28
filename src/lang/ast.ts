@@ -62,8 +62,18 @@ export interface DefParam {
   span: Span;
 }
 
+/** One entry of an options block: `holes.M3.clearance: 3.5` (core/options.ts lists the names). */
+export interface OptionEntry {
+  id: string;
+  idSpan: Span;
+  value: Expr;
+  span: Span;
+}
+
 export type Stmt =
   | { k: "design"; name: string; span: Span }
+  /** `options { holes.M3.clearance: 3.5  screws.head: "button" }`: the design's own hole sizes, tolerances and check limits */
+  | { k: "options"; items: OptionEntry[]; span: Span; bodyStart: number }
   /** `fn name(a, b: 2) = expr` or `fn name(a) { let t = ...  expr }`: the design's own function, callable after it */
   | { k: "fn"; name: string; params: DefParam[]; doc?: string; lets: { name: string; value: Expr; span: Span }[]; body: Expr; span: Span; nameSpan: Span }
   /** `feature name(at, d: 8) { add ... cut ... fillet ... }`: the design's own feature, used in parts as name(...) [as label] */

@@ -9,6 +9,7 @@ import { THREADS } from "../library/standards";
 import { centerDistance } from "../library/gears";
 import { LIBRARY } from "../library/components";
 import { threadTurnsError } from "../kernel/threadMath";
+import { holeSizes, optionSet, threadPlay, type ResolvedOptions } from "../core/options";
 
 const deg = Math.PI / 180;
 const Z: V3 = [0, 0, 1];
@@ -44,9 +45,11 @@ function holeDiameter(a: Args): { d: number; thread?: (typeof THREADS)[string]; 
     if (a.has("fit")) a.ctx.error('hole(): fit: needs a thread size, e.g. hole(M4, fit: "thread", depth: 8)');
     return { d: v };
   }
-  const t = a.thread("d");
+  // the holes this design gives the thread (options { holes.M3.clearance: 3.5 }), the thread itself as it is
+  const o = a.ctx.options?.();
+  const t = holeSizes(a.thread("d"), o);
   const fit = a.str("fit", "clearance");
-  if (fit === "thread") return { d: t.d, thread: t, tapped: { d: t.d, pitch: t.pitch, form: "iso", starts: 1, left: false, clearance: 0.1 } };
+  if (fit === "thread") return { d: t.d, thread: t, tapped: { d: t.d, pitch: t.pitch, form: "iso", starts: 1, left: false, clearance: optionSet(o, "fits.thread_play") ? threadPlay(o, t.pitch) : 0.1 } };
   if (fit === "insert" && !t.insert_d) a.ctx.error(`hole(): there is no common heat-set insert for ${t.name}; use fit: "thread" (a real threaded hole) or "tap"`);
   const d = fit === "tap" ? t.tap : fit === "close" ? t.close : fit === "insert" ? t.insert_d : fit === "clearance" ? t.clearance : NaN;
   if (Number.isNaN(d)) a.ctx.error(`hole(): fit must be "clearance", "close", "tap", "insert" or "thread" (got "${fit}")`);
@@ -506,9 +509,10 @@ export function geoFns(): Record<string, Fn> {
   ]);
 }
 
-export function threadConstants(): Record<string, Obj> {
+/** M3, M4...: the thread constants, with the holes the design gives each (its options, else the built-in table). */
+export function threadConstants(o?: ResolvedOptions): Record<string, Obj> {
   return Object.fromEntries(
-    Object.entries(THREADS).map(([key, t]) => [
+    Object.entries(THREADS).map(([key, base]) => [key, holeSizes(base, o)] as const).map(([key, t]) => [
       key,
       new Obj({ key, name: t.name, d: t.d, clearance: t.clearance, close: t.close, tap: t.tap, head_d: t.head_d, head_h: t.head_h, key_size: t.key, nut_af: t.nut_af, nut_h: t.nut_h, insert_d: t.insert_d, insert_l: t.insert_l, pitch: t.pitch, cbore_d: t.head_d + 1, cbore_h: t.head_h + 0.4 }, "thread", t.name),
     ]),

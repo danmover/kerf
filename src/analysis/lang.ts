@@ -59,6 +59,7 @@ import { COOLING } from "./thermalMaterials";
 import { buildAirflow } from "./aeroLang";
 import { buildFlow } from "./flowLang";
 import { buildStudy } from "./studyLang";
+import { optNum, type ResolvedOptions } from "../core/options";
 
 /** supports plus loads in one analysis: each one is a pass over the model's surface */
 export const MAX_BOUNDARY_ITEMS = 200;
@@ -673,6 +674,8 @@ export interface AnalysisEnv {
   designOf?(name: string): string | undefined;
   /** a param declared so far, for a design study's vary: */
   param?(name: string): { value: number | string | boolean; text: string; min?: number; max?: number; locked: boolean } | undefined;
+  /** the design's and the person's options: the safety and buckling factors an analysis wants when it gives none */
+  options?(): ResolvedOptions;
 }
 
 /** Turn the evaluated items of an analysis block into a spec. */
@@ -722,7 +725,7 @@ export function buildAnalysis(label: string, props: AnalysisItem[], flags: Analy
     return fail(`${what} should be a vector like (0, 0, -1), got ${typeName(p.value)}`, p.span);
   };
   const safetyGiven = num("safety", 0);
-  const safety = safetyGiven ?? 2;
+  const safety = safetyGiven ?? optNum(env.options?.(), "limits.safety");
 
   if (isDrive) {
     const d = one("drive")!;
@@ -1106,7 +1109,7 @@ export function buildAnalysis(label: string, props: AnalysisItem[], flags: Analy
     }
     if (modal || drop) fail(`Check buckling in a separate analysis from the ${modal ? modalName : "drop"}.`, at);
     if (!loads.length && !accel && !thermalOn && uniformTemp === undefined && !supports.some((s) => s.move)) fail("buckling needs loads to scale: add load: (or gravity) for what presses on the parts.", at);
-    buckling = { modes, safety: plain("buckling_safety", "the lowest buckling factor wanted, like buckling_safety: 3", (v) => v >= 1) ?? 3 };
+    buckling = { modes, safety: plain("buckling_safety", "the lowest buckling factor wanted, like buckling_safety: 3", (v) => v >= 1) ?? optNum(env.options?.(), "limits.buckling_safety") };
   } else if (one("buckling_safety")) fail("buckling_safety: goes with buckling.", one("buckling_safety")!.span);
 
   // ---- topology optimisation: on its own, with the loads it must carry ----
@@ -1223,7 +1226,7 @@ export function buildAnalysis(label: string, props: AnalysisItem[], flags: Analy
     loads,
     accel,
     material,
-    safety: safetyGiven ?? (drop || shaking ? 1.5 : 2),
+    safety: safetyGiven ?? (drop || shaking ? 1.5 : safety),
     maxDeflection: num("max_deflection", 0),
     cycles,
     printed: bool("printed"),

@@ -1,6 +1,7 @@
 // App-level UI state: which screen is showing, dialogs and notifications.
 
 import { create } from "zustand";
+import type { OptionGroup } from "../core/options";
 
 export type LegalDoc = "terms" | "privacy" | "acceptable-use" | "licenses";
 export type Screen = { name: "onboarding" } | { name: "home" } | { name: "workspace" } | { name: "legal"; doc: LegalDoc; back: "home" | "workspace" | "onboarding" };
@@ -36,6 +37,8 @@ interface UiState {
   findOpen: boolean;
   /** something asked a phone to show this pane (the find palette opening a panel) */
   phonePane: { pane: PhonePane; n: number } | null;
+  /** the Options window (ui/OptionsModal): the group showing, and the option to bring into view */
+  optionsOpen: { group: OptionGroup; focus?: string; n: number } | null;
 }
 
 export const useUi = create<UiState>(() => ({
@@ -46,6 +49,7 @@ export const useUi = create<UiState>(() => ({
   confirm: null,
   findOpen: false,
   phonePane: null,
+  optionsOpen: null,
 }));
 
 let toastId = 0;
@@ -65,6 +69,9 @@ export const go = (screen: Screen) => useUi.setState({ screen });
 export const openSettings = (tab: SettingsTab = "ai") => useUi.setState({ settingsOpen: tab });
 export const closeSettings = () => useUi.setState({ settingsOpen: null });
 export const openFind = () => useUi.setState({ findOpen: true });
+/** Opens the Options window at a group, or at one option (its row is brought into view). */
+export const openOptions = (group: OptionGroup = "holes", focus?: string) => useUi.setState((s) => ({ optionsOpen: { group, ...(focus ? { focus } : {}), n: (s.optionsOpen?.n ?? 0) + 1 } }));
+export const closeOptions = () => useUi.setState({ optionsOpen: null });
 export const showPhonePane = (pane: PhonePane) => useUi.setState((s) => ({ phonePane: { pane, n: (s.phonePane?.n ?? 0) + 1 } }));
 
 export function errorText(e: unknown): string {

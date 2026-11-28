@@ -11,6 +11,7 @@ import { CUTTER_SOURCES, cutterFit, fdmNeeds, flowRatio, frameFit, isMetal, mate
 import type { ProcessId, ProcessSpec, Rules, SettingValue, Tool } from "./types";
 import type { PliesSpec, RegionSpec } from "../analysis/spec";
 import { plyBook, plyStacks } from "./plies";
+import { optNum, optionSet, type ResolvedOptions } from "../core/options";
 
 export type SettingKind = "number" | "bool" | "dir" | "dirs" | "size" | "choice" | "tools" | "plies";
 
@@ -406,8 +407,8 @@ export function sanitizeSettings(id: ProcessId, raw: unknown): Record<string, Se
   return out;
 }
 
-/** Turn a process choice into the numbers a part is checked against. */
-export function resolveRules(spec: ProcessSpec, material: string): Rules {
+/** Turn a process choice into the numbers a part is checked against (with the print-in-place gaps the options set). */
+export function resolveRules(spec: ProcessSpec, material: string, o?: ResolvedOptions): Rules {
   const s = resolvedSettings(spec);
   const def = PROCESSES[spec.id];
   const base = { process: spec.id, label: def.label, material };
@@ -431,7 +432,7 @@ export function resolveRules(spec: ProcessSpec, material: string): Rules {
         ...(s.supports === false
           ? {}
           : { supportAccess: { build, max, bridgeR: 4, span, soluble, opening: 5, how: soluble ? "dissolved out in water or a solvent" : "broken out with pliers or a hook" } }),
-        fuse: { min: Math.max(0.3, r6(0.75 * nozzle)), why: "the printer cannot keep a gap narrower than about one extrusion line open, so the plastic bridges it" },
+        fuse: { min: optionSet(o, "fits.gap.fdm") ? optNum(o, "fits.gap.fdm") : Math.max(0.3, r6(0.75 * nozzle)), why: "the printer cannot keep a gap narrower than about one extrusion line open, so the plastic bridges it" },
         printer: { maxTemp: num(s.max_temp, 300), enclosed: s.enclosed !== false, needTemp: need?.temp, warps: need?.warps ?? false },
       };
     }
@@ -445,7 +446,7 @@ export function resolveRules(spec: ProcessSpec, material: string): Rules {
         voids: { severity: "warn", why: "uncured resin stays trapped inside; add two drain holes of at least 3.5 mm" },
         // resin prints are supported wherever a surface faces the vat at more than about 60° from vertical
         supportAccess: { build, max: 60, bridgeR: 1.5, span: 2, soluble: false, opening: 3, how: "snipped off with flush cutters" },
-        fuse: { min: 0.4, why: "light scattering in the resin cures across narrower gaps" },
+        fuse: { min: optNum(o, "fits.gap.sla"), why: "light scattering in the resin cures across narrower gaps" },
       };
     }
     case "sls":
@@ -455,7 +456,7 @@ export function resolveRules(spec: ProcessSpec, material: string): Rules {
         holes: { minD: 1.5, maxDepthRatio: 20, why: "powder sinters shut in smaller holes and packs into long narrow ones" },
         envelope: { size: size(s.bed, [300, 300, 300]), frame: null, what: "printer's build volume" },
         voids: { severity: "fail", why: "unfused powder is trapped inside; add two escape holes of at least 5 mm" },
-        fuse: { min: 0.5, why: "the heat sinters the powder in narrower gaps, fusing the faces together" },
+        fuse: { min: optNum(o, "fits.gap.sls"), why: "the heat sinters the powder in narrower gaps, fusing the faces together" },
       };
     case "metal_print": {
       const build = dir(s.build, Z);
@@ -468,7 +469,7 @@ export function resolveRules(spec: ProcessSpec, material: string): Rules {
         envelope: { size: size(s.bed, [250, 250, 300]), frame: build, what: "printer's build volume" },
         voids: { severity: "fail", why: "unfused metal powder is trapped inside; add at least two escape holes of 2 mm or more so it can be shaken out" },
         supportAccess: { build, max: 45, bridgeR: 4, span: 2, soluble: false, opening: 8, how: "cut off with a saw or wire EDM, or machined away" },
-        fuse: { min: 0.4, why: "the melt pool and half-melted powder bridge narrower gaps" },
+        fuse: { min: optNum(o, "fits.gap.metal_print"), why: "the melt pool and half-melted powder bridge narrower gaps" },
       };
     }
     case "cnc_mill": {
@@ -635,8 +636,10 @@ function brakeFactor(material: string): number {
  * tolerance grade for sand and investment castings, otherwise the process's
  * typical tolerance. For the engineering drawings.
  */
-export function generalToleranceFor(spec: ProcessSpec): string {
+export function generalToleranceFor(spec: ProcessSpec, o?: ResolvedOptions): string {
   const def = PROCESSES[spec.id];
+  // a tolerance the options set is stated as it is; otherwise the process's ISO class where it has one
+  if (optionSet(o, `tol.${spec.id}`)) return `±${fmt(optNum(o, `tol.${spec.id}`), 3)} UNLESS STATED`;
   if (def.iso2768) return `ISO 2768-${def.iso2768}`;
   if (def.dctg) return `ISO 8062-3 DCTG ${def.dctg}`;
   return `±${fmt(def.tolerance)} UNLESS STATED`;
@@ -715,8 +718,8 @@ export function specToSource(spec: ProcessSpec): string {
 }
 
 /** Numbers a design can use in requirements: printed.min_wall, moulded.draft... */
-export function ruleFields(rules: Rules): Record<string, number> {
-  const f: Record<string, number> = { tolerance: PROCESSES[rules.process].tolerance };
+export function ruleFields(rules: Rules, o?: ResolvedOptions): Record<string, number> {
+  const f: Record<string, number> = { tolerance: optNum(o, `tol.${rules.process}`) };
   if (rules.wall) {
     f.min_wall = rules.wall.warn;
     if (rules.wall.max !== undefined) f.max_wall = rules.wall.max;

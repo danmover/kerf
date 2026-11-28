@@ -7,14 +7,15 @@ import { PROCESSES, PROCESS_IDS, resolveRules } from "./profiles";
 import { defaultMaterial, materialFit } from "./materials";
 import { NO_MACHINES, machineForSpec, specOnMachine, type MachineContext } from "./machines";
 import type { FindingStatus, ProcessFinding, ProcessId, ProcessProbe, ProcessResult, ProcessSpec, Rules } from "./types";
+import type { ResolvedOptions } from "../core/options";
 
 /** Parts that are made rather than bought: custom parts, not library components. */
 export const madeParts = (model: Model) => model.parts.filter((p) => p.kind === "part");
 
 /** The rules a part is held to: its process on the machine it is made on (the part's own, or the user's for that process). */
-export function rulesOnMachine(spec: ProcessSpec, material: string, machines: MachineContext = NO_MACHINES): Rules {
+export function rulesOnMachine(spec: ProcessSpec, material: string, machines: MachineContext = NO_MACHINES, o?: ResolvedOptions): Rules {
   const on = specOnMachine(spec, machines);
-  const rules = resolveRules(on.spec, material);
+  const rules = resolveRules(on.spec, material, o);
   return on.machine ? { ...rules, machine: on.machine } : rules;
 }
 
@@ -22,7 +23,7 @@ export function rulesOnMachine(spec: ProcessSpec, material: string, machines: Ma
 export function processProbes(model: Model, builtHashes: Set<string>, machines: MachineContext = NO_MACHINES): ProcessProbe[] {
   return madeParts(model)
     .filter((p) => p.process && builtHashes.has(p.hash))
-    .map((p) => ({ id: p.id, hash: p.hash, rules: withSheetForms(rulesOnMachine(p.process!, p.material, machines), p) }));
+    .map((p) => ({ id: p.id, hash: p.hash, rules: withSheetForms(rulesOnMachine(p.process!, p.material, machines, model.options), p) }));
 }
 
 /** A sheet() part's hems and louvres, for the sheet checks to judge as forms rather than as tight bends and odd walls. */
@@ -34,13 +35,13 @@ function withSheetForms(rules: Rules, p: EvalPart): Rules {
 }
 
 /** Probes for checking one part against every process, for comparing them: each on the user's machine for it. */
-export function compareProbes(part: EvalPart, ids: ProcessId[] = PROCESS_IDS, machines: MachineContext = NO_MACHINES): ProcessProbe[] {
+export function compareProbes(part: EvalPart, ids: ProcessId[] = PROCESS_IDS, machines: MachineContext = NO_MACHINES, o?: ResolvedOptions): ProcessProbe[] {
   return ids.map((id) => {
     const own = part.process?.id === id;
     const spec: ProcessSpec = own ? part.process! : { id, settings: {} };
     // a material that does not suit the process would skew its rules: compare with the usual one
     const material = own || materialFit(part.material, id).status === "pass" ? part.material : defaultMaterial(id);
-    return { id, hash: part.hash, rules: rulesOnMachine(spec, material, machines) };
+    return { id, hash: part.hash, rules: rulesOnMachine(spec, material, machines, o) };
   });
 }
 

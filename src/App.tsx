@@ -28,6 +28,7 @@ import { Home } from "./screens/Home";
 import { Workspace } from "./screens/Workspace";
 import { Legal } from "./screens/Legal";
 import { SettingsModal } from "./ui/Settings";
+import { OptionsModal } from "./ui/OptionsModal";
 import { ConfirmDialog, ShortcutsModal, Toasts } from "./ui/Dialogs";
 import { FilmMaker } from "./ui/film/FilmMaker";
 import { FindPalette } from "./ui/FindPalette";
@@ -82,6 +83,7 @@ export function App() {
           </div>
         )}
         <SettingsModal />
+        <OptionsModal />
         <AuthDialog />
         <ShortcutsModal />
         <FindPalette />

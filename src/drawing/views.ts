@@ -597,7 +597,7 @@ export function processTolerance(model: Model, names: string[]): string | undefi
   for (const p of model.parts) {
     if (!names.includes(p.name) || p.hidden) continue;
     if (!p.process) return undefined;
-    tols.add(generalToleranceFor(p.process));
+    tols.add(generalToleranceFor(p.process, model.options));
   }
   return tols.size === 1 ? [...tols][0] : undefined;
 }

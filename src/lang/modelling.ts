@@ -15,6 +15,7 @@ import { FeatRef, FeatureV, Fn, Obj, PathV, ProfileV, Ref, SelV, ShapeV, Vec, ty
 import { MAX_TAPER, SEL_PRESETS, UNTIL_LIMIT, frameAt, vadd, vcross, vdot, vlen, vnorm, vscale, vsub, type Frame, type Profile, type ProfileSeg, type Sel, type SelPreset, type ShapeRecipe, type ThreadForm, type ThreadSpec3, type V2, type V3 } from "../kernel/recipe";
 import { threadDepth, threadTurnsError } from "../kernel/threadMath";
 import { THREADS, parseThreadName } from "../library/standards";
+import { holeSizes, optionSet, threadPlay } from "../core/options";
 import { materialRecord } from "../library/materialDb";
 import { snapFrame } from "../library/springs";
 
@@ -375,7 +376,9 @@ function threadSpec(a: Args): { spec: ThreadSpec3; name: string } {
   const form = a.oneOf("form", FORMS, "iso") as ThreadForm;
   const starts = Math.round(a.num("starts", 1));
   if (starts < 1 || starts > 8) a.ctx.error(`${a.fname}(): starts must be 1..8`);
-  const clearance = a.num("clearance", 0.1);
+  // the play the design gives its threads (options { fits.thread_play: 0.2 }) when the call gives none
+  const o = a.ctx.options?.();
+  const clearance = a.has("clearance") || !optionSet(o, "fits.thread_play") ? a.num("clearance", 0.1) : threadPlay(o, pitch);
   if (clearance < 0 || clearance > pitch * 0.25) a.ctx.error(`${a.fname}(): clearance must be between 0 and ${r2(pitch * 0.25)} mm (a quarter of the pitch)`);
   if (2 * threadDepth(form, pitch) > d * 0.8) a.ctx.error(`${a.fname}(): a ${pitch} mm pitch is too coarse for a ${r2(d)} mm diameter`);
   return { spec: { d, pitch, form, starts, left: a.bool("left"), clearance }, name: name || `${r2(d)} × ${pitch}` };
@@ -740,7 +743,8 @@ const OWN_FEATURE_FNS: Record<string, Fn> = Object.fromEntries([
     (a) => {
       const sizeV = a.value("size");
       if (!(sizeV instanceof Obj && sizeV.kind === "thread")) a.ctx.error(`screw_boss(): size should be a thread like M3 (available: ${Object.keys(THREADS).join(", ")})`);
-      const t = THREADS[String((sizeV as Obj).fields.key)];
+      const o = a.ctx.options?.();
+      const t = holeSizes(THREADS[String((sizeV as Obj).fields.key)], o);
       const fit = a.oneOf("fit", ["insert", "tap", "clearance", "thread"] as const, t.insert_d > 0 ? "insert" : "tap");
       if (fit === "insert" && !t.insert_d) a.ctx.error(`screw_boss(): there is no common heat-set insert for ${t.name}; use fit: "tap" or "thread"`);
       const holeD = fit === "insert" ? t.insert_d : fit === "tap" ? t.tap : fit === "clearance" ? t.clearance : t.d;
@@ -786,7 +790,7 @@ const OWN_FEATURE_FNS: Record<string, Fn> = Object.fromEntries([
       }
       const turns = fit === "thread" ? threadTurnsError("screw_boss()", depth, t.pitch) : null;
       if (turns) a.ctx.error(turns);
-      if (fit === "thread") steps.push({ op: "cut", shape: { t: "hole", d: t.d, depth, at: top, dir: vscale(dir, -1), thread: holeThread(t), lead: 0.5 * t.pitch } });
+      if (fit === "thread") steps.push({ op: "cut", shape: { t: "hole", d: t.d, depth, at: top, dir: vscale(dir, -1), thread: holeThread(t, optionSet(o, "fits.thread_play") ? threadPlay(o, t.pitch) : 0.1), lead: 0.5 * t.pitch } });
       else steps.push({ op: "cut", shape: { t: "hole", d: holeD, depth, at: top, dir: vscale(dir, -1), csink: holeD + 0.8 } });
       const rr = a.num("root_r", 0.5);
       if (rr > 0) steps.push({ op: "fillet", r: rr, part: "root" });

@@ -52,6 +52,8 @@ export const QUICK_TOOLS: ReadonlySet<string> = new Set([
   "catalog_lookup",
   "engineering_calc",
   "compare_materials",
+  // the hole sizes, tolerances and check limits in force, and where each comes from
+  "get_options",
   // a finished simulation's results, events and console (run_scenario starts minutes of work, so it hands over)
   "scenario_results",
 ]);

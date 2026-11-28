@@ -328,6 +328,7 @@ require "Label" [hard|soft] [for use_id, ...]: condition      // checked every r
 brief { ... }                                                 // the design brief, once, near the top (see below)
 decision name "Title" { ask, chose, by, why, option ... }      // a recorded design choice and its alternatives (below)
 configs "Sizes" { show: "M", config "M" { width: 60 } ... }    // variants of the design in one file, as the parameter values each changes (see Configurations)
+options { holes.M3.clearance: 3.6, screws.head: "button" }   // this design's own hole sizes, gaps, screw preferences, tolerances and check limits (see Options)
 wire a.PIN -> b.PIN { gauge: 22 }  /  net NAME: a.PIN, b.PIN   // wiring between catalog parts (see Machines)
 firmware name { board: ctrl, ... }                             // generated firmware for a controller
 test "Label": "procedure"                                      // a physical test the build must pass
@@ -586,6 +587,17 @@ configs "Sizes" {
   config "Large" { width: 80, depth: 60, wall: 3 } "For the big drill set"
 }
 One configs block per design, at the top level, after the params. A row's values are written out (numbers with units, text, true/false), never worked out from other names; the geometry follows from the params as usual, so derived sizes go in let, not in the rows. A param a row leaves keeps its own value, shared by every row that leaves it. While a configuration is shown, edits to the values it sets (set_params, the params panel, a decision's option) change its row, not the param line. Switch by changing show:. The checks read every other configuration too and report any that does not build, fails a requirement or goes outside a param's range (config:<label> items); fix those in the row or the design. File → Export → every configuration writes each one's parts and parts list, with the family table.
+
+## Options
+The hole sizes, gaps, screw preferences, tolerances and check limits the design is built and checked by. Each has a built-in value; the person can set their own defaults in the Options window, and a design's options block wins over both:
+options {
+  holes.M3.clearance: 3.6     // the hole hole(M3, fit: "clearance"), M3.clearance, screw_boss, tube_clamp and mount_holes cut; also .close, .tap and .insert, for M1_6 to M20
+  fits.thread_play: 0.15      // play on printed threads; fits.gap.fdm (and sla, sls, metal_print): the gap the fuse check wants between parts printed in place
+  screws.head: "button"       // the head (and screws.grade the grade) place_fasteners and calc.fastener pick when one fits; screws.factor, screws.engage_* size them
+  tol.fdm: 0.25               // a process's general tolerance (tol.cnc_mill etc.), used for drawings, the make plan and how deep a touch may be
+  limits.clash_depth: 0.2     // the check margins: overlap clash depth, power budget, fuse load, analysis safety factors, tip-over tilt
+}
+Values are written out in the option's unit or as one of its words, never worked out from names, and the block can sit anywhere at the top level (by custom just under the design line). Read the ids, the values in force, where each comes from and their ranges with get_options; set one with set_option (it writes this block) rather than by hand. Change an option when the person asks, or when a value is wrong for how they make things (their printed M3 holes come out tight, their shop holds tighter); never to make a check pass that reports a real problem. Bought hardware (lib.screw, catalog parts) keeps its own sizes.
 
 ## Analysis blocks
 A structural analysis says how parts are held and what loads them. After every build the app solves a finite-element model of the named parts (bonded where they touch, unless touching: makes them contacts) and adds strength and stiffness checks.

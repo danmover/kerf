@@ -54,7 +54,11 @@ export function FindPalette() {
   const rows = useMemo(() => {
     if (!q) {
       const order = (g: string) => GROUP_ORDER.indexOf(g as never);
-      return items.map((it, i) => ({ it, i })).sort((a, b) => order(a.it.group) - order(b.it.group) || a.i - b.i).map((x) => x.it);
+      return items
+        .map((it, i) => ({ it, i }))
+        .filter((x) => !x.it.searchOnly)
+        .sort((a, b) => order(a.it.group) - order(b.it.group) || a.i - b.i)
+        .map((x) => x.it);
     }
     const found = rank(q, items, 40);
     const askRow: FindItem = {

@@ -9,6 +9,7 @@
 import { ALL_THREADS, THREADS, isUnified, isWoodGauge, threadSpec, type ThreadSpec } from "./standards";
 import { materialRecord } from "./materialDb";
 import { isPrinted } from "./materials";
+import { holeSizes, optNum, optStr, type ResolvedOptions } from "../core/options";
 
 // ---------------------------------------------------------------- heads
 
@@ -592,6 +593,9 @@ export interface FastenRequest {
   insulated?: boolean;
   /** what the user has: preferred when it passes */
   have?: readonly string[];
+  /** the design's and the person's options (core/options.ts): the safety factor when none is given, the head and grade to
+   * prefer, the thread a tapped hole needs, and the hole sizes the choice asks for */
+  options?: ResolvedOptions;
 }
 
 export interface FastenChoice extends ScrewSpec {
@@ -657,7 +661,8 @@ export function engagementFor(req: FastenRequest, t: ThreadSpec, head: HeadType)
     }
     case "tapped": {
       const rec = materialRecord(req.material ?? "Aluminum 6061");
-      const soft = !rec || rec.category !== "metal" ? 2 : rec.mech.uts < 350 ? 1.5 : 1;
+      // diameters of thread: 1 in steel and other strong metal, 1.5 in aluminium and brass, 2 in plastic (the options can change them)
+      const soft = optNum(req.options, !rec || rec.category !== "metal" ? "screws.engage_plastic" : rec.mech.uts < 350 ? "screws.engage_soft" : "screws.engage_strong");
       const need = soft * t.d;
       const min = Math.max(need * 0.8, 3 * t.pitch);
       // a shallow blind hole made by someone else (a motor's face) sets what there is: use most of it
@@ -749,7 +754,7 @@ export function chooseFastener(req: FastenRequest): { ranked: FastenChoice[]; re
   const rejected: Rejected[] = [];
   const reject = (name: string, why: string) => rejected.push({ name, why });
   const count = Math.max(1, Math.round(req.count ?? 1));
-  const factor = req.factor ?? 2;
+  const factor = req.factor ?? optNum(req.options, "screws.factor");
   const need = ((req.load ?? 0) * factor) / count;
   const shearNeed = ((req.shear ?? 0) * factor) / count;
   const have = req.have ?? [];
@@ -758,6 +763,8 @@ export function chooseFastener(req: FastenRequest): { ranked: FastenChoice[]; re
   if (!sizes.length) reject(req.size ?? "size", `no thread size ${req.size ?? ""} in the catalogue`);
   const smallest = new Map<string, number>();
   for (const t of sizes) {
+    // the holes the parts get for this size, as the options set them (the screw and its insert stay as they are made)
+    const holes = holeSizes(t, req.options);
     const heads = headsAllowed(req, t);
     if (!heads.length) {
       reject(t.name, req.into === "insert" && !t.insert_d ? "no common heat-set insert in this size" : `no ${req.head ?? "suitable"} head made in ${t.name}`);
@@ -883,8 +890,8 @@ export function chooseFastener(req: FastenRequest): { ranked: FastenChoice[]; re
           shearCapacity,
           limit,
           margin: need > 0 ? capacity / need : Infinity,
-          clearance: t.clearance,
-          pilot: req.into === "insert" ? ins!.hole : req.into === "tapped" ? t.tap : req.into === "plastic" ? Math.round(t.d * (head === "forming" ? 0.8 : 0.85) * 10) / 10 : t.clearance,
+          clearance: holes.clearance,
+          pilot: req.into === "insert" ? holes.insert_d || ins!.hole : req.into === "tapped" ? holes.tap : req.into === "plastic" ? Math.round(t.d * (head === "forming" ? 0.8 : 0.85) * 10) / 10 : holes.clearance,
           cbore: sunk ? [hd.d + 1, hd.h + 0.4] : undefined,
           csink: head === "flat" ? hd.d : undefined,
           price: round2(price),
@@ -901,5 +908,21 @@ export function chooseFastener(req: FastenRequest): { ranked: FastenChoice[]; re
     if (!c.onHand) c.score += (c.thread.d - lo) * 0.015;
   }
   ranked.sort((a, b) => a.score - b.score);
-  return { ranked, rejected };
+  return { ranked: preferred(ranked, req), rejected };
+}
+
+/**
+ * The head and grade the person prefers (options screws.head and screws.grade), in the size the joint gets anyway: the
+ * best choice in that size with both, else with the head, else with the grade, goes first. What is on hand still wins,
+ * and a joint that names its head or grade has had its say.
+ */
+function preferred(ranked: FastenChoice[], req: FastenRequest): FastenChoice[] {
+  const best = ranked[0];
+  if (!best || best.onHand) return ranked;
+  const head = req.head ? undefined : HEAD_TYPES.find((h) => h === optStr(req.options, "screws.head"));
+  const grade = req.grade ? undefined : GRADE_IDS.find((g) => g === optStr(req.options, "screws.grade"));
+  if (!head && !grade) return ranked;
+  const fits = (c: FastenChoice, h: boolean, g: boolean) => c.thread === best.thread && (!h || !head || c.head === head) && (!g || !grade || c.grade === grade);
+  const pick = (head && grade ? ranked.find((c) => fits(c, true, true)) : undefined) ?? (head ? ranked.find((c) => fits(c, true, false)) : undefined) ?? (grade ? ranked.find((c) => fits(c, false, true) && (!head || c.head === best.head)) : undefined);
+  return !pick || pick === best ? ranked : [pick, ...ranked.filter((c) => c !== pick)];
 }

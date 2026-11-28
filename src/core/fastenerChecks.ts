@@ -13,6 +13,7 @@ import { engagementFor, gradeFrom, proofLoad, stockLengths, threadCapacity, HEAD
 import { materialRecord } from "../library/materialDb";
 import { isPrinted } from "../library/materials";
 import { fmtNum } from "../lang/values";
+import { holeSizes, optNum } from "./options";
 
 const MOTOR_KINDS = new Set(["gearmotor", "stepper", "servo", "bldc"]);
 const instanceOf = (p: EvalPart) => p.id.split(".")[0];
@@ -271,8 +272,8 @@ export function fastenerChecks(model: Model): CheckItem[] {
                 : ` and the one in ${stacked!.part.name} beyond it is a clearance hole, so ${n > 1 ? "they thread" : "it threads"} into ${held.host.name} and ${n > 1 ? "run" : "runs"} freely through ${stacked!.part.name}: nothing pulls ${stacked!.part.name} against ${held.host.name}`
             }.`,
           fix: others.length
-            ? `Make the hole in ${held.host.name} a clearance hole: hole(${t.name}, through: true) (${fmtNum(t.clearance, 1)} mm), or fit: "close" (${fmtNum(t.close, 1)} mm) where it must locate.`
-            : `Swap them: make the hole in ${held.host.name} a clearance hole, hole(${t.name}, through: true) (${fmtNum(t.clearance, 1)} mm), and tap the one in ${stacked!.part.name}, hole(${t.name}, fit: "tap").`,
+            ? `Make the hole in ${held.host.name} a clearance hole: hole(${t.name}, through: true) (${fmtNum(holeSizes(t, model.options).clearance, 2)} mm), or fit: "close" (${fmtNum(holeSizes(t, model.options).close, 2)} mm) where it must locate.`
+            : `Swap them: make the hole in ${held.host.name} a clearance hole, hole(${t.name}, through: true) (${fmtNum(holeSizes(t, model.options).clearance, 2)} mm), and tap the one in ${stacked!.part.name}, hole(${t.name}, fit: "tap").`,
           span: s.span,
           basis: "geometry",
         },
@@ -334,7 +335,7 @@ export function fastenerChecks(model: Model): CheckItem[] {
         );
       }
     } else if (e.into !== "standoff") {
-      const rule = engagementFor({ grip: 0, into: e.into, material: e.host.material, depth: blind(e.host, e.into) ? e.hole.length : undefined }, t, head);
+      const rule = engagementFor({ grip: 0, into: e.into, material: e.host.material, depth: blind(e.host, e.into) ? e.hole.length : undefined, options: model.options }, t, head);
       const need = rule?.min ?? 0;
       if (rule && e.engaged < need - 0.1) {
         fine = false;
@@ -367,16 +368,18 @@ export function fastenerChecks(model: Model): CheckItem[] {
       const cap = Math.min(bolt, thread.n);
       const sCap = 0.6 * bolt;
       const margin = Math.min(load > 0 ? cap / load : Infinity, shear > 0 ? sCap / shear : Infinity);
+      // the margin a screw should keep: the options' safety factor (2 built in)
+      const factor = optNum(model.options, "screws.factor");
       const limit = load > 0 && cap / load <= (shear > 0 ? sCap / shear : Infinity) ? (thread.n < bolt ? thread.what : `the screw (${grade})`) : `the screw in shear (${grade})`;
       add(
         `load:${s.name}:${e.host.name}`,
         {
           id: `fasten:load:${s.name}`,
           category: "engineering",
-          status: margin < 1 ? "fail" : margin < 2 ? "warn" : "pass",
+          status: margin < 1 ? "fail" : margin < factor ? "warn" : "pass",
           title: `${name} carries its load`,
           detail: () => `${load > 0 ? `${fmtNum(load)} N tension` : ""}${load > 0 && shear > 0 ? " and " : ""}${shear > 0 ? `${fmtNum(shear)} N shear` : ""} each, against ${fmtNum(cap)} N before ${thread.n < bolt ? thread.what : "the screw"} gives${shear > 0 ? ` and ${fmtNum(sCap)} N in shear` : ""}: ${fmtNum(margin, 2)} × margin, limited by ${limit}.`,
-          fix: margin < 2 ? "Use a bigger or stronger screw, more screws, more thread engagement or a nut; keep 2 × for joints that cycle." : undefined,
+          fix: margin < factor ? `Use a bigger or stronger screw, more screws, more thread engagement or a nut; keep ${fmtNum(factor)} × for joints that cycle.` : undefined,
           span: s.span,
           margin,
           basis: "calculation",

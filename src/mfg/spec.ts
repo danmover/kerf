@@ -9,18 +9,22 @@ import type { ProcessId, ProcessSpec, SettingValue, Tool } from "./types";
 import type { V3 } from "../kernel/recipe";
 import type { EvalPart, Model } from "../core/model";
 import { PLIES_KIND, type PliesSpec } from "../analysis/spec";
+import type { ResolvedOptions } from "../core/options";
 
 export type { ProcessId, ProcessSpec };
 
 /** A process value: what mfg.fdm(...) returns. Its fields are the numbers a design can use. */
 export class ProcessV extends Obj {
-  constructor(public spec: ProcessSpec) {
-    super(processFields(spec), "process", `mfg.${spec.id}`);
+  constructor(
+    public spec: ProcessSpec,
+    o?: ResolvedOptions,
+  ) {
+    super(processFields(spec, o), "process", `mfg.${spec.id}`);
   }
 }
 
 /** process.min_wall, process.draft, process.tool_d...: settings and the rule numbers that follow from them. */
-function processFields(spec: ProcessSpec): Record<string, Value> {
+function processFields(spec: ProcessSpec, o?: ResolvedOptions): Record<string, Value> {
   const fields: Record<string, Value> = { id: spec.id, label: PROCESSES[spec.id].label };
   for (const [k, v] of Object.entries(resolvedSettings(spec))) {
     if (typeof v === "number" || typeof v === "boolean" || typeof v === "string") fields[k] = v;
@@ -29,7 +33,7 @@ function processFields(spec: ProcessSpec): Record<string, Value> {
   const material = spec.material ?? defaultMaterial(spec.id);
   fields.material = material;
   if (spec.machine) fields.machine = spec.machine;
-  Object.assign(fields, ruleFields(resolveRules(spec, material)));
+  Object.assign(fields, ruleFields(resolveRules(spec, material, o), o));
   return fields;
 }
 
@@ -40,7 +44,7 @@ export function mfgNamespace(): Obj {
     const def = PROCESSES[id];
     const keys = def.settings.map((s) => s.key);
     const doc = `mfg.${id}(${[...keys.map((k) => `${k}:`), "material:", "machine:"].join(" ")}) — ${def.label}. ${def.summary}`;
-    fns[id] = new Fn(`mfg.${id}`, (pos, named, ctx) => new ProcessV(specFromArgs(id, pos, named, ctx)), doc);
+    fns[id] = new Fn(`mfg.${id}`, (pos, named, ctx) => new ProcessV(specFromArgs(id, pos, named, ctx), ctx.options?.()), doc);
   }
   return new Obj(fns, "manufacturing processes", "mfg");
 }

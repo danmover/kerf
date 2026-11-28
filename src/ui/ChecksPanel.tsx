@@ -20,6 +20,8 @@ import { openSpot } from "../app/spot";
 import { useApiKey } from "./ChatPanel";
 import { openAnalysis } from "./AnalysisPanel";
 import { TriedFix, triedWords } from "./TriedFix";
+import { openOptions } from "../app/ui";
+import { formatOption, optionValue, optionsForFinding, type OptionDef } from "../core/options";
 
 export const CATEGORY_LABEL: Record<string, string> = {
   brief: "Brief",
@@ -193,9 +195,10 @@ export function ChecksPanel() {
                         ))}
                       </div>
                     )}
-                    {focusCheck === i.id && (i.action || ((i.status === "fail" || i.status === "warn") && hasKey)) && (
+                    {focusCheck === i.id && (i.action || ((i.status === "fail" || i.status === "warn") && (hasKey || limitFor(i)))) && (
                       <div className="row" style={{ gap: 4, marginTop: 6, flexWrap: "wrap" }} onClick={(e) => e.stopPropagation()}>
                         {i.action && <FixAction action={i.action} />}
+                        {(i.status === "fail" || i.status === "warn") && limitFor(i) && <LimitButton item={i} />}
                         {(i.status === "fail" || i.status === "warn") && hasKey && (
                           <>
                             <button className="btn sm" disabled={busy} onClick={() => void sendMessage(fixRequest(i, model), { design: true })}>
@@ -224,6 +227,23 @@ export function ChecksPanel() {
         )}
       </div>
     </div>
+  );
+}
+
+/** The option whose value decides this finding (an overlap's clash depth, a supply's margin), when one does. */
+function limitFor(i: CheckItem): OptionDef | undefined {
+  const found = optionsForFinding(i.id);
+  return found.find((d) => d.group === "limits") ?? found[0];
+}
+
+/** Opens the Options window at the value that decides the finding, with what it is now. */
+function LimitButton({ item }: { item: CheckItem }) {
+  const model = useDesign((s) => s.model);
+  const d = limitFor(item)!;
+  return (
+    <button className="btn sm ghost" onClick={() => openOptions(d.group, d.id)} data-tip={`${d.label}: ${d.defaultText && !model?.options?.values[d.id] ? d.defaultText : formatOption(d, optionValue(model?.options, d.id))}. Change it for this design or as your default.`}>
+      <Icon.Sliders size={12} /> {d.group === "limits" ? "Check limit" : d.group === "fits" ? "Print gaps" : d.group === "screws" ? "Screw rules" : "Tolerances"}
+    </button>
   );
 }
 

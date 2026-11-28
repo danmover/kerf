@@ -11,7 +11,7 @@ import { whenSwept } from "../core/sweepRuntime";
 import { applyTextEdits, diffStats } from "../core/sourceEdit";
 import { decisionsSummary } from "../core/decisions";
 import type { Model } from "../core/model";
-import { useSettings } from "../app/settings";
+import { updateSettings, useSettings } from "../app/settings";
 import { projectAccess } from "../mfg/plan";
 import { availabilityText } from "../mfg/availability";
 import { machinesText } from "../mfg/machines";
@@ -55,6 +55,7 @@ import { FILM_TOOL_DEFS, FILM_TOOL_TITLES, runFilmTool } from "./filmTool";
 import { CAM_TOOL_DEFS, CAM_TOOL_TITLES, runCamTool } from "./camTool";
 import { BRANCH_TOOL_DEFS, BRANCH_TOOL_TITLES, runBranchTool } from "./branchTool";
 import { SCRIPT_TOOL_DEFS, SCRIPT_TOOL_TITLES, runScriptTool } from "./scriptTool";
+import { GetOptionsInput, OPTIONS_TOOLS, OPTIONS_TOOL_TITLES, SetOptionInput, optionsText, planSetOption } from "./optionsTool";
 import { partGroups } from "../app/partGroups";
 import { sketchStatusText } from "../sketch/evaluate";
 import type { EvalSketch } from "../sketch/types";
@@ -454,6 +455,7 @@ export const TOOL_DEFS = [
   ...CAM_TOOL_DEFS,
   ...BRANCH_TOOL_DEFS,
   ...SCRIPT_TOOL_DEFS,
+  ...OPTIONS_TOOLS,
 ];
 
 const EditInput = z
@@ -1043,7 +1045,7 @@ const compareDeps = {
 // ---------- handlers ----------
 
 /** Tools that change the source: given check, the result carries the build and check results of the change. */
-const SOURCE_TOOLS = new Set(["edit_design", "write_design", "update_brief", "set_material", "place_fasteners", "scripts"]);
+const SOURCE_TOOLS = new Set(["edit_design", "write_design", "update_brief", "set_material", "place_fasteners", "scripts", "set_option"]);
 
 interface ToolContext {
   signal?: AbortSignal;
@@ -1589,6 +1591,29 @@ async function runOne(name: string, input: unknown, ctx: ToolContext): Promise<T
       if (!p.success) return invalid(p.error);
       return engineeringCalc(p.data.name, p.data.args ?? {});
     }
+    case "get_options": {
+      const p = GetOptionsInput.safeParse(input);
+      if (!p.success) return invalid(p.error);
+      const text = optionsText(useDesign.getState().model?.options, p.data.group, p.data.find);
+      return { content: text, card: { title: "Read the options", detail: p.data.find ? `“${p.data.find}”` : p.data.group } };
+    }
+    case "set_option": {
+      const p = SetOptionInput.safeParse(input);
+      if (!p.success) return invalid(p.error);
+      const s = useDesign.getState();
+      const r = planSetOption(p.data, s.source, useSettings.getState().options, !!s.source.trim());
+      if ("error" in r) return { isError: true, content: r.error, card: { title: "Option not set", detail: r.error, status: "error" } };
+      if (r.scope === "design") {
+        const out = applySource(r.next, r.summary, true, mode);
+        return out.isError ? out : { ...out, content: `${r.summary}, in the design's options block.\n${out.content}` };
+      }
+      // the person's own default: the engine builds the open design again under it
+      updateSettings({ options: r.table });
+      const said = `${r.summary}: every design that does not set its own uses it.`;
+      if (mode !== "now") return { content: `${said}${mode === "later" ? "\nThe build and check results come after your last change in this response." : "\nNext: call run_checks to build and check the geometry."}`, card: { title: r.summary } };
+      const c = await checkResults(ctx.signal);
+      return { content: `${said}\n\nBuilt and checked:\n${c.text}`, card: { title: r.summary, detail: c.title } };
+    }
   }
   const processOutcome = await runProcessTool(name, input);
   if (processOutcome) return processOutcome;
@@ -1650,6 +1675,7 @@ export const TOOL_TITLES: Record<string, string> = {
   ...CAM_TOOL_TITLES,
   ...BRANCH_TOOL_TITLES,
   ...SCRIPT_TOOL_TITLES,
+  ...OPTIONS_TOOL_TITLES,
   get_sketch: "Reading a sketch",
   capture_view: "Looking at the model",
   view_drawing: "Looking at the drawing",

@@ -2,6 +2,7 @@
 
 import { create } from "zustand";
 import { sanitizeMachines, sanitizeMachineFor, type MachineProfile } from "../mfg/machines";
+import { cleanOptionValues, type OptionValues } from "../core/options";
 import { cleanKeys } from "./keymap";
 import { isMouseScheme, type MouseScheme } from "./mouse";
 
@@ -127,6 +128,8 @@ export interface Settings {
   machines: MachineProfile[];
   /** the machine each process's parts are checked against, by process id (a preset's or your machine's id) */
   machineFor: Record<string, string>;
+  /** your own hole sizes, tolerances, screw preferences and check limits, by option id (core/options.ts): every design reads them under its own options block */
+  options: OptionValues;
   /** what the user said they make with Kerf ("maker", "engineer", "student", "manufacturer"; empty: not asked yet), which orders the starting points */
   audience: string;
   /** how the mouse turns, pans and zooms the 3D view (see app/mouse) */
@@ -196,6 +199,7 @@ const DEFAULTS: Settings = {
   onHand: [],
   machines: [],
   machineFor: {},
+  options: {},
   audience: "",
   mouseScheme: "kerf",
   wheelReverse: false,
@@ -272,6 +276,7 @@ function load(): Settings {
     out.lessons = cleanLessons(out.lessons);
     out.machines = sanitizeMachines(out.machines);
     out.machineFor = sanitizeMachineFor(out.machineFor) as Record<string, string>;
+    out.options = cleanOptionValues(out.options);
     if (!isMouseScheme(out.mouseScheme)) out.mouseScheme = DEFAULTS.mouseScheme;
     out.keys = cleanKeys(out.keys);
     // the photoreal view starts off on every load: a GPU that hangs while path tracing must not be sent back into it

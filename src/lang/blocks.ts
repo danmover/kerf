@@ -8,6 +8,7 @@
 import { def } from "./builtins";
 import { FeatureV, Obj, Vec, type FeatStep, type Fn, type Value } from "./values";
 import type { Args } from "./args";
+import { holeSizes } from "../core/options";
 import { frameAt, vadd, vcross, vdot, vlen, vnorm, vscale, vsub, type Profile, type ShapeRecipe, type V2, type V3 } from "../kernel/recipe";
 
 const Z: V3 = [0, 0, 1];
@@ -250,7 +251,7 @@ export const BLOCK_FNS: Record<string, Fn> = Object.fromEntries([
       const w = a.positive("w", 10);
       const axis = a.dir("axis", Z);
       const u = across(a, "ears", a.dir("ears", Math.abs(axis[0]) > 0.9 ? [0, 1, 0] : X), axis);
-      const screw = a.thread("screw", "M4");
+      const screw = holeSizes(a.thread("screw", "M4"), a.ctx.options?.());
       const gap = a.positive("gap", 1.5);
       const et = a.positive("ear_t", r2(Math.max(3, t)));
       if (w < screw.head_d) a.ctx.error(`tube_clamp(): w ${w} is narrower than the ${screw.name} screw's head (${screw.head_d} mm)`);
@@ -371,7 +372,7 @@ export const BLOCK_FNS: Record<string, Fn> = Object.fromEntries([
       // into the part it mounts on: in front of a motor's face, under a board
       const dir = a.has("dir") ? a.dir("dir") : ax ?? (top && bottom ? vnorm(vsub(bottom, top)) : a.ctx.error("mount_holes(): give dir:, the way the holes go into the part"));
       const depth = a.positive("depth", 6);
-      const screw = a.thread("screw", "M3");
+      const screw = holeSizes(a.thread("screw", "M3"), a.ctx.options?.());
       const fit = a.oneOf("fit", ["clearance", "close", "tap", "insert"] as const, "clearance");
       if (fit === "insert" && !screw.insert_d) a.ctx.error(`mount_holes(): there is no common heat-set insert for ${screw.name}`);
       const hd = fit === "clearance" ? screw.clearance : fit === "close" ? screw.close : fit === "tap" ? screw.tap : screw.insert_d;

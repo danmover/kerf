@@ -8,6 +8,7 @@ import { solveConflict, type Conflict } from "./feasibility";
 import { setEvalImports } from "../lang/imports";
 import type { ImportTable } from "../kernel/imports";
 import { setEvalDesigns, type DesignTable } from "../lang/designs";
+import { setUserOptions, type OptionValues } from "./options";
 
 export interface SolveRequest {
   id: number;
@@ -18,6 +19,8 @@ export interface SolveRequest {
   /** the other designs it places (design("name")), and the open project's id */
   designs?: DesignTable;
   open?: string;
+  /** the person's own options (hole sizes, tolerances), so the design evaluates here as it does in the app */
+  options?: OptionValues;
 }
 export interface SolveResponse {
   id: number;
@@ -27,11 +30,12 @@ export interface SolveResponse {
 }
 
 self.onmessage = async (ev: MessageEvent<SolveRequest>) => {
-  const { id, src, hold, imports, designs, open } = ev.data;
+  const { id, src, hold, imports, designs, open, options } = ev.data;
   const t0 = performance.now();
   try {
     setEvalImports(imports ?? {});
     setEvalDesigns(designs ?? {}, open);
+    setUserOptions(options ?? {});
     const parsed = parse(src);
     const model = evaluate(src, { parsed, skipGeometry: true });
     const conflict = await solveConflict(src, parsed, model, { hold, maxOptions: 4 });

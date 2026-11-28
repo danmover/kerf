@@ -16,6 +16,7 @@ import { crossover, estimateCost, fmtDays, logQuantities, type CostEstimate, typ
 import { withStats } from "./geometry";
 import type { Access, Availability } from "./availability";
 import type { ProcessId, ProcessResult } from "./types";
+import { optNum, type ResolvedOptions } from "../core/options";
 
 // ---------- what it is told ----------
 
@@ -35,6 +36,8 @@ export interface PlanRequest {
   labour?: number;
   /** limit the plan to these processes */
   only?: ProcessId[];
+  /** the design's and the person's options: how closely each process holds its sizes (tol.<process>) */
+  options?: ResolvedOptions;
 }
 
 export interface Tier {
@@ -280,7 +283,7 @@ export function planManufacturing(req: PlanRequest): ManufacturingPlan {
       status,
       costs,
       scores: [],
-      tolerance: PROCESSES[p].tolerance,
+      tolerance: optNum(req.options, `tol.${p}`),
       surface,
       current: part.process === p,
       pros: [],

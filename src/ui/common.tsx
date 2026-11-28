@@ -27,18 +27,18 @@ export function Modal({ open, onClose, title, children, footer, width = 720, ico
   // Presence is handled here rather than by AnimatePresence so a closing
   // dialog can never linger invisibly over the page and swallow clicks.
   const [mounted, setMounted] = useState(open);
+  // opening shows it in the same commit (a frame sooner than from an effect); closing keeps it for its exit animation
+  if (open && !mounted) setMounted(true);
   useEffect(() => {
-    if (open) {
-      setMounted(true);
-      return;
-    }
+    if (open) return;
     const t = setTimeout(() => setMounted(false), 220);
     return () => clearTimeout(t);
   }, [open]);
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      // a field with an edit in it takes Escape first, to put its text back; the next one closes the dialog
+      if (e.key === "Escape" && !(e.target instanceof Element && e.target.closest("[data-own-escape]"))) {
         e.stopPropagation();
         onClose();
       }

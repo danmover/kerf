@@ -1896,7 +1896,7 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
   // parts that already overlap where they are drawn are the interference check's (it knows a tyre pressed on its track):
   // the overlaps it speaks of, not those too shallow to count for parts made this way
   const made = new Map(bodies.map((b) => [b.p.id, b.p]));
-  const overlapping = new Set(kernel.interferences.filter((i) => i.depth > overlapLimits(made.get(i.a), made.get(i.b)).touch).map((i) => (i.a < i.b ? `${i.a}|${i.b}` : `${i.b}|${i.a}`)));
+  const overlapping = new Set(kernel.interferences.filter((i) => i.depth > overlapLimits(made.get(i.a), made.get(i.b), model.options).touch).map((i) => (i.a < i.b ? `${i.a}|${i.b}` : `${i.b}|${i.a}`)));
   const pairKey = (a: EvalPart, b: EvalPart) => (a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`);
   const meshes = (a: EvalPart, b: EvalPart) => !!a.gear && !!b.gear && (a.gear.meshWith === b.name || b.gear.meshWith === a.name);
 

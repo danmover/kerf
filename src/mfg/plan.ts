@@ -94,9 +94,10 @@ export async function planPart(block: string, opts: PlanOptions = {}): Promise<P
     tiers: opts.tiers ?? defaultTiers(model.brief?.quantity),
     labour: useSettings.getState().labourRate,
     only: opts.only,
+    options: model.options,
   };
-  // the part's own process result is already in the report
-  const key = `${part.hash}|${part.material}|${JSON.stringify(part.process ?? null)}|${ids.join(",")}`;
+  // the part's own process result is already in the report; the options set the gaps a print keeps open
+  const key = `${part.hash}|${part.material}|${JSON.stringify(part.process ?? null)}|${ids.join(",")}|${model.options?.key ?? ""}`;
   const cached = fitCache.get(key);
   if (cached) return { plan: planManufacturing({ ...req, fits: cached }), fits: cached };
   const fits: Partial<Record<ProcessId, ProcessResult>> = {};

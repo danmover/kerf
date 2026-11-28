@@ -14,6 +14,7 @@ import { TubeV, type AeroTube } from "./aero";
 import { Args, toThread, toV3 } from "./args";
 import { LIBRARY, type CompDef, type LibArgs } from "../library/components";
 import { ImportFn, STEP_FN, evalImports, findImport, importDef, importFields, missingImportMessage, type ImportOrigin } from "./imports";
+import { NO_OPTIONS, optionProblem, resolveOptions, userOptions, type OptionValues, type ResolvedOptions } from "../core/options";
 import { DESIGN_FN, DesignFn, evalDesigns, findDesign, missingDesignMessage, placeDesign, placementMove, type DesignEntry, type DesignTable } from "./designs";
 import type { ImportRef, ImportTable } from "../kernel/imports";
 import { frameFor, hasDetail, hashString, recipeHash, rotateAbout, stableStringify, vadd, vdot, vlen, vnorm, vscale, vsub, vcross, type FilletLaw, type OpenSpec, type PartOp, type PartRecipe, type Sel, type ShapeRecipe, type V2, type V3, type Xform, applyXforms, applyXformsToDir } from "../kernel/recipe";
@@ -81,6 +82,8 @@ export interface EvalOptions {
   designs?: DesignTable;
   /** the projects being read, outermost first, so a design never ends up inside itself */
   designStack?: string[];
+  /** the person's own option values (hole sizes, tolerances, limits), under the design's options block (defaults to the table set with setUserOptions) */
+  userOptions?: OptionValues;
 }
 
 /** Most configurations one design keeps. */
@@ -401,6 +404,8 @@ class Evaluator {
   stepNames: Map<string, string> | null = null;
   /** other designs placed in this one (component x = design("name")) */
   inserts: InsertInfo[] = [];
+  /** the hole sizes, tolerances and limits in force: the design's options block over the person's own */
+  options: ResolvedOptions = NO_OPTIONS;
 
   constructor(
     private src: string,
@@ -440,6 +445,7 @@ class Evaluator {
         return new Pending([key]);
       },
       machine: () => this.machine,
+      options: () => this.options,
       imports: () => this.opts.imports ?? evalImports(),
       tick: (n: number) => this.tick(n, this.callSpan),
       partShape: (name: string) => {
@@ -673,6 +679,7 @@ class Evaluator {
   }
 
   run(program: Program) {
+    this.prepareOptions(program);
     this.prepareConfigs(program);
     for (const s of program.stmts) {
       this.current = new Set();
@@ -694,6 +701,35 @@ class Evaluator {
       this.current = null;
     }
     this.finishConfigs();
+  }
+
+  /**
+   * options { }: read before anything else, so every hole, thread and check in the design sees the same values. The
+   * values are written out (numbers or words), not worked out from the design's names, which are not defined yet.
+   */
+  prepareOptions(program: Program) {
+    const design: OptionValues = {};
+    for (const s of program.stmts) {
+      if (s.k !== "options") continue;
+      this.blocks.push({ name: "options", kind: "options", span: s.span, locked: false });
+      for (const it of s.items) {
+        try {
+          const v = this.expr(it.value, null);
+          const problem = optionProblem(it.id, v);
+          if (problem) throw new EvalError(problem, optionProblem(it.id, 0)?.includes("not an option") ? it.idSpan : it.value.span);
+          if (it.id in design) this.diags.push({ message: `${it.id} is set twice in the options; the last one counts`, start: it.span.start, end: it.span.end, severity: "warning" });
+          design[it.id] = v as number | string;
+        } catch (e) {
+          if (!(e instanceof EvalError)) throw e;
+          const name = /^"([^"]+)" is not defined/.exec(e.message)?.[1];
+          const msg = name ? `the value for ${it.id} must be written out, like ${it.id}: 3.5 (options are read before ${name} or any other name is defined)` : e.message;
+          this.diags.push({ message: `In the options: ${msg}`, start: e.span.start, end: Math.max(e.span.end, e.span.start + 1), severity: "error" });
+        }
+      }
+    }
+    this.options = resolveOptions(design, this.opts.userOptions ?? userOptions());
+    // the thread constants carry the hole sizes in force (M3.clearance, M3.tap)
+    if (this.options !== NO_OPTIONS) for (const [k, v] of Object.entries(threadConstants(this.options))) this.builtins.set(k, v);
   }
 
   /**
@@ -889,6 +925,9 @@ class Evaluator {
         return;
       case "configs":
         // read before everything else (prepareConfigs)
+        return;
+      case "options":
+        // read before everything else (prepareOptions)
         return;
       case "schematic":
         this.schematicStmt(s);
@@ -4733,6 +4772,7 @@ class Evaluator {
       fail: (msg, span) => {
         throw new EvalError(msg, span);
       },
+      options: () => this.options,
       kindOf: (name) => {
         const k = this.defKind.get(name);
         if (k) this.current?.add(name);
@@ -4908,6 +4948,7 @@ class Evaluator {
       ...(this.splits.length ? { splits: this.splits } : {}),
       ...(this.splitQueries.length ? { splitQueries: this.splitQueries } : {}),
       ...(this.inserts.length ? { inserts: this.inserts } : {}),
+      ...(this.options !== NO_OPTIONS ? { options: this.options } : {}),
     };
     // the brief's "how it's made" is the default for every custom part
     const b = this.brief;

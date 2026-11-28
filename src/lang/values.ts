@@ -5,6 +5,7 @@ import type { FlexInfo } from "../core/model";
 import type { PartRecipe, Path3, Profile, Sel, ShapeRecipe, V2, V3, Xform } from "../kernel/recipe";
 import type { MachineData } from "../machine/types";
 import type { SketchGeom } from "../sketch/types";
+import type { ResolvedOptions } from "../core/options";
 
 export class Vec {
   constructor(public v: number[]) {}
@@ -138,6 +139,8 @@ export interface CallCtx {
   partShapes?(name: string): { recipe: PartRecipe; xf: Xform[]; kind: "part" | "component" }[] | undefined;
   /** The project's imported files (STEP and meshes), for step("name") used as a part's body. */
   imports?(): ImportTable;
+  /** The hole sizes, tolerances and limits in force (core/options.ts). */
+  options?(): ResolvedOptions;
 }
 
 export type GeoQuery =

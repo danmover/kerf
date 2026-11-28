@@ -33,6 +33,7 @@ import { setEvalFaces } from "../lang/mates";
 import type { FaceCatalogue } from "./mates";
 import { setEvalSplits } from "../lang/split";
 import { splitTable } from "./splitGeom";
+import { setUserOptions, userOptions } from "./options";
 
 export interface MeshEntry {
   preview?: MeshData;
@@ -187,9 +188,13 @@ export function startEngine() {
     set({ buildErrors: new Map() });
     setSource(source, { force: true });
   });
-  // a different machine in Settings → Making changes what the process checks allow
+  // the person's own hole sizes, tolerances and limits: every design reads them under its own options block
+  setUserOptions(useSettings.getState().options);
+  // a different machine in Settings → Making changes what the process checks allow, and a changed option what the
+  // design builds and how it is checked
   useSettings.subscribe((now, before) => {
-    if (now.machines === before.machines && now.machineFor === before.machineFor) return;
+    if (now.options !== before.options) setUserOptions(now.options);
+    if (now.machines === before.machines && now.machineFor === before.machineFor && now.options === before.options) return;
     const { source } = get();
     if (source) setSource(source, { force: true });
   });
@@ -1001,7 +1006,7 @@ class SolverChannel {
     return new Promise((resolve) => {
       this.waiter = (conflict, error) => resolve({ conflict, error });
       const { table, open } = evalDesigns();
-      this.w!.postMessage({ id, src, hold, imports: evalImports(), designs: designsUsed(table, src), open } satisfies SolveRequest);
+      this.w!.postMessage({ id, src, hold, imports: evalImports(), designs: designsUsed(table, src), open, options: userOptions() } satisfies SolveRequest);
     });
   }
 }

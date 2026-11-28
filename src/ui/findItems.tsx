@@ -17,7 +17,8 @@ import { turns } from "../core/model";
 import { useView, requestCamera, select, toggleCode, showGroups, soloGroup, type ViewPreset } from "../app/view";
 import { partGroups } from "../app/partGroups";
 import { useSettings, updateSettings, LIGHTING_IDS, SPEEDS } from "../app/settings";
-import { openSettings, useUi, toast, type SettingsTab } from "../app/ui";
+import { openOptions, openSettings, useUi, toast, type SettingsTab } from "../app/ui";
+import { GROUPS, formatOption, optionDefs, optionValue } from "../core/options";
 import { undo, redo, closeProject, duplicateProject, flushPending, useProject, createProject, openProject, openBranch, projectBranches } from "../app/project";
 import { openBranchNamed, startMerge, startNewBranch } from "./left/Branches";
 import { currentTheme, setTheme } from "../app/theme";
@@ -69,10 +70,10 @@ import { LearnGlyph } from "./learn/glyph";
 import { LESSONS } from "../learn/lessons";
 import { lessonToResume, resumeLesson, startLesson } from "../learn/runtime";
 
-export type FindGroup = "Panels" | "View" | "Model" | "Analyse" | "Make" | "Machines" | "Export" | "Parts" | "Checks" | "New design" | "Learn" | "Project" | "Settings";
+export type FindGroup = "Panels" | "View" | "Model" | "Analyse" | "Make" | "Machines" | "Export" | "Parts" | "Checks" | "New design" | "Learn" | "Project" | "Options" | "Settings";
 
 /** the order groups are listed in when nothing is typed */
-export const GROUP_ORDER: FindGroup[] = ["Checks", "Panels", "Model", "Analyse", "Make", "Machines", "View", "Export", "Parts", "Project", "New design", "Learn", "Settings"];
+export const GROUP_ORDER: FindGroup[] = ["Checks", "Panels", "Model", "Analyse", "Make", "Machines", "View", "Export", "Parts", "Project", "New design", "Learn", "Options", "Settings"];
 
 export interface FindItem extends Findable {
   id: string;
@@ -84,6 +85,8 @@ export interface FindItem extends Findable {
   tag?: "ask" | "on" | "here";
   /** where the result shows on a phone, which has one panel at a time */
   pane?: "chat" | "model" | "panel";
+  /** found by searching only, not listed when the palette opens (each single option) */
+  searchOnly?: boolean;
   run: () => void;
 }
 
@@ -615,6 +618,13 @@ export function findItems(ctx: FindContext): FindItem[] {
       icon: <LearnGlyph size={14} />,
       run: () => void startLesson(l.id),
     });
+
+  // ── options: every hole size, gap, screw preference, tolerance and limit, with the value in force ──
+  for (const g of GROUPS) push({ id: `opt:${g.id}`, group: "Options", title: `Options: ${g.label.toLowerCase()}`, detail: g.blurb, keywords: `options preferences standards settings ${g.label} ${g.id}`, icon: <Icon.Sliders size={14} />, run: () => openOptions(g.id) });
+  for (const o of optionDefs()) {
+    const v = formatOption(o, optionValue(model?.options, o.id));
+    push({ id: `opt:${o.id}`, group: "Options", title: `${o.group === "holes" ? `${o.label} hole` : o.label}: ${o.defaultText && !model?.options?.values[o.id] ? o.defaultText : v}`, detail: o.help, keywords: `${o.id.replace(/[._]/g, " ")} ${o.section} ${GROUPS.find((g) => g.id === o.group)!.label} option`, icon: <Icon.Sliders size={14} />, searchOnly: true, run: () => openOptions(o.group, o.id) });
+  }
 
   // ── settings and help ──
   for (const x of SETTINGS_FIND) push({ id: `set:${x.tab}`, group: "Settings", title: x.title, detail: x.detail, keywords: `settings preferences options ${x.keywords}`, icon: <Icon.Settings size={14} />, run: () => openSettings(x.tab) });

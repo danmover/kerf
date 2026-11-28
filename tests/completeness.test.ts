@@ -102,6 +102,22 @@ part plate { material: "PETG"  body box(40, 40, 5, at: (0, 60, 10))  cut hole(M3
     expect(plan.skipped[0].why).toMatch(/block has no hole on its axis/);
   }, 120_000);
 
+  it("gives a screw the head and grade the options prefer where it fits, and a socket head where only that does", async () => {
+    const joint = (opts: string) => `${opts}
+part base { material: "PETG"  body box(40, 40, 10)  cut hole(M3, fit: "tap", depth: 8, at: (0, 0, 10)) }
+part lid { material: "PETG"  body box(40, 40, 3, at: (0, 0, 10))  cut hole(M3, through: true, at: (0, 0, 13)) }
+`;
+    const plain = await fasten(joint(""));
+    expect(plain.plan.skipped).toEqual([]);
+    expect(plain.next).toMatch(/lib\.screw\(M3, \d+\)/);
+    const liked = await fasten(joint(`options { screws.head: "button"  screws.grade: "A4-80" }`));
+    expect(liked.plan.skipped).toEqual([]);
+    expect(liked.next).toMatch(/lib\.screw\(M3, \d+, head: "button", grade: "A4-80"\)/);
+    // a countersunk head needs a countersink the planner does not cut: a socket head, in the grade preferred
+    const flush = await fasten(joint(`options { screws.head: "flat"  screws.grade: "A2-70" }`));
+    expect(flush.next).toMatch(/lib\.screw\(M3, \d+, grade: "A2-70"\)/);
+  }, 180_000);
+
   it("bolts a profile standing on another with a joining plate when the bracket's key is blocked", async () => {
     // a beam along the rail's top face, beside the post, leaves no room to turn a key in a corner bracket's screws there
     const { plan, next } = await fasten(`

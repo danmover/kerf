@@ -26,7 +26,7 @@ export async function compareProcesses(part: EvalPart, ids: ProcessId[] = PROCES
   const now = s.model?.parts.find((p) => p.id === part.id) ?? part;
   const buildError = s.buildErrors.get(now.hash);
   if (buildError) throw new Error(`${now.label} does not build, so it cannot be checked: ${buildError}`);
-  const probes = compareProbes(now, ids, userMachines());
+  const probes = compareProbes(now, ids, userMachines(), s.model?.options);
   const results = await kernel.process(probes);
   const out = probes.map((p, i) => ({ id: p.id as ProcessId, result: results[i], summary: summarize(results[i]) }));
   return out.sort((a, b) => score(a.summary) - score(b.summary));
