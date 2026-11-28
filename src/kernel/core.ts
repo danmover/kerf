@@ -101,6 +101,8 @@ export class KernelCore {
   private touches = new Map<string, Touch | null>();
   /** the same, by the two solids, how one sits as the other sees it, and which way is down for them */
   private rests = new Map<string, Touch | null>();
+  /** the smallest distance between two solids, by the two and how one sits as the other sees it */
+  private gaps = new Map<string, number>();
   /** whether a tool or a turning part's sweep runs into a placed solid, by the sweep and the solid's key */
   private sweeps = new Map<string, boolean>();
   /** sweep cylinders in the geometry core, by radius and length */
@@ -249,6 +251,7 @@ export class KernelCore {
     for (const key of this.pairs.keys()) if (key.split("#").some((pk) => !k.has(pk.split("|")[0]))) this.pairs.delete(key);
     for (const key of this.posed.keys()) if (key.split("#", 2).some((h) => !k.has(h))) this.posed.delete(key);
     for (const key of this.rests.keys()) if (key.split("#", 2).some((h) => !k.has(h))) this.rests.delete(key);
+    for (const key of this.gaps.keys()) if (key.split("#", 2).some((h) => !k.has(h))) this.gaps.delete(key);
     for (const key of this.sweeps.keys()) if (!k.has(key.slice(key.indexOf("#") + 1).split("|")[0])) this.sweeps.delete(key);
   }
 
@@ -540,6 +543,17 @@ export class KernelCore {
           if (x && x.volume > v.atMost! + 1e-3) this.audit.push({ a: `sweep ${sweep.key}`, b: w.item.id, exact: x.volume, atMost: v.atMost! });
         }
       }
+      // or proved to run well into it: a ball inside both that is by itself more than the limit
+      const ball = 1.05 * Math.cbrt((3 * limit) / (4 * Math.PI));
+      if (!proved && core && g?.closed && !sweep.bore && core.barReachesIn(g.handle, sweep.mat, w.mat, sweep.r, sweep.length, ball)) {
+        proved = true;
+        hit = true;
+        if (this.audit) {
+          const x = exactOverlap(sweep.solid(), w.shape);
+          safeDelete(x?.solid);
+          if (x && !(x.volume > limit)) this.audit.push({ a: `sweep ${sweep.key} runs into`, b: w.item.id, exact: x.volume, atMost: limit });
+        }
+      }
       if (proved) stats.proved++;
       else {
         stats.exact++;
@@ -630,6 +644,24 @@ export class KernelCore {
     if (this.posed.size > 20000) for (const key of [...this.posed.keys()].slice(0, 5000)) this.posed.delete(key);
   }
 
+  /**
+   * The smallest distance between two placed solids. It is the kernel's exact one, a second apiece between free-form
+   * parts (a tyre and a frame), and depends only on the two solids and how one sits as the other sees it: worked out
+   * once for those, so a requirement on it costs nothing again until one of the two changes or moves.
+   */
+  private gap(a: World, b: World, tool: { distanceBetween(a: Shape3D, b: Shape3D): number }): number {
+    const flip = a.item.hash > b.item.hash;
+    const P = flip ? b : a;
+    const Q = flip ? a : b;
+    const key = `${P.item.hash}#${Q.item.hash}#${poseKey(P.mat, Q.mat)}`;
+    const known = this.gaps.get(key);
+    if (known !== undefined) return known;
+    const d = tool.distanceBetween(a.shape, b.shape);
+    this.gaps.set(key, d);
+    if (this.gaps.size > 5000) for (const k of [...this.gaps.keys()].slice(0, 1000)) this.gaps.delete(k);
+    return d;
+  }
+
   private geoQuery(q: GeoQuery, byName: (n: string) => World[]): number {
     const A = byName(q.a);
     if (!A.length) throw new Error(`"${q.a}" has no built geometry`);
@@ -653,7 +685,7 @@ export class KernelCore {
           for (const b of B) {
             // quick lower bound from boxes
             if (boxGap(a.bbox, b.bbox) > best) continue;
-            const d = tool.distanceBetween(a.shape, b.shape);
+            const d = this.gap(a, b, tool);
             if (d < best) best = d;
           }
         try {
@@ -756,7 +788,7 @@ function depthOf(inter: Shape3D, volume: number): number {
   }
   try {
     const m = inter.mesh({ tolerance: Math.min(0.25, Math.max(0.002, thin / 5)), angularTolerance: thin > 0.5 ? 25 : 8 });
-    const depth = overlapDepth(m.vertices, m.triangles);
+    const depth = overlapDepth(m.vertices, m.triangles, TOUCH_DEPTH);
     return Math.max(depth, thin);
   } catch {
     // not measured: by volume, as overlaps were told before depth was looked at

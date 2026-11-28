@@ -303,11 +303,13 @@ export const LIBRARY: Record<string, LibEntry> = {
           break;
         case "tslot20":
           // a neck that sits in the 6 mm slot opening (at: is its top, flush with the profile's face) above a body
-          // under the slot's lips, its sides chamfered at 45° to fit the cavity; 11 mm long along local y (the slot)
+          // under the slot's lips, its sides chamfered at 45° to fit the cavity; 11 mm long along local y (the slot).
+          // The body's shoulders lie on the underside of the lips, 1.8 mm down: it is the neck that runs on into the
+          // body to join them, so nothing of the nut is drawn inside the profile.
           recipe = {
-            base: { t: "box", w: 5.8, d: 11, h: 1.8, at: Z0, r: 0 },
+            base: { t: "box", w: 5.8, d: 11, h: 1.81, at: Z0, r: 0 },
             ops: [
-              { op: "add", shape: { t: "prism", pts: [[-5, 1.79], [5, 1.79], [3.6, 4], [-3.6, 4]], h: 11, at: [0, -5.5, 0], dir: [0, 1, 0], rot: 0 } },
+              { op: "add", shape: { t: "prism", pts: [[-5, 1.8], [5, 1.8], [3.6, 4], [-3.6, 4]], h: 11, at: [0, -5.5, 0], dir: [0, 1, 0], rot: 0 } },
               { ...threadCut, shape: { ...threadCut.shape, length: n.h + 0.1 } },
             ],
           };

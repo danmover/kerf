@@ -13,7 +13,8 @@ import type { V3 } from "./recipe";
  * Numbers per face: kind, a point, a direction, a radius, a slope, a spare. Kind 0 is a plane (a point on it, its
  * normal), 1 a cylinder (a point on its axis, the axis, its radius), 2 a cone (as a cylinder: the radius at the
  * point, and how much it grows per millimetre along the axis), 3 a sphere (its centre, its radius), 4 a torus (its
- * centre, its axis, the radius of the ring, and in the slope slot the radius of the tube), -1 none of these.
+ * centre, its axis, the radius of the ring, and in the slope slot the radius of the tube), 5 a surface of no such
+ * shape whose triangles are known to lie within the radius slot's distance of it (see faceStray.ts), -1 none of these.
  */
 export const FACE_STRIDE = 10;
 
@@ -142,7 +143,12 @@ export function exactFaces(shape: Shape3D, mesh: MeshData): ExactFaces | null {
         }
         continue;
       }
-      if (kind !== "PLANE" && kind !== "CYLINDRE" && kind !== "SPHERE") continue;
+      if (kind !== "PLANE" && kind !== "CYLINDRE" && kind !== "SPHERE") {
+        // no shape the core can reason about, but how far its triangles stray from it has been measured
+        const stray = mesh.faceStray?.[g];
+        if (stray !== undefined && Number.isFinite(stray) && stray > 0) faces.set([5, 0, 0, 0, 0, 0, 0, stray, 0, 0], row);
+        continue;
+      }
       const ad = new oc.BRepAdaptor_Surface(f.wrapped, true);
       try {
         if (kind === "SPHERE") {

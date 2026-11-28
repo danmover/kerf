@@ -19,6 +19,19 @@ const ON_FACE: f64 = 1e-3;
 const WELD: f64 = 5e-4;
 /// A triangle lower than this (mm) is a sliver.
 const SLIVER: f64 = 1e-3;
+/// A crack in the surface no wider than this (mm) is closed over: the kernel's mesher leaves out a face too thin
+/// for it (the sliver between a circle and the many-sided hole drawn round it, a ledge a hundredth of a millimetre
+/// wide), and the surface is open along it by that much. No wider than the mesher is allowed to stray in a preview
+/// mesh, which is as wide as a face it leaves out can be.
+const HEAL: f64 = 0.25;
+/// More open edges than this and the surface is left as it is.
+const HEAL_MOST: usize = 20_000;
+/// The most whole triangles put back in one surface (the mesher drops one beside a sliver now and then).
+const DROPPED_MOST: usize = 12;
+/// A corner this far behind a plane (mm) is behind it, not on it.
+const BEHIND: f64 = 1e-3;
+/// Slack on a mesh corner's place, which is single precision (mm).
+const CORNER_SLACK: f64 = 2e-4;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Face {
@@ -129,13 +142,204 @@ pub struct Geom {
     pub reach: f64,
     /// how many faces the kernel described that the mesh did not agree with (they are treated as unknown surfaces)
     pub mismatched: u32,
+    /// for a flat triangle at a sharp edge of the solid (or touching one at a corner): the planes of the flat faces
+    /// across that edge, as an outward normal `n` and `d`. The material under the triangle lies behind each of them
+    /// (`n . p <= d`), so its skin reaches no further than the plane, however thick it is under the triangle.
+    pub clips: HashMap<u32, Vec<(V3, f64)>>,
+    /// triangles added to close cracks in the surface (they are the last ones)
+    pub healed: u32,
+}
+
+/// Each triangle's corners as point ids, the same point listed by two faces getting one id; and the points.
+fn weld(tris: &[Tri]) -> (Vec<[u32; 3]>, Vec<V3>) {
+    let cell = |x: f64| -> i64 { (x / (2.0 * WELD)).floor() as i64 };
+    let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+    let mut pts: Vec<V3> = Vec::new();
+    let mut corner: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
+    for tr in tris {
+        let mut ids = [0u32; 3];
+        for (k, v) in tr.iter().enumerate() {
+            let c = (cell(v[0]), cell(v[1]), cell(v[2]));
+            let mut found = NONE;
+            'search: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(list) = grid.get(&(c.0 + dx, c.1 + dy, c.2 + dz)) {
+                            for &i in list {
+                                if len2(sub(pts[i as usize], *v)) <= WELD * WELD {
+                                    found = i;
+                                    break 'search;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if found == NONE {
+                found = pts.len() as u32;
+                pts.push(*v);
+                grid.entry(c).or_default().push(found);
+            }
+            ids[k] = found;
+        }
+        corner.push(ids);
+    }
+    (corner, pts)
+}
+
+/// The triangles on each edge: which triangle, which of its edges, and whether it runs from the lower point id to
+/// the higher.
+type Edges = HashMap<(u32, u32), Vec<(u32, u8, bool)>>;
+
+fn edges_of(corner: &[[u32; 3]]) -> Edges {
+    let mut edges: Edges = HashMap::new();
+    for (t, ids) in corner.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (ids[k], ids[(k + 1) % 3]);
+            if a == b {
+                continue;
+            }
+            edges.entry(if a < b { (a, b) } else { (b, a) }).or_default().push((t as u32, k as u8, a < b));
+        }
+    }
+    edges
+}
+
+/// Closed, and wound the same way all over: each edge is run as often one way as the other.
+fn is_closed(edges: &Edges) -> bool {
+    !edges.is_empty() && edges.values().all(|v| v.len() % 2 == 0 && v.iter().filter(|e| e.2).count() * 2 == v.len())
+}
+
+/// How thin a triangle is: its least height (mm).
+fn thinness(a: V3, b: V3, c: V3) -> f64 {
+    let longest = len(sub(b, a)).max(len(sub(c, b))).max(len(sub(a, c)));
+    if longest <= 0.0 {
+        0.0
+    } else {
+        len(cross(sub(b, a), sub(c, a))) / longest
+    }
+}
+
+/// Fills a ring of open edges with triangles no thicker than a crack, thinnest first. `ring` lists the points in
+/// the order the new triangles have to run round them. Gives how far the new triangles can be from the ring's own
+/// edges (the crack's width), or nothing when the ring is a real opening, not a crack.
+///
+/// A ring of three is a triangle the mesher dropped (it does beside a sliver of a face): three edges can be closed
+/// one way only, so it is put back whatever its size, into `whole`, as a triangle of a surface nothing is known of.
+fn patch(pts: &[V3], mut ring: Vec<u32>, out: &mut Vec<Tri>, whole: &mut Vec<Tri>) -> Option<f64> {
+    // how far each of the ring's edges (from its point to the next) may already be from the edges it started as
+    let mut drift: Vec<f64> = vec![0.0; ring.len()];
+    let mut widest = 0.0f64;
+    while ring.len() >= 3 {
+        let n = ring.len();
+        // an edge run out and straight back closes itself
+        if let Some(i) = (0..n).find(|&i| ring[(i + n - 1) % n] == ring[(i + 1) % n]) {
+            let j = (i + 1) % n;
+            for k in [i.max(j), i.min(j)] {
+                ring.remove(k);
+                drift.remove(k);
+            }
+            continue;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for i in 0..n {
+            let (p, v, q) = (ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]);
+            let d = drift[(i + n - 1) % n].max(drift[i]) + thinness(pts[p as usize], pts[v as usize], pts[q as usize]);
+            if best.map_or(true, |b| d < b.1) {
+                best = Some((i, d));
+            }
+        }
+        let (i, d) = best?;
+        let (p, v, q) = (ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]);
+        if d > HEAL {
+            if n > 3 || whole.len() >= DROPPED_MOST {
+                return None;
+            }
+            whole.push([pts[p as usize], pts[v as usize], pts[q as usize]]);
+            return Some(widest);
+        }
+        widest = widest.max(d);
+        out.push([pts[p as usize], pts[v as usize], pts[q as usize]]);
+        // the two edges at `v` are done; the edge straight from `p` to `q` takes their place
+        drift[(i + n - 1) % n] = d;
+        ring.remove(i);
+        drift.remove(i);
+    }
+    Some(widest)
+}
+
+/// Closes cracks in a surface: where the kernel's mesher left out a face too thin for it, the triangles either side
+/// do not meet, and nothing can be proved from a surface that is not closed. The crack is filled with triangles as
+/// thin as it is. How many were added to close cracks and how many were whole triangles put back (none of either
+/// when the surface is closed already, or open by more than that), and how wide the widest crack was. The whole
+/// ones come last.
+fn heal(tris: &mut Vec<Tri>) -> (usize, usize, f64) {
+    let (corner, pts) = weld(tris);
+    let edges = edges_of(&corner);
+    if is_closed(&edges) {
+        return (0, 0, 0.0);
+    }
+    // what is missing: for every edge run more often one way than the other, a run back along it
+    let mut need: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut missing = 0usize;
+    for (&(a, b), on) in &edges {
+        let fwd = on.iter().filter(|e| e.2).count();
+        let back = on.len() - fwd;
+        for _ in back..fwd {
+            need.entry(b).or_default().push(a);
+            missing += 1;
+        }
+        for _ in fwd..back {
+            need.entry(a).or_default().push(b);
+            missing += 1;
+        }
+    }
+    if missing == 0 || missing > HEAL_MOST {
+        return (0, 0, 0.0);
+    }
+    // in a fixed order, so the same mesh is always closed the same way
+    for list in need.values_mut() {
+        list.sort_unstable_by(|x, y| y.cmp(x));
+    }
+    let mut starts: Vec<u32> = need.keys().copied().collect();
+    starts.sort_unstable();
+    let mut added: Vec<Tri> = Vec::new();
+    let mut whole: Vec<Tri> = Vec::new();
+    let mut widest = 0.0f64;
+    for start in starts {
+        loop {
+            let Some(first) = need.get_mut(&start).and_then(|l| l.pop()) else { break };
+            // walk the missing edges until the walk comes back on itself; each ring it closes on the way is filled
+            let mut path = vec![start];
+            let mut at = first;
+            loop {
+                if let Some(k) = path.iter().position(|&p| p == at) {
+                    let ring: Vec<u32> = path.drain(k..).collect();
+                    let Some(wide) = patch(&pts, ring, &mut added, &mut whole) else { return (0, 0, 0.0) };
+                    widest = widest.max(wide);
+                    if path.is_empty() {
+                        break;
+                    }
+                }
+                path.push(at);
+                // (as many missing edges leave a point as arrive at it, so the walk cannot be stranded)
+                let Some(next) = need.get_mut(&at).and_then(|l| l.pop()) else { return (0, 0, 0.0) };
+                at = next;
+            }
+        }
+    }
+    let (n, back) = (added.len(), whole.len());
+    tris.extend(added);
+    tris.extend(whole);
+    (n, back, widest)
 }
 
 /// One face as the kernel describes it: 10 numbers, `[kind, p0, p1, p2, d0, d1, d2, r, slope, 0]`.
 /// kind 0 is a plane (p a point on it, d its normal), 1 a cylinder (p on its axis, d along it, r its radius), 2 a
 /// cone (as a cylinder, with r the radius at p and slope how much it grows per millimetre along d), 3 a sphere (p
 /// its centre, r its radius), 4 a torus (p its centre, d its axis, r the radius of the ring and the slope slot the
-/// radius of the tube). Anything else is a face with no exact shape.
+/// radius of the tube), 5 a surface of no such shape whose triangles lie within r of it. Anything else is a face
+/// with no exact shape, as far from its triangles as the mesher may stray.
 pub const FACE_STRIDE: usize = 10;
 
 /// The most `f` reaches over a triangle, for an `f` with one peak (concave), by searching along two directions.
@@ -244,6 +448,10 @@ impl Geom {
         for t in 0..nt {
             tris.push([vert(indices[t * 3]), vert(indices[t * 3 + 1]), vert(indices[t * 3 + 2])]);
         }
+        // cracks closed over: the new triangles come last, on a face of their own
+        let (healed, dropped, crack) = heal(&mut tris);
+        let meshed = nt;
+        let nt = tris.len();
         // which way the triangles wind: outward when the enclosed volume comes out positive
         let mut vol = 0.0;
         for t in &tris {
@@ -404,6 +612,10 @@ impl Geom {
                     mismatched += 1;
                     other
                 }
+            } else if kind == 5 && row[7] > 0.0 {
+                // no shape the proofs reason about, but the kernel has measured how far its triangles are from it
+                // (which can be more than a mesher is taken to stray: what was measured is what holds)
+                Face::Other { sag: row[7] + 1e-9 }
             } else {
                 other
             };
@@ -412,58 +624,96 @@ impl Geom {
         // triangles with no face are an unknown surface
         let unknown = out_faces.len() as u32;
         out_faces.push(other);
-        for f in face_of.iter_mut() {
-            if *f == NONE {
+        // those that close a crack lie where the face the mesher left out is, to within the crack's width
+        let patched = out_faces.len() as u32;
+        out_faces.push(Face::Other { sag: crack + CORNER_SLACK });
+        // (a whole triangle put back is of a surface nothing is known of)
+        for (t, f) in face_of.iter_mut().enumerate() {
+            if t >= meshed && t < meshed + healed {
+                *f = patched;
+            } else if *f == NONE || t >= meshed {
                 *f = unknown;
             }
         }
 
         // weld: the same point listed by two faces gets one id
-        let cell = |x: f64| -> i64 { (x / (2.0 * WELD)).floor() as i64 };
-        let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
-        let mut pts: Vec<V3> = Vec::new();
-        let mut corner: Vec<[u32; 3]> = Vec::with_capacity(nt);
-        for tr in &tris {
-            let mut ids = [0u32; 3];
-            for (k, v) in tr.iter().enumerate() {
-                let c = (cell(v[0]), cell(v[1]), cell(v[2]));
-                let mut found = NONE;
-                'search: for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            if let Some(list) = grid.get(&(c.0 + dx, c.1 + dy, c.2 + dz)) {
-                                for &i in list {
-                                    if len2(sub(pts[i as usize], *v)) <= WELD * WELD {
-                                        found = i;
-                                        break 'search;
-                                    }
-                                }
-                            }
+        let (corner, pts) = weld(&tris);
+        // edges, each with the triangles on it
+        let edges = edges_of(&corner);
+        let closed = nt > 0 && is_closed(&edges);
+
+        // sharp edges between flat faces, by the points they run through: the two faces
+        let mut sharp_at: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        let mut sharp_edges: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+        if closed {
+            for (&(a, b), on) in &edges {
+                if on.len() != 2 {
+                    continue;
+                }
+                let (t1, t2) = (on[0].0 as usize, on[1].0 as usize);
+                let (f1, f2) = (face_of[t1], face_of[t2]);
+                if f1 == f2 {
+                    continue;
+                }
+                let (Face::Plane { n: n1, d: d1 }, Face::Plane { n: n2, d: d2 }) = (out_faces[f1 as usize], out_faces[f2 as usize]) else { continue };
+                // sharp: each triangle's far corner lies behind the other's plane
+                let far = |t: usize| -> Option<V3> { (0..3).find(|&k| corner[t][k] != a && corner[t][k] != b).map(|k| tris[t][k]) };
+                let (Some(v1), Some(v2)) = (far(t1), far(t2)) else { continue };
+                if dot(n2, v1) - d2 < -BEHIND && dot(n1, v2) - d1 < -BEHIND {
+                    sharp_edges.insert((a, b), (f1, f2));
+                    for p in [a, b] {
+                        let list = sharp_at.entry(p).or_default();
+                        if !list.contains(&(f1, f2)) {
+                            list.push((f1, f2));
                         }
                     }
                 }
-                if found == NONE {
-                    found = pts.len() as u32;
-                    pts.push(*v);
-                    grid.entry(c).or_default().push(found);
-                }
-                ids[k] = found;
             }
-            corner.push(ids);
         }
-        // edges, each with the triangles on it
-        let mut edges: HashMap<(u32, u32), Vec<(u32, u8, bool)>> = HashMap::new();
+        let mut clips: HashMap<u32, Vec<(V3, f64)>> = HashMap::new();
         for (t, ids) in corner.iter().enumerate() {
+            let f = face_of[t];
+            if !matches!(out_faces[f as usize], Face::Plane { .. }) {
+                continue;
+            }
             for k in 0..3 {
-                let (a, b) = (ids[k], ids[(k + 1) % 3]);
-                if a == b {
-                    continue;
+                let Some(list) = sharp_at.get(&ids[k]) else { continue };
+                for &(f1, f2) in list {
+                    let across = if f1 == f {
+                        f2
+                    } else if f2 == f {
+                        f1
+                    } else {
+                        continue;
+                    };
+                    let Face::Plane { n, d } = out_faces[across as usize] else { continue };
+                    // every corner behind that plane or on it, and on it only where the sharp edge is: at one corner,
+                    // or along the triangle's own edge when that edge is the sharp one. Then no point of the triangle
+                    // but a corner lies on the plane anywhere the solid is not known to stay behind it.
+                    let side = tris[t].map(|v| dot(n, v) - d);
+                    if side.iter().any(|&s| s > CORNER_SLACK) {
+                        continue;
+                    }
+                    let on: Vec<usize> = (0..3).filter(|&i| side[i] > -BEHIND).collect();
+                    let ok = match on.len() {
+                        1 => true,
+                        2 => {
+                            let (a, b) = (ids[on[0]], ids[on[1]]);
+                            let key = if a < b { (a, b) } else { (b, a) };
+                            sharp_edges.get(&key).is_some_and(|&(g1, g2)| (g1 == f && g2 == across) || (g2 == f && g1 == across))
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        continue;
+                    }
+                    let mine = clips.entry(t as u32).or_default();
+                    if !mine.iter().any(|&(m, e)| len2(sub(m, n)) < 1e-18 && (e - d).abs() < 1e-12) {
+                        mine.push((n, d));
+                    }
                 }
-                edges.entry(if a < b { (a, b) } else { (b, a) }).or_default().push((t as u32, k as u8, a < b));
             }
         }
-        // closed, and wound the same way all over: each edge is run as often one way as the other
-        let closed = nt > 0 && edges.values().all(|v| v.len() % 2 == 0 && v.iter().filter(|e| e.2).count() * 2 == v.len());
 
         // round holes in flat faces: an edge a flat triangle shares with a round face square to it is a chord of a
         // circle, and the flat face lies outside that circle when the triangle is on the far side of the chord
@@ -651,8 +901,13 @@ impl Geom {
             }
         }
 
-        let reach = out_faces.iter().enumerate().filter(|(f, _)| (*f as u32) != unknown || face_of.contains(&unknown)).map(|(_, f)| f.out() + f.behind()).fold(0.0, f64::max);
-        let mut g = Geom { tris, face_of, faces: out_faces, bvh, normals, winding: sign, holes, tri_holes, caps, ends: limits, closed, pieces, inner: Vec::new(), reach, mismatched };
+        let reach = out_faces
+            .iter()
+            .enumerate()
+            .filter(|(f, _)| ((*f as u32) != unknown && (*f as u32) != patched) || face_of.contains(&(*f as u32)))
+            .map(|(_, f)| f.out() + f.behind())
+            .fold(0.0, f64::max);
+        let mut g = Geom { tris, face_of, faces: out_faces, bvh, normals, winding: sign, holes, tri_holes, caps, ends: limits, closed, pieces, inner: Vec::new(), reach, mismatched, clips, healed: (healed + dropped) as u32 };
         g.inner = tries
             .iter()
             .map(|list| {
@@ -767,6 +1022,51 @@ pub mod testing {
                 let f = self.face(0.0, p(q[0]), n, 0.0);
                 self.quad(f, [p(q[0]), p(q[1]), p(q[2]), p(q[3])]);
             }
+            self
+        }
+
+        /// A box whose top face stops `gap` short of its front face (the side at `lo`'s y), with nothing meshed in
+        /// between: the crack the kernel's mesher leaves where a face is too thin for it.
+        pub fn cracked_cuboid(mut self, lo: V3, hi: V3, gap: f64) -> Self {
+            let p = |i: usize| -> V3 { [if i & 1 != 0 { hi[0] } else { lo[0] }, if i & 2 != 0 { hi[1] } else { lo[1] }, if i & 4 != 0 { hi[2] } else { lo[2] }] };
+            let sides: [([usize; 4], V3); 6] = [([0, 2, 3, 1], [0.0, 0.0, -1.0]), ([4, 5, 7, 6], [0.0, 0.0, 1.0]), ([0, 1, 5, 4], [0.0, -1.0, 0.0]), ([2, 6, 7, 3], [0.0, 1.0, 0.0]), ([0, 4, 6, 2], [-1.0, 0.0, 0.0]), ([1, 3, 7, 5], [1.0, 0.0, 0.0])];
+            for (k, (q, n)) in sides.into_iter().enumerate() {
+                let f = self.face(0.0, p(q[0]), n, 0.0);
+                let mut c = [p(q[0]), p(q[1]), p(q[2]), p(q[3])];
+                if k == 1 {
+                    for v in c.iter_mut().filter(|v| v[1] == lo[1]) {
+                        v[1] += gap;
+                    }
+                }
+                self.quad(f, c);
+            }
+            self
+        }
+
+        /// Leaves out triangle `t` of what has been made so far, as the kernel's mesher now and then does.
+        pub fn without(mut self, t: usize) -> Self {
+            self.idx.drain(3 * t..3 * t + 3);
+            self.tri_face.remove(t);
+            self
+        }
+
+        /// A bar along y with a trapezium for a section: `foot` wide at z0 and `head` wide at z1, about x = 0.
+        pub fn trapezium(mut self, foot: f64, head: f64, z0: f64, z1: f64, y0: f64, y1: f64) -> Self {
+            let at = |x: f64, y: f64, z: f64| -> V3 { [x, y, z] };
+            let (f, h) = (0.5 * foot, 0.5 * head);
+            let lean = unit([z1 - z0, 0.0, f - h]);
+            let under = self.face(0.0, at(0.0, y0, z0), [0.0, 0.0, -1.0], 0.0);
+            self.quad(under, [at(-f, y0, z0), at(-f, y1, z0), at(f, y1, z0), at(f, y0, z0)]);
+            let over = self.face(0.0, at(0.0, y0, z1), [0.0, 0.0, 1.0], 0.0);
+            self.quad(over, [at(-h, y0, z1), at(h, y0, z1), at(h, y1, z1), at(-h, y1, z1)]);
+            let right = self.face(0.0, at(f, y0, z0), lean, 0.0);
+            self.quad(right, [at(f, y0, z0), at(f, y1, z0), at(h, y1, z1), at(h, y0, z1)]);
+            let left = self.face(0.0, at(-f, y0, z0), [-lean[0], 0.0, lean[2]], 0.0);
+            self.quad(left, [at(-f, y0, z0), at(-h, y0, z1), at(-h, y1, z1), at(-f, y1, z0)]);
+            let near = self.face(0.0, at(0.0, y0, z0), [0.0, -1.0, 0.0], 0.0);
+            self.quad(near, [at(-f, y0, z0), at(f, y0, z0), at(h, y0, z1), at(-h, y0, z1)]);
+            let far = self.face(0.0, at(0.0, y1, z0), [0.0, 1.0, 0.0], 0.0);
+            self.quad(far, [at(-f, y1, z0), at(-h, y1, z1), at(h, y1, z1), at(f, y1, z0)]);
             self
         }
 
@@ -945,6 +1245,64 @@ pub mod testing {
         assert_eq!(g.contains([5.0, 5.0, 7.0]), Some(false));
         assert!(!g.inner[0].is_empty());
         assert_eq!(g.reach, 0.0);
+    }
+
+    #[test]
+    fn a_crack_no_wider_than_a_hair_is_closed_over() {
+        // the top face stops 4 thousandths short of the front: open as meshed, closed once the crack is filled
+        let g = Builder::default().cracked_cuboid([0.0; 3], [10.0, 20.0, 5.0], 0.004).geom();
+        assert!(g.closed);
+        assert_eq!(g.healed, 4);
+        assert_eq!(g.tris.len(), 16);
+        assert_eq!(g.pieces.len(), 1);
+        assert_eq!(g.contains([5.0, 5.0, 2.0]), Some(true));
+        assert_eq!(g.contains([5.0, 5.0, 7.0]), Some(false));
+        // the new triangles are on a face of their own, known to within the width of a crack
+        assert!(g.face_of[12..].iter().all(|&f| matches!(g.faces[f as usize], Face::Other { sag } if sag >= 0.004 && sag < 0.005)));
+        assert!(g.face_of[..12].iter().all(|&f| matches!(g.faces[f as usize], Face::Plane { .. })));
+        // a real opening is left alone
+        let open = Builder::default().cracked_cuboid([0.0; 3], [10.0, 20.0, 5.0], 0.3).geom();
+        assert!(!open.closed);
+        assert_eq!(open.healed, 0);
+        assert_eq!(open.tris.len(), 12);
+        // and a whole box is not touched
+        let whole = Builder::default().cuboid([0.0; 3], [10.0, 20.0, 5.0]).geom();
+        assert_eq!(whole.healed, 0);
+    }
+
+    #[test]
+    fn a_triangle_the_mesher_dropped_is_put_back() {
+        // half of the top face is missing: three open edges, which close one way only
+        let g = Builder::default().cuboid([0.0; 3], [10.0, 20.0, 5.0]).without(3).geom();
+        assert!(g.closed);
+        assert_eq!(g.healed, 1);
+        assert_eq!(g.tris.len(), 12);
+        assert_eq!(g.contains([5.0, 5.0, 2.0]), Some(true));
+        assert_eq!(g.contains([5.0, 5.0, 7.0]), Some(false));
+        // nothing is known of the surface it stands for but that the mesher made it: as far off as a mesher strays
+        assert!(matches!(g.faces[g.face_of[11] as usize], Face::Other { sag } if sag == 0.5));
+        assert!(g.face_of[..11].iter().all(|&f| matches!(g.faces[f as usize], Face::Plane { .. })));
+        assert_eq!(g.reach, 1.0);
+        // a whole side missing is an opening, not a dropped triangle
+        let open = Builder::default().cuboid([0.0; 3], [10.0, 20.0, 5.0]).without(3).without(2).geom();
+        assert!(!open.closed);
+        assert_eq!(open.healed, 0);
+    }
+
+    #[test]
+    fn flat_triangles_at_a_sharp_edge_know_the_face_across_it() {
+        // a bar wider at its foot than its head: its sloping sides meet the foot at a sharp edge
+        let g = Builder::default().trapezium(10.0, 6.0, 0.0, 3.0, 0.0, 20.0).geom();
+        assert!(g.closed);
+        assert_eq!(g.mismatched, 0);
+        // every triangle of a box-like solid touches sharp edges; each sloping side's triangles are cut by the foot
+        let foot = |t: u32| g.clips.get(&t).is_some_and(|c| c.iter().any(|&(n, d)| n[2] < -0.999 && d.abs() < 1e-9));
+        let sides: Vec<u32> = (0..g.tris.len() as u32).filter(|&t| matches!(g.faces[g.face_of[t as usize] as usize], Face::Plane { n, .. } if n[0].abs() > 0.5)).collect();
+        assert_eq!(sides.len(), 4);
+        assert!(sides.iter().all(|&t| foot(t)), "{:?}", g.clips);
+        // a cube's faces are square to each other: its triangles are cut too, which changes nothing for them
+        let c = Builder::default().cuboid([0.0; 3], [10.0, 20.0, 5.0]).geom();
+        assert!(c.clips.len() == 12);
     }
 
     #[test]

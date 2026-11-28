@@ -4,6 +4,7 @@
 import * as R from "replicad";
 import type { Shape3D } from "replicad";
 import { frameFor, rotateAbout, vadd, vcross, vdot, vnorm, vscale, vsub, type OpenSpec, type PartOp, type PartRecipe, type ProfileRegion, type Seg2, type ShapeRecipe, type V2, type V3, type Xform } from "./recipe";
+import { faceStrays } from "./faceStray";
 import { gearOutline } from "../library/gears";
 import { draftFaces, extrudeProfile, loftProfiles, planeOf, revolveProfile2, shapeValid, sweepProfile } from "./profiles";
 import { buildKnurl, buildThread } from "./threads";
@@ -836,6 +837,11 @@ export interface MeshData {
   colors?: Uint8Array;
   /** per-vertex thread values (THREAD_STRIDE each) where a plain cylinder stands in for a thread: see threadMarks.ts */
   thread?: Float32Array;
+  /**
+   * per face group of a preview mesh: how far the face's triangles may be from its true surface, mm, measured for
+   * faces that are neither flat nor round (0 for those, NaN where it could not be measured): see faceStray.ts
+   */
+  faceStray?: Float32Array;
 }
 
 /**
@@ -883,6 +889,8 @@ export function meshShape(shape: Shape3D, quality: MeshQuality, faceColors?: str
   const base = quality === "preview" ? { tolerance: 0.25, angularTolerance: 25 } : { tolerance: 0.03, angularTolerance: 10 };
   let opts = base;
   let m = shape.mesh(opts);
+  // (the solid keeps only the triangles it was last asked for)
+  let kept = m;
   if (volume && volume > 0) {
     let miss = meshMiss(m, volume, opts.tolerance);
     for (const k of [0.7, 0.5, 0.35]) {
@@ -890,6 +898,7 @@ export function meshShape(shape: Shape3D, quality: MeshQuality, faceColors?: str
       // finer each time: the tessellator keeps a face's triangles when asked for a coarser mesh
       const finer = { ...base, tolerance: base.tolerance * k };
       const again = shape.mesh(finer);
+      kept = again;
       const missAgain = meshMiss(again, volume, finer.tolerance);
       // no better finer either (a body that is not closed, say): the mesh is as good as it gets
       if (missAgain > 0.9 * miss) break;
@@ -907,6 +916,10 @@ export function meshShape(shape: Shape3D, quality: MeshQuality, faceColors?: str
     faceGroups: new Int32Array(m.faceGroups.flatMap((g) => [g.start, g.count, g.faceId])),
     edgeGroups: new Int32Array(e.edgeGroups.flatMap((g) => [g.start, g.count, g.edgeId])),
   };
+  if (quality === "preview" && kept === m && !faceted) {
+    const stray = faceStrays(shape, m.faceGroups);
+    if (stray) out.faceStray = stray;
+  }
   if (faceColors?.length) out.colors = vertexColors(shape, m, faceColors);
   if (threads?.length && !faceted) {
     const t = threadValues(shape, m, threads);

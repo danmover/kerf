@@ -103,6 +103,9 @@ struct Side<'a> {
     caps: Vec<Round>,
     /// for a round triangle whose face ends at a flat face: how far along its axis its material can be
     ends: (f64, f64),
+    /// for a flat triangle at a sharp edge: the planes of the faces across it (outward normal and `d`), which the
+    /// material under the triangle stays behind
+    clips: Vec<(V3, f64)>,
 }
 
 fn place(f: &Face, x: &Xf) -> Face {
@@ -161,6 +164,22 @@ fn caps_of(g: &Geom, t: u32, x: Option<&Xf>) -> Vec<Round> {
     }
 }
 
+fn clips_of(g: &Geom, t: u32, x: Option<&Xf>) -> Vec<(V3, f64)> {
+    match g.clips.get(&t) {
+        None => Vec::new(),
+        Some(list) => list
+            .iter()
+            .map(|&(n, d)| match x {
+                Some(x) => {
+                    let n2 = x.dir(n);
+                    (n2, d + dot(n2, x.t))
+                }
+                None => (n, d),
+            })
+            .collect(),
+    }
+}
+
 /// The most of a triangle's skin that can be seen from any side: its area and half its rim's.
 #[inline]
 fn seen(t: &Tri, f: &Face) -> f64 {
@@ -201,8 +220,8 @@ pub fn classify(a: &Geom, b: &Geom, x: &Xf) -> Outcome {
             return false;
         }
         let free = (f64::NEG_INFINITY, f64::INFINITY);
-        let sa = Side { tri: &a.tris[ta as usize], n: a.normals[ta as usize], face: fa, holes: holes_of(a, ta, None), caps: caps_of(a, ta, None), ends: *a.ends.get(&a.face_of[ta as usize]).unwrap_or(&free) };
-        let sb = Side { tri: tri_b, n: x.dir(b.normals[tb as usize]), face: fb, holes: holes_of(b, tb, Some(x)), caps: caps_of(b, tb, Some(x)), ends: *b.ends.get(&(fi as u32)).unwrap_or(&free) };
+        let sa = Side { tri: &a.tris[ta as usize], n: a.normals[ta as usize], face: fa, holes: holes_of(a, ta, None), caps: caps_of(a, ta, None), ends: *a.ends.get(&a.face_of[ta as usize]).unwrap_or(&free), clips: clips_of(a, ta, None) };
+        let sb = Side { tri: tri_b, n: x.dir(b.normals[tb as usize]), face: fb, holes: holes_of(b, tb, Some(x)), caps: caps_of(b, tb, Some(x)), ends: *b.ends.get(&(fi as u32)).unwrap_or(&free), clips: clips_of(b, tb, Some(x)) };
         if pair_clear(&sa, &sb, 0.0).is_some() {
             return true;
         }
@@ -245,6 +264,45 @@ pub fn classify(a: &Geom, b: &Geom, x: &Xf) -> Outcome {
     out
 }
 
+/// Whether a round bar is proved to reach into a solid: whether a ball of radius `ball` lies inside both. The bar
+/// has radius `r` and runs from the origin up z by `length`; `x` places it in `g`'s coordinates.
+///
+/// A tool's path that runs through a part (a rail's screw under the carriage that rides the rail) is settled
+/// here, without the kernel working out what the two have in common. A point further inside the triangles than the
+/// true surface can be from them is inside the true solid, and so is a ball about it that stays as far inside; the
+/// bar is looked at along its axis and on two rings, one part of the way out and one as far out as the ball
+/// allows, every quarter of a millimetre or so.
+pub fn bar_reaches_in(g: &Geom, x: &Xf, r: f64, length: f64, ball: f64) -> bool {
+    if !g.closed || !(ball > 0.0) || ball > r || 2.0 * ball > length {
+        return false;
+    }
+    let need = ball + g.reach + CORNER;
+    let bounds = g.bvh.bounds();
+    let inside = |p: V3| -> bool {
+        (0..3).all(|k| p[k] >= bounds.lo[k] + need && p[k] <= bounds.hi[k] - need) && g.bvh.dist2(&g.tris, p, need) >= need * need && g.contains(p) == Some(true)
+    };
+    let stations = (((length - 2.0 * ball) / ball.max(0.25)).ceil() as usize).clamp(1, 400);
+    let rings = [(0.6 * (r - ball), 6usize), (r - ball, 12usize)];
+    for i in 0..=stations {
+        let z = ball + (length - 2.0 * ball) * i as f64 / stations as f64;
+        if inside(x.point([0.0, 0.0, z])) {
+            return true;
+        }
+        for (ring, n) in rings {
+            if ring < 0.5 * ball {
+                continue;
+            }
+            for k in 0..n {
+                let a = (k as f64 + 0.5 * (i % 2) as f64) * std::f64::consts::TAU / n as f64;
+                if inside(x.point([ring * a.cos(), ring * a.sin(), z])) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// A face of the second part as the first sees it.
 pub fn placed(f: &Face, x: &Xf) -> Face {
     place(f, x)
@@ -266,8 +324,8 @@ pub fn explain(a: &Geom, b: &Geom, x: &Xf, limit: usize) -> Vec<String> {
             return true;
         }
         let free = (f64::NEG_INFINITY, f64::INFINITY);
-        let sa = Side { tri: &a.tris[ta as usize], n: a.normals[ta as usize], face: fa, holes: holes_of(a, ta, None), caps: caps_of(a, ta, None), ends: *a.ends.get(&a.face_of[ta as usize]).unwrap_or(&free) };
-        let sb = Side { tri: tri_b, n: x.dir(b.normals[tb as usize]), face: fb, holes: holes_of(b, tb, Some(x)), caps: caps_of(b, tb, Some(x)), ends: *b.ends.get(&fi).unwrap_or(&free) };
+        let sa = Side { tri: &a.tris[ta as usize], n: a.normals[ta as usize], face: fa, holes: holes_of(a, ta, None), caps: caps_of(a, ta, None), ends: *a.ends.get(&a.face_of[ta as usize]).unwrap_or(&free), clips: clips_of(a, ta, None) };
+        let sb = Side { tri: tri_b, n: x.dir(b.normals[tb as usize]), face: fb, holes: holes_of(b, tb, Some(x)), caps: caps_of(b, tb, Some(x)), ends: *b.ends.get(&fi).unwrap_or(&free), clips: clips_of(b, tb, Some(x)) };
         if pair_clear(&sa, &sb, 0.0).is_some() {
             return true;
         }
@@ -760,11 +818,24 @@ fn skins_clear(a: &Side, b: &Side, film: f64) -> Option<(f64, f64)> {
             axes.push(cross(pa.e[i], pb.e[j]));
         }
     }
+    // at a sharp edge the material under a flat triangle stays behind the face across the edge, though the skin as a
+    // slab under the triangle pokes out past it: along that face's normal the skin ends at its plane. (A chamfered
+    // block standing on a table: under the chamfer, at its foot, nothing is below the block's base.)
+    let behind = |own: &Prism, other: &Prism, clips: &[(V3, f64)]| -> Vec<(f64, f64)> {
+        clips
+            .iter()
+            .filter_map(|&(n, d)| {
+                let slack = EXACT + other.slack(n) + film;
+                (other.span(n).0 - d >= -slack).then(|| (own.shadow(n).min(other.shadow(n)), slack))
+            })
+            .collect()
+    };
+    let cut = behind(&pa, &pb, &a.clips).into_iter().chain(behind(&pb, &pa, &b.clips));
     if film == 0.0 {
-        return axes.into_iter().find_map(splits);
+        return axes.into_iter().find_map(splits).or_else(|| cut.into_iter().next());
     }
     // a film: the direction it is smallest across
-    axes.into_iter().filter_map(splits).min_by(|x, y| (x.0 * x.1).partial_cmp(&(y.0 * y.1)).unwrap_or(std::cmp::Ordering::Equal))
+    axes.into_iter().filter_map(splits).chain(cut).min_by(|x, y| (x.0 * x.1).partial_cmp(&(y.0 * y.1)).unwrap_or(std::cmp::Ordering::Equal))
 }
 
 /// A flat face round a hole has no material inside the hole's radius, so it is clear of anything that stays inside.
@@ -823,6 +894,63 @@ mod tests {
         // far apart: nothing to look at
         let far = classify(&a, &b, &shift([100.0, 0.0, 0.0]));
         assert!(far.clear() && far.candidates == 0);
+    }
+
+    #[test]
+    fn a_tool_that_runs_through_a_part_is_known_to() {
+        let plate = Builder::default().cuboid([-20.0, -20.0, 10.0], [20.0, 20.0, 14.0]).geom();
+        // a driver 4 mm across and 35 long, straight up through the plate
+        assert!(bar_reaches_in(&plate, &Xf::IDENTITY, 2.0, 35.0, 0.24));
+        // its middle a millimetre past the plate's edge: only the ring finds the plate
+        assert!(bar_reaches_in(&plate, &shift([21.0, 0.0, 0.0]), 2.0, 35.0, 0.24));
+        // beside it, and stopping short of it
+        assert!(!bar_reaches_in(&plate, &shift([22.5, 0.0, 0.0]), 2.0, 35.0, 0.24));
+        assert!(!bar_reaches_in(&plate, &shift([0.0, 0.0, -25.5]), 2.0, 35.0, 0.24));
+        // grazing its edge by a tenth of a millimetre: there is no room for the ball, so it is left to the kernel
+        assert!(!bar_reaches_in(&plate, &shift([21.9, 0.0, 0.0]), 2.0, 35.0, 0.24));
+        // lying along the plate, inside it
+        let along = Xf { l: [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0], t: [-15.0, 0.0, 12.0] };
+        assert!(bar_reaches_in(&plate, &along, 1.5, 30.0, 0.24));
+        // down a hole made for it there is nothing in its way, and in a hole too small there is
+        let holed = Builder::default().plate_with_hole(0.0, 0.0, 20.0, 2.5, 10.0, 14.0, 24, 0.1).geom();
+        assert!(!bar_reaches_in(&holed, &Xf::IDENTITY, 2.0, 35.0, 0.24));
+        let tight = Builder::default().plate_with_hole(0.0, 0.0, 20.0, 1.4, 10.0, 14.0, 24, 0.1).geom();
+        assert!(bar_reaches_in(&tight, &Xf::IDENTITY, 2.0, 35.0, 0.24));
+        // a ball wider than the bar, or a surface that is not closed, proves nothing
+        assert!(!bar_reaches_in(&plate, &Xf::IDENTITY, 0.2, 35.0, 0.24));
+        let open = Builder::default().cuboid([-20.0, -20.0, 10.0], [20.0, 20.0, 14.0]).without(3).without(2).geom();
+        assert!(!bar_reaches_in(&open, &Xf::IDENTITY, 2.0, 35.0, 0.24));
+    }
+
+    #[test]
+    fn a_bar_with_sloping_sides_standing_on_a_table() {
+        let table = Builder::default().cuboid([-30.0, -30.0, -10.0], [30.0, 30.0, 0.0]).geom();
+        // wider at its foot than its head: the skin under each sloping side dips below the foot beside the edge,
+        // where there is none of the bar
+        let bar = Builder::default().trapezium(10.0, 6.0, 0.0, 3.0, -8.0, 8.0).geom();
+        let o = classify(&table, &bar, &Xf::IDENTITY);
+        assert!(o.clear(), "{o:?}");
+        assert!(classify(&bar, &table, &Xf::IDENTITY).clear());
+        // turned on the table, and at its edge
+        assert!(classify(&table, &bar, &turn_z(33.0, [4.0, -2.0, 0.0])).clear());
+        assert!(classify(&table, &bar, &shift([25.0, 22.0, 0.0])).clear());
+        // sunk a hundredth of a millimetre: a film as wide as its foot
+        let o = classify(&table, &bar, &shift([0.0, 0.0, -0.01]));
+        assert_eq!(o.why, Why::Shallow, "{o:?}");
+        assert!(o.depth >= 0.01 && o.depth <= 0.0125, "{o:?}");
+        assert!(o.volume >= 10.0 * 16.0 * 0.01 - 1e-6 && o.volume < 4.0, "{o:?}");
+        // sunk a tenth: not a film
+        assert_eq!(classify(&table, &bar, &shift([0.0, 0.0, -0.1])).why, Why::Close);
+        // head down in a slot its own shape it lies against the slot's sides; pushed sideways into one it does not
+        let low = Builder::default().trapezium(10.0, 6.0, 0.0, 3.0, -8.0, 8.0).geom();
+        let over = Xf { l: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0], t: [0.0, 0.0, 3.0] };
+        assert_eq!(classify(&low, &bar, &Xf { l: over.l, t: [0.0, 0.0, 2.9] }).why, Why::Close);
+        // a block coming at the sharp edge from the side, past the foot's plane, is in the bar
+        let block = Builder::default().cuboid([0.0; 3], [4.0, 4.0, 4.0]).geom();
+        assert_ne!(classify(&bar, &block, &shift([4.5, -2.0, -1.0])).why, Why::Clear);
+        assert!(!classify(&bar, &block, &shift([4.5, -2.0, -1.0])).clear());
+        // and one that only meets the edge from below is clear
+        assert!(classify(&bar, &block, &shift([3.0, -2.0, -4.0])).clear());
     }
 
     #[test]

@@ -52,6 +52,7 @@ interface Exports {
   geom_info(handle: number, out: number): number;
   pair_classify(a: number, b: number, xa: number, xb: number, out: number): number;
   pair_touch(a: number, b: number, xa: number, xb: number, gap: number): number;
+  bar_in(g: number, xbar: number, xg: number, r: number, length: number, ball: number): number;
 }
 
 type Numbers = Float32Array | Uint32Array | Int32Array | Float64Array;
@@ -128,6 +129,15 @@ export class GeomCore {
     this.place(xa, xb);
     const r = this.x.pair_touch(a, b, this.scratch, this.scratch + 16 * 8, gap);
     return r & 1 ? { aOnB: (r & 2) !== 0, bOnA: (r & 4) !== 0 } : null;
+  }
+
+  /**
+   * Whether a round bar (radius `r`, from the origin up Z by `length`, placed by `xbar`) is proved to reach into the
+   * part placed by `xg`: whether a ball of radius `ball` fits inside both. False when that is not known.
+   */
+  barReachesIn(g: number, xbar: ArrayLike<number>, xg: ArrayLike<number>, r: number, length: number, ball: number): boolean {
+    this.place(xbar, xg);
+    return this.x.bar_in(g, this.scratch, this.scratch + 16 * 8, r, length, ball) === 1;
   }
 
   /** A cylinder of radius `r` from the origin up Z by `length`, with its faces exact: what a tool or a turning part sweeps. */

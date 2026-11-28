@@ -101,6 +101,23 @@ pub unsafe extern "C" fn pair_classify(a: u32, b: u32, xa: *const f64, xb: *cons
     })
 }
 
+/// Whether a round bar (radius `r`, from the origin up z by `length`, placed by `xbar`) is proved to reach into a
+/// placed part by a ball of radius `ball` at least: 1 when it is, 0 when that is not known.
+///
+/// # Safety
+/// `xbar` and `xg` are 16 numbers each.
+#[no_mangle]
+pub unsafe extern "C" fn bar_in(g: u32, xbar: *const f64, xg: *const f64, r: f64, length: f64, ball: f64) -> u32 {
+    let xbar = Xf::from_cols16(std::slice::from_raw_parts(xbar, 16));
+    let xg = Xf::from_cols16(std::slice::from_raw_parts(xg, 16));
+    GEOMS.with(|all| {
+        let all = all.borrow();
+        let Some(Some(g)) = all.get(g as usize) else { return 0 };
+        // the bar as the part sees it
+        clash::bar_reaches_in(g, &xg.inverse().mul(&xbar), r, length, ball) as u32
+    })
+}
+
 /// Whether the surfaces of two placed parts come within `gap`, and which holds the other up against gravity (-Z).
 /// Bit 0: they touch. Bit 1: a rests on b. Bit 2: b rests on a.
 ///

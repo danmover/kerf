@@ -4,7 +4,8 @@
 
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import * as R from "replicad";
 import { evaluate } from "../src/lang/evaluator";
 import { KernelCore } from "../src/kernel/core";
 import { buildChecksRequest } from "../src/core/checks";
@@ -109,6 +110,87 @@ describe("the kernel's checks with the geometry core", () => {
       const slow = old.checks(req);
       expect(findings(fast)).toEqual(findings(slow));
       expect(fast.settled!.exact).toBeLessThan(slow.settled!.exact);
+      // the printer's T-nuts in their slots, its chamfered parts on flat ones and the rail screws under its carriages
+      // (a driver's path straight through a part) are all settled without the kernel: what is left is a dozen grazes
+      if (name === "printer") expect(fast.settled!.exact).toBeLessThan(20);
     }, 600_000);
   }
+});
+
+describe("what the checks settle without the exact kernel", () => {
+  const check = (src: string) => {
+    const model = evaluate(src);
+    expect(model.diagnostics.filter((d) => d.severity === "error").map((d) => d.message)).toEqual([]);
+    const core = new KernelCore();
+    const built = new Set<string>();
+    for (const p of model.parts) {
+      if (built.has(p.hash)) continue;
+      core.build({ hash: p.hash, recipe: p.recipe, label: p.label });
+      built.add(p.hash);
+    }
+    const req = buildChecksRequest(model, built);
+    core.audit = [];
+    const result = core.checks(req);
+    expect(core.audit).toEqual([]);
+    return { model, core, req, result };
+  };
+
+  it("measures how far a spring's triangles are from its wire, and proves it clear of the pocket it stands in", () => {
+    const { model, core, result } = check(`design "spring in a pocket"
+part seat {
+  body box(12, 12, 10, at: (0, 0, 0))
+  cut hole(4, depth: 8, at: (0, 0, 10), dir: -Z)
+}
+component spring = lib.spring(d: 0.35, od: 2.5, free: 8.8, coils: 10, installed: 7.9, working: 5.2) { at: (0, 0, 3), axis: Z }
+`);
+    const mesh = core.mesh(model.parts.find((p) => p.id === "spring")!.hash, "preview");
+    // the wire is a swept spline: no plane or cylinder to hold its triangles to, so it is measured
+    const strays = [...(mesh.faceStray ?? [])].filter((x) => x > 0);
+    expect(strays.length).toBeGreaterThan(0);
+    // within what the mesher is asked for (a quarter of a millimetre) and the half again allowed on top
+    for (const x of strays) expect(x).toBeLessThan(0.4);
+    expect(mesh.faceStray!.every((x) => !Number.isNaN(x))).toBe(true);
+    // the seat is all flat and round faces: nothing to measure
+    expect(core.mesh(model.parts.find((p) => p.id === "seat")!.hash, "preview").faceStray).toBeUndefined();
+    // three quarters of a millimetre from the pocket's wall all round and a millimetre off its floor: clear, with no
+    // exact cut (taken to be up to a millimetre from its triangles, as it was, the kernel had to be asked)
+    expect(result.interferences).toEqual([]);
+    expect(result.settled!.exact).toBe(0);
+    expect(result.settled!.proved).toBeGreaterThan(0);
+  }, 120_000);
+
+  it("knows a driver's path through a plate over the screw is blocked", () => {
+    const { result } = check(`design "screw under a cover"
+part base {
+  body box(30, 30, 6, at: (0, 0, 0))
+  cut hole(M3, depth: 5, at: (0, 0, 6), dir: -Z)
+}
+part cover { body box(30, 30, 3, at: (0, 0, 20)) }
+component screw = lib.screw(M3, 6) { at: (0, 0, 8), axis: -Z }
+part washer_stack {
+  body box(10, 10, 2, at: (0, 0, 6))
+  cut hole(M3, through: true, at: (0, 0, 8), dir: -Z)
+}
+`);
+    expect(result.access.find((a) => a.id === "screw")?.blockedBy).toEqual(["cover"]);
+    expect(result.settled!.exact).toBe(0);
+  }, 120_000);
+
+  it("works out the distance between two parts once, however often it is asked", () => {
+    const { core, req, result } = check(`design "a gap to keep"
+part left { body box(10, 10, 10, at: (0, 0, 0)) }
+part right { body sphere(8, at: (20, 0, 5)) }
+require "Room between them": min_distance(left, right) >= 10
+`);
+    const asked = Object.values(result.geo);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toBeCloseTo(11, 6);
+    const tool = vi.spyOn(R.DistanceTool.prototype, "distanceBetween");
+    try {
+      expect(Object.values(core.checks(req).geo)).toEqual(asked);
+      expect(tool).not.toHaveBeenCalled();
+    } finally {
+      tool.mockRestore();
+    }
+  }, 120_000);
 });
