@@ -25,7 +25,9 @@ describe("moving parts swept through their motion", () => {
     const { report } = await fullCheck(arm("(60, 40, 0)"));
     expect(pick(report.items, /^sweep:/)).toEqual(["fail sweep:hit:arm|post"]);
     const hit = find(report.items, "sweep:hit:arm|post");
-    expect(hit.detail).toMatch(/At 3\d° into arm's turn, arm runs \d+(\.\d)? mm into post near \((5\d|6\d)\.?\d*, (4\d|5\d)/);
+    // the arm's leading face meets the post's corner at (65, 35) 24.4° into the turn; from 29.7° on its top face
+    // covers the middle of the post, 5 mm in from the post's sides, as deep as the two go
+    expect(hit.detail).toMatch(/At 2[45]° into arm's turn, arm runs into post, and by (29|3[0-4])° it is (4\.[89]|5) mm in, near \((5\d|6\d)\.?\d*, (3\d|4\d)/);
     expect(hit.detail).toMatch(/clear where they are drawn/);
     // the arm reaches 100.1 mm from the axis, the post's nearest corner is 65.2 mm from it
     expect(hit.fix).toMatch(/sweeps out to 100\.1 mm.*comes in to 65\.2 mm.*at least 101\.1 mm from the axis/);
@@ -34,7 +36,9 @@ describe("moving parts swept through their motion", () => {
   it("warns when the arm only grazes a post it is well clear of at rest", async () => {
     const { report } = await fullCheck(arm("(0, 105.05, 0)"));
     expect(pick(report.items, /^sweep:/)).toEqual(["warn sweep:rub:arm|post"]);
-    expect(find(report.items, "sweep:rub:arm|post").detail).toMatch(/well clear of post as drawn but comes into contact with it at 90° into arm's turn/);
+    // the arm's leading corner reaches 100.125 mm from the axis and meets the post from about 85° on, before the arm
+    // points at it (the sweep looks between its positions, 7.5° apart, where parts pass close)
+    expect(find(report.items, "sweep:rub:arm|post").detail).toMatch(/well clear of post as drawn but comes into contact with it at 8[5-9]° into arm's turn/);
   }, 60_000);
 
   it("passes a post the arm clears", async () => {
@@ -61,8 +65,9 @@ part stop { body box(15, 10, 5, at: (17.5, 0, 55)) }
 `);
     const hit = find(report.items, "sweep:hit:piston|stop");
     expect(hit.status).toBe("fail");
-    // bottom dead centre is half a turn of the crank from where it is drawn
-    expect(hit.detail).toMatch(/At 1[5-9]\d° into crank's turn, piston runs \d/);
+    // bottom dead centre is half a turn of the crank from where it is drawn, but the piston's edge already comes down
+    // onto the stop at 113°; from about 133° the stop is 5 mm under it, as far in as the stop reaches
+    expect(hit.detail).toMatch(/At 11[34]° into crank's turn, piston runs into stop, and by 1[34]\d° it is 5 mm in/);
     expect(hit.fix).toMatch(/Move stop at least \d+(\.\d)? mm clear of piston's path/);
   }, 60_000);
 });

@@ -34,6 +34,29 @@ const RUB_GAP = 0.1;
 const ROLL_GAP = 0.3;
 /** Most points spread over one part's surface. */
 const MAX_POINTS = 2000;
+/**
+ * Between the sampled positions, a step a part could have touched or gone into the other part in is halved until what
+ * is left moves its points no further than this (mm): two parts 2 mm thick crossing (4 mm of travel) are looked at
+ * about eight times on the way through.
+ */
+const NEAR_STEP = 0.5;
+/** Moves are measured as chords between positions, a little shorter than the arcs points follow, and a drive need not run evenly within a step: this much more is allowed for. */
+const SLACK = 1.05;
+/** Points are measured from the other part's surface out to this far (mm); beyond it they are only known to be at least this far off. */
+const FAR = 60;
+/** How far down the other part's tree of boxes a point is first measured against: a quick lower bound on its distance. */
+const BOUND_DEPTH = 8;
+/**
+ * A point this deep into the other part, but not a collision, gets a closer look: the moment it goes deepest, and the
+ * two surfaces there sampled CLOSE_SPACING apart within CLOSE_R of it, since the points spread over a part are too far
+ * apart to find how deep two thin parts crossing really go. At most MAX_CLOSER such looks for a pair.
+ */
+const LOOK_CLOSER = 0.3;
+const CLOSE_SPACING = 0.25;
+const CLOSE_R = 2;
+const MAX_CLOSER = 3;
+/** Depths this close are as deep: a part as deep as it gets for a while is said to be that deep from when it first is. */
+const DEPTH_TIE = 0.05;
 
 const pt = (p: V3) => `(${p.map((x) => fmtNum(Math.abs(x) < 0.005 ? 0 : x, 1)).join(", ")})`;
 const listOf = (names: string[]) => {
@@ -71,6 +94,120 @@ export interface SweepSurface {
   hi: V3;
   /** +1 when the triangles wind with their normals out */
   out: number;
+  /** the welded mesh the tree was built from: corner positions (3 each) and triangles (3 corner indices each) */
+  P: number[];
+  T: number[];
+  /** made the first time a point is nearest an edge or corner of it (see `sideOfNearest`) */
+  feat?: Features;
+}
+
+/** What the inside test needs at the edges and corners of a surface. */
+interface Features {
+  /** each triangle's unit normal (3 each) and which of its neighbours shares each of its edges (ab, bc, ca; -1 none or more than one) */
+  fn: Float64Array;
+  adj: Int32Array;
+  /** each corner's normal, its triangles' normals weighted by the angle they meet it at (3 each) */
+  vn: Float64Array;
+  /** +1 for a triangle of a piece wound with its normals out, -1 for one wound the other way */
+  sgn: Int8Array;
+}
+
+function features(s: SweepSurface): Features {
+  const { P, T } = s;
+  const nT = T.length / 3;
+  const nV = P.length / 3;
+  const fn = new Float64Array(nT * 3);
+  const vn = new Float64Array(nV * 3);
+  const adj = new Int32Array(nT * 3).fill(-1);
+  // pieces: triangles sharing a corner are in one; each piece's volume says which way it is wound
+  const root = new Int32Array(nV);
+  for (let i = 0; i < nV; i++) root[i] = i;
+  const find = (i: number) => {
+    while (root[i] !== i) i = root[i] = root[root[i]];
+    return i;
+  };
+  const vol = new Float64Array(nV);
+  // each edge's first and second triangle (as triangle * 3 + which edge of it); -1 once a third meets it
+  const first = new Map<number, number>();
+  const second = new Map<number, number>();
+  for (let t = 0; t < nT; t++) {
+    const a = T[t * 3],
+      b = T[t * 3 + 1],
+      c = T[t * 3 + 2];
+    const ax = P[a * 3],
+      ay = P[a * 3 + 1],
+      az = P[a * 3 + 2];
+    const ux = P[b * 3] - ax,
+      uy = P[b * 3 + 1] - ay,
+      uz = P[b * 3 + 2] - az;
+    const wx = P[c * 3] - ax,
+      wy = P[c * 3 + 1] - ay,
+      wz = P[c * 3 + 2] - az;
+    let nx = uy * wz - uz * wy,
+      ny = uz * wx - ux * wz,
+      nz = ux * wy - uy * wx;
+    const nl = Math.hypot(nx, ny, nz);
+    if (nl > 1e-12) {
+      nx /= nl;
+      ny /= nl;
+      nz /= nl;
+      fn[t * 3] = nx;
+      fn[t * 3 + 1] = ny;
+      fn[t * 3 + 2] = nz;
+      // the angle the triangle meets each corner at
+      const corner = [a, b, c];
+      for (let k = 0; k < 3; k++) {
+        const o = corner[k] * 3;
+        const p = corner[(k + 1) % 3] * 3;
+        const q = corner[(k + 2) % 3] * 3;
+        const e1x = P[p] - P[o],
+          e1y = P[p + 1] - P[o + 1],
+          e1z = P[p + 2] - P[o + 2];
+        const e2x = P[q] - P[o],
+          e2y = P[q + 1] - P[o + 1],
+          e2z = P[q + 2] - P[o + 2];
+        const l = Math.hypot(e1x, e1y, e1z) * Math.hypot(e2x, e2y, e2z);
+        if (l < 1e-18) continue;
+        const ang = Math.acos(Math.max(-1, Math.min(1, (e1x * e2x + e1y * e2y + e1z * e2z) / l)));
+        vn[o] += ang * nx;
+        vn[o + 1] += ang * ny;
+        vn[o + 2] += ang * nz;
+      }
+    }
+    root[find(b)] = find(a);
+    root[find(c)] = find(a);
+    for (let k = 0; k < 3; k++) {
+      const i = T[t * 3 + k];
+      const j = T[t * 3 + ((k + 1) % 3)];
+      const key = i < j ? i * nV + j : j * nV + i;
+      const slot = t * 3 + k;
+      const was = first.get(key);
+      if (was === undefined) first.set(key, slot);
+      else if (was >= 0) {
+        const sec = second.get(key);
+        if (sec === undefined) {
+          // the second triangle on this edge: the two are neighbours there
+          second.set(key, slot);
+          adj[was] = t;
+          adj[slot] = (was / 3) | 0;
+        } else {
+          // a third (two solids meeting along an edge): none of them can say
+          adj[was] = -1;
+          adj[sec] = -1;
+          first.set(key, -1);
+        }
+      }
+    }
+  }
+  for (let t = 0; t < nT; t++) {
+    const a = T[t * 3] * 3,
+      b = T[t * 3 + 1] * 3,
+      c = T[t * 3 + 2] * 3;
+    vol[find(T[t * 3])] += P[a] * (P[b + 1] * P[c + 2] - P[b + 2] * P[c + 1]) - P[a + 1] * (P[b] * P[c + 2] - P[b + 2] * P[c]) + P[a + 2] * (P[b] * P[c + 1] - P[b + 1] * P[c]);
+  }
+  const sgn = new Int8Array(nT);
+  for (let t = 0; t < nT; t++) sgn[t] = vol[find(T[t * 3])] >= 0 ? 1 : -1;
+  return { fn, adj, vn, sgn };
 }
 
 const surfaceCache = new WeakMap<MeshData, SweepSurface | null>();
@@ -99,7 +236,7 @@ export function sweepSurface(m: MeshData): SweepSurface | null {
       pts = spread(P, T, spacing);
     }
     const bvh = new TriBVH(P, T);
-    out = { bvh, ...clusters(pts, lo, hi), lo, hi, out: bvh.signedVolume() >= 0 ? 1 : -1 };
+    out = { bvh, ...clusters(pts, lo, hi), lo, hi, out: bvh.signedVolume() >= 0 ? 1 : -1, P, T };
   }
   surfaceCache.set(m, out);
   return out;
@@ -148,29 +285,63 @@ function triArea(P: number[], a: number, b: number, c: number): number {
   return 0.5 * Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
 }
 
-/** The corners, then a grid of points over each triangle no coarser than `spacing`. */
+/**
+ * The corners, then points along each edge and over each triangle no further apart than `spacing`, about as close
+ * in every direction: rows parallel to a triangle's longest side, so a long thin one (the side of a pin, a long
+ * edge) gets a row or two of points rather than a dense grid across its width and few along its length.
+ */
 function spread(P: number[], T: number[], spacing: number): Float64Array {
   const out: number[] = [...P];
+  const nv = P.length / 3;
+  const edges = new Set<number>();
+  // points along an edge, once for the two triangles that share it
+  const along = (a: number, b: number) => {
+    const key = a < b ? a * nv + b : b * nv + a;
+    if (edges.has(key)) return;
+    edges.add(key);
+    const k = Math.ceil(Math.hypot(P[b * 3] - P[a * 3], P[b * 3 + 1] - P[a * 3 + 1], P[b * 3 + 2] - P[a * 3 + 2]) / spacing);
+    for (let i = 1; i < k; i++) {
+      const t = i / k;
+      out.push(P[a * 3] + (P[b * 3] - P[a * 3]) * t, P[a * 3 + 1] + (P[b * 3 + 1] - P[a * 3 + 1]) * t, P[a * 3 + 2] + (P[b * 3 + 2] - P[a * 3 + 2]) * t);
+    }
+  };
   for (let t = 0; t < T.length; t += 3) {
-    const a = T[t] * 3,
-      b = T[t + 1] * 3,
-      c = T[t + 2] * 3;
-    const edge = Math.max(
-      Math.hypot(P[b] - P[a], P[b + 1] - P[a + 1], P[b + 2] - P[a + 2]),
-      Math.hypot(P[c] - P[b], P[c + 1] - P[b + 1], P[c + 2] - P[b + 2]),
-      Math.hypot(P[a] - P[c], P[a + 1] - P[c + 1], P[a + 2] - P[c + 2]),
-    );
-    const k = Math.min(48, Math.ceil(edge / spacing));
-    if (k < 2) continue;
-    for (let i = 0; i <= k; i++)
-      for (let j = 0; i + j <= k; j++) {
-        // the corners are in already
-        if ((i === 0 && j === 0) || i === k || j === k) continue;
-        const u = i / k,
-          v = j / k,
-          w = 1 - u - v;
-        out.push(w * P[a] + u * P[b] + v * P[c], w * P[a + 1] + u * P[b + 1] + v * P[c + 1], w * P[a + 2] + u * P[b + 2] + v * P[c + 2]);
+    const v = [T[t], T[t + 1], T[t + 2]];
+    along(v[0], v[1]);
+    along(v[1], v[2]);
+    along(v[2], v[0]);
+    // the longest side is the base, the third corner the apex
+    const len = (i: number, j: number) => Math.hypot(P[v[j] * 3] - P[v[i] * 3], P[v[j] * 3 + 1] - P[v[i] * 3 + 1], P[v[j] * 3 + 2] - P[v[i] * 3 + 2]);
+    const sides = [len(0, 1), len(1, 2), len(2, 0)];
+    const l = sides.indexOf(Math.max(...sides));
+    const a = v[l] * 3,
+      b = v[(l + 1) % 3] * 3,
+      c = v[(l + 2) % 3] * 3;
+    const L = sides[l];
+    if (L < 1e-12) continue;
+    const ux = P[b] - P[a],
+      uy = P[b + 1] - P[a + 1],
+      uz = P[b + 2] - P[a + 2];
+    const wx = P[c] - P[a],
+      wy = P[c + 1] - P[a + 1],
+      wz = P[c + 2] - P[a + 2];
+    const h = Math.hypot(uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx) / L;
+    const rows = Math.ceil(h / spacing);
+    for (let j = 1; j < rows; j++) {
+      const f = j / rows;
+      // the row from a towards c to b towards c, spacing apart along it (its ends are on the edges)
+      const sx = P[a] + wx * f,
+        sy = P[a + 1] + wy * f,
+        sz = P[a + 2] + wz * f;
+      const ex = P[b] + (P[c] - P[b]) * f,
+        ey = P[b + 1] + (P[c + 1] - P[b + 1]) * f,
+        ez = P[b + 2] + (P[c + 2] - P[b + 2]) * f;
+      const k = Math.ceil((L * (1 - f)) / spacing);
+      for (let i = 1; i < k; i++) {
+        const g = i / k;
+        out.push(sx + (ex - sx) * g, sy + (ey - sy) * g, sz + (ez - sz) * g);
       }
+    }
   }
   return Float64Array.from(out);
 }
@@ -190,21 +361,94 @@ function insideDepth(s: SweepSurface, q: V3, need: number): number {
   return s.bvh.contains(q[0], q[1], q[2], RAYS[2]) ? d : 0;
 }
 
-const near = new Float64Array(4);
+const near = new Float64Array(6);
 const nrm = new Float64Array(3);
+const qv: V3 = [0, 0, 0];
+/** Whether the last point sideAt measured is inside the part. */
+let sideInside = false;
 
 /**
- * How far a point is from the surface (up to maxD) and whether it is inside: decided by the nearest face's
- * normal when the nearest point is inside that face, else by rays.
+ * Which side of the surface (x, y, z) is, from its nearest point on it (in `near`): -1 inside, +1 outside, 0 when
+ * that cannot tell (on the surface, or nearest an edge more than two triangles meet at). By the triangle's normal
+ * when the nearest point is inside it, else by the normal of the edge (its two triangles') or corner (its triangles'
+ * weighted by angle) it is on, which is right for any closed surface (Bærentzen and Aanæs 2005); rays through a mesh
+ * of many touching pieces (a chain's links on their pins) can miscount where faces lie on each other.
  */
+function sideOfNearest(s: SweepSurface, x: number, y: number, z: number): number {
+  const tri = near[3];
+  const u = near[4];
+  const v = near[5];
+  let nx: number, ny: number, nz: number;
+  if (u > 0 && v > 0 && u + v < 1 - 1e-12) {
+    s.bvh.normal(tri, nrm);
+    nx = nrm[0];
+    ny = nrm[1];
+    nz = nrm[2];
+  } else {
+    const f = (s.feat ??= features(s));
+    const t3 = tri * 3;
+    let corner = -1;
+    let edge = -1;
+    if (v === 0) {
+      if (u === 0) corner = s.T[t3];
+      else if (u >= 1) corner = s.T[t3 + 1];
+      else edge = 0;
+    } else if (u === 0) {
+      if (v >= 1) corner = s.T[t3 + 2];
+      else edge = 2;
+    } else edge = 1;
+    if (corner >= 0) {
+      nx = f.vn[corner * 3];
+      ny = f.vn[corner * 3 + 1];
+      nz = f.vn[corner * 3 + 2];
+    } else {
+      const o = f.adj[t3 + edge];
+      if (o < 0) return 0;
+      nx = f.fn[t3] + f.fn[o * 3];
+      ny = f.fn[t3 + 1] + f.fn[o * 3 + 1];
+      nz = f.fn[t3 + 2] + f.fn[o * 3 + 2];
+    }
+    if (f.sgn[tri] < 0) {
+      nx = -nx;
+      ny = -ny;
+      nz = -nz;
+    }
+    const dot = (x - near[0]) * nx + (y - near[1]) * ny + (z - near[2]) * nz;
+    return dot > 1e-12 ? 1 : dot < -1e-12 ? -1 : 0;
+  }
+  const dot = ((x - near[0]) * nx + (y - near[1]) * ny + (z - near[2]) * nz) * (s.feat ? s.feat.sgn[tri] : s.out);
+  return dot > 1e-12 ? 1 : dot < -1e-12 ? -1 : 0;
+}
+
+/**
+ * How far a point is from the surface (up to maxD), with whether it is inside in `sideInside`: decided by the nearest
+ * face's normal when the nearest point is inside that face, else by rays.
+ */
+function sideAt(s: SweepSurface, x: number, y: number, z: number, maxD: number): number {
+  const d = s.bvh.closest(x, y, z, maxD, near);
+  // farther than asked: which side from its nearest point anywhere
+  const side = Number.isFinite(d) || Number.isFinite(s.bvh.closest(x, y, z, Infinity, near)) ? sideOfNearest(s, x, y, z) : 0;
+  if (side) sideInside = side < 0;
+  else {
+    qv[0] = x;
+    qv[1] = y;
+    qv[2] = z;
+    sideInside = insideDepth(s, qv, 0) > 0;
+  }
+  return Number.isFinite(d) ? d : maxD;
+}
+
 function sideOf(s: SweepSurface, q: V3, maxD: number): { d: number; inside: boolean } {
-  const d = s.bvh.closest(q[0], q[1], q[2], maxD, near);
-  if (!Number.isFinite(d)) return { d: maxD, inside: insideDepth(s, q, 0) > 0 };
-  s.bvh.normal(near[3], nrm);
-  const nl = Math.hypot(nrm[0], nrm[1], nrm[2]) || 1;
-  const along = ((q[0] - near[0]) * nrm[0] + (q[1] - near[1]) * nrm[1] + (q[2] - near[2]) * nrm[2]) / nl;
-  if (Math.abs(along) >= 0.999 * d) return { d, inside: along * s.out < 0 };
-  return { d, inside: insideDepth(s, q, 0) > 0 };
+  const d = sideAt(s, q[0], q[1], q[2], maxD);
+  return { d, inside: sideInside };
+}
+
+/** How far a point is from a part's box (0 inside it). */
+function boxGap(s: SweepSurface, x: number, y: number, z: number): number {
+  const dx = s.lo[0] - x > 0 ? s.lo[0] - x : x - s.hi[0] > 0 ? x - s.hi[0] : 0;
+  const dy = s.lo[1] - y > 0 ? s.lo[1] - y : y - s.hi[1] > 0 ? y - s.hi[1] : 0;
+  const dz = s.lo[2] - z > 0 ? s.lo[2] - z : z - s.hi[2] > 0 ? z - s.hi[2] : 0;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }
 
 // ---------- the sweep ----------
@@ -235,6 +479,8 @@ interface PairResult {
   /** of the positions looked at, how many have the two within ROLL_GAP of each other (parts meant to run on each other) */
   touching?: number;
   positions?: number;
+  /** the driver angle where they first come into each other (followed between the sampled positions) */
+  first?: number;
 }
 
 /**
@@ -285,7 +531,16 @@ const pairCache = new Map<string, PairResult | null>();
 /** Forget swept pairs (tests time a cold sweep). */
 export function clearSweepCache() {
   pairCache.clear();
+  pending.clear();
 }
+
+/** A pair being swept between its positions: called with a time to stop by, its result once done, else null. */
+type Sweeping = (deadline: number) => PairResult | null;
+/** What sweepPair gives for a pair it ran out of time for: asked again, it carries on where it stopped. */
+const UNFINISHED = Symbol("unfinished");
+const pending = new Map<string, Sweeping>();
+/** How many times sweepPair has swept (not read from its cache), so a sweep with a budget can tell it got some done. */
+let coldRuns = 0;
 
 function pose(m: Motion | undefined, deg: number): Mat4 {
   return m && turns(m) ? motionPose(m, deg) : identity();
@@ -323,8 +578,12 @@ function roundAbout(b: Body, origin: V3, axis: V3): boolean {
 
 const rotationAbout = (o: V3, a: V3, deg: number): Mat4 => motionPose({ origin: o, axis: a, ratio: 1 }, deg);
 
-/** Sweep one pair through the angles: the deepest either part gets into the other, and the closest they come. */
-function sweepPair(A: Body, B: Body, angles: number[], wantGap: boolean, meant = false): PairResult | null {
+/**
+ * Sweep one pair through the angles: the deepest either part gets into the other, and the closest they come. A pair
+ * that takes longer than there is time for (until `deadline`) stops between positions and gives UNFINISHED, so a slow
+ * pair never holds the page up: asked again, it carries on.
+ */
+function sweepPair(A: Body, B: Body, angles: number[], wantGap: boolean, meant = false, deadline = Infinity): PairResult | null | typeof UNFINISHED {
   const key = `${A.p.hash}|${B.p.hash}|${matKey(A.X)}|${matKey(B.X)}|${motionKey(A.motion)}|${motionKey(B.motion)}|${angles.length}|${wantGap}|${meant}`;
   if (pairCache.has(key)) {
     const r = pairCache.get(key)!;
@@ -332,7 +591,28 @@ function sweepPair(A: Body, B: Body, angles: number[], wantGap: boolean, meant =
     pairCache.set(key, r);
     return r;
   }
-  const out = sweepPairCold(A, B, angles, wantGap, meant);
+  coldRuns++;
+  let run = pending.get(key);
+  let out: PairResult | null = null;
+  if (run) pending.delete(key);
+  else {
+    const cold = sweepPairCold(A, B, angles, wantGap, meant);
+    if (typeof cold === "function") run = cold;
+    else out = cold;
+  }
+  if (run) {
+    const r = run(deadline);
+    if (!r) {
+      pending.set(key, run);
+      // the oldest go first when many are left part way (the design changed meanwhile)
+      for (const k of pending.keys()) {
+        if (pending.size <= 64) break;
+        pending.delete(k);
+      }
+      return UNFINISHED;
+    }
+    out = r;
+  }
   pairCache.set(key, out);
   for (const k of pairCache.keys()) {
     if (pairCache.size <= 4000) break;
@@ -377,7 +657,7 @@ function fixedLine(rels: Mat4[]): { o: V3; u: V3 } | null {
   return line;
 }
 
-function sweepPairCold(A: Body, B: Body, angles: number[], wantGap: boolean, meant: boolean): PairResult | null {
+function sweepPairCold(A: Body, B: Body, angles: number[], wantGap: boolean, meant: boolean): PairResult | null | Sweeping {
   // how A moves relative to B (in the assembly as drawn), at each angle
   const rels = angles.map((deg) => mul(rigidInverse(pose(B.motion, deg)), pose(A.motion, deg)));
   const rel0 = rels[0];
@@ -400,9 +680,12 @@ function sweepPairCold(A: Body, B: Body, angles: number[], wantGap: boolean, mea
   // A's own frame to B's at each angle
   const Ls: (Mat4 | null)[] = rels.map((rel, i) => (i > 0 && same(rel, rel0) ? null : mul(B.Xi, mul(rel, A.X))));
   if (!Ls.slice(1).some(Boolean)) return null;
-  // the furthest any point of A moves (in B's frame) from one angle to the next: a corner of its box, as the
-  // move of a point under a rigid motion grows linearly with where it is. A run that ends does not wrap round.
+  // a run that ends does not wrap round
   const open = !!(A.motion?.range ?? B.motion?.range);
+  if (!meant) return sweepBetween(A, B, angles, Ls, reach, open, line, rel0);
+  // parts meant to run on each other touch all the way: they are judged at the sampled positions. The furthest any
+  // point of A moves (in B's frame) from one angle to the next is a corner of its box, as the move of a point under
+  // a rigid motion grows linearly with where it is.
   const cs = corners(A.s);
   let step = 0;
   for (let i = 0; i < Ls.length - (open ? 1 : 0); i++) {
@@ -459,6 +742,716 @@ function sweepPairCold(A: Body, B: Body, angles: number[], wantGap: boolean, mea
     i += clear > 0 && step > 0 ? Math.max(1, Math.floor(clear / step)) : 1;
   }
   return { ...(best ?? { depth: 0, deg: 0, at: [0, 0, 0] as V3 }), gap, rest, gapDeg, ...(gapAt ? { gapAt } : {}), ...(meant ? { restDepth, ...(restAt ? { restAt } : {}), touching, positions: Ls.length } : {}) };
+}
+
+/**
+ * The closest two parts come at the angles (the first as drawn), and between the two either side of the closest:
+ * every point of each against the other's surface, skipping the positions, clusters and points that cannot come
+ * closer than `upper` or the closest found so far. Points, not the whole surfaces, so a little over the true gap.
+ */
+function closestApproach(A: Body, B: Body, angles: number[], upper = Infinity): number {
+  let best = upper;
+  const L = (deg: number) => mul(B.Xi, mul(mul(rigidInverse(pose(B.motion, deg)), pose(A.motion, deg)), A.X));
+  const at = (deg: number) => {
+    const l = L(deg);
+    best = nearestPoints(A.s, B.s, l, best);
+    best = nearestPoints(B.s, A.s, rigidInverse(l), best);
+    return best;
+  };
+  // the positions where the boxes come closest first, so most of the rest are seen to be no closer from the boxes
+  const order = angles.map((deg, i) => {
+    const l = L(deg);
+    return { i, g: Math.max(boxApart(A.s, B.s, l), boxApart(B.s, A.s, rigidInverse(l))) };
+  });
+  order.sort((x, y) => x.g - y.g);
+  let bestI = -1;
+  for (const { i, g } of order) {
+    if (g >= best) break;
+    const was = best;
+    if (at(angles[i]) < was) bestI = i;
+  }
+  if (bestI < 0 || angles.length < 2) return best;
+  // between the positions either side, sixteen steps, then sixteen around the closest of those
+  let lo = angles[Math.max(0, bestI - 1)];
+  let hi = angles[Math.min(angles.length - 1, bestI + 1)];
+  let mid = angles[bestI];
+  for (let round = 0; round < 2; round++) {
+    const w = (hi - lo) / 16;
+    for (let t = 1; t < 16; t++) {
+      const x = lo + w * t;
+      const was = best;
+      if (at(x) < was) mid = x;
+    }
+    lo = Math.max(lo, mid - w);
+    hi = Math.min(hi, mid + w);
+  }
+  return best;
+}
+
+/** How far apart the box of `from`, placed by L, and the box of `to` are. */
+function boxApart(from: SweepSurface, to: SweepSurface, L: Mat4): number {
+  let gx = 0;
+  let gy = 0;
+  let gz = 0;
+  let lx = Infinity,
+    ly = Infinity,
+    lz = Infinity,
+    hx = -Infinity,
+    hy = -Infinity,
+    hz = -Infinity;
+  for (const c of corners(from)) {
+    const q = applyMat(L, c);
+    lx = Math.min(lx, q[0]);
+    ly = Math.min(ly, q[1]);
+    lz = Math.min(lz, q[2]);
+    hx = Math.max(hx, q[0]);
+    hy = Math.max(hy, q[1]);
+    hz = Math.max(hz, q[2]);
+  }
+  gx = Math.max(0, lx - to.hi[0], to.lo[0] - hx);
+  gy = Math.max(0, ly - to.hi[1], to.lo[1] - hy);
+  gz = Math.max(0, lz - to.hi[2], to.lo[2] - hz);
+  return Math.hypot(gx, gy, gz);
+}
+
+/** The nearest any point of `from`, placed by L, is to the surface of `to`, when nearer than `best` (else best). */
+function nearestPoints(from: SweepSurface, to: SweepSurface, L: Mat4, best: number): number {
+  if (boxApart(from, to, L) >= best) return best;
+  const P = from.pts;
+  for (let c = 0; c < from.cr.length; c++) {
+    const r = from.cr[c];
+    const cx = from.cc[c * 3],
+      cy = from.cc[c * 3 + 1],
+      cz = from.cc[c * 3 + 2];
+    const qx = L[0] * cx + L[4] * cy + L[8] * cz + L[12];
+    const qy = L[1] * cx + L[5] * cy + L[9] * cz + L[13];
+    const qz = L[2] * cx + L[6] * cy + L[10] * cz + L[14];
+    if (to.bvh.boxBound(qx, qy, qz, BOUND_DEPTH) - r >= best) continue;
+    if (to.bvh.nearest(qx, qy, qz, best + r) - r >= best) continue;
+    const s0 = from.cs[c] * 3;
+    const s1 = s0 + from.cn[c] * 3;
+    for (let i = s0; i < s1; i += 3) {
+      const x = L[0] * P[i] + L[4] * P[i + 1] + L[8] * P[i + 2] + L[12];
+      const y = L[1] * P[i] + L[5] * P[i + 1] + L[9] * P[i + 2] + L[13];
+      const z = L[2] * P[i] + L[6] * P[i + 1] + L[10] * P[i + 2] + L[14];
+      const d = to.bvh.nearest(x, y, z, best);
+      if (d < best) best = d;
+    }
+  }
+  return best;
+}
+
+// ---------- between the sampled positions ----------
+
+/**
+ * What one look at a cluster of points found: the deepest point inside the other part and the nearest outside it
+ * (both in the points' own frame), and `clear`, the least its points' distance from the other part's surface can be
+ * (negative inside it).
+ */
+const seen = { depth: 0, ax: 0, ay: 0, az: 0, gap: Infinity, gx: 0, gy: 0, gz: 0, clear: 0 };
+
+/** One cluster of `from`'s points placed by `L` into `to`'s frame, into `seen` (probe does this for every cluster). */
+function lookAt(from: SweepSurface, to: SweepSurface, L: Mat4, c: number, reach: number): void {
+  const o = seen;
+  o.depth = 0;
+  o.gap = Infinity;
+  const m = Math.max(reach, 0.01);
+  const cx = from.cc[c * 3],
+    cy = from.cc[c * 3 + 1],
+    cz = from.cc[c * 3 + 2];
+  const r = from.cr[c];
+  const qx = L[0] * cx + L[4] * cy + L[8] * cz + L[12];
+  const qy = L[1] * cx + L[5] * cy + L[9] * cz + L[13];
+  const qz = L[2] * cx + L[6] * cy + L[10] * cz + L[14];
+  // the boxes of the other part's tree first: most clusters are well clear of everything in it. They say how far the
+  // cluster is from its surface, not on which side: only outside its box is a point surely outside it
+  if (boxGap(to, qx, qy, qz) > 0) {
+    const bd = to.bvh.boxBound(qx, qy, qz, BOUND_DEPTH) - r;
+    if (bd > m) {
+      o.clear = bd;
+      return;
+    }
+  }
+  // distance to a surface changes no faster than the point moves, so the cluster's centre bounds all its points
+  const far = sideAt(to, qx, qy, qz, r + m + HIT_DEPTH + FAR);
+  const inside = sideInside;
+  if (!inside && far >= r + m) {
+    o.clear = far - r;
+    return;
+  }
+  if (inside && far - r > HIT_DEPTH) {
+    o.depth = far;
+    o.ax = cx;
+    o.ay = cy;
+    o.az = cz;
+    o.gap = 0;
+    o.clear = -(far + r);
+    return;
+  }
+  // none of its points can be a collision deep, and the gap is not wanted
+  if (!reach && !inside && far >= r - HIT_DEPTH) {
+    o.clear = far - r;
+    return;
+  }
+  let clear = Infinity;
+  // the centre outside and further from the surface than the cluster is wide: every point of it is outside too
+  const allOut = !inside && far > r;
+  const P = from.pts;
+  const s0 = from.cs[c] * 3;
+  const s1 = s0 + from.cn[c] * 3;
+  for (let i = s0; i < s1; i += 3) {
+    const px = P[i],
+      py = P[i + 1],
+      pz = P[i + 2];
+    const x = L[0] * px + L[4] * py + L[8] * pz + L[12];
+    const y = L[1] * px + L[5] * py + L[9] * pz + L[13];
+    const z = L[2] * px + L[6] * py + L[10] * pz + L[14];
+    // which side it is on, where that is sure without measuring: outside the other part's box, or nearer the centre
+    // than any of the other part's surface can be (nothing lies between them, so the centre's side)
+    const bp = to.bvh.boxBound(x, y, z, BOUND_DEPTH);
+    const ex = x - qx,
+      ey = y - qy,
+      ez = z - qz;
+    const withCentre = bp * bp > ex * ex + ey * ey + ez * ez;
+    const out = allOut || (withCentre ? !inside : boxGap(to, x, y, z) > 0);
+    if (out && (bp > m || !reach)) {
+      // outside and well clear, or outside when only collisions matter
+      if (bp < clear) clear = bp;
+      continue;
+    }
+    let d: number;
+    let isIn: boolean;
+    if (out) {
+      // outside, near enough for its gap to count
+      d = to.bvh.nearest(x, y, z, m);
+      if (d >= m) {
+        if (m < clear) clear = m;
+        continue;
+      }
+      isIn = false;
+    } else {
+      // a point closer to the surface than a collision is deep only matters for the gap
+      if (!reach && bp < HIT_DEPTH) {
+        const dn = to.bvh.nearest(x, y, z, HIT_DEPTH);
+        if (dn < HIT_DEPTH) {
+          if (-dn < clear) clear = -dn;
+          continue;
+        }
+      }
+      d = sideAt(to, x, y, z, 2 * r + HIT_DEPTH + FAR);
+      isIn = sideInside;
+    }
+    if (isIn) {
+      if (-d < clear) clear = -d;
+      if (d > o.depth) {
+        o.depth = d;
+        o.ax = px;
+        o.ay = py;
+        o.az = pz;
+      }
+      o.gap = 0;
+    } else {
+      if (d < clear) clear = d;
+      if (reach > 0 && o.gap > 0 && d < o.gap) {
+        o.gap = d;
+        o.gx = px;
+        o.gy = py;
+        o.gz = pz;
+      }
+    }
+  }
+  o.clear = clear;
+}
+
+/**
+ * Points sampled CLOSE_SPACING apart over the part of triangle `tri` within `R` of (px, py, pz), each passed to `fn`:
+ * a square grid in the triangle's plane, kept where it falls inside the triangle and near enough.
+ */
+function sampleNear(T: Float64Array, tri: number, px: number, py: number, pz: number, R: number, fn: (x: number, y: number, z: number) => void) {
+  const o = tri * 9;
+  const ax = T[o],
+    ay = T[o + 1],
+    az = T[o + 2];
+  const ux = T[o + 3] - ax,
+    uy = T[o + 4] - ay,
+    uz = T[o + 5] - az;
+  const vx = T[o + 6] - ax,
+    vy = T[o + 7] - ay,
+    vz = T[o + 8] - az;
+  let nx = uy * vz - uz * vy,
+    ny = uz * vx - ux * vz,
+    nz = ux * vy - uy * vx;
+  const nl = Math.hypot(nx, ny, nz);
+  const ul = Math.hypot(ux, uy, uz);
+  if (nl < 1e-12 || ul < 1e-9) return;
+  nx /= nl;
+  ny /= nl;
+  nz /= nl;
+  // in-plane axes: e along u, f = n × e
+  const ex = ux / ul,
+    ey = uy / ul,
+    ez = uz / ul;
+  const fx = ny * ez - nz * ey,
+    fy = nz * ex - nx * ez,
+    fz = nx * ey - ny * ex;
+  const wx = px - ax,
+    wy = py - ay,
+    wz = pz - az;
+  const h = wx * nx + wy * ny + wz * nz;
+  if (Math.abs(h) > R) return;
+  const pe = wx * ex + wy * ey + wz * ez;
+  const pf = wx * fx + wy * fy + wz * fz;
+  // the triangle in the plane: a at (0, 0), b at (ul, 0), c at (ce, cf)
+  const ce = vx * ex + vy * ey + vz * ez;
+  const cf = vx * fx + vy * fy + vz * fz;
+  if (Math.abs(cf) < 1e-12) return;
+  const r2 = R * R - h * h;
+  const lo0 = Math.max(Math.min(0, ce), pe - R),
+    hi0 = Math.min(Math.max(ul, ce), pe + R);
+  const lo1 = Math.max(Math.min(0, cf), pf - R),
+    hi1 = Math.min(Math.max(0, cf), pf + R);
+  if (lo0 > hi0 || lo1 > hi1) return;
+  const s = CLOSE_SPACING;
+  for (let a = Math.ceil(lo0 / s) * s; a <= hi0; a += s) {
+    for (let b = Math.ceil(lo1 / s) * s; b <= hi1; b += s) {
+      if ((a - pe) * (a - pe) + (b - pf) * (b - pf) > r2) continue;
+      // barycentric: (a, b) = u·(ul, 0) + v·(ce, cf)
+      const v = b / cf;
+      const u = (a - v * ce) / ul;
+      if (u < -1e-9 || v < -1e-9 || u + v > 1 + 1e-9) continue;
+      fn(ax + a * ex + b * fx, ay + a * ey + b * fy, az + a * ez + b * fz);
+    }
+  }
+}
+
+/**
+ * How deep two parts really go into each other near a point of `from` (its own frame), with both surfaces there
+ * sampled finely: from's points placed into `to` by L, and to's brought back by Li. The deepest and where, in from's frame.
+ */
+function closeDepth(from: SweepSurface, to: SweepSurface, L: Mat4, Li: Mat4, p: V3): { depth: number; at: V3 } {
+  let depth = 0;
+  let at: V3 = p;
+  const R = CLOSE_R;
+  const tf = applyMat(L, p);
+  for (const [s, other, M, c, back] of [
+    [from, to, L, p, false],
+    [to, from, Li, tf, true],
+  ] as [SweepSurface, SweepSurface, Mat4, V3, boolean][]) {
+    s.bvh.trianglesNear([c[0] - R, c[1] - R, c[2] - R], [c[0] + R, c[1] + R, c[2] + R], (tri) => {
+      sampleNear(s.bvh.tris, tri, c[0], c[1], c[2], R, (x, y, z) => {
+        const qx = M[0] * x + M[4] * y + M[8] * z + M[12];
+        const qy = M[1] * x + M[5] * y + M[9] * z + M[13];
+        const qz = M[2] * x + M[6] * y + M[10] * z + M[14];
+        if (boxGap(other, qx, qy, qz) > 0) return;
+        const d = sideAt(other, qx, qy, qz, R + HIT_DEPTH + 1);
+        if (sideInside && d > depth) {
+          depth = d;
+          // a point of to's surface inside from: where it is, in from's frame
+          at = back ? [qx, qy, qz] : [x, y, z];
+        }
+      });
+    });
+  }
+  return { depth, at };
+}
+
+/** At most this many looks between the sampled positions for one pair, beyond the ones at them. */
+const MAX_EXTRA = 20_000;
+
+/**
+ * A pair not meant to touch, followed through the motion between the sampled positions as well as at them.
+ *
+ * At each sampled position the two parts' boxes are tested first: while they are well apart no cluster of points is
+ * looked at, until they could have come close. Near, each cluster of either part's points is looked at, then left
+ * until it could have moved far enough to come within reach of the other part: its distance from it, against the most
+ * it can move (its distance from the point of its part that moves least, times how far the motion turns, plus how far
+ * that point moves). Between two positions where a cluster is close enough at both to need a look at each, its
+ * distances there settle the step between when they add up to more than it can move in it (a thin arm on one side of
+ * a pin, then the other, does not); else it is looked at half way, and so on, down to NEAR_STEP of its travel.
+ */
+function sweepBetween(A: Body, B: Body, angles: number[], Ls: (Mat4 | null)[], reach: number, open: boolean, line: { o: V3; u: V3 } | null, rel0: Mat4): Sweeping {
+  const N = angles.length;
+  const L0 = Ls[0]!;
+  const period = N > 1 ? angles[1] * N : 360;
+  // steps between sampled positions: a cycle's last one comes back to the first
+  const M = open ? N - 1 : N;
+  const base = (i: number) => Ls[i % N] ?? L0;
+  const invs: (Mat4 | undefined)[] = new Array(N);
+  const baseInv = (i: number) => (invs[i % N] ??= rigidInverse(base(i)));
+  const degAt = (i: number) => (i < N ? angles[i] : period);
+  const nA = A.s.cr.length;
+  const nB = B.s.cr.length;
+  const n = nA + nB;
+  const m = Math.max(reach, 0.01);
+
+  // how far each cluster's points can be from the point of its part that moves least: on the line the motion turns
+  // about, when it turns about one (that point does not move at all), else the middle of the part's box
+  const reachOf = (s: SweepSurface, toOwn: Mat4): { c: V3; rho: Float64Array; most: number } => {
+    const rho = new Float64Array(s.cr.length);
+    const c: V3 = [(s.lo[0] + s.hi[0]) / 2, (s.lo[1] + s.hi[1]) / 2, (s.lo[2] + s.hi[2]) / 2];
+    let o: V3 | null = null;
+    let u: V3 = [0, 0, 1];
+    if (line) {
+      o = applyMat(toOwn, line.o);
+      const e = applyMat(toOwn, [line.o[0] + line.u[0], line.o[1] + line.u[1], line.o[2] + line.u[2]]);
+      u = [e[0] - o[0], e[1] - o[1], e[2] - o[2]];
+    }
+    const dist = (x: number, y: number, z: number) => {
+      if (!o) return Math.hypot(x - c[0], y - c[1], z - c[2]);
+      const wx = x - o[0],
+        wy = y - o[1],
+        wz = z - o[2];
+      const t = wx * u[0] + wy * u[1] + wz * u[2];
+      return Math.sqrt(Math.max(0, wx * wx + wy * wy + wz * wz - t * t));
+    };
+    for (let k = 0; k < rho.length; k++) rho[k] = dist(s.cc[k * 3], s.cc[k * 3 + 1], s.cc[k * 3 + 2]) + s.cr[k];
+    // the most any point can be off: a corner of the box
+    let most = 0;
+    for (const q of corners(s)) most = Math.max(most, dist(q[0], q[1], q[2]));
+    return { c, rho, most };
+  };
+  const ra = reachOf(A.s, mul(A.Xi, rigidInverse(rel0)));
+  const rb = reachOf(B.s, B.Xi);
+
+  // each step between sampled positions: how far the least-moving point of each part moves, and how far the motion
+  // turns (‖Rb − Ra‖ = 2 sin(θ/2) for the turn θ between them, and 3 − tr(Rb Raᵀ) = 4 sin²(θ/2)), added up
+  const cA = new Float64Array(M + 1);
+  const cB = new Float64Array(M + 1);
+  const cR = new Float64Array(M + 1);
+  for (let i = 0; i < M; i++) {
+    const La = base(i);
+    const Lb = base(i + 1);
+    let aA = 0,
+      aB = 0;
+    if (!line) {
+      const p = applyMat(La, ra.c);
+      const q = applyMat(Lb, ra.c);
+      aA = Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]);
+      const p2 = applyMat(baseInv(i), rb.c);
+      const q2 = applyMat(baseInv(i + 1), rb.c);
+      aB = Math.hypot(q2[0] - p2[0], q2[1] - p2[1], q2[2] - p2[2]);
+    }
+    let tr = 0;
+    for (const j of [0, 1, 2, 4, 5, 6, 8, 9, 10]) tr += La[j] * Lb[j];
+    cA[i + 1] = cA[i] + SLACK * aA;
+    cB[i + 1] = cB[i] + SLACK * aB;
+    cR[i + 1] = cR[i] + SLACK * Math.sqrt(Math.max(0, 3 - tr));
+  }
+  // the most a cluster (k: A's first, then B's) or a whole part (rho: its farthest corner) moves from position i to j
+  const moves = (k: number, i: number, j: number) => (k < nA ? cA[j] - cA[i] + ra.rho[k] * (cR[j] - cR[i]) : cB[j] - cB[i] + rb.rho[k - nA] * (cR[j] - cR[i]));
+  const partMoves = (ofA: boolean, i: number, j: number) => (ofA ? cA[j] - cA[i] + ra.most * (cR[j] - cR[i]) : cB[j] - cB[i] + rb.most * (cR[j] - cR[i]));
+  // the most a cluster moves in one step, from its centre's move there (exact) and the turn: tighter than moves(),
+  // which goes by the point of its part that moves least, for a cluster far from it
+  const stepMoves = (k: number, i: number): number => {
+    const ofA = k < nA;
+    const s = ofA ? A.s : B.s;
+    const c = ofA ? k : k - nA;
+    const La = ofA ? base(i) : baseInv(i);
+    const Lb = ofA ? base(i + 1) : baseInv(i + 1);
+    const x = s.cc[c * 3],
+      y = s.cc[c * 3 + 1],
+      z = s.cc[c * 3 + 2];
+    const dx = La[0] * x + La[4] * y + La[8] * z + La[12] - (Lb[0] * x + Lb[4] * y + Lb[8] * z + Lb[12]);
+    const dy = La[1] * x + La[5] * y + La[9] * z + La[13] - (Lb[1] * x + Lb[5] * y + Lb[9] * z + Lb[13]);
+    const dz = La[2] * x + La[6] * y + La[10] * z + La[14] - (Lb[2] * x + Lb[6] * y + Lb[10] * z + Lb[14]);
+    return Math.min(moves(k, i, i + 1), SLACK * Math.sqrt(dx * dx + dy * dy + dz * dz) + s.cr[c] * (cR[i + 1] - cR[i]));
+  };
+  // the last position from p that something moving `mv` can reach having `s` to move: p when not even the next
+  const until = (p: number, s: number, mv: (j: number) => number) => {
+    if (mv(p + 1) > s) return p;
+    let lo = p + 1,
+      hi = M;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (mv(mid) <= s) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  };
+  // how far apart the two parts' boxes are at position p: A's placed in B's frame, and B's in A's
+  const boxesApart = (p: number): [number, number] => {
+    const one = (s: SweepSurface, other: SweepSurface, L: Mat4) => {
+      const lo: V3 = [Infinity, Infinity, Infinity];
+      const hi: V3 = [-Infinity, -Infinity, -Infinity];
+      for (const c of corners(s)) {
+        const q = applyMat(L, c);
+        for (let k = 0; k < 3; k++) {
+          if (q[k] < lo[k]) lo[k] = q[k];
+          if (q[k] > hi[k]) hi[k] = q[k];
+        }
+      }
+      return Math.hypot(...[0, 1, 2].map((k) => Math.max(0, lo[k] - other.hi[k], other.lo[k] - hi[k])));
+    };
+    return [one(A.s, B.s, base(p)), one(B.s, A.s, baseInv(p))];
+  };
+  const poses = new Map<number, [Mat4, Mat4]>();
+  const poseDeg = (deg: number): [Mat4, Mat4] => {
+    let p = poses.get(deg);
+    if (!p) {
+      const L = mul(B.Xi, mul(mul(rigidInverse(pose(B.motion, deg)), pose(A.motion, deg)), A.X));
+      poses.set(deg, (p = [L, rigidInverse(L)]));
+    }
+    return p;
+  };
+
+  let depth = 0;
+  let deg = 0;
+  let at: V3 = [0, 0, 0];
+  let gap = Infinity;
+  let gapDeg = 0;
+  let gapAt: V3 | undefined;
+  let rest = Infinity;
+  let first = NaN;
+  let deepest = 0;
+  // the look kept for where and when it is deepest: of the looks about as deep as the deepest (DEPTH_TIE), the
+  // first; how deep it found, and its cluster
+  let deepFound = 0;
+  let deepK = -1;
+  const keepDeep = (found: number, d: number, k: number, where: () => V3) => {
+    const most = Math.max(depth, found);
+    if (deepK < 0 || deepFound < most - DEPTH_TIE || (found >= most - DEPTH_TIE && d < deg)) {
+      deg = d;
+      at = where();
+      deepK = k;
+      deepFound = found;
+    }
+    depth = most;
+  };
+  let closer = 0;
+  let extra = 0;
+  // below this a cluster could rub (until the pair is found to), and well into the other part it is a collision
+  const watch = () => (reach > 0 && gap >= RUB_GAP ? RUB_GAP : -HIT_DEPTH);
+  // in the assembly as posed: a point of A's own frame, or of B's brought into it
+  const world = (d: number, x: number, y: number, z: number, Li: Mat4 | null): V3 => applyMat(pose(A.motion, d), applyMat(A.X, Li ? applyMat(Li, [x, y, z]) : [x, y, z]));
+
+  // one cluster looked at, at driver angle d (L: A's frame to B's there); what it found kept; how clear it is
+  const look = (k: number, d: number, L: Mat4, Li: Mat4, atRest: boolean): number => {
+    const ofA = k < nA;
+    const c = ofA ? k : k - nA;
+    const from = ofA ? A.s : B.s;
+    const to = ofA ? B.s : A.s;
+    lookAt(from, to, ofA ? L : Li, c, reach);
+    const found = seen.depth;
+    const clear = seen.clear;
+    const gv = found > 0 ? 0 : seen.gap;
+    const inPart = ofA ? null : Li;
+    if (atRest) {
+      rest = Math.min(rest, gv);
+      return clear;
+    }
+    if (gv < gap) {
+      gap = gv;
+      gapDeg = d;
+      if (reach > 0) gapAt = found > 0 ? world(d, seen.ax, seen.ay, seen.az, inPart) : world(d, seen.gx, seen.gy, seen.gz, inPart);
+    }
+    if (found > 0 && !(first <= d)) first = d;
+    if (found > 0) keepDeep(found, d, k, () => world(d, seen.ax, seen.ay, seen.az, inPart));
+    if (reach > 0 && found > LOOK_CLOSER && found <= HIT_DEPTH && found > deepest && closer < MAX_CLOSER) {
+      closer++;
+      const r = lookCloser(from, to, ofA, c, d, [seen.ax, seen.ay, seen.az], found);
+      if (r.depth > 0) keepDeep(r.depth, r.deg, k, () => r.at);
+    }
+    deepest = Math.max(deepest, found);
+    return clear;
+  };
+  // the most a cluster moves from driver angle da to db, from its centre's move and the turn between them, as for a
+  // step: half the time is not half the move where the motion is not even (a piston slow at the top of its stroke)
+  const subMoves = (k: number, da: number, db: number): number => {
+    const ofA = k < nA;
+    const s = ofA ? A.s : B.s;
+    const c = ofA ? k : k - nA;
+    const [Pa, Pai] = poseDeg(da);
+    const [Pb, Pbi] = poseDeg(db);
+    const La = ofA ? Pa : Pai;
+    const Lb = ofA ? Pb : Pbi;
+    const x = s.cc[c * 3],
+      y = s.cc[c * 3 + 1],
+      z = s.cc[c * 3 + 2];
+    const dx = La[0] * x + La[4] * y + La[8] * z + La[12] - (Lb[0] * x + Lb[4] * y + Lb[8] * z + Lb[12]);
+    const dy = La[1] * x + La[5] * y + La[9] * z + La[13] - (Lb[1] * x + Lb[5] * y + Lb[9] * z + Lb[13]);
+    const dz = La[2] * x + La[6] * y + La[10] * z + La[14] - (Lb[2] * x + Lb[6] * y + Lb[10] * z + Lb[14]);
+    let tr = 0;
+    for (const j of [0, 1, 2, 4, 5, 6, 8, 9, 10]) tr += La[j] * Lb[j];
+    return SLACK * (Math.sqrt(dx * dx + dy * dy + dz * dz) + s.cr[c] * Math.sqrt(Math.max(0, 3 - tr)));
+  };
+  // a cluster's step from d0 to d1 (as clear as c0 and c1 at its ends, moving at most mv in it): looked at half way,
+  // and so on, while the two ends do not settle it
+  const between = (k: number, d0: number, d1: number, c0: number, c1: number, mv: number) => {
+    const w = watch();
+    if (c0 - w + (c1 - w) >= mv || mv <= NEAR_STEP || extra >= MAX_EXTRA) return;
+    const dm = 0.5 * (d0 + d1);
+    const [L, Li] = poseDeg(dm);
+    extra++;
+    const cm = look(k, dm, L, Li, false);
+    between(k, d0, dm, c0, cm, subMoves(k, d0, dm));
+    between(k, dm, d1, cm, c1, subMoves(k, dm, d1));
+  };
+
+  // clusters wait in buckets by the position they are next looked at; `settled`: the step before it needs no look
+  let heads = new Int32Array(N + 1).fill(-1);
+  const next = new Int32Array(n);
+  const lastAt = new Int32Array(n);
+  const lastClear = new Float64Array(n);
+  const settled = new Uint8Array(n);
+  const atStart = new Float64Array(n);
+  const put = (k: number, j: number) => {
+    next[k] = heads[j];
+    heads[j] = k;
+  };
+  const leave = (k: number, p: number, c: number) => {
+    const j = until(p, c - watch(), (x) => moves(k, p, x));
+    lastAt[k] = p;
+    lastClear[k] = c;
+    settled[k] = j > p ? 1 : 0;
+    const due = j > p ? j : p + 1;
+    // a run ends at its last position; a cycle's position N is its first, already looked at
+    if (due < N || (due === N && !open && !settled[k])) put(k, due);
+  };
+  let near = false;
+  let partFrom = 0;
+  let restBoxes = Infinity;
+  let p = 0;
+  // position by position, as far as time allows: null to come back for the rest
+  return (deadline: number): PairResult | null => {
+    // at least one position each time, so it always gets on
+    const from = p;
+    for (; p < N; p++) {
+      if (p > from && performance.now() > deadline) return null;
+      if (!near && p < partFrom) continue;
+      const [gAB, gBA] = boxesApart(p);
+      if (p === 0) restBoxes = Math.max(gAB, gBA);
+      if (Math.max(gAB, gBA) > m) {
+        // the parts are well apart here: until they could have come close, no cluster needs a look
+        const w = watch();
+        const j = Math.max(until(p, gAB - w, (x) => partMoves(true, p, x)), until(p, gBA - w, (x) => partMoves(false, p, x)));
+        if (j > p) {
+          if (near) {
+            // steps still to settle into this position are settled here; the rest are covered from here on
+            for (let k = heads[p]; k >= 0; k = next[k]) {
+              if (settled[k]) continue;
+              const c = look(k, degAt(p), base(p), baseInv(p), false);
+              between(k, degAt(lastAt[k]), degAt(p), lastClear[k], c, stepMoves(k, lastAt[k]));
+            }
+            heads.fill(-1);
+            near = false;
+          }
+          partFrom = j;
+          continue;
+        }
+      }
+      if (!near) {
+        // close from here: every cluster gets a look, with nothing before it to settle
+        near = true;
+        heads.fill(-1);
+        for (let k = n - 1; k >= 0; k--) {
+          settled[k] = 1;
+          put(k, p);
+        }
+      }
+      const L = base(p);
+      const Li = baseInv(p);
+      const d = degAt(p);
+      let k = heads[p];
+      heads[p] = -1;
+      while (k >= 0) {
+        const after = next[k];
+        const c = look(k, d, L, Li, p === 0);
+        if (p === 0) atStart[k] = c;
+        if (!settled[k]) between(k, degAt(lastAt[k]), d, lastClear[k], c, stepMoves(k, lastAt[k]));
+        leave(k, p, c);
+        k = after;
+      }
+    }
+    // a cycle's last step, back to where it started: what each cluster still to settle was there (or, when the parts were
+    // well apart there, how far apart their boxes were)
+    if (!open && near)
+      for (let k = heads[N]; k >= 0; k = next[k]) between(k, degAt(lastAt[k]), period, lastClear[k], restBoxes > m ? restBoxes : atStart[k], stepMoves(k, lastAt[k]));
+    // a part can be as deep as it gets for a while (a piston in a stop from well before the bottom of its stroke): say
+    // when it got there, the first moment the cluster that went deepest is about that deep (halving the time between)
+    if (deepK >= 0 && first < deg) {
+      const ofA = deepK < nA;
+      const c = ofA ? deepK : deepK - nA;
+      let lo = first;
+      let hi = deg;
+      for (let t = 0; t < 8; t++) {
+        const mid = 0.5 * (lo + hi);
+        const [L, Li] = poseDeg(mid);
+        lookAt(ofA ? A.s : B.s, ofA ? B.s : A.s, ofA ? L : Li, c, reach);
+        if (seen.depth >= depth - DEPTH_TIE) {
+          hi = mid;
+          at = world(mid, seen.ax, seen.ay, seen.az, ofA ? null : Li);
+        } else lo = mid;
+      }
+      deg = hi;
+    }
+    return { depth, deg, at, gap, rest, gapDeg, ...(gapAt ? { gapAt } : {}), ...(Number.isNaN(first) ? {} : { first }) };
+  };
+
+  // where near `d0` one cluster goes deepest (a few looks either side, NEAR_STEP of its travel), then both surfaces
+  // there sampled finely
+  function lookCloser(from: SweepSurface, to: SweepSurface, ofA: boolean, c: number, d0: number, p0: V3, depth0: number): { depth: number; deg: number; at: V3 } {
+    const i = Math.min(M - 1, stepOfDeg(d0));
+    const span = degAt(i + 1) - degAt(i);
+    const k = ofA ? c : c + nA;
+    const rate = moves(k, i, i + 1) / (span || 1);
+    let bestD = d0;
+    let bestDepth = depth0;
+    let bestP = p0;
+    const lookDeg = (x: number) => {
+      const [L, Li] = poseDeg(x);
+      lookAt(from, to, ofA ? L : Li, c, reach);
+      if (seen.depth > bestDepth) {
+        bestDepth = seen.depth;
+        bestD = x;
+        bestP = [seen.ax, seen.ay, seen.az];
+      }
+      return seen.depth;
+    };
+    if (rate > 1e-12) {
+      // golden section over NEAR_STEP of travel either side, kept within a run that ends
+      const w = NEAR_STEP / rate;
+      let lo = d0 - w,
+        hi = d0 + w;
+      if (open) {
+        lo = Math.max(lo, angles[0]);
+        hi = Math.min(hi, angles[N - 1]);
+      }
+      const g = (Math.sqrt(5) - 1) / 2;
+      let x1 = hi - g * (hi - lo),
+        x2 = lo + g * (hi - lo);
+      let f1 = lookDeg(x1),
+        f2 = lookDeg(x2);
+      for (let t = 0; t < 6; t++) {
+        if (f1 >= f2) {
+          hi = x2;
+          x2 = x1;
+          f2 = f1;
+          x1 = hi - g * (hi - lo);
+          f1 = lookDeg(x1);
+        } else {
+          lo = x1;
+          x1 = x2;
+          f1 = f2;
+          x2 = lo + g * (hi - lo);
+          f2 = lookDeg(x2);
+        }
+      }
+    }
+    const [L, Li] = poseDeg(bestD);
+    const fine = ofA ? closeDepth(from, to, L, Li, bestP) : closeDepth(from, to, Li, L, bestP);
+    const best = fine.depth > bestDepth ? fine : { depth: bestDepth, at: bestP };
+    return { depth: best.depth, deg: bestD, at: world(bestD, best.at[0], best.at[1], best.at[2], ofA ? null : Li) };
+  }
+  function stepOfDeg(x: number) {
+    let lo = 0,
+      hi = M - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (degAt(mid) <= x) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  }
 }
 
 /**
@@ -531,6 +1524,20 @@ function probe(from: SweepSurface, to: SweepSurface, L: Mat4, reach: number): { 
     }
   }
   return out;
+}
+
+/**
+ * When two parts run into each other and how far: where they first meet, when that is well before they are deepest
+ * in ("At 24° into arm's turn, arm runs into post, and by 28° it is 4 mm in,"), else where they are deepest.
+ */
+function hitWhen(A: Body, B: Body, r: PairResult, both: boolean, when: (A: Body, deg: number) => string): string {
+  const depth = fmtNum(r.depth, 1);
+  const deepest = when(A, r.deg);
+  const start = r.first !== undefined ? when(A, r.first) : deepest;
+  if (start === deepest) return `At ${deepest}, ${both ? `${A.p.name} and ${B.p.name} run ${depth} mm into each other` : `${A.p.name} runs ${depth} mm into ${B.p.name}`}`;
+  // the angle alone the second time: "by 28°" (or "by 12 mm" into a travel)
+  const by = deepest.replace(/ into .*$/, "");
+  return `At ${start}, ${both ? `${A.p.name} and ${B.p.name} run into each other, and by ${by} they are ${depth} mm in,` : `${A.p.name} runs into ${B.p.name}, and by ${by} it is ${depth} mm in,`}`;
 }
 
 /** What drives a motion, for saying when along the turn something happens. */
@@ -607,14 +1614,32 @@ function wheelLike(b: Body): boolean {
 const softWheel = (b: Body) => isSoft(b.p) && wheelLike(b);
 
 /** A wheel's rolling radius where it meets the other part: from its axle to the deep point, or to where they come closest. */
-function tyreRadius(wheel: Body, r: PairResult): number | undefined {
+function tyreRadius(wheel: Body): number | undefined {
   const ax = ownAxis(wheel.p.motion);
-  const p = r.depth > 0 ? r.at : r.gapAt;
-  return ax && p ? radial(ax, p).r : undefined;
+  // how far its surface reaches from its own axle, as drawn: the deepest point found can be either part's (the
+  // track's, a tyre's depth short of the tread), and the axle moves with what carries it
+  return wheel.p.motion?.roll?.r ?? (ax ? reachAbout(ax, wheel) : undefined);
 }
 
 /** Why two parts' contact is taken as meant: the design says so (rolls_on:), their surfaces roll without sliding, or one is a rubber wheel. */
 type Meant = "said" | "rolling" | "tyre";
+
+/** How far a part's surface reaches from a line through the assembly as drawn: a wheel's outer radius about its axle. */
+function reachAbout(axis: { o: V3; u: V3 }, b: Body): number {
+  const P = b.s.pts;
+  const X = b.X;
+  const [ux, uy, uz] = axis.u;
+  let most = 0;
+  for (let i = 0; i < P.length; i += 3) {
+    const x = X[0] * P[i] + X[4] * P[i + 1] + X[8] * P[i + 2] + X[12] - axis.o[0];
+    const y = X[1] * P[i] + X[5] * P[i + 1] + X[9] * P[i + 2] + X[13] - axis.o[1];
+    const z = X[2] * P[i] + X[6] * P[i + 1] + X[10] * P[i + 2] + X[14] - axis.o[2];
+    const k = x * ux + y * uy + z * uz;
+    const r2 = x * x + y * y + z * z - k * k;
+    if (r2 > most) most = r2;
+  }
+  return Math.sqrt(most);
+}
 
 /** For a collision or a rub that could be a wheel doing its job: how to say the contact is meant. */
 function meantHint(A: Body, B: Body, depth: number): string {
@@ -644,9 +1669,7 @@ function rollItem(A: Body, B: Body, r: PairResult, why: Meant, overlapped: boole
   const moving = r.depth >= restDepth;
   const depth = Math.max(r.depth, restDepth);
   const deepAt = moving ? r.at : (r.restAt ?? r.at);
-  const axis = ownAxis(wheel.p.motion);
-  const radius = wheel.p.motion?.roll?.r ?? (axis && depth > 0 ? radial(axis, deepAt).r : axis && r.gapAt ? radial(axis, r.gapAt).r : undefined);
-  const allowed = squeezeAllowed(A.p, B.p, radius);
+  const allowed = squeezeAllowed(A.p, B.p, tyreRadius(wheel));
   const soft = isSoft(A.p) || isSoft(B.p);
   const where = moving ? `at ${when(A, r.deg)}` : "where they are drawn";
   if (depth > allowed + HIT_DEPTH) {
@@ -666,7 +1689,9 @@ function rollItem(A: Body, B: Body, r: PairResult, why: Meant, overlapped: boole
       margin: allowed - depth,
     };
   }
-  const closest = Math.min(r.gap, r.rest);
+  let closest = Math.min(r.gap, r.rest);
+  // the sweep measures gaps only within RUB_REST: how far apart two that never touch stay is worked out exactly
+  if (depth <= 0 && closest >= ROLL_GAP) closest = closestApproach(A, B, sweepAngles([A.motion, B.motion]), closest);
   if (depth <= 0 && closest >= ROLL_GAP) {
     const gap = Number.isFinite(closest) ? `${fmtNum(closest, 1)} mm` : `${fmtNum(RUB_REST, 1)} mm or more`;
     return {
@@ -870,6 +1895,7 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
   const pairKey = (a: EvalPart, b: EvalPart) => (a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`);
   const meshes = (a: EvalPart, b: EvalPart) => !!a.gear && !!b.gear && (a.gear.meshWith === b.name || b.gear.meshWith === a.name);
 
+  const worked = coldRuns;
   const hits = new Map<string, { A: Body; B: Body; r: PairResult; names: string[] }>();
   const rubs = new Map<string, { A: Body; B: Body; r: PairResult; names: string[] }>();
   const rolls: { A: Body; B: Body; r: PairResult; why: Meant; overlapped: boolean }[] = [];
@@ -888,7 +1914,8 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
       if (overlapped && !said) continue;
       // gears are the gear checks': teeth through the mesh, and the swept tip circle against still parts
       if (A.p.gear || B.p.gear) continue;
-      if (performance.now() - t0 > budgetMs) {
+      // out of time once some sweeping is done (each call gets some done, however long getting here took)
+      if (worked !== coldRuns && performance.now() - t0 > budgetMs) {
         left++;
         continue;
       }
@@ -896,7 +1923,11 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
       angles = Math.max(angles, at.length);
       // a rubber wheel is there to touch things: its contact is measured as a tyre's, said or not
       const tyre = !said && (softWheel(A) || softWheel(B));
-      const r = sweepPair(A, B, at, said || tyre || !touching.has(pairKey(A.p, B.p)), said || tyre);
+      const r = sweepPair(A, B, at, said || tyre || !touching.has(pairKey(A.p, B.p)), said || tyre, t0 + budgetMs);
+      if (r === UNFINISHED) {
+        left++;
+        continue;
+      }
       if (!r) continue;
       swept.add(B.p.id);
       if (said) {
@@ -909,7 +1940,7 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
         continue;
       }
       // a rubber wheel that meets a part passing it, pressed in no further than rubber gives: taken as a tyre doing its job
-      if (tyre && r.rest >= RUB_REST && (r.depth > 0 || r.gap < RUB_GAP) && r.depth <= squeezeAllowed(A.p, B.p, tyreRadius(softWheel(A) ? A : B, r)) + HIT_DEPTH) {
+      if (tyre && r.rest >= RUB_REST && (r.depth > 0 || r.gap < RUB_GAP) && r.depth <= squeezeAllowed(A.p, B.p, tyreRadius(softWheel(A) ? A : B)) + HIT_DEPTH) {
         rolls.push({ A, B, r, why: "tyre", overlapped });
         continue;
       }
@@ -941,7 +1972,6 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
     const rest = touching.has(pairKey(A.p, B.p)) || r.rest === 0 ? "They only touch where they are drawn" : "They are clear where they are drawn";
     const both = turns(B.motion);
     const radial = radialFix(A, B, r.at);
-    const depth = fmtNum(r.depth, 1);
     let fix: string;
     if (radial) {
       const out = fmtNum(radial.reach - radial.inner + 1, 1);
@@ -957,7 +1987,7 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
       category: "motion",
       status: "fail",
       title: `${moving} ${names.length === 1 ? "hits" : "hit"} ${B.p.name} as ${names.length === 1 ? "it moves" : "they move"}`,
-      detail: `At ${when(A, r.deg)}, ${both ? `${A.p.name} and ${B.p.name} run ${depth} mm into each other` : `${A.p.name} runs ${depth} mm into ${B.p.name}`} near ${pt(r.at)}. ${rest}, so only the motion shows it: the drive jams there or breaks a part.`,
+      detail: `${hitWhen(A, B, r, both, when)} near ${pt(r.at)}. ${rest}, so only the motion shows it: the drive jams there or breaks a part.`,
       fix,
       parts: [...new Set([...names.flatMap((n) => model.parts.filter((p) => p.name === n).map((p) => p.id)), B.p.id])],
       span: A.p.span,
@@ -984,7 +2014,7 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
     out.push({ id: "sweep:partial", category: "motion", status: "pending", title: "Sweeping the moving parts", detail: `${left} pair${left === 1 ? "" : "s"} of parts still to sweep through the motion: the report updates when they are done.`, basis: "geometry" });
   }
   if (!hits.size && !rubs.size && swept.size && !rolling.some((i) => i.status === "fail")) {
-    out.push({ id: "sweep:ok", category: "motion", status: "pass", title: "Moving parts clear through their motion", detail: `${movers.length} moving part${movers.length === 1 ? "" : "s"} swept through ${model.driveRange ? "their whole travel" : "a full cycle"} (${angles} positions) against the ${swept.size} part${swept.size === 1 ? "" : "s"} that do not move with ${movers.length === 1 ? "it" : "them"}: nothing collides or rubs.`, basis: "geometry" });
+    out.push({ id: "sweep:ok", category: "motion", status: "pass", title: "Moving parts clear through their motion", detail: `${movers.length} moving part${movers.length === 1 ? "" : "s"} swept through ${model.driveRange ? "their whole travel" : "a full cycle"} (${angles} positions, and every ${NEAR_STEP} mm of travel between them wherever parts pass close) against the ${swept.size} part${swept.size === 1 ? "" : "s"} that do not move with ${movers.length === 1 ? "it" : "them"}: nothing collides or rubs.`, basis: "geometry" });
   }
   return out;
 }

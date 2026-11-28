@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { evaluate } from "../src/lang/evaluator";
 import { findHolds, prepareHolds, type Holds } from "../src/core/holds";
 import { findFits } from "../src/analysis/fits/detect";
-import { sweepChecks } from "../src/core/sweepChecks";
+import { clearSweepCache, sweepChecks } from "../src/core/sweepChecks";
 import { processProbes } from "../src/mfg/report";
 import { KernelCore } from "../src/kernel/core";
 import type { ProcessResult } from "../src/mfg/types";
@@ -207,4 +207,32 @@ part arm {
     expect(full.some((i) => i.id === "sweep:partial")).toBe(false);
     expect(full.every((i) => i.status !== "pending")).toBe(true);
   });
+});
+
+describe("a slow pair swept a slice at a time", () => {
+  it("stops between positions when out of time and carries on, ending where one long sweep does", async () => {
+    // an arm turning past a post: the pair close enough to be followed between positions
+    const src = `
+design "arm"
+part base { body box(240, 240, 10, at: (0, 0, -10)) }
+part post { body box(10, 10, 60, at: (60, 40, 0)) }
+part arm { body box(100, 10, 8, at: (50, 0, 20))  spin: 1  axis: Z }
+`;
+    const r = await fullCheck(src);
+    const mesh = (h: string) => (r.core.get(h) ? r.core.mesh(h, "preview") : undefined);
+    const holds = findHolds(r.model, mesh);
+    clearSweepCache();
+    const whole = sweepChecks(r.model, holds, r.kernel, mesh).map((i) => `${i.status} ${i.id} ${i.detail}`);
+    clearSweepCache();
+    // no time at all: each call still gets a position or so done, and says what is left
+    let calls = 0;
+    let items = sweepChecks(r.model, holds, r.kernel, mesh, [], 0);
+    while (items.some((i) => i.id === "sweep:partial") && calls < 10_000) {
+      calls++;
+      items = sweepChecks(r.model, holds, r.kernel, mesh, [], 0);
+    }
+    expect(calls).toBeGreaterThan(3);
+    expect(items.map((i) => `${i.status} ${i.id} ${i.detail}`)).toEqual(whole);
+    expect(whole.some((x) => x.startsWith("fail sweep:hit:arm|post"))).toBe(true);
+  }, 120_000);
 });

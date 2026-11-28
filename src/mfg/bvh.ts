@@ -18,7 +18,13 @@ export class TriBVH {
   private len: Uint32Array;
   private nodes = 0;
   private stack = new Int32Array(128);
-  private q = new Float64Array(3);
+  /** how far the point is from each node on the stack, for the nearest-point searches */
+  private dstack = new Float64Array(128);
+  /** boxBound's stack: a node, how far, how deep (one kept per level it goes down) */
+  private bn = new Int32Array(64);
+  private bd = new Float64Array(64);
+  private bl = new Int32Array(64);
+  private q = new Float64Array(5);
 
   constructor(positions: ArrayLike<number>, indices: ArrayLike<number>) {
     const n = Math.floor(indices.length / 3);
@@ -210,85 +216,196 @@ export class TriBVH {
   nearest(x: number, y: number, z: number, maxDist = Infinity, keep?: (tri: number) => boolean): number {
     if (!this.count) return Infinity;
     let best2 = maxDist * maxDist;
-    let sp = 0;
-    let stack = this.stack;
-    stack[sp++] = 0;
     const b = this.bounds;
-    while (sp) {
-      const node = stack[--sp];
-      const dx = Math.max(b[node * 6] - x, 0, x - b[node * 6 + 3]);
-      const dy = Math.max(b[node * 6 + 1] - y, 0, y - b[node * 6 + 4]);
-      const dz = Math.max(b[node * 6 + 2] - z, 0, z - b[node * 6 + 5]);
-      if (dx * dx + dy * dy + dz * dz >= best2) continue;
-      if (this.left[node] < 0) {
+    const left = this.left;
+    const right = this.right;
+    let stack: Int32Array = this.stack;
+    let dist: Float64Array = this.dstack;
+    let sp = 0;
+    let node = 0;
+    let d2 = boxDist2(b, 0, x, y, z);
+    for (;;) {
+      if (d2 < best2) {
+        const l = left[node];
+        if (l >= 0) {
+          // the nearer child next, the other kept for when it can still hold something nearer
+          const r = right[node];
+          const dl = boxDist2(b, l, x, y, z);
+          const dr = boxDist2(b, r, x, y, z);
+          let far = r;
+          let df = dr;
+          if (dl <= dr) {
+            node = l;
+            d2 = dl;
+          } else {
+            node = r;
+            d2 = dr;
+            far = l;
+            df = dl;
+          }
+          if (df < best2) {
+            if (sp === stack.length) [stack, dist] = this.grow();
+            stack[sp] = far;
+            dist[sp++] = df;
+          }
+          continue;
+        }
         const s = this.start[node];
         const e = s + this.len[node];
         for (let k = s; k < e; k++) {
           const tri = this.order[k];
           if (keep && !keep(tri)) continue;
-          const d2 = pointTriDist2(this.tris, tri * 9, x, y, z);
-          if (d2 < best2) best2 = d2;
+          const t2 = pointTriDist2(this.tris, tri * 9, x, y, z);
+          if (t2 < best2) best2 = t2;
         }
-      } else {
-        if (sp + 2 > stack.length) {
-          const bigger = new Int32Array(stack.length * 2);
-          bigger.set(stack);
-          this.stack = stack = bigger;
-        }
-        stack[sp++] = this.left[node];
-        stack[sp++] = this.right[node];
       }
+      do {
+        if (!sp) return Math.sqrt(best2);
+        d2 = dist[--sp];
+      } while (d2 >= best2);
+      node = stack[sp];
     }
-    return Math.sqrt(best2);
   }
 
   /**
-   * The nearest point on the mesh to (x, y, z), up to maxDist: its distance, with the point
-   * written to out[0..2] and the triangle to out[3]. Infinity (out untouched) when none is that close.
+   * A lower bound on the distance from (x, y, z) to the mesh, quickly: the nearest of its boxes `depth` levels down
+   * the tree (or leaves, where it is shallower), 0 when the point is in one.
+   */
+  boxBound(x: number, y: number, z: number, depth: number): number {
+    if (!this.count) return Infinity;
+    const b = this.bounds;
+    const left = this.left;
+    const right = this.right;
+    const sn = this.bn;
+    const sd = this.bd;
+    const sl = this.bl;
+    let best2 = Infinity;
+    let sp = 0;
+    let node = 0;
+    let lv = 0;
+    let d2 = boxDist2(b, 0, x, y, z);
+    for (;;) {
+      if (d2 < best2) {
+        const l = left[node];
+        if (l < 0 || lv >= depth || sp >= sn.length) best2 = d2;
+        else {
+          const r = right[node];
+          const dl = boxDist2(b, l, x, y, z);
+          const dr = boxDist2(b, r, x, y, z);
+          let far = r;
+          let df = dr;
+          if (dl <= dr) {
+            node = l;
+            d2 = dl;
+          } else {
+            node = r;
+            d2 = dr;
+            far = l;
+            df = dl;
+          }
+          lv++;
+          if (df < best2) {
+            sn[sp] = far;
+            sd[sp] = df;
+            sl[sp++] = lv;
+          }
+          continue;
+        }
+      }
+      do {
+        if (!sp) return Math.sqrt(best2);
+        d2 = sd[--sp];
+      } while (d2 >= best2);
+      node = sn[sp];
+      lv = sl[sp];
+    }
+  }
+
+  /** Twice the room on the search stacks (a deep tree). */
+  private grow(): [Int32Array, Float64Array] {
+    const s = new Int32Array(this.stack.length * 2);
+    s.set(this.stack);
+    const d = new Float64Array(s.length);
+    d.set(this.dstack);
+    this.stack = s;
+    this.dstack = d;
+    return [s, d];
+  }
+
+  /**
+   * The nearest point on the mesh to (x, y, z), up to maxDist: its distance, with the point written to out[0..2],
+   * the triangle to out[3] and, when out has room, where in the triangle to out[4..5] (u, v: the point is
+   * a + u·(b − a) + v·(c − a), so u = v = 0 is corner a, v = 0 the edge ab, u + v = 1 the edge bc).
+   * Infinity (out untouched) when none is that close.
    */
   closest(x: number, y: number, z: number, maxDist: number, out: Float64Array): number {
     if (!this.count) return Infinity;
     let best2 = maxDist * maxDist;
     let bestTri = -1;
-    let sp = 0;
-    let stack = this.stack;
-    stack[sp++] = 0;
     const b = this.bounds;
+    const left = this.left;
+    const right = this.right;
     const q = this.q;
-    while (sp) {
-      const node = stack[--sp];
-      const dx = Math.max(b[node * 6] - x, 0, x - b[node * 6 + 3]);
-      const dy = Math.max(b[node * 6 + 1] - y, 0, y - b[node * 6 + 4]);
-      const dz = Math.max(b[node * 6 + 2] - z, 0, z - b[node * 6 + 5]);
-      if (dx * dx + dy * dy + dz * dz >= best2) continue;
-      if (this.left[node] < 0) {
+    let stack: Int32Array = this.stack;
+    let dist: Float64Array = this.dstack;
+    let sp = 0;
+    let node = 0;
+    let d2 = boxDist2(b, 0, x, y, z);
+    for (;;) {
+      if (d2 < best2) {
+        const l = left[node];
+        if (l >= 0) {
+          const r = right[node];
+          const dl = boxDist2(b, l, x, y, z);
+          const dr = boxDist2(b, r, x, y, z);
+          let far = r;
+          let df = dr;
+          if (dl <= dr) {
+            node = l;
+            d2 = dl;
+          } else {
+            node = r;
+            d2 = dr;
+            far = l;
+            df = dl;
+          }
+          if (df < best2) {
+            if (sp === stack.length) [stack, dist] = this.grow();
+            stack[sp] = far;
+            dist[sp++] = df;
+          }
+          continue;
+        }
         const s = this.start[node];
         const e = s + this.len[node];
         for (let k = s; k < e; k++) {
           const tri = this.order[k];
           closestOnTri(this.tris, tri * 9, x, y, z, q);
-          const d2 = (q[0] - x) ** 2 + (q[1] - y) ** 2 + (q[2] - z) ** 2;
-          if (d2 < best2) {
-            best2 = d2;
+          const ex = q[0] - x;
+          const ey = q[1] - y;
+          const ez = q[2] - z;
+          const t2 = ex * ex + ey * ey + ez * ez;
+          if (t2 < best2) {
+            best2 = t2;
             bestTri = tri;
             out[0] = q[0];
             out[1] = q[1];
             out[2] = q[2];
+            out[4] = q[3];
+            out[5] = q[4];
           }
         }
-      } else {
-        if (sp + 2 > stack.length) {
-          const bigger = new Int32Array(stack.length * 2);
-          bigger.set(stack);
-          this.stack = stack = bigger;
-        }
-        stack[sp++] = this.left[node];
-        stack[sp++] = this.right[node];
       }
+      do {
+        if (!sp) {
+          if (bestTri < 0) return Infinity;
+          out[3] = bestTri;
+          return Math.sqrt(best2);
+        }
+        d2 = dist[--sp];
+      } while (d2 >= best2);
+      node = stack[sp];
     }
-    if (bestTri < 0) return Infinity;
-    out[3] = bestTri;
-    return Math.sqrt(best2);
   }
 
   /** The (unnormalised) winding normal of triangle `tri`: outward on a closed mesh wound counter-clockwise. */
@@ -420,6 +537,17 @@ export class TriBVH {
   }
 }
 
+/** Squared distance from a point to a box node (0 inside it). */
+function boxDist2(b: Float64Array, node: number, x: number, y: number, z: number): number {
+  const o = node * 6;
+  const dx = b[o] - x > 0 ? b[o] - x : x - b[o + 3] > 0 ? x - b[o + 3] : 0;
+  const dy = b[o + 1] - y > 0 ? b[o + 1] - y : y - b[o + 4] > 0 ? y - b[o + 4] : 0;
+  const dz = b[o + 2] - z > 0 ? b[o + 2] - z : z - b[o + 5] > 0 ? z - b[o + 5] : 0;
+  return dx * dx + dy * dy + dz * dz;
+}
+
+const sq = (x: number, y: number, z: number) => x * x + y * y + z * z;
+
 /** Squared distance from p to the triangle stored at T[o..o+9] (closest-point method from Ericson, Real-Time Collision Detection). */
 export function pointTriDist2(T: ArrayLike<number>, o: number, px: number, py: number, pz: number): number {
   const ax = T[o],
@@ -442,7 +570,6 @@ export function pointTriDist2(T: ArrayLike<number>, o: number, px: number, py: n
     apz = pz - az;
   const d1 = abx * apx + aby * apy + abz * apz;
   const d2 = acx * apx + acy * apy + acz * apz;
-  const sq = (x: number, y: number, z: number) => x * x + y * y + z * z;
   if (d1 <= 0 && d2 <= 0) return sq(apx, apy, apz);
   const bpx = px - bx,
     bpy = py - by,
@@ -477,7 +604,15 @@ export function pointTriDist2(T: ArrayLike<number>, o: number, px: number, py: n
   return sq(apx - abx * v - acx * w, apy - aby * v - acy * w, apz - abz * v - acz * w);
 }
 
-/** The point of the triangle at T[o..o+9] nearest to p, into out (the same regions as pointTriDist2). */
+function put(out: Float64Array, ax: number, ay: number, az: number, abx: number, aby: number, abz: number, acx: number, acy: number, acz: number, u: number, v: number) {
+  out[0] = ax + abx * u + acx * v;
+  out[1] = ay + aby * u + acy * v;
+  out[2] = az + abz * u + acz * v;
+  out[3] = u;
+  out[4] = v;
+}
+
+/** The point of the triangle at T[o..o+9] nearest to p, into out[0..2], and where in it (u, v) into out[3..4] when there is room (the same regions as pointTriDist2). */
 export function closestOnTri(T: ArrayLike<number>, o: number, px: number, py: number, pz: number, out: Float64Array) {
   const ax = T[o],
     ay = T[o + 1],
@@ -488,40 +623,35 @@ export function closestOnTri(T: ArrayLike<number>, o: number, px: number, py: nu
   const acx = T[o + 6] - ax,
     acy = T[o + 7] - ay,
     acz = T[o + 8] - az;
-  const set = (u: number, v: number) => {
-    out[0] = ax + abx * u + acx * v;
-    out[1] = ay + aby * u + acy * v;
-    out[2] = az + abz * u + acz * v;
-  };
   const apx = px - ax,
     apy = py - ay,
     apz = pz - az;
   const d1 = abx * apx + aby * apy + abz * apz;
   const d2 = acx * apx + acy * apy + acz * apz;
-  if (d1 <= 0 && d2 <= 0) return set(0, 0);
+  if (d1 <= 0 && d2 <= 0) return put(out, ax, ay, az, abx, aby, abz, acx, acy, acz, 0, 0);
   const bpx = px - T[o + 3],
     bpy = py - T[o + 4],
     bpz = pz - T[o + 5];
   const d3 = abx * bpx + aby * bpy + abz * bpz;
   const d4 = acx * bpx + acy * bpy + acz * bpz;
-  if (d3 >= 0 && d4 <= d3) return set(1, 0);
+  if (d3 >= 0 && d4 <= d3) return put(out, ax, ay, az, abx, aby, abz, acx, acy, acz, 1, 0);
   const vc = d1 * d4 - d3 * d2;
-  if (vc <= 0 && d1 >= 0 && d3 <= 0) return set(d1 / (d1 - d3), 0);
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) return put(out, ax, ay, az, abx, aby, abz, acx, acy, acz, d1 / (d1 - d3), 0);
   const cpx = px - T[o + 6],
     cpy = py - T[o + 7],
     cpz = pz - T[o + 8];
   const d5 = abx * cpx + aby * cpy + abz * cpz;
   const d6 = acx * cpx + acy * cpy + acz * cpz;
-  if (d6 >= 0 && d5 <= d6) return set(0, 1);
+  if (d6 >= 0 && d5 <= d6) return put(out, ax, ay, az, abx, aby, abz, acx, acy, acz, 0, 1);
   const vb = d5 * d2 - d1 * d6;
-  if (vb <= 0 && d2 >= 0 && d6 <= 0) return set(0, d2 / (d2 - d6));
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) return put(out, ax, ay, az, abx, aby, abz, acx, acy, acz, 0, d2 / (d2 - d6));
   const va = d3 * d6 - d5 * d4;
   if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
     const w = (d4 - d3) / (d4 - d3 + (d5 - d6));
-    return set(1 - w, w);
+    return put(out, ax, ay, az, abx, aby, abz, acx, acy, acz, 1 - w, w);
   }
   const denom = 1 / (va + vb + vc);
-  set(vb * denom, vc * denom);
+  put(out, ax, ay, az, abx, aby, abz, acx, acy, acz, vb * denom, vc * denom);
 }
 
 /** Sum of a node box's sides, to choose which of two boxes to open first. */
