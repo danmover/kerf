@@ -27,6 +27,8 @@ import { quickCommandOf } from "../app/quickRun";
 import { useView, select } from "../app/view";
 import { Markdown } from "./Markdown";
 import { Icon } from "./icons";
+import { CATEGORY_LABEL } from "./ChecksPanel";
+import type { StepChecks } from "../core/checkDelta";
 import { Menu, MenuItem, mod } from "./common";
 import { useChatDraft, askClaude } from "./chatDraft";
 import { feedRows, fmtDur, thoughtSections, type LogSummary, type StepMark } from "./chatFeed";
@@ -674,6 +676,32 @@ const STEP_ICON: Record<string, keyof typeof Icon> = {
 };
 
 /** One tool call in the work log: what it did, how long it took, and the change or picture it made. */
+const listOf = (names: string[]) => (names.length > 3 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", "));
+
+/** The checks a step of Claude's ran: where they stand, each kind that ran (failing kinds first), and what it fixed or broke. */
+function StepChecksLine({ c }: { c: StepChecks }) {
+  const kinds = c.kinds.slice(0, 5);
+  return (
+    <div className="step-checks">
+      <div className="sc-row">
+        <span className={`sc-sum mono ${c.fail ? "fail" : "pass"}`}>{c.fail ? `${c.fail} failing` : "all pass"}</span>
+        <span className="mono dim">
+          {c.pass} pass · {c.warn} warn
+        </span>
+        {kinds.map((k) => (
+          <span key={k.kind} className={`sc-kind ${k.fail ? "fail" : ""}`} data-tip={`${k.n} ${(CATEGORY_LABEL[k.kind] ?? k.kind).toLowerCase()} check${k.n > 1 ? "s" : ""} ran${k.fail ? `, ${k.fail} failing` : ""}`}>
+            {CATEGORY_LABEL[k.kind] ?? k.kind}
+            {k.fail > 0 && <span className="sc-n mono">{k.fail}</span>}
+          </span>
+        ))}
+        {c.kinds.length > kinds.length && <span className="mono dim">+{c.kinds.length - kinds.length}</span>}
+      </div>
+      {c.fixed.length > 0 && <div className="sc-line pass">Fixed {listOf(c.fixed)}</div>}
+      {c.broke.length > 0 && <div className="sc-line fail">Broke {listOf(c.broke)}</div>}
+    </div>
+  );
+}
+
 function ToolStep({ it }: { it: Extract<ChatItem, { kind: "tool" }> }) {
   const [open, setOpen] = useState(false);
   const canOpen = !!it.diff || !!it.image;
@@ -699,6 +727,7 @@ function ToolStep({ it }: { it: Extract<ChatItem, { kind: "tool" }> }) {
         {canOpen && <Icon.ChevronDown size={11} className="step-chev" style={{ transform: open ? "rotate(180deg)" : undefined }} />}
       </div>
       {it.detail && !it.diff && <div className="step-detail">{it.detail}</div>}
+      {it.checks && <StepChecksLine c={it.checks} />}
       {link && (
         <div className="tc-link">
           <a href={link} target="_blank" rel="noopener noreferrer" title={link}>

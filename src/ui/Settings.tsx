@@ -590,6 +590,12 @@ function AiSettings() {
         <Row t="Review rounds per reply" d="The first review plus re-checks after Claude fixes findings.">
           <Segmented id="review-rounds" value={String(s.reviewRounds)} options={["1", "2", "3"].map((v) => ({ value: v, label: v }))} onChange={(v) => updateSettings({ reviewRounds: Number(v) })} />
         </Row>
+        <Row
+          t="Show Claude's changes first"
+          d="When Claude finishes a change that reshapes, adds, moves or takes away parts, the 3D view shows it as glass over your design as it was, with the checks it fixes or breaks. Keep lands it; Discard puts the design back. Off: changes land as Claude makes them, and each can still be reverted from the chat."
+        >
+          <Toggle on={s.changesFirst} onChange={(v) => updateSettings({ changesFirst: v })} label="Show Claude's changes first" />
+        </Row>
       </Section>
       <AgentSettings />
       <LessonsSection />

@@ -7,6 +7,7 @@ import { ProcessOverlay } from "./viewport/processOverlay";
 import { useMfgView } from "./mfgView";
 import { meshes, meshOf, useDesign } from "../core/engine";
 import { stagedParts, useScrub, useStages } from "../app/stages";
+import { keepProposal, proposedParts, useProposal } from "../app/proposal";
 import { turns, type Motion } from "../core/model";
 import { findHolds, prepareHolds } from "../core/holds";
 import { ropeParts } from "../core/ropeChecks";
@@ -57,6 +58,7 @@ import { usePicks } from "../app/picks";
 import { SimLayer } from "./sim/SimLayer";
 import { WiringLayer } from "./WiringLayer";
 import { FitLayer, playFitting, useFitView } from "./FitLayer";
+import { ProposalLayer } from "./ProposalLayer";
 import { PmiButton, PmiLayer } from "./PmiLayer";
 import { hasFitting } from "../analysis/fitting";
 import { toggleWiring, useWiringView } from "./wiringView";
@@ -107,6 +109,9 @@ export function Viewport() {
   // scrubbing through a part's build (the feature tree): the part as it was after the step scrubbed to
   const scrubAt = useScrub((s) => (s.plan ? `${s.plan.block}:${s.plan.hash}:${s.at}` : ""));
   const stagesV = useStages((s) => s.v);
+  // a change of Claude's waiting to be kept (app/proposal.ts): the parts as they were, the change over them as glass
+  const proposing = useProposal((s) => s.p?.turn ?? "");
+  const proposedFor = useRef("");
   const interferences = useDesign((s) => s.interferences);
   const kernelStatus = useDesign((s) => s.kernelStatus);
   const kernelError = useDesign((s) => s.kernelError);
@@ -320,9 +325,16 @@ export function Viewport() {
   useEffect(() => {
     boardDecor.current?.setModel(model);
     if (!model) return;
-    const shown = scrubAt ? stagedParts(model.parts, meshes) : { parts: model.parts, meshes };
-    during("3D view: taking in the parts", () => ctl.current?.setParts(shown.parts, shown.meshes, { building }));
-  }, [model, meshVersion, scene, building, scrubAt, scrubAt ? stagesV : 0]);
+    const shown = scrubAt ? stagedParts(model.parts, meshes) : { parts: proposing ? proposedParts(model.parts) : model.parts, meshes };
+    // going over to the parts as they were is quiet: the change shows as glass, and lands with its transition if kept
+    const quiet = !!proposing && !scrubAt && proposedFor.current !== proposing;
+    proposedFor.current = scrubAt ? "" : proposing;
+    during("3D view: taking in the parts", () => ctl.current?.setParts(shown.parts, shown.meshes, { building, quiet }));
+  }, [model, meshVersion, scene, building, scrubAt, scrubAt ? stagesV : 0, proposing]);
+  // scrubbing a part's build shows the design as it is, with the change: that keeps it
+  useEffect(() => {
+    if (scrubAt && proposing) keepProposal();
+  }, [scrubAt, proposing]);
 
   // the exploded view: which way each part comes off and in what order, worked out when first needed
   const [explodeSteps, setExplodeSteps] = useState(0);
@@ -651,6 +663,9 @@ export function Viewport() {
       </LayerBoundary>
       <LayerBoundary label="Fits" retry={model}>
         {scene && !inSketch && canFit && <FitLayer scene={scene} />}
+      </LayerBoundary>
+      <LayerBoundary label="Claude's change" retry={model}>
+        {scene && !inSketch && <ProposalLayer scene={scene} />}
       </LayerBoundary>
       <LayerBoundary label="Dimensions" retry={model}>
         {scene && !inSketch && <PmiLayer scene={scene} />}

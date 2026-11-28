@@ -5,6 +5,7 @@
 import { AnimatePresence, animate, motion, useMotionValue, useTransform } from "framer-motion";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useChat, revertTurn, type ChatItem } from "../ai/chat";
+import { discardProposal, keepProposal, useProposal } from "../app/proposal";
 import { changesBetween, type PartChange } from "../core/changes";
 import { diffStats } from "../core/sourceEdit";
 import { evaluateOnly } from "../core/engine";
@@ -30,6 +31,8 @@ export function ChangeCard({ it, compact }: { it: TurnItem; compact?: boolean })
   const { parts, params } = useMemo(() => changesBetween(it.before, it.after), [it.before, it.after]);
   const key = `turn:${it.id}`;
   const comparing = useProject((s) => s.preview?.key === key);
+  // shown over the design as it was, waiting to be kept or discarded (app/proposal.ts)
+  const waiting = useProposal((s) => s.p?.turn === it.id);
   const busy = useChat((s) => s.busy);
   const { model: real } = useRealModel();
   useEffect(() => () => endPreview(key), [key]);
@@ -52,7 +55,12 @@ export function ChangeCard({ it, compact }: { it: TurnItem; compact?: boolean })
         <span className="grow">
           {it.reverted ? "Reverted" : compact ? "Changed" : `Changed · ${it.edits} edit${it.edits > 1 ? "s" : ""}`} · <span style={{ color: "var(--pass)" }}>+{stats.added}</span> <span style={{ color: "var(--fail)" }}>−{stats.removed}</span>
         </span>
-        {!it.reverted && (
+        {waiting && (
+          <button className="btn sm primary" onClick={keepProposal} data-tip="Keep the change: it lands in the design">
+            <Icon.Check size={12} /> Keep
+          </button>
+        )}
+        {!it.reverted && !waiting && (
           <button className={`btn sm ${comparing ? "" : "ghost"}`} disabled={busy} aria-pressed={comparing} onClick={compare} data-tip="Show the design as it was before this reply, in the 3D view">
             <Icon.Compare size={12} /> {comparing ? "After" : "Before"}
           </button>
@@ -63,8 +71,8 @@ export function ChangeCard({ it, compact }: { it: TurnItem; compact?: boolean })
           </button>
         )}
         {!it.reverted && !compact && (
-          <button className="btn sm ghost" disabled={busy} onClick={() => revertTurn(it.id)} data-tip="Put the design back as it was before this reply">
-            <Icon.Undo size={12} /> Revert
+          <button className="btn sm ghost" disabled={busy} onClick={() => (waiting ? discardProposal() : revertTurn(it.id))} data-tip="Put the design back as it was before this reply">
+            <Icon.Undo size={12} /> {waiting ? "Discard" : "Revert"}
           </button>
         )}
       </div>

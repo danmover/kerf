@@ -1,0 +1,131 @@
+/* Claude's change, waiting for you over the design as it was (ProposalLayer.tsx) */
+
+.proposal-bar {
+  --pp-glow: 109 139 255;
+  left: 50%;
+  bottom: 18px;
+  width: min(520px, calc(100% - 32px));
+  display: grid;
+  gap: 8px;
+  padding: 11px 13px 10px;
+  border-color: rgb(var(--pp-glow) / 0.45);
+  box-shadow:
+    var(--shadow),
+    0 10px 44px -12px rgb(var(--pp-glow) / 0.45);
+}
+.pp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.pp-glyph {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  color: #fff;
+  background: linear-gradient(140deg, #8ea6ff, #5a73f0);
+  box-shadow: 0 0 14px rgb(var(--pp-glow) / 0.55);
+}
+.pp-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+}
+.pp-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.pp-parts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.pp-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  height: 22px;
+  padding: 0 8px 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  font-size: 11.5px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: default;
+  transition: border-color 0.15s, background 0.15s;
+}
+.pp-part:hover {
+  border-color: var(--line-3);
+  background: var(--bg-3);
+}
+.pp-mark {
+  font-weight: 700;
+  color: rgb(var(--pp-glow));
+}
+.pp-part.added .pp-mark {
+  color: var(--pass);
+}
+.pp-part.removed .pp-mark {
+  color: var(--fail);
+}
+.pp-part.moved .pp-mark {
+  color: var(--text-2);
+}
+.pp-more {
+  align-self: center;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.pp-checks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.pp-state {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+.pp-state.pass {
+  color: var(--pass);
+  background: rgb(var(--pass-rgb) / 0.12);
+}
+.pp-state.fail {
+  color: var(--fail-ink);
+  background: rgb(var(--fail-rgb) / 0.14);
+}
+.pp-fixed {
+  color: var(--pass);
+}
+.pp-broke {
+  color: var(--fail-ink);
+}
+.pp-actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  margin-left: auto;
+}
+.pp-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  min-width: 0;
+}

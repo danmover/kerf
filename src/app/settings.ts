@@ -74,6 +74,8 @@ export interface Settings {
   selfReview: SelfReview;
   /** review rounds per reply: the first review plus re-checks after fixes */
   reviewRounds: number;
+  /** a change of Claude's that moves geometry shows over the design as it was, to keep or discard (app/proposal.ts) */
+  changesFirst: boolean;
   termsAccepted: string | null;
   onboarded: boolean;
   /** the user allowed the browser's online speech service, for when the device cannot recognise speech itself */
@@ -175,6 +177,7 @@ const DEFAULTS: Settings = {
   webNotice: false,
   selfReview: "auto",
   reviewRounds: 2,
+  changesFirst: true,
   termsAccepted: null,
   onboarded: false,
   voiceOnline: false,

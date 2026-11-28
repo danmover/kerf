@@ -15,6 +15,8 @@ import { drawingContext } from "../drawing/engine";
 import { commitSource, useProject, endPreview } from "../app/project";
 import { systemPrompt } from "./prompt";
 import { TOOL_DEFS, TOOL_TITLES, runTool, kernelGeo, modelSummary, reportSummary, briefSummary, type AskOption, type ToolOutcome } from "./tools";
+import { checksOf, noteChecksSeen, type StepChecks } from "../core/checkDelta";
+import { proposeChange } from "../app/proposal";
 import { paramEdits, upsertDecision, applySpanEdits, type SetMap } from "../core/decisions";
 import { fmtNum } from "../lang/values";
 import { shotOf, changeShots, type ChangeShots } from "../app/changeShots";
@@ -60,7 +62,7 @@ export type ChatItem =
   /** started: when the step began, for the live "Thinking" line; thoughtMs: how long Claude thought before it wrote or acted */
   | { kind: "assistant"; id: string; text: string; thinking: string; streaming: boolean; model?: string; note?: string; sources?: { url: string; title: string }[]; started?: number; thoughtMs?: number }
   /** ran: when Kerf started running the tool; ms: how long it took */
-  | { kind: "tool"; id: string; toolUseId: string; name: string; status: "running" | "done" | "error"; title: string; detail?: string; diff?: { before: string; after: string }; image?: string; inputChars?: number; link?: { url: string; label: string }; web?: boolean; ran?: number; ms?: number }
+  | { kind: "tool"; id: string; toolUseId: string; name: string; status: "running" | "done" | "error"; title: string; detail?: string; diff?: { before: string; after: string }; image?: string; inputChars?: number; link?: { url: string; label: string }; web?: boolean; ran?: number; ms?: number; checks?: StepChecks }
   | {
       kind: "choice";
       id: string;
@@ -1395,6 +1397,12 @@ async function runLoop(opts: LoopOptions = {}) {
   const stale = () => g !== gen;
   set({ busy: true });
   const startSource = useDesign.getState().source;
+  // the design and its checks as the reply found them: each step's checks are told against them, and a change
+  // shown first is drawn over this design
+  const start = useDesign.getState();
+  const startModel = start.model;
+  const startChecks = start.report && start.reportRev >= start.rev ? checksOf(start.report) : null;
+  noteChecksSeen(startChecks);
   // a picture of the design as it was, for the change card (none if the design moves on first)
   const before = shotOf(startSource);
   let edits = 0;
@@ -1728,7 +1736,7 @@ async function runLoop(opts: LoopOptions = {}) {
         } else if (u.name === "get_design") sourceSeen = useDesign.getState().source;
         patch(itemId, (it) =>
           it.kind === "tool"
-            ? { ...it, status: outcome.card.status ?? (outcome.isError ? "error" : "done"), title: outcome.card.title, detail: outcome.card.detail, diff: outcome.card.diff, image: outcome.card.image, ms: Date.now() - ran }
+            ? { ...it, status: outcome.card.status ?? (outcome.isError ? "error" : "done"), title: outcome.card.title, detail: outcome.card.detail, diff: outcome.card.diff, image: outcome.card.image, checks: outcome.card.checks, ms: Date.now() - ran }
             : it,
         );
         results.push({ type: "tool_result", tool_use_id: u.id, content: outcome.content as BetaToolResultBlockParam["content"], is_error: outcome.isError || undefined });
@@ -1800,6 +1808,8 @@ async function runLoop(opts: LoopOptions = {}) {
     if (edits && after !== startSource) {
       const tid = nid();
       push({ kind: "turn", id: tid, before: startSource, after, edits });
+      // the change over the design as it was, to keep or discard (when the setting asks for it and parts moved)
+      proposeChange({ turn: tid, before: startSource, after, beforeModel: startModel, was: startChecks, discard: () => revertTurn(tid) });
       void changeShots(before, after).then((shots) => {
         if (!shots || !get().items.some((i) => i.id === tid)) return;
         patch(tid, (it) => (it.kind === "turn" ? { ...it, shots } : it));

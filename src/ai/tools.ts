@@ -11,6 +11,7 @@ import { whenSwept } from "../core/sweepRuntime";
 import { applyTextEdits, diffStats } from "../core/sourceEdit";
 import { decisionsSummary } from "../core/decisions";
 import type { Model } from "../core/model";
+import { stepChecksNow, type StepChecks } from "../core/checkDelta";
 import { updateSettings, useSettings } from "../app/settings";
 import { projectAccess } from "../mfg/plan";
 import { availabilityText } from "../mfg/availability";
@@ -733,7 +734,7 @@ export interface ToolOutcome {
   content: ToolResultContent;
   isError?: boolean;
   /** what the chat shows on the tool card */
-  card: { title: string; detail?: string; diff?: { before: string; after: string }; image?: string; status?: "done" | "error" };
+  card: { title: string; detail?: string; diff?: { before: string; after: string }; image?: string; status?: "done" | "error"; checks?: StepChecks };
   /** ends the turn and waits for the user */
   ask?: { title?: string; question: string; options: AskOption[] };
   /** follow-ups to show as chips; ends the turn without another request */
@@ -1067,7 +1068,7 @@ export async function runTool(name: string, input: unknown, ctx: ToolContext = {
   return {
     ...out,
     content: typeof out.content === "string" ? `${out.content}\n\n${text}` : [...out.content, { type: "text", text }],
-    card: { ...out.card, detail: [out.card.detail, c.title].filter(Boolean).join(" · ") },
+    card: { ...out.card, detail: c.checks ? out.card.detail : [out.card.detail, c.title].filter(Boolean).join(" · "), checks: c.checks },
   };
 }
 
@@ -1093,7 +1094,7 @@ const orAbort = (p: Promise<unknown>, signal?: AbortSignal) =>
   signal ? Promise.race([p, new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener("abort", () => r(), { once: true })))]) : p;
 
 /** Wait for the current source's build and checks (and briefly for its detailed geometry), then report them. */
-async function checkResults(signal?: AbortSignal): Promise<{ text: string; title: string; detail?: string; ok: boolean; kernelDown?: boolean }> {
+async function checkResults(signal?: AbortSignal): Promise<{ text: string; title: string; detail?: string; ok: boolean; kernelDown?: boolean; checks?: StepChecks }> {
   await orAbort(whenChecked(), signal);
   let s = useDesign.getState();
   // detailed geometry (threads, knurls, cosmetic steps) builds after the checks; wait a little for it so its problems are seen
@@ -1114,11 +1115,13 @@ async function checkResults(signal?: AbortSignal): Promise<{ text: string; title
   const r = s.report;
   const c = r?.counts;
   const fw = firmwareSummary(s.model);
+  const checks = r ? stepChecksNow(r) : undefined;
   return {
     text: `${modelSummary(s.model)}\n\n${reportSummary(r)}${fw.text ? `\n${fw.text}` : ""}\nBuild: ${s.timings.built} solid(s) built, ${s.timings.reused} reused, ${Math.round(s.timings.buildMs)} ms; checks ${Math.round(s.timings.checksMs)} ms.${refining ? "\nThe detailed geometry (threads, knurls, cosmetic steps) is still building; its problems, if any, show in a later run_checks." : ""}${s.checksError ? `\nChecks error: ${s.checksError}` : ""}`,
     title: c ? (c.fail ? `${c.fail} check${c.fail > 1 ? "s" : ""} failing` : `All ${c.pass} checks pass`) : "Checks unavailable",
     detail: c ? `${c.pass} pass · ${c.fail} fail · ${c.warn} warn${fw.warnings ? ` · ${fw.warnings} firmware warning${fw.warnings > 1 ? "s" : ""}` : ""}` : undefined,
     ok: !!c && c.fail === 0,
+    checks,
   };
 }
 
@@ -1201,7 +1204,7 @@ async function runOne(name: string, input: unknown, ctx: ToolContext): Promise<T
     case "run_checks": {
       const c = await checkResults(ctx.signal);
       if (c.kernelDown) return { isError: true, content: c.text, card: { title: c.title, status: "error" } };
-      return { content: c.text, card: { title: c.title, detail: c.detail, status: c.ok ? "done" : "error" } };
+      return { content: c.text, card: { title: c.title, detail: c.checks ? undefined : c.detail, status: c.ok ? "done" : "error", checks: c.checks } };
     }
     case "compare_designs":
       try {
@@ -1612,7 +1615,7 @@ async function runOne(name: string, input: unknown, ctx: ToolContext): Promise<T
       const said = `${r.summary}: every design that does not set its own uses it.`;
       if (mode !== "now") return { content: `${said}${mode === "later" ? "\nThe build and check results come after your last change in this response." : "\nNext: call run_checks to build and check the geometry."}`, card: { title: r.summary } };
       const c = await checkResults(ctx.signal);
-      return { content: `${said}\n\nBuilt and checked:\n${c.text}`, card: { title: r.summary, detail: c.title } };
+      return { content: `${said}\n\nBuilt and checked:\n${c.text}`, card: { title: r.summary, detail: c.checks ? undefined : c.title, checks: c.checks } };
     }
   }
   const processOutcome = await runProcessTool(name, input);

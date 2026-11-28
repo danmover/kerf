@@ -1220,15 +1220,18 @@ export class SceneController {
   /**
    * Show these parts with these meshes. While `building`, a part whose new shape has no mesh yet keeps showing its
    * old one, so an edited part stays put until it can show what changed; once the build is over, one still without
-   * a mesh (its build failed) goes.
+   * a mesh (its build failed) goes. `quiet`: parts take their shapes at once, with no change transition (the view
+   * going over to the design as it was while a change of Claude's waits, drawn over it as glass: ProposalLayer); the
+   * next change from them plays as usual, so a change that is kept lands with its transition.
    */
-  setParts(parts: EvalPart[], meshes: Map<string, MeshEntry>, opts: { building?: boolean } = {}) {
+  setParts(parts: EvalPart[], meshes: Map<string, MeshEntry>, opts: { building?: boolean; quiet?: boolean } = {}) {
     this.lastMeshes = meshes;
     const want = new Set<string>();
     const now = performance.now();
     // a part's real threads may have just arrived while the camera is close to it
     if (!this.lodDue) this.lodDue = now + 200;
     const motion = !this.display.reduceMotion;
+    const transitions = motion && !opts.quiet;
     // new parts arrive in turn: the made ones first, then what is bought, then the screws that hold them
     const fresh = { make: 0, drop: 0, screw: 0 };
     let edgeSweeps = 0;
@@ -1253,7 +1256,7 @@ export class SceneController {
         obj = this.createPart(part, geoKey, data);
         this.parts.set(part.id, obj);
         obj.placement.fromArray(xformMatrix(part.xf));
-        if (motion && isNewGeometry) {
+        if (transitions && isNewGeometry) {
           if (prevHash) this.startDissolveIn(obj, now);
           else {
             const kind = arrivalKind(part);
@@ -1265,7 +1268,7 @@ export class SceneController {
         }
       } else if (obj.geoKey !== geoKey) {
         const oldKey = obj.geoKey;
-        const ghost = motion && isNewGeometry ? this.spawnGhost(obj, now) : null;
+        const ghost = transitions && isNewGeometry ? this.spawnGhost(obj, now) : null;
         const oldEdges = ghost ? this.geos.get(oldKey)?.edges.getAttribute("position")?.array : undefined;
         const was = obj.part;
         this.swapGeometry(obj, geoKey, data);
@@ -1278,7 +1281,7 @@ export class SceneController {
           }
           this.startChange(obj, ghost, oldKey, now, sweep);
           if (this.followChanges) seen.union(this.worldBox(obj));
-        } else if (motion && isNewGeometry) this.startDissolveIn(obj, now);
+        } else if (transitions && isNewGeometry) this.startDissolveIn(obj, now);
       }
       obj.part = part;
       obj.hash = part.hash;
@@ -1290,6 +1293,8 @@ export class SceneController {
     if (this.decorHiddenDirty) this.syncOverlays();
     for (const [id, obj] of this.parts) {
       if (want.has(id) || obj.removing) continue;
+      // gone quietly (a part the waiting change adds): if the change is kept, it arrives as a new part does
+      if (opts.quiet) this.seenHashByPart.delete(id);
       if (!motion) this.disposePart(obj);
       else {
         obj.removing = true;
