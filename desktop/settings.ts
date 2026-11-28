@@ -14,6 +14,8 @@ export type WindowMaterial = "auto" | "none";
 export interface DesktopSettings {
   graphics: GraphicsBackend;
   material: WindowMaterial;
+  /** the interface size: the whole window scaled, one of ZOOMS */
+  zoom: number;
   /** Kerf's tools for the person's own Claude Code (desktop/mcp.ts): off until they turn it on in Settings → AI */
   claudeCode: {
     enabled: boolean;
@@ -32,7 +34,22 @@ export interface WindowState {
   maximized: boolean;
 }
 
-const DEFAULTS: DesktopSettings = { graphics: "auto", material: "auto", claudeCode: { enabled: false, port: 47615, token: "", registered: null } };
+const DEFAULTS: DesktopSettings = { graphics: "auto", material: "auto", zoom: 1, claudeCode: { enabled: false, port: 47615, token: "", registered: null } };
+
+/** Interface sizes on offer (Settings → Appearance, and Ctrl or ⌘ with + - 0): the whole window scaled, so text and lines stay sharp. */
+export const ZOOMS = [0.8, 0.9, 1, 1.1, 1.25, 1.5];
+
+/** The offered size nearest a factor (an old file, or a size set elsewhere). */
+export function nearestZoom(f: number): number {
+  if (!Number.isFinite(f) || f <= 0) return 1;
+  return ZOOMS.reduce((a, b) => (Math.abs(b - f) < Math.abs(a - f) ? b : a));
+}
+
+/** One size bigger (1) or smaller (-1), staying within the sizes on offer. */
+export function stepZoom(f: number, dir: 1 | -1): number {
+  const i = ZOOMS.indexOf(nearestZoom(f));
+  return ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, i + dir))];
+}
 
 /** Backends worth offering: only Windows has a real choice between them. */
 export function backendsFor(platform: NodeJS.Platform): GraphicsBackend[] {
@@ -71,6 +88,7 @@ export function loadSettings(dir: string, platform: NodeJS.Platform): DesktopSet
   const s = { ...DEFAULTS, ...readJson<DesktopSettings>(join(dir, "desktop-settings.json")) };
   if (!backendsFor(platform).includes(s.graphics)) s.graphics = "auto";
   if (s.material !== "none") s.material = "auto";
+  s.zoom = nearestZoom(Number(s.zoom));
   const cc = (s.claudeCode ?? {}) as Partial<DesktopSettings["claudeCode"]>;
   s.claudeCode = {
     enabled: cc.enabled === true,

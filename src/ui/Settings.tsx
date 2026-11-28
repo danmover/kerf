@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { closeSettings, confirmDialog, go, openOptions, openSettings, toast, useUi, type LegalDoc, type SettingsTab } from "../app/ui";
-import { useSettings, updateSettings, resetSettings, clearSettingsStorage, cleanOnHand, MODELS, KEEP_WARM_MINUTES, COMPACT_AT_TOKENS, MIN_STEPS, MAX_STEPS, SPEEDS, type Effort, type ThemePref } from "../app/settings";
+import { useSettings, updateSettings, resetSettings, clearSettingsStorage, cleanOnHand, MODELS, KEEP_WARM_MINUTES, COMPACT_AT_TOKENS, MIN_STEPS, MAX_STEPS, SPEEDS, type ContrastPref, type Effort, type ThemePref } from "../app/settings";
 import { setTheme } from "../app/theme";
 import { clearAllData, exportAllProjects, importProject, openProject, useProject } from "../app/project";
 import { forgetApiKey, getApiKey, isRemembered, keyHint, subscribeKey } from "../persist/vault";
@@ -28,6 +28,9 @@ import "../styles/make.css";
 import { onStall, stallReport, stallSummary, STALL_MS } from "../app/stalls";
 import { desktop, graphicsCard, isSoftwareRenderer, showMaterial, type ClaudeCodeInfo, type ClaudeCodeReport, type DesktopInfo, type GraphicsBackend } from "../app/desktop";
 import { MOUSE_SCHEMES, MOUSE_SCHEME_IDS, type MouseScheme } from "../app/mouse";
+import type { TouchpadMode } from "../app/trackpad";
+import { spaceMouseSupported, type CapPrefs } from "../app/spaceMouse";
+import { pickSpaceMouse, useSpaceMouse } from "./viewport/spaceMouseLink";
 
 const TABS: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
   { id: "ai", label: "AI", icon: <Icon.Sparkle size={14} /> },
@@ -611,15 +614,120 @@ const THEMES: { value: ThemePref; label: string; d: string }[] = [
   { value: "system", label: "Match device", d: "Follows your device's light or dark setting, and changes when it does." },
 ];
 
+const CONTRASTS: { value: ContrastPref; label: string; d: string }[] = [
+  { value: "auto", label: "Match device", d: "On when your device asks for more contrast (Windows' contrast themes, or Increase contrast on a Mac): stronger text and lines, solid panels, focus rings that always show." },
+  { value: "on", label: "On", d: "Stronger text and lines, solid panels with nothing showing through, and a wide ring round whatever has the keyboard's focus." },
+  { value: "off", label: "Off", d: "Kerf's usual look, whatever the device asks for." },
+];
+
+const TOUCHPADS: { value: TouchpadMode; label: string; d: string }[] = [
+  { value: "turn", label: "Turn", d: "Two fingers turn the view and a pinch zooms; Shift and two fingers slide it. A mouse wheel still zooms." },
+  { value: "pan", label: "Slide", d: "Two fingers slide the view and a pinch zooms; Shift and two fingers turn it. A mouse wheel still zooms." },
+  { value: "off", label: "Scroll zooms", d: "Two fingers zoom, as a mouse wheel does. A pinch zooms too." },
+];
+
+/** The interface size: the desktop app scales its whole window; in a browser, the browser's own zoom does it. */
+function InterfaceSize() {
+  const app = desktop();
+  const [zoom, setZoom] = useState<number | null>(null);
+  const [zooms, setZooms] = useState<number[]>([]);
+  useEffect(() => {
+    if (!app) return;
+    void app.info().then((i) => {
+      setZoom(i.zoom ?? null);
+      setZooms(i.zooms ?? []);
+    });
+    return app.onZoom?.(setZoom);
+  }, [app]);
+  const pct = (f: number) => `${Math.round(f * 100)}%`;
+  if (!app?.setZoom || zoom === null || !zooms.length)
+    return <Row t="Interface size" d="Your browser's zoom sizes Kerf: Ctrl (⌘ on a Mac) with + or − makes everything bigger or smaller, and with 0 puts it back." />;
+  return (
+    <Row t="Interface size" d={`Everything in the window at ${pct(zoom)}: text, panels and the 3D view alike, still sharp. Ctrl (⌘ on a Mac) with + or − changes it from anywhere, and with 0 puts it back.`}>
+      <Segmented id="ui-size" value={String(zoom)} options={zooms.map((z) => ({ value: String(z), label: pct(z) }))} onChange={(v) => void app.setZoom!(Number(v)).then(setZoom)} />
+    </Row>
+  );
+}
+
+/** A SpaceMouse: connect it once (the desktop app finds it again at each start), then its speed and directions. */
+function SpaceMouseSettings() {
+  const cap = useSettings((x) => x.spaceMouse);
+  const name = useSpaceMouse((x) => x.name);
+  const [busy, setBusy] = useState(false);
+  if (!spaceMouseSupported()) return null;
+  const set = (p: Partial<CapPrefs>) => updateSettings({ spaceMouse: { ...cap, ...p } });
+  const connect = async () => {
+    setBusy(true);
+    try {
+      if (!(await pickSpaceMouse())) toast({ kind: "info", title: "No SpaceMouse found", detail: "Plug it in (or switch on its receiver) and try again." });
+    } catch (e) {
+      toast({ kind: "warn", title: "Couldn't connect the SpaceMouse", detail: (e as Error)?.message ?? String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <Row
+        t="SpaceMouse"
+        d={
+          name
+            ? `${name} is connected. Push, pull, twist and tip the cap and the model moves the same way; its left button opens the radial menu and its right one fits the model in view.`
+            : "Fly the 3D view with a 3Dconnexion SpaceMouse, no driver needed. Connect it once and Kerf finds it again each time it starts."
+        }
+      >
+        {name ? (
+          <span className="chip pass">connected</span>
+        ) : (
+          <button className="btn" disabled={busy} onClick={() => void connect()}>
+            Connect
+          </button>
+        )}
+      </Row>
+      {name && (
+        <>
+          <Row t="SpaceMouse speed" d="How fast a full push moves the view.">
+            <Segmented
+              id="cap-speed"
+              value={String(cap.speed)}
+              options={[
+                { value: "0.5", label: "Slow" },
+                { value: "1", label: "Normal" },
+                { value: "2", label: "Fast" },
+              ]}
+              onChange={(v) => set({ speed: Number(v) })}
+            />
+          </Row>
+          <Row t="Turn only" d="The cap only turns the model; slides and zoom are left out. Handy for looking all round a part.">
+            <Toggle on={cap.turnOnly} onChange={(v) => set({ turnOnly: v })} label="SpaceMouse turns only" />
+          </Row>
+          <Row t="Turn the other way" d="For flying the camera round the model instead of turning the model.">
+            <Toggle on={cap.flipTurn} onChange={(v) => set({ flipTurn: v })} label="SpaceMouse turns the other way" />
+          </Row>
+          <Row t="Slide and zoom the other way" d="Pushing the cap moves the camera that way instead of the model.">
+            <Toggle on={cap.flipMove} onChange={(v) => set({ flipMove: v })} label="SpaceMouse slides and zooms the other way" />
+          </Row>
+        </>
+      )}
+    </>
+  );
+}
+
 function AppSettings() {
   const s = useSettings();
   const theme = THEMES.find((t) => t.value === s.theme) ?? THEMES[0];
+  const contrast = CONTRASTS.find((c) => c.value === s.contrast) ?? CONTRASTS[0];
+  const touchpad = TOUCHPADS.find((t) => t.value === s.touchpad) ?? TOUCHPADS[0];
   return (
     <>
       <Section title="Appearance">
         <Row t="Theme" d={theme.d}>
           <Segmented id="theme" value={s.theme} options={THEMES.map((t) => ({ value: t.value, label: t.label }))} onChange={(v) => setTheme(v)} />
         </Row>
+        <Row t="High contrast" d={contrast.d}>
+          <Segmented id="contrast" value={s.contrast} options={CONTRASTS.map((c) => ({ value: c.value, label: c.label }))} onChange={(v) => updateSettings({ contrast: v })} />
+        </Row>
+        <InterfaceSize />
       </Section>
       <Section title="Viewport">
         <Row t="Ground grid" d="A millimetre grid under the model.">
@@ -642,13 +750,17 @@ function AppSettings() {
         <Row t="Reverse wheel zoom" d="Rolling the wheel towards you zooms in instead of out.">
           <Toggle on={s.wheelReverse} onChange={(v) => updateSettings({ wheelReverse: v })} label="Reverse wheel zoom" />
         </Row>
+        <Row t="Touchpad" d={touchpad.d}>
+          <Segmented id="touchpad" value={s.touchpad} options={TOUCHPADS.map((t) => ({ value: t.value, label: t.label }))} onChange={(v) => updateSettings({ touchpad: v })} />
+        </Row>
+        <SpaceMouseSettings />
         <Row t="Toolbar beside the selection" d="A small bar over what you select in the 3D view, with only what applies to it: ask Claude, zoom, show only, hide, move, mirror or copy, pattern, material and lock. It steps aside while the view moves.">
           <Toggle on={s.selectionBar} onChange={(v) => updateSettings({ selectionBar: v })} label="Toolbar beside the selection" />
         </Row>
         <Row t="Radial menu on a held right button" d="Hold the right button still for a moment over the 3D view (or hold Z) and the likely next actions ring the pointer: flick toward one and let go, or let go first and click one. A quick right-click still opens the full menu. With the Fusion mouse, a right press opens the radial at once.">
           <Toggle on={s.radialHold} onChange={(v) => updateSettings({ radialHold: v })} label="Radial menu on a held right button" />
         </Row>
-        <Row t="Keyboard shortcuts" d={Object.keys(s.keys).length ? `You moved ${Object.keys(s.keys).length === 1 ? "one key" : `${Object.keys(s.keys).length} keys`}. The sheet puts any key, or all of them, back.` : "Move any single-key shortcut to the key you are used to, or take the standard view keys of SolidWorks or Onshape."}>
+        <Row t="Keyboard shortcuts" d={Object.keys(s.keys).length ? `You moved ${Object.keys(s.keys).length === 1 ? "one key" : `${Object.keys(s.keys).length} keys`}. The sheet puts any key, or all of them, back.` : "Move any single-key shortcut to the key you are used to, or take the standard view keys of SolidWorks or Onshape. Everything works from the keyboard too: F6 moves between the window's parts, and in the 3D view the arrow keys turn the model."}>
           <button className="btn" onClick={() => (closeSettings(), useUi.setState({ shortcutsOpen: true }))}>
             <Icon.Keyboard size={14} /> Change keys
           </button>

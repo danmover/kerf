@@ -1,0 +1,85 @@
+/* High contrast (Settings → Appearance, or the system asking for more contrast; app/contrast.ts sets
+   html[data-contrast="high"]): stronger text and lines, solid surfaces with nothing showing through, and focus rings
+   that always show. Windows' contrast themes (forced colours) get the system's own colours at the end. */
+
+:root[data-contrast="high"] {
+  --text: #f6f8fc;
+  --text-2: #d0d7e5;
+  --text-2-rgb: 208 215 229;
+  --text-3: #a6b0c5;
+  --line: #3d465b;
+  --line-2: #536079;
+  --line-3: #6f7c98;
+}
+:root[data-contrast="high"][data-theme="light"] {
+  --text: #04070d;
+  --text-2: #252d3c;
+  --text-2-rgb: 37 45 60;
+  --text-3: #434c5f;
+  --line: #b2bac9;
+  --line-2: #939caf;
+  --line-3: #757f96;
+}
+
+/* solid surfaces: the desktop does not show through, and nothing blurs what is behind it */
+html[data-contrast="high"][data-material] body,
+html[data-contrast="high"][data-material] .app,
+html[data-contrast="high"][data-material] .topbar,
+html[data-contrast="high"][data-material] .statusbar,
+html[data-contrast="high"][data-material] .panel,
+html[data-contrast="high"][data-material] .dock,
+html[data-contrast="high"][data-material] .lp-rail {
+  background: var(--bg-1);
+}
+:root[data-contrast="high"] .vp-float,
+:root[data-contrast="high"] .menu,
+:root[data-contrast="high"] .radial-hub,
+:root[data-contrast="high"] .radial-item:not(.hot),
+:root[data-contrast="high"] .radial-say {
+  backdrop-filter: none;
+  background: var(--bg-1);
+  border-color: var(--line-3);
+}
+:root[data-contrast="high"] .btn,
+:root[data-contrast="high"] input,
+:root[data-contrast="high"] select,
+:root[data-contrast="high"] textarea {
+  border-color: var(--line-3);
+}
+
+/* every focus shows, wide enough to see at a glance */
+:root[data-contrast="high"] :focus-visible {
+  outline: 3px solid var(--accent) !important;
+  outline-offset: 2px;
+}
+:root[data-contrast="high"] .vp-canvas:focus-visible {
+  outline-offset: -3px;
+}
+
+/* Windows' contrast themes: the system's colours for text, lines and focus, and the model's own colours left alone */
+@media (forced-colors: active) {
+  .vp-float,
+  .menu,
+  .radial-hub,
+  .radial-item,
+  .radial-say,
+  .sel-bar,
+  .replay-bar {
+    border: 1px solid CanvasText;
+  }
+  :focus-visible {
+    outline: 3px solid Highlight !important;
+    outline-offset: 2px;
+  }
+  .radial-item.hot,
+  .fb-stop.at,
+  .sel-btn.on {
+    outline: 2px solid Highlight;
+  }
+  canvas,
+  .swatch,
+  .part-dot,
+  img {
+    forced-color-adjust: none;
+  }
+}

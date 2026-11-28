@@ -8,7 +8,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
-import { DEAD, flickPick, onRelease, ringCentre, WEDGES, wedgeSpot } from "../app/radial";
+import { DEAD, flickPick, nextPlace, onRelease, ringCentre, WEDGES, wedgeSpot } from "../app/radial";
 import { reduceMotionNow } from "../app/motion";
 import { viewport } from "../app/viewportApi";
 import "../styles/radial.css";
@@ -64,7 +64,17 @@ export function openRadial(o: { x: number; y: number; title: string; items: (Rad
   const box = { left: a.left, top: a.top, right: a.right, bottom: a.bottom };
   const cx = ringCentre(o.x, o.y, box, REACH.x).x;
   const cy = ringCentre(o.x, o.y, box, REACH.y).y;
-  useRadial.setState({ open: { ...o, items, cx, cy, sticky: false, nonce: ++nonce }, hot: null });
+  // opened with no key or button held (a SpaceMouse's button, the keyboard's menu): it waits for a pick from the start,
+  // on the first place, so the arrow keys and Enter can work it as well as the pointer
+  const waiting = o.via === "key" && !o.key;
+  useRadial.setState({ open: { ...o, items, cx, cy, sticky: waiting, nonce: ++nonce }, hot: waiting ? items.findIndex(Boolean) : null });
+  if (waiting) focusPlace(items.findIndex(Boolean));
+}
+
+/** Put the keyboard's focus on a place (a screen reader then says it), once it is drawn. */
+function focusPlace(i: number | null) {
+  if (i === null || i < 0) return;
+  requestAnimationFrame(() => document.querySelector<HTMLElement>(`.radial-item[data-i="${i}"]`)?.focus({ preventScroll: true }));
 }
 
 export function closeRadial() {
@@ -152,6 +162,15 @@ export function RadialMenuHost() {
         e.stopPropagation();
         return run(useRadial.getState().hot!);
       }
+      // the arrow keys go round the places (right and down clockwise), and the ring waits for Enter or a click
+      const dir = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key] as 1 | -1 | undefined;
+      if (dir && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const hot = nextPlace(on, useRadial.getState().hot, dir);
+        useRadial.setState((s) => (s.open ? { open: { ...s.open, sticky: true }, hot } : s));
+        return focusPlace(hot);
+      }
       // typing on a part asks Claude about the spot, with what was typed
       if (o.onType && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && !typing(e.target)) {
         e.preventDefault();
@@ -217,6 +236,7 @@ function Ring({ open }: { open: RadialOpen }) {
             key={i}
             type="button"
             role="menuitem"
+            data-i={i}
             className={`radial-item ${hot === i ? "hot" : ""} ${it.on ? "on" : ""} ${it.danger ? "danger" : ""}`}
             aria-label={it.label}
             initial={still ? { x: p.x, y: p.y, opacity: 0 } : { x: p.x * 0.35, y: p.y * 0.35, opacity: 0, scale: 0.7 }}

@@ -5,6 +5,8 @@ import { sanitizeMachines, sanitizeMachineFor, type MachineProfile } from "../mf
 import { cleanOptionValues, type OptionValues } from "../core/options";
 import { cleanKeys } from "./keymap";
 import { isMouseScheme, type MouseScheme } from "./mouse";
+import type { TouchpadMode } from "./trackpad";
+import { CAP_DEFAULTS, type CapPrefs } from "./spaceMouse";
 
 export const TERMS_VERSION = "2026-10-draft-2";
 
@@ -37,6 +39,9 @@ export const SPEEDS: { value: Speed; label: string; d: string }[] = [
 
 /** dark is the default; system follows the device's light or dark setting */
 export type ThemePref = "dark" | "light" | "system";
+
+/** high contrast: on, off, or following the system's "more contrast" setting (app/contrast.ts) */
+export type ContrastPref = "auto" | "on" | "off";
 
 export interface Settings {
   theme: ThemePref;
@@ -80,6 +85,12 @@ export interface Settings {
   selectionBar: boolean;
   /** holding the right button still over the 3D view opens the radial menu (ui/RadialMenu.tsx) */
   radialHold: boolean;
+  /** stronger text and lines, solid panels and focus rings that always show (app/contrast.ts) */
+  contrast: ContrastPref;
+  /** two fingers on a touchpad: turn the view, slide it, or zoom as a wheel does (app/trackpad.ts) */
+  touchpad: TouchpadMode;
+  /** a SpaceMouse's speed and directions (app/spaceMouse.ts) */
+  spaceMouse: CapPrefs;
   termsAccepted: string | null;
   onboarded: boolean;
   /** the user allowed the browser's online speech service, for when the device cannot recognise speech itself */
@@ -184,6 +195,9 @@ const DEFAULTS: Settings = {
   changesFirst: true,
   selectionBar: true,
   radialHold: true,
+  contrast: "auto",
+  touchpad: "turn",
+  spaceMouse: CAP_DEFAULTS,
   termsAccepted: null,
   onboarded: false,
   voiceOnline: false,
@@ -287,6 +301,9 @@ function load(): Settings {
     out.machineFor = sanitizeMachineFor(out.machineFor) as Record<string, string>;
     out.options = cleanOptionValues(out.options);
     if (!isMouseScheme(out.mouseScheme)) out.mouseScheme = DEFAULTS.mouseScheme;
+    if (!["auto", "on", "off"].includes(out.contrast)) out.contrast = DEFAULTS.contrast;
+    if (!["turn", "pan", "off"].includes(out.touchpad)) out.touchpad = DEFAULTS.touchpad;
+    out.spaceMouse = cleanCap(out.spaceMouse);
     out.keys = cleanKeys(out.keys);
     // the photoreal view starts off on every load: a GPU that hangs while path tracing must not be sent back into it
     out.photoreal = false;
@@ -294,6 +311,18 @@ function load(): Settings {
   } catch {
     return DEFAULTS;
   }
+}
+
+/** A SpaceMouse's settings as stored: a speed from a quarter to four times, and the switches. */
+export function cleanCap(v: unknown): CapPrefs {
+  const o = v && typeof v === "object" && !Array.isArray(v) ? (v as Partial<CapPrefs>) : {};
+  const speed = Number(o.speed);
+  return {
+    speed: Number.isFinite(speed) ? Math.min(4, Math.max(0.25, speed)) : CAP_DEFAULTS.speed,
+    flipTurn: o.flipTurn === true,
+    flipMove: o.flipMove === true,
+    turnOnly: o.turnOnly === true,
+  };
 }
 
 /** The on-hand list as stored: short lines of text, no blanks or repeats, a few hundred at most. */

@@ -20,6 +20,18 @@ const FIXED: Row[] = [
   [[mod, "⇧", "Z"], "Redo"],
   [[mod, "S"], "Save now (Kerf also saves automatically)"],
   [["Esc"], "Clear selection, close dialogs, skip what the 3D view is playing"],
+  [["F6"], "Move between the window's parts: top bar, panels, 3D view, chat (⇧ F6 back)"],
+  [[mod, "+"], "Interface bigger (− smaller, 0 back to usual; in the desktop app)"],
+];
+
+/** With the 3D view focused (Tab or F6 to it, or a click on it): the view without a mouse (ui/viewport/viewKeys.ts). */
+const VIEW_KEYS: Row[] = [
+  [["←", "→", "↑", "↓"], "Turn the model (hold to keep turning)"],
+  [["⇧", "Arrows"], "Slide the view"],
+  [["+", "−"], "Zoom in and out"],
+  [["]", "["], "Select the next or previous part"],
+  [["Enter"], "Go to the toolbar beside the selection (arrows along it, Esc back)"],
+  [["⇧", "F10"], "The selection's menu, where it is on screen"],
 ];
 
 const MOUSE_COMMON: Row[] = [
@@ -188,6 +200,16 @@ export function ShortcutsModal() {
               Viewport mouse ({m.label})
             </div>
             {[...m.rows, ...MOUSE_COMMON].map(([keys, label]) => (
+              <Line key={label} label={label}>
+                <Keys keys={keys} />
+              </Line>
+            ))}
+          </div>
+          <div>
+            <div className="section-label" style={{ marginTop: 6 }}>
+              3D view, from the keyboard
+            </div>
+            {VIEW_KEYS.map(([keys, label]) => (
               <Line key={label} label={label}>
                 <Keys keys={keys} />
               </Line>

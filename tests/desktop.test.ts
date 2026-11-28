@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { cardName, isSoftwareRenderer } from "../src/app/desktop";
-import { materialFor } from "../desktop/settings";
+import { materialFor, nearestZoom, stepZoom, ZOOMS } from "../desktop/settings";
 
 describe("graphics card name", () => {
   it("reads the card from ANGLE's renderer strings", () => {
@@ -42,5 +42,23 @@ describe("window material", () => {
     expect(materialFor("win32", "10.0.26100", "none")).toBe(null);
     expect(materialFor("darwin", "24.1.0", "none")).toBe(null);
     expect(materialFor("win32", "garbage", "auto")).toBe(null);
+  });
+});
+
+describe("interface size", () => {
+  it("steps through the sizes on offer and stops at the ends", () => {
+    expect(stepZoom(1, 1)).toBe(1.1);
+    expect(stepZoom(1.1, 1)).toBe(1.25);
+    expect(stepZoom(1.5, 1)).toBe(1.5);
+    expect(stepZoom(0.8, -1)).toBe(0.8);
+    expect(stepZoom(1, -1)).toBe(0.9);
+  });
+
+  it("takes an old or odd size to the nearest one on offer", () => {
+    expect(nearestZoom(1.2)).toBe(1.25);
+    expect(nearestZoom(3)).toBe(1.5);
+    expect(nearestZoom(Number.NaN)).toBe(1);
+    expect(nearestZoom(-2)).toBe(1);
+    expect(ZOOMS).toContain(1);
   });
 });

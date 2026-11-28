@@ -2,6 +2,7 @@
 // thumbnails, exports, change cards, spot chat) can capture images and find
 // things on screen without touching three.js.
 
+import type { Drive } from "./spaceMouse";
 import type { ViewPreset } from "./view";
 
 export type Vec3 = [number, number, number];
@@ -132,6 +133,12 @@ export interface ViewportApi {
   onRendered(fn: () => void): () => void;
   /** where parts show in the 3D view, as a box in CSS px from its top left; null when none of them shows */
   screenBox(ids: string[]): { x0: number; y0: number; x1: number; y1: number } | null;
+  /** the keyboard's moves: turn as a drag would (degrees), slide by shares of the view's height, zoom by wheel notches (in is positive) */
+  turnBy(yawDeg: number, pitchDeg: number): void;
+  slideBy(fx: number, fy: number): void;
+  zoomStep(steps: number): void;
+  /** a SpaceMouse's motion per second while its cap is pushed (null: let go) */
+  drive(d: Drive | null): void;
 }
 
 let api: ViewportApi | null = null;

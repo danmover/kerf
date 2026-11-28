@@ -61,6 +61,8 @@ import { FitLayer, playFitting, useFitView } from "./FitLayer";
 import { ProposalLayer } from "./ProposalLayer";
 import { BuildFilmBar } from "./BuildFilmBar";
 import { SelectionBar } from "./SelectionBar";
+import { attachViewKeys } from "./viewport/viewKeys";
+import { startSpaceMouse } from "./viewport/spaceMouseLink";
 import { RadialMenuHost, useRadial } from "./RadialMenu";
 import { commandOf } from "../app/shortcuts";
 import { useBuildFilm } from "../app/buildFilm";
@@ -303,9 +305,16 @@ export function Viewport() {
       canvas: () => c.renderer.domElement,
       onRendered: (fn) => c.onRendered(fn),
       screenBox: (ids) => c.screenBox(ids),
+      turnBy: (yaw, pitch) => c.turnBy(yaw, pitch),
+      slideBy: (fx, fy) => c.slideBy(fx, fy),
+      zoomStep: (steps) => c.zoomStep(steps),
+      drive: (d) => c.drive(d),
     });
     setScene(c);
+    // the keyboard reaches and drives the view (ui/viewport/viewKeys.ts)
+    const stopKeys = attachViewKeys(c.renderer.domElement);
     return () => {
+      stopKeys();
       // a view closed on purpose gives its context back: that is not a reset
       c.onContextChange = () => undefined;
       c.onShaders = () => undefined;
@@ -432,6 +441,9 @@ export function Viewport() {
   // while Claude builds, the camera goes to see a change out of view and comes back
   useEffect(() => ctl.current?.setFollowChanges(claudeBusy || filmOn), [claudeBusy, filmOn, scene]);
   useEffect(() => ctl.current?.setRadialHold(settings.radialHold), [settings.radialHold, scene]);
+  useEffect(() => ctl.current?.setTouchpad(settings.touchpad), [settings.touchpad, scene]);
+  // a SpaceMouse flies the view while there is one (ui/viewport/spaceMouseLink.ts)
+  useEffect(() => (scene ? startSpaceMouse() : undefined), [scene]);
   // the radial menu's key (Z): held over the 3D view, it rings the likely next actions around the pointer
   useEffect(() => {
     if (!scene) return;

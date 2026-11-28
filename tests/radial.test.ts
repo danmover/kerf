@@ -3,7 +3,7 @@
 // the ring moves in from the edges of the view so every place shows.
 
 import { describe, expect, it } from "vitest";
-import { flickPick, onRelease, ringCentre, wedgeAt, wedgeSpot } from "../src/app/radial";
+import { flickPick, nextPlace, onRelease, ringCentre, wedgeAt, wedgeSpot } from "../src/app/radial";
 
 describe("the radial menu", () => {
   it("reads a flick's direction as one of eight places, north first and clockwise", () => {
@@ -56,5 +56,17 @@ describe("the radial menu", () => {
     expect(c).toEqual({ x: 140, y: 460 });
     // an area too small for the ring centres it
     expect(ringCentre(10, 10, { left: 0, top: 0, right: 200, bottom: 200 }, 140)).toEqual({ x: 100, y: 100 });
+  });
+});
+
+describe("the arrow keys round the ring", () => {
+  const on = [true, true, false, false, true, true, true, false];
+  it("steps to the next place with an action, either way, round and round", () => {
+    expect(nextPlace(on, null, 1)).toBe(0);
+    expect(nextPlace(on, null, -1)).toBe(6);
+    expect(nextPlace(on, 1, 1)).toBe(4);
+    expect(nextPlace(on, 6, 1)).toBe(0);
+    expect(nextPlace(on, 0, -1)).toBe(6);
+    expect(nextPlace(on.map(() => false), 0, 1)).toBeNull();
   });
 });

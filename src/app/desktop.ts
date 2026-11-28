@@ -19,6 +19,9 @@ export interface DesktopInfo {
   material?: WindowMaterial | null;
   /** this computer has a material to offer */
   materials?: boolean;
+  /** the interface size (the whole window scaled) and the sizes on offer; missing from older desktop apps */
+  zoom?: number;
+  zooms?: number[];
 }
 
 export type WindowMaterial = "mica" | "vibrancy";
@@ -125,6 +128,10 @@ export interface DesktopBridge {
   /** turn the window's material on ("auto") or off; answers the material now on */
   setMaterial?(want: "auto" | "none"): Promise<WindowMaterial | null>;
   setTheme?(theme: "dark" | "light" | "system"): Promise<void>;
+  /** the interface size, one of info().zooms; answers the size now in use */
+  setZoom?(factor: number): Promise<number>;
+  /** the interface size changed (Ctrl and + or -, or Settings); returns the way to stop listening */
+  onZoom?(fn: (factor: number) => void): () => void;
   claudeCode: ClaudeCodeBridge;
   /** missing from desktop apps built before sign-in existed */
   access?: AccessBridge;

@@ -837,6 +837,11 @@ html[data-material] .lp-rail {
   display: block;
   outline: none;
 }
+/* reached by the keyboard (Tab or F6): a ring inside the view's edge says it takes the arrow keys */
+.vp-canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .vp-toolbar {
   position: absolute;
   top: 10px;

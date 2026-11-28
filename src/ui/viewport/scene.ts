@@ -39,6 +39,8 @@ import { StudioEnvironments, concentricDisc, dirFrom, fitShadowMap, halton, ligh
 import type { PhotoRenderer, PhotoPart, PhotoQuality, PhotoStage } from "./render/photoreal";
 import { MOUSE_SCHEMES, sketchButtons, type MouseAction, type MouseScheme } from "../../app/mouse";
 import { HOLD_MS as RADIAL_HOLD_MS, STILL as RADIAL_STILL } from "../../app/radial";
+import { TOUCHPAD_TURN, WheelReader, touchpadMove, type TouchpadMode, type WheelLike } from "../../app/trackpad";
+import type { Drive } from "../../app/spaceMouse";
 import { MeasureOverlay } from "./measure";
 
 const ACCENT = new THREE.Color("#6d8bff");
@@ -465,6 +467,13 @@ export class SceneController {
   private camAnim: { t0: number; dur: number; fromDir: THREE.Vector3; toDir: THREE.Vector3; fromDist: number; toDist: number; fromTarget: THREE.Vector3; toTarget: THREE.Vector3 } | null = null;
   /** a mouse wheel's notch still to zoom, in wheel pixels, and where the pointer was */
   private zoomGlide: { left: number; x: number; y: number } | null = null;
+  /** the keys' turns (drag pixels) and slides (shares of the view's height) still to make, eased out over the next frames */
+  private keyGlide: { yaw: number; pitch: number; x: number; y: number } | null = null;
+  /** a SpaceMouse's motion per second while its cap is pushed (app/spaceMouse.ts) */
+  private driving: Drive | null = null;
+  /** what two fingers on a touchpad do (app/trackpad.ts), and what made each wheel event */
+  private touchpad: TouchpadMode = "turn";
+  private wheelReader = new WheelReader();
   /** the mouse scheme (see app/mouse) and which way the wheel zooms (-1: reversed) */
   private mouseScheme: MouseScheme = "kerf";
   /** holding the right button still opens the radial menu (Settings → Mouse and keys) */
@@ -1134,6 +1143,66 @@ export class SceneController {
     this.radialHold = on;
   }
 
+  /** What two fingers on a touchpad do: turn the view, slide it, or zoom as a wheel does (Settings → Mouse and keys). */
+  setTouchpad(mode: TouchpadMode) {
+    this.touchpad = mode;
+  }
+
+  /** Turn the view as a drag would, in degrees (the keyboard): glides there, or jumps with reduced motion. */
+  turnBy(yawDeg: number, pitchDeg: number) {
+    const px = (deg: number) => THREE.MathUtils.degToRad(deg) / ORBIT_PER_PX;
+    if (this.display.reduceMotion) return this.orbitBy(px(yawDeg), px(pitchDeg));
+    this.takeCamera();
+    const g = this.keyGlide ?? { yaw: 0, pitch: 0, x: 0, y: 0 };
+    this.keyGlide = { ...g, yaw: g.yaw + px(yawDeg), pitch: g.pitch + px(pitchDeg) };
+    this.changed = true;
+  }
+
+  /** Slide the view by shares of its height, the model moving that way (the keyboard): glides there, or jumps with reduced motion. */
+  slideBy(fx: number, fy: number) {
+    if (this.display.reduceMotion) return this.slideNow(fx, fy);
+    this.takeCamera();
+    const g = this.keyGlide ?? { yaw: 0, pitch: 0, x: 0, y: 0 };
+    this.keyGlide = { ...g, x: g.x + fx, y: g.y + fy };
+    this.changed = true;
+  }
+
+  /** Zoom by wheel notches at the middle of the view (the keyboard; in is positive), gliding as a notch does. */
+  zoomStep(steps: number) {
+    const r = this.renderer.domElement.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    const px = -100 * steps;
+    this.takeCamera();
+    const c = this.controls as unknown as { _handleMouseWheel(e: { deltaY: number; clientX: number; clientY: number }): void };
+    if (this.display.reduceMotion) {
+      c._handleMouseWheel({ deltaY: px, clientX: x, clientY: y });
+      this.changed = true;
+      return;
+    }
+    const left = this.zoomGlide && Math.sign(this.zoomGlide.left) === Math.sign(px) ? this.zoomGlide.left : 0;
+    this.zoomGlide = { left: left + px, x, y };
+    this.changed = true;
+  }
+
+  /** A SpaceMouse's motion while its cap is pushed (null: let go). The view moves by it every frame until it stops. */
+  drive(d: Drive | null) {
+    if (d && !this.driving) this.takeCamera();
+    this.driving = d;
+    this.changed = true;
+  }
+
+  /** Slide the camera and its target by shares of the view's height, so the model moves right (x) and down (y) on screen. */
+  private slideNow(fx: number, fy: number) {
+    const cam = this.camera as THREE.Camera as THREE.PerspectiveCamera & THREE.OrthographicCamera;
+    const dist = this.camera.position.distanceTo(this.controls.target);
+    const h = cam.isOrthographicCamera ? (cam.top - cam.bottom) / cam.zoom : 2 * dist * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2));
+    const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0);
+    const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1);
+    const d = right.multiplyScalar(-fx * h).add(up.multiplyScalar(fy * h));
+    this.panBy([d.x, d.y, d.z]);
+  }
+
   /** In sketch mode the left button belongs to the sketch tools; the others turn and pan the view as the mouse scheme has them. */
   setSketchMode(on: boolean) {
     this.sketching = on;
@@ -1224,6 +1293,22 @@ export class SceneController {
   /** Take a mouse wheel's notch to zoom smoothly over the next frames (see animate). */
   private glideWheel(e: WheelEvent) {
     const c = this.controls as OrbitControls & { state?: number; _handleMouseWheel(e: { deltaY: number; clientX: number; clientY: number }): void };
+    // two fingers on a touchpad turn the view (or slide it) instead of zooming; a pinch and a mouse wheel still zoom
+    if (e.target === this.renderer.domElement && c.enabled && (c.state === undefined || c.state === -1)) {
+      const tp = touchpadMove(e, this.wheelReader.read(e as WheelEvent & WheelLike), this.touchpad);
+      if (tp) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.zoomGlide = null;
+        this.takeCamera();
+        if (tp.turn) this.orbitBy(tp.dx * TOUCHPAD_TURN, tp.dy * TOUCHPAD_TURN);
+        else {
+          const h = this.renderer.domElement.clientHeight || 1;
+          this.slideNow(tp.dx / h, tp.dy / h);
+        }
+        return;
+      }
+    }
     // a pinch on a trackpad comes as the wheel with Ctrl held: it zooms the way the fingers move, whatever the wheel does
     if (e.target !== this.renderer.domElement || !c.enabled || !c.enableZoom || e.ctrlKey || (c.state !== undefined && c.state !== -1)) return;
     // the same units the controls use: lines and pages as pixels; the other way round if the wheel is reversed
@@ -2998,6 +3083,40 @@ export class SceneController {
       if (Math.abs(g.left) < 0.01) this.zoomGlide = null;
       moving = true;
     } else this.zoomGlide = null;
+
+    // the keys' turns and slides, a fraction each frame (they add up to exactly what was asked)
+    if (this.keyGlide && !this.camAnim) {
+      const g = this.keyGlide;
+      const k = Math.min(1, dt * 14);
+      const take = (v: number, tiny: number) => (Math.abs(v) < tiny ? v : v * k);
+      const yaw = take(g.yaw, 0.5);
+      const pitch = take(g.pitch, 0.5);
+      const x = take(g.x, 1e-4);
+      const y = take(g.y, 1e-4);
+      g.yaw -= yaw;
+      g.pitch -= pitch;
+      g.x -= x;
+      g.y -= y;
+      if (yaw || pitch) this.orbitBy(yaw, pitch);
+      if (x || y) this.slideNow(x, y);
+      if (!g.yaw && !g.pitch && !g.x && !g.y) this.keyGlide = null;
+      moving = true;
+    } else this.keyGlide = null;
+
+    // a SpaceMouse's cap: turns, slides and zoom by the time passed (a long frame is not allowed to throw the view)
+    if (this.driving) {
+      const d = this.driving;
+      const t = Math.min(dt, 0.05);
+      if (d.yaw || d.pitch) this.orbitBy((d.yaw * t) / ORBIT_PER_PX, (d.pitch * t) / ORBIT_PER_PX);
+      if (d.panX || d.panY) this.slideNow(d.panX * t, d.panY * t);
+      if (d.zoom) {
+        const r = this.renderer.domElement.getBoundingClientRect();
+        // the controls zoom 0.95 times for each 100 wheel pixels (at zoom speed 1): the pixels for e^(zoom·t)
+        const px = (d.zoom * t * 100) / (-Math.log(0.95) * (this.controls.zoomSpeed || 1));
+        (this.controls as unknown as { _handleMouseWheel(e: { deltaY: number; clientX: number; clientY: number }): void })._handleMouseWheel({ deltaY: -px, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 });
+      }
+      moving = true;
+    }
 
     if (this.camAnim) {
       const a = this.camAnim;

@@ -234,6 +234,38 @@ export function openViewportRadial(hit: MenuHit | null, x: number, y: number, vi
   openRadial({ x, y, title: n > 1 ? `${n} parts` : part.label, items: partRadialItems(hit, x, y), via, key, onType: (text) => openSpot({ ...spot, draft: text }) }, area);
 }
 
+/**
+ * The radial menu for the selection as a whole, where nothing of it shows at the ring (a board inside its box): what
+ * the selection's own toolbar and menu do, without the actions on a spot of a face.
+ */
+export function selectionRadialItems(ids: string[], x: number, y: number): (RadialItem | null)[] {
+  const parts = ids.map(partOf).filter((p): p is EvalPart => !!p);
+  const n = parts.length;
+  const one = n === 1 ? parts[0] : null;
+  return [
+    one ? { label: `Ask Claude about ${one.label}`, short: "Ask Claude", icon: <Icon.Chat size={14} />, run: () => openSpot({ partId: one.id, label: one.label }) } : null,
+    { label: one ? "Zoom to it" : `Zoom to the ${n}`, short: "Zoom to", icon: <Icon.Target size={14} />, run: () => viewport()?.focus(ids) },
+    parts.every((p) => p.kind === "part") ? { label: "Material…", short: "Material", icon: <Icon.Material size={14} />, run: () => askMaterialPicker() } : null,
+    { label: "Everything else you can do with it", short: "More", icon: <Icon.More size={14} />, run: () => openContextMenu({ x, y }, selectionMenuEntries(ids)) },
+    { label: one ? "Move it…" : `Move the ${n} selected…`, short: "Move", icon: <Icon.Move size={14} />, run: () => openModelTool("move") },
+    { label: one ? "Hide it" : `Hide the ${n} selected`, short: "Hide", icon: <Icon.EyeOff size={14} />, run: () => hide(ids) },
+    { label: one ? "Show only this" : "Show only the selection", short: "Show only", icon: <Icon.Eye size={14} />, run: () => showOnly(ids) },
+    { label: "Deselect", short: "Deselect", icon: <Icon.X size={14} />, run: () => select([]) },
+  ];
+}
+
+/**
+ * Open the radial menu at the selection, from the keyboard or a SpaceMouse's button: on the selection where it shows
+ * at (x, y), as a press there would, or for the selection as a whole when something else is in front of it there.
+ * With nothing selected, on whatever is at (x, y).
+ */
+export function openSelectionRadial(hit: MenuHit | null, x: number, y: number, via: "key" | "mouse", key?: string) {
+  const ids = useView.getState().selected.filter((id) => !!partOf(id));
+  if (!ids.length || (hit && ids.includes(hit.id))) return openViewportRadial(hit, x, y, via, key);
+  const one = ids.length === 1 ? partOf(ids[0]) : null;
+  openRadial({ x, y, title: one ? one.label : `${ids.length} parts`, items: selectionRadialItems(ids, x, y), via, key, onType: one ? (text) => openSpot({ partId: one.id, label: one.label, draft: text }) : undefined }, viewport()?.canvas().getBoundingClientRect());
+}
+
 /** One button of the toolbar beside the selection. */
 export interface BarItem {
   id: string;

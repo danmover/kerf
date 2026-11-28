@@ -13,6 +13,13 @@ contextBridge.exposeInMainWorld("kerfDesktop", {
   setMaterial: (m: string) => ipcRenderer.invoke("kerf:set-material", m),
   /** the window's frame follows Kerf's theme: "dark", "light" or "system" */
   setTheme: (t: string) => ipcRenderer.invoke("kerf:set-theme", t),
+  /** the interface size: the whole window scaled (Settings → Appearance, or Ctrl with + - 0); answers the size in use */
+  setZoom: (f: number) => ipcRenderer.invoke("kerf:set-zoom", f),
+  onZoom: (fn: (f: number) => void) => {
+    const h = (_e: unknown, f: number) => fn(f);
+    ipcRenderer.on("kerf:zoom", h);
+    return () => void ipcRenderer.off("kerf:zoom", h);
+  },
   /** who is signed in (desktop/access/), signing out, and the owner's account tools */
   access: {
     info: () => ipcRenderer.invoke("kerf:access-info"),

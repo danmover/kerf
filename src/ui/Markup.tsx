@@ -1,6 +1,8 @@
 // Draw on the 3D view to show Claude what you mean: circle a corner, point
 // an arrow at a wall, scribble where a hole should go. The marks are sent as
 // a picture of the view, with the parts under them named, alongside a note.
+// With a pen, lines swell with pressure, the eraser end (or the barrel button)
+// rubs marks out, and a palm resting on the screen while drawing is ignored.
 
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -11,6 +13,7 @@ import { viewport } from "../app/viewportApi";
 import { openSettings } from "../app/ui";
 import { useApiKey } from "./ChatPanel";
 import { Icon } from "./icons";
+import { nearLine, penAction, pressureWidth } from "../app/pen";
 
 export const useMarkup = create<{ on: boolean }>(() => ({ on: false }));
 export const toggleMarkup = (on?: boolean) => useMarkup.setState((s) => ({ on: on ?? !s.on }));
@@ -18,14 +21,28 @@ export const toggleMarkup = (on?: boolean) => useMarkup.setState((s) => ({ on: o
 type Tool = "pen" | "arrow" | "ring";
 interface Stroke {
   tool: Tool;
-  pts: [number, number][];
+  /** x, y in the view's pixels, and for a pen's line its width there (a share of the usual) */
+  pts: [number, number, number?][];
 }
+
+/** how near the eraser has to come to a mark to rub it out, px */
+const ERASE_R = 10;
 
 const INK = "#ffb454";
 
 export function Markup() {
   const on = useMarkup((s) => s.on);
   return <AnimatePresence>{on && <MarkupLayer key="markup" />}</AnimatePresence>;
+}
+
+/** A circle mark's outline as points (the eraser finds it by its line, not its inside). */
+function ringPoints(s: Stroke): [number, number][] {
+  const [a, b] = [s.pts[0], s.pts[s.pts.length - 1]];
+  const cx = (a[0] + b[0]) / 2;
+  const cy = (a[1] + b[1]) / 2;
+  const rx = Math.max(4, Math.abs(b[0] - a[0]) / 2);
+  const ry = Math.max(4, Math.abs(b[1] - a[1]) / 2);
+  return Array.from({ length: 33 }, (_, i) => [cx + rx * Math.cos((i / 32) * Math.PI * 2), cy + ry * Math.sin((i / 32) * Math.PI * 2)] as [number, number]);
 }
 
 function drawStrokes(ctx: CanvasRenderingContext2D, strokes: Stroke[], k: number) {
@@ -38,7 +55,21 @@ function drawStrokes(ctx: CanvasRenderingContext2D, strokes: Stroke[], k: number
       const p = s.pts.map(([x, y]) => [x * k, y * k] as const);
       if (!p.length) continue;
       ctx.beginPath();
-      if (s.tool === "pen") {
+      if (s.tool === "pen" && s.pts.some((q) => q[2] !== undefined && q[2] !== 1)) {
+        // a pen's line: each piece as wide as the pressure at its ends
+        const base = ctx.lineWidth;
+        for (let i = 0; i < p.length; i++) {
+          const a = p[Math.max(0, i - 1)];
+          const b = p[i];
+          ctx.beginPath();
+          ctx.lineWidth = base * (((s.pts[Math.max(0, i - 1)][2] ?? 1) + (s.pts[i][2] ?? 1)) / 2);
+          ctx.moveTo(a[0], a[1]);
+          ctx.lineTo(b[0] + (i === 0 ? 0.1 : 0), b[1]);
+          ctx.stroke();
+        }
+        ctx.lineWidth = base;
+        continue;
+      } else if (s.tool === "pen") {
         ctx.moveTo(p[0][0], p[0][1]);
         for (const q of p.slice(1)) ctx.lineTo(q[0], q[1]);
         if (p.length === 1) ctx.lineTo(p[0][0] + 0.1, p[0][1]);
@@ -111,10 +142,18 @@ function MarkupLayer() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, []);
 
-  const at = (e: React.PointerEvent): [number, number] => {
+  const at = (e: { clientX: number; clientY: number }): [number, number] => {
     const r = canvas.current!.getBoundingClientRect();
     return [e.clientX - r.left, e.clientY - r.top];
   };
+  // a pen's last sign of life (palm rejection), and a press that rubs out instead of drawing
+  const lastPen = useRef(-Infinity);
+  const erasing = useRef(false);
+  const erase = (x: number, y: number) =>
+    setStrokes((all) => {
+      const left = all.filter((st) => !nearLine(st.tool === "pen" ? st.pts : st.tool === "arrow" ? [st.pts[0], st.pts[st.pts.length - 1]] : ringPoints(st), x, y, ERASE_R));
+      return left.length === all.length ? all : left;
+    });
 
   const send = () => {
     const vp = viewport();
@@ -163,23 +202,42 @@ function MarkupLayer() {
         ref={canvas}
         className="markup-canvas"
         onPointerDown={(e) => {
-          if (e.button !== 0) return;
+          if (e.pointerType === "pen") lastPen.current = e.timeStamp;
+          const act = penAction(e.nativeEvent, lastPen.current);
+          if (act === "ignore") return;
           e.currentTarget.setPointerCapture(e.pointerId);
-          cur.current = { tool, pts: [at(e)] };
+          if (act === "erase") {
+            erasing.current = true;
+            erase(...at(e));
+            return;
+          }
+          cur.current = { tool, pts: [[...at(e), pressureWidth(e)]] };
           redraw();
         }}
         onPointerMove={(e) => {
+          if (e.pointerType === "pen") lastPen.current = e.timeStamp;
+          if (erasing.current) return erase(...at(e));
           if (!cur.current) return;
-          const p = at(e);
-          if (cur.current.tool === "pen") cur.current.pts.push(p);
-          else cur.current.pts = [cur.current.pts[0], p];
+          if (cur.current.tool === "pen") {
+            // every point the pen made since the last frame, not just the last: smooth, quick lines
+            const evs = e.nativeEvent.getCoalescedEvents?.() ?? [];
+            for (const ev of evs.length ? evs : [e.nativeEvent]) cur.current.pts.push([...at(ev), pressureWidth(ev)]);
+          } else cur.current.pts = [cur.current.pts[0], at(e)];
           redraw();
         }}
         onPointerUp={() => {
+          erasing.current = false;
           const s = cur.current;
           cur.current = null;
           if (s) setStrokes((x) => [...x, s]);
         }}
+        onPointerCancel={() => {
+          erasing.current = false;
+          cur.current = null;
+          redraw();
+        }}
+        // a pen's barrel button rubs out: it is not a right-click here
+        onContextMenu={(e) => e.preventDefault()}
         aria-label="Drawing area over the 3D view"
       />
       <div className="markup-bar top">

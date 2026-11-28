@@ -2,7 +2,8 @@
 // ui/viewport/contextMenus.tsx): ask Claude, zoom to it, show only, hide, move, mirror or copy, pattern, material,
 // lock, and the rest of the menu. It sits over the selection (below it when there is no room, app/selectionBar.ts),
 // steps aside while the selection moves on screen (the view turning, zooming, exploding or playing) and comes back
-// where the selection is now. Settings → Mouse and keys turns it off.
+// where the selection is now. Settings → Mouse and keys turns it off. From the keyboard (Enter in the focused 3D view)
+// the arrow keys, Home and End move along it, and Esc goes back to the view.
 
 import { AnimatePresence, motion } from "framer-motion";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -20,6 +21,21 @@ import { useContextMenu } from "./ContextMenu";
 import { useRadial } from "./RadialMenu";
 import { selectionBarItems } from "./viewport/contextMenus";
 import "../styles/selectionBar.css";
+
+/** The toolbar's keys: the arrows along it, Home and End to its ends, Esc back to the 3D view. */
+function barKeys(e: React.KeyboardEvent<HTMLDivElement>) {
+  const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+  const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+  const go = (i: number) => buttons[(i + buttons.length) % buttons.length]?.focus();
+  if (e.key === "ArrowRight" || e.key === "ArrowDown") go(at + 1);
+  else if (e.key === "ArrowLeft" || e.key === "ArrowUp") go(at - 1);
+  else if (e.key === "Home") go(0);
+  else if (e.key === "End") go(buttons.length - 1);
+  else if (e.key === "Escape") viewport()?.canvas().focus({ preventScroll: true });
+  else return;
+  e.preventDefault();
+  e.stopPropagation();
+}
 
 /** how long the selection holds still on screen before the bar comes back, ms */
 const SETTLE_MS = 160;
@@ -123,6 +139,7 @@ export function SelectionBar() {
           }}
           style={{ pointerEvents: visible ? "auto" : "none", transformOrigin: spot?.side === "below" ? "50% 0%" : "50% 100%" }}
           onPointerDown={(e) => e.stopPropagation()}
+          onKeyDown={barKeys}
         >
           {items.map((it, i) =>
             it === "sep" ? (

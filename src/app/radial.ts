@@ -54,3 +54,13 @@ export function ringCentre(x: number, y: number, area: { left: number; top: numb
   const clamp = (v: number, lo: number, hi: number) => (lo > hi ? (lo + hi) / 2 : Math.min(hi, Math.max(lo, v)));
   return { x: clamp(x, area.left + reach, area.right - reach), y: clamp(y, area.top + reach, area.bottom - reach) };
 }
+
+/** The next place with an action, clockwise (1) or back (-1), from `i` (from the top when nothing is hot): the arrow keys. */
+export function nextPlace(on: readonly boolean[], i: number | null, dir: 1 | -1): number | null {
+  const n = on.length;
+  for (let k = 1; k <= n; k++) {
+    const j = ((i ?? (dir > 0 ? -1 : 0)) + dir * k + n * 2) % n;
+    if (on[j]) return j;
+  }
+  return null;
+}

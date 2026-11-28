@@ -13,7 +13,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { homedir, release, tmpdir } from "node:os";
 import { join } from "node:path";
 import { HOST, ORIGIN, SCHEME, staticHandler } from "./serve.js";
-import { backendsFor, loadSettings, loadWindowState, materialFor, saveSettings, saveWindowState, type GraphicsBackend, type WindowMaterial } from "./settings.js";
+import { backendsFor, loadSettings, loadWindowState, materialFor, saveSettings, saveWindowState, stepZoom, ZOOMS, type GraphicsBackend, type WindowMaterial } from "./settings.js";
 import { runSmokeTest } from "./smoke.js";
 import { DEFAULT_PORT, MCP_INSTRUCTIONS, newToken, pipePath, startMcp, type RunningMcp } from "./mcp.js";
 import { Down, TOOLS_CACHE, post } from "./bridge.js";
@@ -102,6 +102,8 @@ function createWindow(ses: Session = session.defaultSession): Promise<void> {
       spellcheck: false,
       // geometry builds, Claude turns and renders keep their pace while another window is in front
       backgroundThrottling: false,
+      // the interface size chosen in Settings → Appearance (or with Ctrl and + -)
+      zoomFactor: settings.zoom,
     },
   });
   if (process.platform !== "darwin") win.setMenu(null);
@@ -154,6 +156,22 @@ function closeWindow() {
   w?.close();
 }
 
+/** The interface size: every Kerf window scaled (panels moved to windows of their own too), kept for next time, and told to the page so Settings shows it. */
+function setZoom(f: number) {
+  if (!ZOOMS.includes(f)) return settings.zoom;
+  if (f !== settings.zoom) {
+    settings.zoom = f;
+    saveSettings(userData, settings);
+  }
+  for (const w of BrowserWindow.getAllWindows()) {
+    const url = w.isDestroyed() ? "" : w.webContents.getURL();
+    // Kerf's own page, and the panels it draws into windows of their own (which load nothing)
+    if (isOurs(url) || url === "about:blank") w.webContents.setZoomFactor(f);
+  }
+  if (win && !win.isDestroyed()) win.webContents.send("kerf:zoom", f);
+  return f;
+}
+
 /** With no menu bar on Windows and Linux, the browser shortcuts people expect are handled here. */
 function shortcuts(wc: WebContents) {
   wc.on("before-input-event", (e, input) => {
@@ -165,9 +183,9 @@ function shortcuts(wc: WebContents) {
       w?.setFullScreen(!w.isFullScreen());
     } else if (key === "f12" || (mod && input.shift && key === "i")) wc.toggleDevTools();
     else if (key === "f5" || (mod && key === "r")) wc.reload();
-    else if (mod && (key === "=" || key === "+")) wc.setZoomLevel(Math.min(wc.getZoomLevel() + 0.5, 4));
-    else if (mod && key === "-") wc.setZoomLevel(Math.max(wc.getZoomLevel() - 0.5, -4));
-    else if (mod && key === "0") wc.setZoomLevel(0);
+    else if (mod && (key === "=" || key === "+")) setZoom(stepZoom(settings.zoom, 1));
+    else if (mod && key === "-") setZoom(stepZoom(settings.zoom, -1));
+    else if (mod && key === "0") setZoom(1);
     else return;
     e.preventDefault();
   });
@@ -197,13 +215,17 @@ app.on("web-contents-created", (_e, wc) => {
     }
     // a panel opened in a window of its own (for a second monitor): the app draws into it, so it loads nothing
     if (url === "about:blank" && /^kerf-panel-[a-z_]+$/.test(frameName))
-      return { action: "allow", overrideBrowserWindowOptions: { autoHideMenuBar: true, backgroundColor: "#0b0e14", minWidth: 300, minHeight: 240, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } } };
+      return { action: "allow", overrideBrowserWindowOptions: { autoHideMenuBar: true, backgroundColor: "#0b0e14", minWidth: 300, minHeight: 240, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, zoomFactor: settings.zoom } } };
     // a reference picture or an exported image opened in its own window
     if (url.startsWith(`blob:${ORIGIN}/`))
       return { action: "allow", overrideBrowserWindowOptions: { autoHideMenuBar: true, backgroundColor: "#0b0e14", webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } } };
     return { action: "deny" };
   });
 });
+
+/** 3Dconnexion's caps: its own vendor id, or the Logitech one its older devices carry (by their product ids). */
+const SPACE_LOGI = new Set([0xc603, 0xc605, 0xc606, 0xc621, 0xc623, 0xc625, 0xc626, 0xc627, 0xc628, 0xc629, 0xc62b, 0xc640]);
+const isSpaceMouse = (d: { vendorId?: number; productId?: number }) => d.vendorId === 0x256f || (d.vendorId === 0x046d && SPACE_LOGI.has(d.productId ?? -1));
 
 const prepared = new WeakSet<Session>();
 
@@ -222,7 +244,15 @@ function lockDown(ses: Session) {
     if (permission === "media") return done(isOurs(wc.getURL()));
     done(allowed.has(permission) && isOurs(wc.getURL()));
   });
-  ses.setPermissionCheckHandler((wc, permission) => !!wc && isOurs(wc.getURL()) && (allowed.has(permission) || permission === "media" || permission === "serial"));
+  ses.setPermissionCheckHandler((wc, permission) => !!wc && isOurs(wc.getURL()) && (allowed.has(permission) || permission === "media" || permission === "serial" || permission === "hid"));
+  // a SpaceMouse over WebHID (src/app/spaceMouse.ts): only 3Dconnexion's caps, only for Kerf's own page; one connected
+  // once is found again at the next start without asking
+  ses.setDevicePermissionHandler((d) => d.deviceType === "hid" && isOurs(d.origin) && isSpaceMouse(d.device as { vendorId?: number; productId?: number }));
+  ses.on("select-hid-device", (e, details, pick) => {
+    e.preventDefault();
+    const found = isOurs(details.frame?.url ?? "") ? details.deviceList.find((d) => isSpaceMouse(d)) : undefined;
+    pick(found?.deviceId ?? "");
+  });
   // a USB serial port for the Calibrate panel's bench test and the apps' USB link: the one the person picks
   ses.on("select-serial-port", (e, ports, wc, pick) => {
     e.preventDefault();
@@ -263,7 +293,14 @@ function bridge() {
       resetFrom,
       material,
       materials: materialFor(process.platform, release(), "auto") !== null,
+      zoom: settings.zoom,
+      zooms: ZOOMS,
     };
+  });
+  // the interface size from Settings → Appearance; answers the size in use
+  ipcMain.handle("kerf:set-zoom", (e, f: number) => {
+    fromKerf(e);
+    return setZoom(Number(f));
   });
   // the window's material, switched at once; answers the material now on
   ipcMain.handle("kerf:set-material", (e, want: WindowMaterial) => {
