@@ -103,7 +103,7 @@ part d { body box(40, 40, 10, at: (100, 0, 0)) }
 part e { body box(100, 100, 20, at: (0, 200, 0)) }
 part f { body cylinder(d: 10, h: 10, at: (0, 200, 5)) }
 `);
-    expect(find(report.items, "int:a|b").fix).toMatch(/40 × 40 × 2 mm region.*2 mm deep along Z\. Move a 2\.1 mm along -Z \(or b along \+Z\)/);
+    expect(find(report.items, "int:a|b").fix).toMatch(/40 × 40 × 2 mm region.*2 mm thick along Z\. Move a 2\.1 mm along -Z \(or b along \+Z\)/);
     expect(find(report.items, "int:c|d").fix).toMatch(/the same shape in the same place: one is a copy/);
     expect(find(report.items, "int:e|f").fix).toMatch(/f sits wholly inside e.*cut f from e/);
   }, 60_000);
@@ -155,7 +155,8 @@ component screw${n} = lib.screw(M3, ${screw}) { at: (${x}, 0, ${15 + lid}), axis
     expect(long.status).toBe("fail");
     expect(long.title).toBe("M3×10 bottoms out in M3×15 standoff");
     expect(long.detail).toMatch(/It is 2\.45 mm longer than its hole is deep/);
-    expect(long.fix).toBe("Use an M3 screw no longer than 7 mm here (it is 10 mm), or put more under its head: the thread in M3×15 standoff is as deep as it comes.");
+    // the longest sold length that fits, not just a number
+    expect(long.fix).toBe("Use an M3×6 here (this one is 10 mm long, and 7 mm is the most that fits), or put more under its head: the thread in M3×15 standoff is as deep as it comes.");
     const just = of(2)!;
     expect(just.status).toBe("warn");
     expect(just.detail).toMatch(/It is 0\.1 mm longer than its hole is deep/);

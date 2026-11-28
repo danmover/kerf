@@ -218,7 +218,7 @@ ${screw}
     const c = fastenerChecks(evaluate(motor("component s = lib.screw(M3, 12) { at: with_z(m.holes, 5), axis: -Z }")));
     const bottom = c.find((i) => /bottoms out/.test(i.title))!;
     expect(bottom.status).toBe("fail");
-    expect(bottom.fix).toMatch(/Use a 8 mm screw/);
+    expect(bottom.fix).toMatch(/Use a screw 8 mm long/);
   });
 
   it("warns about a motor with no screws", () => {

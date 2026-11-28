@@ -209,7 +209,7 @@ export function fastenerChecks(model: Model): CheckItem[] {
           status: "fail",
           title: `${name} bottoms out in ${e.host.name}`,
           detail: (n) => `${n > 1 ? `These ${n} screws reach` : "It reaches"} ${fmtNum(e.past, 1)} mm past the bottom of ${e.host.name}'s ${fmtNum(e.hole.length, 1)} mm deep threaded hole${n > 1 ? "s" : ""}, so ${n > 1 ? "they" : "it"} stop before clamping${e.host.libKind === "bldc" ? " and can reach the windings" : ""}.`,
-          fix: fit ? `Use a ${fmtNum(fit)} mm screw (or thicken the plate by ${fmtNum(e.past, 1)} mm). calc.fastener(depth: motor.screw_depth) picks the length.` : "Use a shorter screw or a thicker plate.",
+          fix: fit ? `Use a screw ${fmtNum(fit)} mm long (or thicken the plate by ${fmtNum(e.past, 1)} mm). calc.fastener(depth: motor.screw_depth) picks the length.` : "Use a shorter screw or a thicker plate.",
           span: s.span,
           basis: "geometry",
         },

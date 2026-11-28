@@ -10,7 +10,8 @@ import { preloadOverlap } from "./preload";
 import { isSoft, rollSqueeze, squeezeAllowed } from "./rolling";
 import { overlapLimits } from "./overlapLimits";
 import { centerDistance, densify, gearOutline, maxPenetration, tipDiameter } from "../library/gears";
-import { materialDensity } from "../library/standards";
+import { materialDensity, threadSpec } from "../library/standards";
+import { HEAD_TYPES, stockLengths, type HeadType } from "../library/fasteners";
 import { isPrinted } from "../library/materials";
 import { fmtNum } from "../lang/values";
 import { briefChecks, type GeomLookup } from "./briefChecks";
@@ -476,7 +477,7 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
     }
     const solids = model.parts.length;
     if (!clashes) {
-      items.push({ id: "int:none", category: "interference", status: "pass", title: "No solid interference", detail: `${solids} solids, ${kernel.pairsTested} touching pairs tested with exact booleans`, basis: "geometry" });
+      items.push({ id: "int:none", category: "interference", status: "pass", title: "No solid interference", detail: `${solids} solids. Of the ${kernel.pairsTested} pairs close enough to meet, none is drawn into the other deeper than parts that only touch.`, basis: "geometry" });
     }
     // a hex head sitting in a hex pocket is held by it: it needs no tool, the nut at the other end is turned
     const pockets = hexPockets(model.parts.filter((p) => p.kind === "part"));
@@ -601,7 +602,16 @@ function bottomsFix(tip: { screw: EvalPart; in: EvalPart; by: number }): string 
   const size = f?.size ?? "screw";
   // half a millimetre is left past the tip, as a blind hole wants
   const fits = f?.length ? Math.floor((f.length - tip.by - 0.5) * 10 + 1e-6) / 10 : 0;
-  const shorter = fits > 0 ? `Use an ${size} screw no longer than ${fmtNum(fits, 1)} mm here (it is ${fmtNum(f!.length!, 1)} mm)` : `Use a shorter ${size} screw`;
+  // the longest that is sold, for its head and thread
+  const t = threadSpec(f?.size);
+  const head = HEAD_TYPES.find((h) => h === f?.head);
+  const sold = t && head && fits > 0 ? stockLengths(head as HeadType, t).filter((L) => L <= fits + 1e-6) : [];
+  const best = sold.length ? sold[sold.length - 1] : undefined;
+  const shorter = best
+    ? `Use an ${size}×${fmtNum(best, 1)} here (this one is ${fmtNum(f!.length!, 1)} mm long, and ${fmtNum(fits, 1)} mm is the most that fits)`
+    : fits > 0
+      ? `Use an ${size} screw no longer than ${fmtNum(fits, 1)} mm here (it is ${fmtNum(f!.length!, 1)} mm)`
+      : `Use a shorter ${size} screw`;
   const bought = tip.in.kind === "component" || tip.in.processNone || tip.in.imported;
   if (bought) return `${shorter}, or put more under its head: the thread in ${tip.in.label || tip.in.name} is as deep as it comes.`;
   return `${shorter}, or make the hole in ${tip.in.name} at least ${fmtNum(tip.by + 0.5, 1)} mm deeper: a blind hole wants half a millimetre or more past the screw's tip.`;
@@ -656,7 +666,8 @@ function overlapFix(i: Interference, a: EvalPart | undefined, b: EvalPart | unde
   const big = small === a ? b : a;
   const vs = small === a ? va : vb;
   if (small && vs && i.volume > 0.85 * vs) return `${small.name} sits wholly inside ${big.name}. If it fits into ${big.name}, cut its seat: cut ${small.libKind ? "a pocket or bore the size of " + small.name : small.name} from ${big.name} (with running or press clearance); otherwise move ${small.name} out to where it mounts.`;
-  // the overlap's thinnest side is how far apart to move them, along that axis
+  // the overlap's thinnest side is how far apart to move them, along that axis (its depth, the widest ball inside it,
+  // is in the item's detail: "thick" here, so the two numbers are not both called deep)
   let lo: V3 = [i.center[0], i.center[1], i.center[2]];
   let hi: V3 = [...lo];
   const P = i.mesh?.positions;
@@ -682,7 +693,7 @@ function overlapFix(i: Interference, a: EvalPart | undefined, b: EvalPart | unde
   const sign = ca >= cb ? "+" : "-";
   const other = sign === "+" ? "-" : "+";
   const by = fmtNum(ext[axis] + 0.1, 2);
-  return `They overlap in a ${ext.map((x) => fmtNum(x, 1)).join(" × ")} mm region around ${pt([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2])}, ${fmtNum(ext[axis], 2)} mm deep along ${"XYZ"[axis]}. Move ${a.name} ${by} mm along ${sign}${"XYZ"[axis]} (or ${b.name} along ${other}${"XYZ"[axis]}), or trim the one that should give way. Place them from the same numbers as the faces they meet, so they touch without overlapping.`;
+  return `They overlap in a ${ext.map((x) => fmtNum(x, 1)).join(" × ")} mm region around ${pt([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2])}, ${fmtNum(ext[axis], 2)} mm thick along ${"XYZ"[axis]}. Move ${a.name} ${by} mm along ${sign}${"XYZ"[axis]} (or ${b.name} along ${other}${"XYZ"[axis]}), or trim the one that should give way. Place them from the same numbers as the faces they meet, so they touch without overlapping.`;
 }
 
 function mapReq(s: ReqStatus, level: "hard" | "soft"): CheckStatus {
