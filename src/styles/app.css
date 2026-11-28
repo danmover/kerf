@@ -1494,6 +1494,19 @@ a:hover {
 .checks {
   height: 100%;
   overflow: auto;
+  container-type: inline-size;
+}
+/* a narrow place (the panel docked beside the view, or floating): the summary wraps */
+@container (max-width: 360px) {
+  .checks-summary {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding: 8px 10px;
+  }
+  .check-item {
+    gap: 8px;
+    padding: 8px 10px;
+  }
 }
 .checks-summary {
   display: flex;

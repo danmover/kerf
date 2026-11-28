@@ -148,12 +148,12 @@ export function PhoneWorkspace({ projectKey }: { projectKey: string }) {
           </div>
           <div className="phone-slot" hidden={pane !== "model"}>
             <ErrorBoundary label="Model panel">
-              <LeftPanel />
+              <LeftPanel homeOnly />
             </ErrorBoundary>
           </div>
           <div className="phone-slot" hidden={pane !== "code"}>
             <ErrorBoundary label="Editor">
-              <Dock projectKey={projectKey} />
+              <Dock projectKey={projectKey} homeOnly />
             </ErrorBoundary>
           </div>
         </div>

@@ -181,11 +181,14 @@ app.on("web-contents-created", (_e, wc) => {
     if (!isOurs(url)) e.preventDefault();
   });
   wc.on("will-attach-webview", (e) => e.preventDefault());
-  wc.setWindowOpenHandler(({ url }) => {
+  wc.setWindowOpenHandler(({ url, frameName }) => {
     if (/^https?:\/\//i.test(url)) {
       void shell.openExternal(url);
       return { action: "deny" };
     }
+    // a panel opened in a window of its own (for a second monitor): the app draws into it, so it loads nothing
+    if (url === "about:blank" && /^kerf-panel-[a-z_]+$/.test(frameName))
+      return { action: "allow", overrideBrowserWindowOptions: { autoHideMenuBar: true, backgroundColor: "#0b0e14", minWidth: 300, minHeight: 240, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } } };
     // a reference picture or an exported image opened in its own window
     if (url.startsWith(`blob:${ORIGIN}/`))
       return { action: "allow", overrideBrowserWindowOptions: { autoHideMenuBar: true, backgroundColor: "#0b0e14", webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } } };

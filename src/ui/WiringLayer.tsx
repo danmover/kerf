@@ -15,7 +15,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { SceneController } from "./viewport/scene";
 import { WiringOverlay, type WireHit, type WiringMode } from "./viewport/wiring/overlay";
 import { meshes, useDesign } from "../core/engine";
-import { revealSpan, select, useView } from "../app/view";
+import { revealSpan, select } from "../app/view";
+import { usePanelVisible } from "../app/panels";
 import { useHarness, updateHarness, wireRun } from "../machine/harness/runtime";
 import type { Harness, HarnessWire, PlugEnd } from "../machine/harness/harness";
 import type { RoutedWire } from "../machine/harness/route";
@@ -44,7 +45,8 @@ export function WiringLayer({ scene }: { scene: SceneController }) {
   const colours = useWiringView((s) => s.colours);
   const step = useWiringView((s) => s.step);
   const fly = useWiringView((s) => s.fly);
-  const tabOpen = useView((s) => s.dockTab === "wiring");
+  // the wiring panel in sight, wherever it is docked or floating
+  const tabOpen = usePanelVisible("wiring");
   const model = useDesign((s) => s.model);
   const stage = useDesign((s) => s.stage);
   const meshVersion = useDesign((s) => s.meshVersion);

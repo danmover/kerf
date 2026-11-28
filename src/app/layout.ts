@@ -61,8 +61,10 @@ export const RAIL = 56;
  * Column and row sizes for each layout. The stored sizes are what the user
  * dragged to; on smaller screens they are capped so the 3D view keeps room.
  */
-export function gridFor(layout: WorkspaceLayout, win: { w: number; h: number }, s: { left: number; right: number; below: number; dock: number; panelOpen: boolean }) {
-  const rail = layout === "wide" ? 0 : RAIL;
+export function gridFor(layout: WorkspaceLayout, win: { w: number; h: number }, s: { left: number; right: number; below: number; dock: number; panelOpen: boolean }, has: { left: boolean; right: boolean } = { left: true, right: true }) {
+  // an area with no panels docked in it (all floating, or moved elsewhere) takes no room
+  const rail = layout === "wide" || !has.left ? 0 : RAIL;
+  if (!has.left) s = { ...s, panelOpen: false };
   if (layout === "portrait") {
     const below = Math.round(Math.max(220, Math.min(s.below, win.h * 0.55)));
     const panel = Math.round(Math.min(s.left, Math.max(240, (win.w - rail) * 0.45)));
@@ -79,7 +81,7 @@ export function gridFor(layout: WorkspaceLayout, win: { w: number; h: number }, 
   }
   const compact = layout === "compact";
   const panel = compact ? Math.round(Math.min(s.left, Math.max(230, win.w * 0.24))) : s.left;
-  const chat = compact ? Math.round(Math.min(s.right, Math.max(300, win.w * 0.32))) : s.right;
+  const chat = !has.right ? 0 : compact ? Math.round(Math.min(s.right, Math.max(300, win.w * 0.32))) : s.right;
   const leftCol = rail + (s.panelOpen ? panel : 0);
   return {
     grid: { gridTemplateColumns: `${leftCol}px minmax(0, 1fr) ${chat}px` },

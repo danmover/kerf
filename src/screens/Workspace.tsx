@@ -1,11 +1,13 @@
-// The main design workspace.
+// The main design workspace. Where its panels sit (the left column, the dock
+// under the 3D view, the column beside it, floating or in their own windows)
+// and how big the areas are come from the layout of the task in hand
+// (app/panels): modelling, simulation, wiring or making.
 
 import { useEffect, useRef, useState } from "react";
 import { TopBar } from "../ui/TopBar";
 import { LeftPanel } from "../ui/LeftPanel";
 import { Viewport } from "../ui/Viewport";
 import { Dock } from "../ui/Dock";
-import { ChatPanel } from "../ui/ChatPanel";
 import { Splitter, usePersistentNumber } from "../ui/common";
 import { useDesign } from "../core/engine";
 import { useProject, saveThumbnail } from "../app/project";
@@ -25,21 +27,50 @@ import { RefViewer } from "../ui/RefViewer";
 import { SketchPad } from "../ui/SketchPad";
 import { PreviewBanner } from "../ui/PreviewBanner";
 import { StepDropOverlay, useStepDrop } from "../ui/ImportsPanel";
+import { panelDefs, useAreaIds } from "../ui/panelDefs";
+import { FloatLayer } from "../ui/FloatPanels";
+import { PanelWindows } from "../ui/PanelWindows";
+import { RightArea } from "../ui/RightArea";
+import { setPanelsActive, setSize, usePanels } from "../app/panels";
 import "../styles/layout.css";
+
+// every panel and where it usually sits, known before the first layout is drawn
+panelDefs();
 
 export function Workspace() {
   const project = useProject((s) => s.current);
   const save = useProject((s) => s.save);
   const layout = useWorkspaceLayout();
   const win = useWindowSize();
-  const [left, setLeft, saveLeft] = usePersistentNumber("kerf.layout.left", 300, 220, 460);
-  const [right, setRight, saveRight] = usePersistentNumber("kerf.layout.right", 384, 320, 620);
-  const [dockPref, setDock, saveDock] = usePersistentNumber("kerf.layout.dock", 300, 140, 900);
+  // the side columns' widths and the dock's height are the task layout's
+  const sizes = usePanels((s) => s.layouts[s.task].sizes);
+  const task = usePanels((s) => s.task);
+  const { left, right, dock: dockPref } = sizes;
+  const setLeft = (v: number) => setSize("left", v);
+  const setRight = (v: number) => setSize("right", v);
+  const setDock = (v: number) => setSize("dock", v);
   const [below, setBelow, saveBelow] = usePersistentNumber("kerf.layout.below", 440, 220, 1400);
   const [panelOpen, setPanelOpen, folding] = usePanelOpen(layout);
   const dockOpen = useView((s) => s.dockOpen);
   const center = useRef<HTMLDivElement>(null);
   const drop = useStepDrop();
+  const leftPanels = useAreaIds("left").length > 0;
+  const rightPanels = useAreaIds("right").length > 0;
+  // panels go where the layouts put them while this workspace is up (a phone shows each in its own place)
+  useEffect(() => {
+    setPanelsActive(true);
+    return () => setPanelsActive(false);
+  }, []);
+  // switching task slides the columns and the dock to the new layout's sizes
+  const [switching, setSwitching] = useState(false);
+  const lastTask = useRef(task);
+  useEffect(() => {
+    if (lastTask.current === task) return;
+    lastTask.current = task;
+    setSwitching(true);
+    const t = setTimeout(() => setSwitching(false), 380);
+    return () => clearTimeout(t);
+  }, [task]);
   // upright on a tablet the code panel starts folded, so the model gets the height
   const projectId = project?.id;
   useEffect(() => {
@@ -49,9 +80,9 @@ export function Workspace() {
 
   if (!project) return null;
   if (layout === "phone") return <PhoneWorkspace projectKey={project.id} />;
-  const g = gridFor(layout, win, { left, right, below, dock: dockPref, panelOpen });
+  const g = gridFor(layout, win, { left, right, below, dock: dockPref, panelOpen }, { left: leftPanels, right: rightPanels });
   const dock = g.dock;
-  const rail = layout !== "wide";
+  const rail = layout !== "wide" && leftPanels;
   return (
     <div className="app">
       <TopBar />
@@ -61,15 +92,17 @@ export function Workspace() {
             <Icon.Alert size={14} /> This browser is blocking local storage, so projects will not be kept after you close the tab. Use Export → Project file to keep your work.
           </div>
         )}
-        <div className={`workspace ${layout} ${rail ? "has-rail" : ""} ${panelOpen ? "" : "panel-folded"} ${folding ? "folding" : ""}`} style={{ ...g.grid, flex: 1 }} {...drop.handlers}>
+        <div className={`workspace ${layout} ${rail ? "has-rail" : ""} ${panelOpen ? "" : "panel-folded"} ${folding ? "folding" : ""} ${switching ? "switching" : ""}`} style={{ ...g.grid, flex: 1 }} {...drop.handlers}>
           <StepDropOverlay show={drop.over} />
-          <div className="ws-left" style={{ ["--panel-w" as string]: `${g.panel}px` }}>
+          <div className="ws-left" data-area="left" style={{ ["--panel-w" as string]: `${g.panel}px` }}>
             {rail && <LeftRail open={panelOpen} onOpen={setPanelOpen} />}
-            <div className="ws-panel" hidden={!panelOpen}>
-              <ErrorBoundary label="Model panel">
-                <LeftPanel />
-              </ErrorBoundary>
-            </div>
+            {leftPanels && (
+              <div className="ws-panel" hidden={!panelOpen}>
+                <ErrorBoundary label="Model panel">
+                  <LeftPanel />
+                </ErrorBoundary>
+              </div>
+            )}
           </div>
           <div className="center ws-center" ref={center} style={{ gridTemplateRows: dockOpen ? `1fr ${dock}px` : `1fr 37px`, position: "relative" }}>
             <div className="plan-hud-anchor" style={{ bottom: dockOpen ? dock : 37 }}>
@@ -91,27 +124,27 @@ export function Workspace() {
               </ErrorBoundary>
             </div>
             <PreviewBanner />
-            {dockOpen && <Splitter dir="h" style={{ bottom: dock }} onDrag={(d) => setDock(dock - d)} onEnd={saveDock} />}
+            {dockOpen && <Splitter dir="h" style={{ bottom: dock }} onDrag={(d) => setDock(dock - d)} />}
             <ErrorBoundary label="Editor">
               <Dock projectKey={project.id} />
             </ErrorBoundary>
           </div>
-          <div className="ws-chat">
-            <ErrorBoundary label="Chat">
-              <ChatPanel />
-            </ErrorBoundary>
+          <div className="ws-chat" data-area="right">
+            <RightArea />
           </div>
           {layout === "portrait" ? (
             <>
               <Splitter dir="h" style={{ bottom: g.below }} onDrag={(d) => setBelow(g.below - d)} onEnd={saveBelow} />
-              {panelOpen && <Splitter dir="v" style={{ left: g.leftCol, top: "auto", height: g.below }} onDrag={(d) => setLeft(g.panel + d)} onEnd={saveLeft} />}
+              {panelOpen && leftPanels && <Splitter dir="v" style={{ left: g.leftCol, top: "auto", height: g.below }} onDrag={(d) => setLeft(g.panel + d)} />}
             </>
           ) : (
             <>
-              {panelOpen && <Splitter dir="v" style={{ left: g.leftCol }} onDrag={(d) => setLeft(g.panel + d)} onEnd={saveLeft} />}
-              <Splitter dir="v" style={{ left: `calc(100% - ${g.chat}px)` }} onDrag={(d) => setRight(g.chat - d)} onEnd={saveRight} />
+              {panelOpen && leftPanels && <Splitter dir="v" style={{ left: g.leftCol }} onDrag={(d) => setLeft(g.panel + d)} />}
+              {rightPanels && <Splitter dir="v" style={{ left: `calc(100% - ${g.chat}px)` }} onDrag={(d) => setRight(g.chat - d)} />}
             </>
           )}
+          <FloatLayer />
+          <PanelWindows />
         </div>
       </div>
       <StatusBar />

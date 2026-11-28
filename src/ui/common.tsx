@@ -114,23 +114,27 @@ export function Menu({ trigger, children, align = "left", width, className }: { 
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  // the window the trigger is in: a panel in a window of its own opens its menus there
+  const doc = () => ref.current?.ownerDocument ?? document;
+  const win = () => doc().defaultView ?? window;
   /** close, and give focus back to the trigger unless something else (a dialog, a field) has taken it */
   const close = () => {
     setOpen(false);
     requestAnimationFrame(() => {
-      const a = document.activeElement;
-      if (!a || a === document.body || menuRef.current?.contains(a)) ref.current?.querySelector<HTMLElement>("button, [tabindex]")?.focus();
+      const a = doc().activeElement;
+      if (!a || a === doc().body || menuRef.current?.contains(a)) ref.current?.querySelector<HTMLElement>("button, [tabindex]")?.focus();
     });
   };
   const [pos, setPos] = useState<{ top: number; left: number; width: number; up: boolean } | null>(null);
   useLayoutEffect(() => {
     if (!open || !ref.current) return;
     const r = ref.current.getBoundingClientRect();
+    const W = win();
     // wide menus shrink to fit a narrow window
-    const w = Math.min(width ?? 240, window.innerWidth - 16);
-    const left = align === "right" ? Math.max(8, r.right - w) : Math.max(8, Math.min(window.innerWidth - w - 8, r.left));
+    const w = Math.min(width ?? 240, W.innerWidth - 16);
+    const left = align === "right" ? Math.max(8, r.right - w) : Math.max(8, Math.min(W.innerWidth - w - 8, r.left));
     // a trigger low on the screen (the dock, the message box) opens its menu upward when there is more room above
-    const below = window.innerHeight - r.bottom;
+    const below = W.innerHeight - r.bottom;
     const up = below < 280 && r.top > below;
     setPos({ top: up ? r.top - 6 : r.bottom + 6, left, width: w, up });
   }, [open, align, width]);
@@ -140,11 +144,12 @@ export function Menu({ trigger, children, align = "left", width, className }: { 
       if (!ref.current?.contains(e.target as Node) && !menuRef.current?.contains(e.target as Node)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
+    const W = win();
+    W.addEventListener("mousedown", onDown);
+    W.addEventListener("keydown", onKey);
     return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      W.removeEventListener("mousedown", onDown);
+      W.removeEventListener("keydown", onKey);
     };
   }, [open]);
   // into the menu as it opens, so arrow keys and Tab start inside it
@@ -163,7 +168,7 @@ export function Menu({ trigger, children, align = "left", width, className }: { 
               role="menu"
               style={{
                 position: "fixed",
-                ...(pos.up ? { bottom: window.innerHeight - pos.top, maxHeight: Math.round(pos.top) - 10 } : { top: pos.top, maxHeight: `calc(100dvh - ${Math.round(pos.top) + 10}px)` }),
+                ...(pos.up ? { bottom: win().innerHeight - pos.top, maxHeight: Math.round(pos.top) - 10 } : { top: pos.top, maxHeight: `calc(100dvh - ${Math.round(pos.top) + 10}px)` }),
                 left: pos.left,
                 width: pos.width,
                 overflowY: "auto",
@@ -179,7 +184,7 @@ export function Menu({ trigger, children, align = "left", width, className }: { 
             </motion.div>
           )}
         </AnimatePresence>,
-        document.body,
+        doc().body,
       )}
     </div>
   );

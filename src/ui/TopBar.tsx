@@ -15,6 +15,7 @@ import { ExportMenu } from "./ExportMenu";
 import { ThemeSwitch } from "./ThemeSwitch";
 import { SyncBadge } from "./Account";
 import { FindButton } from "./FindPalette";
+import { TaskSwitch } from "./TaskSwitch";
 
 export function TopBar() {
   const project = useProject((s) => s.current);
@@ -74,6 +75,7 @@ export function TopBar() {
       <div className="grow" />
       <Pipeline />
       <div className="grow" />
+      <TaskSwitch />
       <FindButton />
       <div className="tb-group">
         <button className="icon-btn" disabled={!undoN} onClick={undo} data-tip={`Undo (${mod}Z)`} aria-label="Undo">

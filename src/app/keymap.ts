@@ -4,7 +4,7 @@
 // "f", "shift+2", "mod+1" (mod is Ctrl, or ⌘ on a Mac), "alt+e", "space",
 // "f5", "?". Ctrl+K, Ctrl+S, undo and redo, / and Esc stay where they are.
 
-export type KeyGroup = "General" | "View" | "Tools";
+export type KeyGroup = "General" | "Layouts" | "View" | "Tools";
 
 export interface KeyCommand {
   id: string;
@@ -17,6 +17,10 @@ export const KEY_COMMANDS: KeyCommand[] = [
   { id: "voice", label: "Talk to Claude (Enter finishes, Esc cancels)", group: "General", keys: ["v"] },
   { id: "code", label: "Show design.kerf (again: back to the tab you were on)", group: "General", keys: ["c"] },
   { id: "shortcuts", label: "Show this sheet", group: "General", keys: ["?"] },
+  { id: "layout.model", label: "Modelling layout: parts and features, the overview and design.kerf", group: "Layouts", keys: ["alt+1"] },
+  { id: "layout.simulate", label: "Simulation layout: sizes, analyses, the checks beside the model", group: "Layouts", keys: ["alt+2"] },
+  { id: "layout.wire", label: "Wiring layout: the wiring, and the electronics beside the chat", group: "Layouts", keys: ["alt+3"] },
+  { id: "layout.make", label: "Making layout: how each part is made, and the parts list", group: "Layouts", keys: ["alt+4"] },
   { id: "fit", label: "Fit the model in view", group: "View", keys: ["f"] },
   { id: "view.iso", label: "Isometric view", group: "View", keys: ["1"] },
   { id: "view.front", label: "Front view", group: "View", keys: ["2"] },

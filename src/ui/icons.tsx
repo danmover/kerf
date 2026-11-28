@@ -385,6 +385,28 @@ export const Icon = {
       <path d="M6 18l-3 3V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2z" />
     </I>
   ),
+  /** a panel lifted off the frame: float it over the view */
+  Float: (p: P) => (
+    <I {...p}>
+      <rect x="3" y="7" width="13" height="13" rx="2" strokeDasharray="2.2 2.6" />
+      <rect x="8" y="3" width="13" height="12" rx="2" />
+      <path d="M8 6.5h13" />
+    </I>
+  ),
+  /** a window with an arrow out of it: open in a window of its own */
+  PopOut: (p: P) => (
+    <I {...p}>
+      <path d="M14 4h6v6M20 4l-8.5 8.5" />
+      <path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4" />
+    </I>
+  ),
+  /** an arrow into the frame's edge: dock it back */
+  DockIn: (p: P) => (
+    <I {...p}>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M3 15.5h18M12 6.5v6.5M9.2 10.4 12 13.2l2.8-2.8" />
+    </I>
+  ),
   /** a factory: how parts are made and what they cost */
   Factory: (p: P) => (
     <I {...p}>

@@ -7,6 +7,7 @@ import { useSettings, updateSettings, TERMS_VERSION, LIGHTING_IDS } from "./app/
 import { bindingOf, commandFor } from "./app/keymap";
 import { useProject, refreshProjects, onProjectOpen, flushPending, undo, redo } from "./app/project";
 import { useView, requestCamera, toggleCode, type ViewPreset } from "./app/view";
+import { setTask, type TaskId } from "./app/panels";
 import { viewport } from "./app/viewportApi";
 import { startEngine, useDesign } from "./core/engine";
 import { turns } from "./core/model";
@@ -199,6 +200,10 @@ function useShortcuts() {
       if (!cmd) return;
       if (binding !== null && /^(mod|alt)\+/.test(binding)) e.preventDefault();
       if (VIEW_COMMANDS[cmd]) return requestCamera(VIEW_COMMANDS[cmd]);
+      if (cmd.startsWith("layout.")) {
+        e.preventDefault();
+        return setTask(cmd.slice("layout.".length) as TaskId);
+      }
       switch (cmd) {
         case "shortcuts":
           e.preventDefault();

@@ -34,6 +34,9 @@ import { importStepFiles } from "../app/imports";
 import { followsPath, placeDesignHere, placePartHere } from "../app/placeDesign";
 import { CATALOG } from "../machine/catalog";
 import { catalogFindable } from "../app/catalogFind";
+import { dockHome, layoutNow, placeOf, resetTask, setTask, TASKS, usePanels } from "../app/panels";
+import { TASK_ICONS } from "./TaskSwitch";
+import { floatPanel } from "./panelDrag";
 import { DXF_ACCEPT, importDxfFiles, insertDxfIntoSketch, pickDxf } from "../app/dxf";
 import { TEMPLATES } from "../demos/templates";
 import { openDrawings, closeDrawings, useDrawings } from "../drawing/engine";
@@ -271,6 +274,21 @@ export function findItems(ctx: FindContext): FindItem[] {
     for (const t of LEFT_TABS) {
       const f = TAB_FIND[t.id];
       push({ id: `left:${t.id}`, group: "Panels", title: f?.title ?? cap(t.label), detail: f?.detail, keywords: f?.keywords, icon: t.icon, pane: "model", run: () => useView.setState({ leftTab: t.id }) });
+    }
+
+    // ── the layouts kept per task, and putting a panel somewhere else ──
+    const task = usePanels.getState().task;
+    TASKS.forEach((t, i) =>
+      push({ id: `layout:${t.id}`, group: "Panels", title: `${t.label} layout`, detail: t.detail, keywords: "layout workspace task arrange panels mode switch", icon: TASK_ICONS[t.id], tag: t.id === task ? "on" : undefined, keys: `Alt ${i + 1}`, run: () => setTask(t.id) }),
+    );
+    push({ id: "layout:reset", group: "Panels", title: "Put the panels back", detail: `The ${TASKS.find((t) => t.id === task)!.label.toLowerCase()} layout as Kerf sets it out`, keywords: "reset layout panels default restore dock arrange tidy", icon: <Icon.Undo size={14} />, run: () => resetTask() });
+    const here = layoutNow();
+    for (const t of [...DOCK_TABS, ...LEFT_TABS]) {
+      if (t.id === "code" || !(ctx.dockShown[t.id] ?? true)) continue;
+      const name = `the ${(TAB_FIND[t.id]?.title ?? t.label).toLowerCase()} panel`;
+      if (placeOf(here, t.id) === "float")
+        push({ id: `dock:${t.id}`, group: "Panels", title: `Dock ${name} again`, detail: "Back where it usually is", keywords: `dock panel back ${t.label}`, icon: <Icon.DockIn size={14} />, searchOnly: true, run: () => dockHome(t.id) });
+      else push({ id: `float:${t.id}`, group: "Panels", title: `Float ${name}`, detail: "Over the 3D view, to move and size as you like", keywords: `float panel undock window detach ${t.label}`, icon: <Icon.Float size={14} />, searchOnly: true, run: () => floatPanel(t.id) });
     }
 
     // ── branches ──

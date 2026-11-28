@@ -4,6 +4,9 @@
 // graph sit next to it, and design.kerf sits at the end of the row as the
 // file behind it all, one click (or C) away. Features add a tab with an
 // entry in DOCK_TABS, the way they add left-panel tabs through LEFT_TABS.
+//
+// The dock is the bottom area of the workspace's layout (app/panels): its tabs
+// can be pulled out to float or docked elsewhere, and other panels docked here.
 
 import { useEffect, useRef, type ReactNode } from "react";
 import { motion } from "framer-motion";
@@ -33,6 +36,9 @@ import { lineCol } from "../lang/lexer";
 import { ScriptGlyph, ScriptsPanel } from "./scripts/ScriptsPanel";
 import { useScripts } from "../scripts/runtime";
 import { useProject } from "../app/project";
+import { panelDef, useAreaIds } from "./panelDefs";
+import { PanelCount, PanelFrame } from "./FloatPanels";
+import { openPanelMenu, tabPointerDown } from "./panelDrag";
 
 export interface DockTabDef {
   id: string;
@@ -162,50 +168,61 @@ export const DOCK_TABS: DockTabDef[] = [
   { id: "code", label: "design.kerf", icon: <Icon.Code size={13} />, useBadge: useCodeBadge, Body: () => null, file: true },
 ];
 
-function TabButton({ t, active, onClick }: { t: DockTabDef; active: boolean; onClick: () => void }) {
-  const shown = t.useShown?.() ?? true;
-  const badge = t.useBadge?.() ?? null;
+/** A panel's tab in the dock's row (or the row beside the chat): pulled out of the row it floats, right-click offers every place it can go. */
+export function TabButton({ id, active, onClick, movable = true, layoutId = "dock-tab" }: { id: string; active: boolean; onClick: () => void; movable?: boolean; layoutId?: string }) {
+  const t = panelDef(id)!;
   const ref = useRef<HTMLButtonElement>(null);
   // a tab opened from elsewhere (Find, a button) scrolls into the row's view
   useEffect(() => {
     if (active) ref.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [active]);
-  if (!shown) return null;
   return (
-    <button ref={ref} role="tab" aria-selected={active} data-tab={t.id} className={`tab ${t.file ? "file-tab" : ""} ${active ? "active" : ""}`} onClick={onClick}>
+    <button
+      ref={ref}
+      role="tab"
+      aria-selected={active}
+      data-tab={t.id}
+      className={`tab ${t.file ? "file-tab" : ""} ${active ? "active" : ""}`}
+      onClick={onClick}
+      onPointerDown={movable ? (e) => tabPointerDown(e, id) : undefined}
+      onContextMenu={
+        movable
+          ? (e) => {
+              e.preventDefault();
+              openPanelMenu({ x: e.clientX, y: e.clientY }, id);
+            }
+          : undefined
+      }
+    >
       {t.icon}
       {t.label}
-      {badge?.count !== undefined && (
-        <span key={badge.count} className={`count ${badge.tone ?? ""}`}>
-          {badge.count}
-        </span>
-      )}
-      {active && <motion.div layoutId="dock-tab" className="tab-line" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
+      <PanelCount def={t} />
+      {active && <motion.div layoutId={layoutId} className="tab-line" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
     </button>
   );
 }
 
-export function Dock({ projectKey }: { projectKey: string }) {
+export function Dock({ projectKey, homeOnly = false }: { projectKey: string; homeOnly?: boolean }) {
   const tab = useView((s) => s.dockTab);
   const open = useView((s) => s.dockOpen);
   const model = useDesign((s) => s.model);
   const source = useDesign((s) => s.source);
   const errors = model?.diagnostics.filter((d) => d.severity === "error") ?? [];
-  // DOCK_TABS never changes, so these hooks always run in the same order
-  const shown = DOCK_TABS.map((t) => t.useShown?.() ?? true);
-  const current = DOCK_TABS.some((t, i) => t.id === tab && shown[i]) ? tab : "overview";
+  // the panels the layout docks here (on a phone, the dock's own)
+  const ids = useAreaIds("bottom", homeOnly);
+  const current = ids.includes(tab) ? tab : ids.includes("overview") ? "overview" : ids[0];
   const set = (t: string) => useView.setState({ dockTab: t, dockOpen: true });
-  const main = DOCK_TABS.filter((t) => !t.file);
-  const files = DOCK_TABS.filter((t) => t.file);
-  const def = DOCK_TABS.find((t) => t.id === current)!;
-  const Body = def.Body;
+  const main = ids.filter((id) => !panelDef(id)?.file);
+  const files = ids.filter((id) => panelDef(id)?.file);
+  const def = current ? panelDef(current) : undefined;
+  const hasCode = ids.includes("code");
   const click = (id: string) => (current === id && open ? useView.setState({ dockOpen: false }) : set(id));
   return (
-    <div className="dock">
+    <div className="dock" data-area={homeOnly ? undefined : "bottom"}>
       <div className="dock-head">
         <div className="tabs" role="tablist">
-          {main.map((t) => (
-            <TabButton key={t.id} t={t} active={current === t.id && open} onClick={() => click(t.id)} />
+          {main.map((id) => (
+            <TabButton key={id} id={id} active={current === id && open} onClick={() => click(id)} movable={!homeOnly} />
           ))}
         </div>
         <div className="grow" />
@@ -215,8 +232,8 @@ export function Dock({ projectKey }: { projectKey: string }) {
           </button>
         )}
         <div className="tabs file-tabs" role="tablist">
-          {files.map((t) => (
-            <TabButton key={t.id} t={t} active={current === t.id && open} onClick={() => click(t.id)} />
+          {files.map((id) => (
+            <TabButton key={id} id={id} active={current === id && open} onClick={() => click(id)} movable={!homeOnly} />
           ))}
         </div>
         <button className="icon-btn sm" style={{ alignSelf: "center" }} onClick={() => useView.setState({ dockOpen: !open })} aria-label={open ? "Collapse panel" : "Expand panel"} data-tip={open ? "Collapse" : "Expand"}>
@@ -227,12 +244,14 @@ export function Dock({ projectKey }: { projectKey: string }) {
       </div>
       {open && (
         <div className="dock-body">
-          <div className={`dock-file ${current === "code" ? "shown" : ""}`} style={{ display: current === "code" ? "block" : "none", position: "absolute", inset: 0 }}>
-            <CodeEditor key={projectKey} shown={current === "code"} />
-          </div>
-          {!def.file && (
+          {hasCode && (
+            <div className={`dock-file ${current === "code" ? "shown" : ""}`} style={{ display: current === "code" ? "block" : "none", position: "absolute", inset: 0 }}>
+              <CodeEditor key={projectKey} shown={current === "code"} />
+            </div>
+          )}
+          {def && !def.file && (
             <div key={current} className="dock-pane">
-              <Body />
+              {def.home === "bottom" ? <def.Body filter="" /> : <PanelFrame def={def} />}
             </div>
           )}
         </div>

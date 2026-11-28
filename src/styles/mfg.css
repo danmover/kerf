@@ -114,6 +114,21 @@
   }
 }
 
+/* a narrow checks panel (docked beside the view, or floating): the process picker takes a line of its own */
+@container (max-width: 360px) {
+  .mfg-card {
+    margin: 10px 10px 4px;
+    padding: 8px 10px 6px;
+  }
+  .mfg-row {
+    grid-template-columns: 1fr auto;
+  }
+  .mfg-select {
+    grid-column: 1 / -1;
+    order: 3;
+  }
+}
+
 /* a fix Kerf has tried on a copy of the design (TriedFix.tsx) */
 .tried-fix {
   display: flex;

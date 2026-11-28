@@ -38,7 +38,7 @@ const EDITOR: Row[] = [
   [[mod, "Space"], "Autocomplete in the editor"],
 ];
 
-const GROUPS: KeyGroup[] = ["General", "View", "Tools"];
+const GROUPS: KeyGroup[] = ["General", "Layouts", "View", "Tools"];
 const LABEL = new Map(KEY_COMMANDS.map((c) => [c.id, c.label]));
 const caps = (b: string) => keyCaps(b, isMac).join(" ");
 

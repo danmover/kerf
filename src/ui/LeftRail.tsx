@@ -5,17 +5,20 @@
 
 import { motion } from "framer-motion";
 import { useView } from "../app/view";
-import { LEFT_TABS } from "./LeftPanel";
+import { panelDef, useAreaIds } from "./panelDefs";
+import { PanelCount } from "./FloatPanels";
 import { Icon } from "./icons";
 
 export function LeftRail({ open, onOpen }: { open: boolean; onOpen: (open: boolean) => void }) {
   const active = useView((s) => s.leftTab);
+  // the panels the layout docks on the left, wherever they came from
+  const tabs = useAreaIds("left").map((id) => panelDef(id)!);
   return (
     <nav className="lp-rail" aria-label="Model panel">
       <button className={`lp-rail-fold ${open ? "open" : ""}`} onClick={() => onOpen(!open)} aria-expanded={open} aria-label={open ? "Fold the model panel away" : "Open the model panel"}>
         <Icon.PanelLeft size={17} />
       </button>
-      {LEFT_TABS.map((t) => {
+      {tabs.map((t) => {
         const on = open && t.id === active;
         return (
           <button
@@ -30,10 +33,12 @@ export function LeftRail({ open, onOpen }: { open: boolean; onOpen: (open: boole
           >
             <span className="lp-rail-icon">
               {t.icon}
-              {t.Count && (
+              {t.Count ? (
                 <span className="lp-rail-count">
                   <t.Count />
                 </span>
+              ) : (
+                <PanelCount def={t} look="lp" />
               )}
             </span>
             <span className="lp-rail-label">{t.label}</span>
