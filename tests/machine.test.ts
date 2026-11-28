@@ -372,9 +372,13 @@ describe("sand tunneller", () => {
   }
 
   it("builds every part with no interference, blocked screws or failed checks", async () => {
-    const r = await fullCheck(TUNNELLER);
+    // with the cables routed, as the app does after the other checks: none has to pass through a part (the feedback
+    // supply to the steering actuator used to cut through the top shelf, gathered into one cable with the two motor
+    // wires that start on the shelf's other side)
+    const r = await fullCheck(TUNNELLER, { wiring: true });
     expect([...r.buildErrors.values()]).toEqual([]);
     expect(problems(r.report, ["fail"])).toEqual([]);
+    expect(r.wiring!.findings!.cableHits.filter((c) => c.through)).toEqual([]);
     // the only warnings are print advice: supports under the screw flights and overhangs, supports deep inside the
     // long body tubes, a hairline gap that prints closed, and thin skins where the screw-access channels and
     // inserts sit close to the surface of the nose and tail

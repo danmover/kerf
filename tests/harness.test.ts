@@ -8,7 +8,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { evaluate } from "../src/lang/evaluator";
 import { buildHarness, routeRequests } from "../src/machine/harness/harness";
-import { routeCables, type RouteGeometry } from "../src/machine/harness/route";
+import { endsSee, routeCables, type RouteGeometry } from "../src/machine/harness/route";
+import { Solids } from "../src/machine/harness/solids";
 import { cutLength, wireList } from "../src/machine/wiring";
 
 const demo = (name: string) => evaluate(readFileSync(join(__dirname, `../src/demos/${name}.kerf`), "utf8"));
@@ -91,6 +92,53 @@ describe("wiring harness", () => {
     // over the top or round an end: well over the 120 mm straight line
     expect(w.length).toBeGreaterThan(160);
     for (const p of w.points) expect(Math.abs(p[0]) > 5 || Math.abs(p[1]) > 60 || p[2] > 80).toBe(true);
+  });
+
+  it("does not gather wires into one cable when a shelf stands between their ends", () => {
+    // two boards 20 mm apart, one on a shelf and one under it, each with a wire to the same far plug: as one cable,
+    // one of the two would have to pass through the shelf to join the other
+    const lo: [number, number, number] = [-60, -25, 0];
+    const hi: [number, number, number] = [60, 25, 1.5];
+    const res = routeCables({
+      geos: [boxGeo(lo, hi)],
+      placed: [{ geo: 0, m: IDENTITY }],
+      wires: [
+        { id: "over", a: { p: [0, 0, 12], dir: [0, 0, 1] }, b: { p: [-150, 0, 2], dir: [1, 0, 0] }, d: 1.3 },
+        { id: "under", a: { p: [0, 4, -8], dir: [0, 0, 1] }, b: { p: [-150, 3, 2], dir: [1, 0, 0] }, d: 1.3 },
+      ],
+    });
+    expect(res.wires.map((w) => w.id).sort()).toEqual(["over", "under"]);
+    for (const w of res.wires) {
+      expect(w.through).toBe(0);
+      for (let i = 1; i < w.points.length; i++) {
+        const [a, b] = [w.points[i - 1], w.points[i]];
+        const n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) / 0.25));
+        for (let k = 0; k <= n; k++) {
+          const q = [0, 1, 2].map((j) => a[j] + ((b[j] - a[j]) * k) / n);
+          const inside = [0, 1, 2].every((j) => q[j] > lo[j] + 0.05 && q[j] < hi[j] - 0.05);
+          expect(inside, `${w.id} passes through the shelf at ${q.map((x) => x.toFixed(1)).join(", ")}`).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("lets ends see each other over a low part between them, but not through a shelf", () => {
+    const up: [number, number, number] = [0, 0, 1];
+    // a motor's two tabs either side of a 3 mm rib on its end cap: one cable
+    const rib = new Solids([boxGeo([-1, -10, 0], [1, 10, 3]), boxGeo([-20, -20, -6], [20, 20, 0])], [
+      { geo: 0, m: IDENTITY },
+      { geo: 1, m: IDENTITY },
+    ]);
+    expect(endsSee(rib)({ p: [-4, 0, 2], dir: up }, { p: [4, 0, 2], dir: up })).toBe(true);
+    // nothing between them at all
+    expect(endsSee(rib)({ p: [-4, 8, 6], dir: up }, { p: [4, 8, 6], dir: up })).toBe(true);
+    // one on a shelf, one 6 mm under it
+    const shelf = new Solids([boxGeo([-60, -25, 0], [60, 25, 1.5])], [{ geo: 0, m: IDENTITY }]);
+    expect(endsSee(shelf)({ p: [0, 0, 12], dir: up }, { p: [0, 4, -8], dir: up })).toBe(false);
+    // and one under it with room above its lead: still the shelf between them
+    expect(endsSee(shelf)({ p: [0, 0, 12], dir: up }, { p: [0, 4, -14], dir: up })).toBe(false);
+    // side by side under the shelf
+    expect(endsSee(shelf)({ p: [0, 0, -8], dir: up }, { p: [0, 4, -8], dir: up })).toBe(true);
   });
 
   it("routes every printer cable and the wire list takes the routed lengths", () => {

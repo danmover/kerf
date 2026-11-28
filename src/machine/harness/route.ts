@@ -902,7 +902,7 @@ export function routeWithField(input: RouteInput, solids?: Solids): { result: Ro
 
   const search = new Search(grid, sol);
   // wires that start together and end together are one cable: the search routes it once, as thick as all of them
-  const paths = bundles(input.wires).map((cable) => {
+  const paths = bundles(input.wires, endsSee(sol)).map((cable) => {
     const w = cable.trunk;
     // a crossing point in the free space the cable's ends are in (not a sealed pocket beside the bearing)
     const reach = w.via?.length ? search.ends(w, cable.stub).map((c) => grid.freeComp()[c]) : [];
@@ -1359,6 +1359,23 @@ const unit = (v: V3): V3 => {
 };
 
 /** Wires routed as one cable (one wire on its own is a cable of one). */
+/**
+ * Whether two cable ends see each other: no part stands between them, or only something low that both clear a little
+ * further out the way their leads leave (a part on the board both are soldered to, a rib between a motor's tabs).
+ */
+export function endsSee(sol: Solids): (a: RouteEnd, b: RouteEnd) => boolean {
+  const clear = (p: V3, q: V3) => {
+    const len = dist(p, q);
+    return len < 1e-6 || !sol.raycast(p, [(q[0] - p[0]) / len, (q[1] - p[1]) / len, (q[2] - p[2]) / len], len);
+  };
+  return (a, b) => {
+    if (clear(a.p, b.p)) return true;
+    const pa = add(a.p, a.dir, BEND_MIN);
+    const pb = add(b.p, b.dir, BEND_MIN);
+    return clear(a.p, pa) && clear(b.p, pb) && clear(pa, pb);
+  };
+}
+
 interface Cable {
   /** the wires, as indices into the list routed; the others' ends are measured from the first one's */
   members: number[];
@@ -1379,9 +1396,11 @@ interface Cable {
 /**
  * Gather the wires into cables. Wires whose ends are close together at both ends (and leave the same way, cross the
  * same pivots and keep out of the same sweeps) are the conductors of one cable, whatever they are: a servo's lead, a
- * motor's three phases, the four wires of a sensor. The rest are cables of one.
+ * motor's three phases, the four wires of a sensor. The rest are cables of one. Ends that are close but cannot see
+ * each other (`sees`) are not together: a wire soldered under a shelf and one soldered on top of it start a few
+ * millimetres apart with the shelf between them, and gathered into one cable one of them would have to cut through it.
  */
-function bundles(wires: RouteWire[]): Cable[] {
+function bundles(wires: RouteWire[], sees?: (a: RouteEnd, b: RouteEnd) => boolean): Cable[] {
   const bendOf = (d: number) => Math.max(BEND_MIN, BEND * d);
   const way = (w: RouteWire, flipped: boolean) => {
     const via = (w.via ?? []).map((v) => [...v.at, ...v.axis, ...(v.here ? v.c : [])].map((x) => Math.round(x * 10)).join(","));
@@ -1422,6 +1441,8 @@ function bundles(wires: RouteWire[]): Cable[] {
         if (Math.max(dist(wa.p, ref.a.p), dist(wb.p, ref.b.p)) > SPAN) continue;
         if (dot(wa.dir, ref.a.dir) < 0.3 || dot(wb.dir, ref.b.dir) < 0.3) continue;
         if (way(w, flipped) !== way(ref, false)) continue;
+        if (sees && !members.some((m, k) => (flip[k] ? sees(wa, wires[m].b) : sees(wa, wires[m].a)))) continue;
+        if (sees && !members.some((m, k) => (flip[k] ? sees(wb, wires[m].a) : sees(wb, wires[m].b)))) continue;
         members.push(j);
         flip.push(flipped);
         taken[j] = 1;
