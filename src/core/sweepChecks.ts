@@ -13,7 +13,8 @@
 // and simulation are.
 
 import { turns, type EvalPart, type Model, type Motion } from "./model";
-import type { CheckItem } from "./checks";
+import type { CheckItem, FixIdea } from "./checks";
+import { moveOffAxisIdea } from "./fixIdeas";
 import type { ChecksResult } from "../kernel/protocol";
 import type { MeshData } from "../kernel/build";
 import { closedSurface } from "../kernel/apart";
@@ -1976,8 +1977,12 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
     const both = turns(B.motion);
     const radial = radialFix(A, B, r.at);
     let fix: string;
+    let tryFix: FixIdea[] = [];
     if (radial) {
       const out = fmtNum(radial.reach - radial.inner + 1, 1);
+      // the part hit moved out from the axis there by as much (a move that brings its other side into the path, or
+      // leaves it unfastened, fails the trial and is not offered)
+      if (A.motion) tryFix = moveOffAxisIdea(B.p, r.at, A.motion.origin, A.motion.axis, Math.round((radial.reach - radial.inner + 1) * 10) / 10);
       fix = `${A.p.name} sweeps out to ${fmtNum(radial.reach, 1)} mm from its axis where it meets ${B.p.name}, and ${B.p.name} comes in to ${fmtNum(radial.inner, 1)} mm. Keep ${B.p.name} at least ${fmtNum(radial.reach + 1, 1)} mm from the axis there (move it out ${out} mm or cut a pocket in it), trim ${A.p.name} to under ${fmtNum(Math.max(0, radial.inner - 1), 1)} mm from the axis there, or move one of them along the axis so they no longer share that band.`;
     } else if (both) {
       fix = `${A.p.name} and ${B.p.name} move differently and meet at ${when(A, r.deg)}. Space them apart along the direction they close (at least ${fmtNum(r.depth + 1, 1)} mm more), shorten the one that reaches into the other's path, or change the travel (crank throw, rod length, swing) so they pass clear. The motion preview at that angle shows where.`;
@@ -1998,6 +2003,7 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
       at: r.at,
       deg: r.deg,
       figure: `${fmtNum(r.depth, 1)} mm in`,
+      ...(tryFix.length ? { tryFix } : {}),
       basis: "geometry",
     });
   }

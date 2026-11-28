@@ -19,6 +19,7 @@ import { useChat, sendMessage } from "../ai/chat";
 import { openSpot } from "../app/spot";
 import { useApiKey } from "./ChatPanel";
 import { openAnalysis } from "./AnalysisPanel";
+import { TriedFix, triedWords } from "./TriedFix";
 
 export const CATEGORY_LABEL: Record<string, string> = {
   brief: "Brief",
@@ -58,7 +59,7 @@ function fixRequest(i: CheckItem, model: Model | null) {
   const part = i.category === "process" ? model?.parts.find((p) => p.id === i.parts?.[0]) : undefined;
   const how = part?.process ? ` for ${PROCESSES[part.process.id].label}` : "";
   const at = i.at && !/near \(/.test(i.detail) ? ` It is at (${i.at.map((v) => fmtNum(v, 1)).join(", ")})${i.deg !== undefined ? " with the mechanism at that moment" : ""}.` : "";
-  return `Fix this ${i.status === "fail" ? "failing check" : "warning"}${how}: ${i.title} (${i.detail}).${at}${i.fix ? ` Suggested fix: ${i.fix}` : ""}`;
+  return `Fix this ${i.status === "fail" ? "failing check" : "warning"}${how}: ${i.title} (${i.detail}).${at}${i.fix ? ` Suggested fix: ${i.fix}` : ""}${triedWords(i)}`;
 }
 
 export function ChecksPanel() {
@@ -182,6 +183,7 @@ export function ChecksPanel() {
                     </div>
                     <div className="detail">{i.detail}</div>
                     {i.fix && <CheckFix item={i} />}
+                    {focusCheck === i.id && (i.status === "fail" || i.status === "warn") && <TriedFix item={i} />}
                     {i.category === "requirement" && i.uses && (
                       <div className="row" style={{ gap: 4, marginTop: 3, flexWrap: "wrap" }}>
                         {i.uses.map((u) => (

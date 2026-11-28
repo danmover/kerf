@@ -16,6 +16,7 @@ import { composeReport, registerReportPass, type ReportContext } from "./reportP
 import { during } from "../app/stalls";
 import { prepareFits } from "../analysis/fits/report";
 import { prepareHolds } from "./holds";
+import { sweepChecks, type SweepInputs } from "./sweepChecks";
 import { awaiting, breathe, inSlices, pacer } from "./slices";
 import type { Conflict } from "./feasibility";
 import type { EvalPart, Model } from "./model";
@@ -247,6 +248,126 @@ export function setSource(src: string, opts: { force?: boolean } = {}): Model {
 /** Evaluate without committing (used by the AI to preview an edit). */
 export function evaluateOnly(src: string): Model {
   return evaluate(src, { parsed: parse(src) });
+}
+
+/** How long one slice of a trial's motion sweep may run, ms (as the live sweep's, sweepRuntime.ts). */
+const TRIAL_SLICE_MS = 40;
+
+/**
+ * The report a changed design would get, worked out without showing it, so that a fix can be tried before it is
+ * offered (fixTrials.ts). What the open design has built is used as it is and only what is new is built (a shorter
+ * screw), in the design's own kernel, which keeps its answers for pairs of parts that have not moved; the moving parts
+ * are swept a slice at a time. The checks that follow the open design as it runs (wiring routes, simulations,
+ * analyses) are left out. Null when the design changes meanwhile, `wanted` turns false, or the change does not read,
+ * build or check.
+ */
+export async function trialReport(src: string, wanted: () => boolean): Promise<{ report: CheckReport; model: Model; steps: Record<string, number> } | null> {
+  const rev = get().rev;
+  const still = () => wanted() && get().rev === rev;
+  // what the trial's time went on, each from the end of the one before, ms
+  const steps: Record<string, number> = {};
+  let tStep = performance.now();
+  const mark = (name: string) => {
+    const now = performance.now();
+    steps[name] = Math.round(now - tStep);
+    tStep = now;
+  };
+  let parsed: ReturnType<typeof parse>;
+  let model: Model;
+  try {
+    parsed = parse(src);
+    model = evaluate(src, { parsed });
+  } catch {
+    return null;
+  }
+  if (model.diagnostics.some((d) => d.severity === "error")) return null;
+  mark("read");
+  try {
+    await kernel.ready();
+  } catch {
+    return null;
+  }
+  if (!still()) return null;
+  const byHash = uniqueParts(model);
+  const todo = [...byHash.values()].filter((p) => lost.has(p.hash) || !meshes.get(p.hash)?.preview);
+  if (todo.length) {
+    let failed = false;
+    const job = kernel.build(
+      todo.map((p) => ({ hash: p.hash, recipe: p.recipe, label: p.label })),
+      "preview",
+      (r: PartResult) => {
+        // kept by geometry, so the design has it at once if the change is made; one already shown stays as it is
+        if (lost.delete(r.hash) && meshes.get(r.hash)) return;
+        if (!meshes.get(r.hash)?.preview) meshes.set(r.hash, { ...meshes.get(r.hash), preview: r.mesh, volume: r.volume, bbox: r.bbox, rev: get().rev });
+      },
+      () => (failed = true),
+    );
+    const r = await awaiting(job.done);
+    if (r.cancelled || failed || !still()) return null;
+  }
+  mark("build");
+  const built = new Set([...byHash.keys()].filter((h) => meshes.get(h)?.preview));
+  let result: ChecksResult;
+  try {
+    result = await awaiting(kernel.checks(buildChecksRequest(model, built)));
+  } catch {
+    return null;
+  }
+  if (!still()) return null;
+  mark("kernel");
+  // the making checks: kept by geometry and rules, so only a part changed in shape or in how it is made is asked
+  const machines = userMachines();
+  const probes = processProbes(model, built, machines);
+  const need = probes.filter((p) => !processKept.has(probeKey(p)));
+  if (need.length) {
+    try {
+      const answers = await kernel.process(need);
+      answers.forEach((a, i) => keepProcess(probeKey(need[i]), a));
+    } catch {
+      return null;
+    }
+    if (!still()) return null;
+  }
+  const process: Record<string, ProcessResult> = {};
+  for (const p of probes) {
+    const kept = processKept.get(probeKey(p));
+    if (kept) process[p.id] = kept;
+  }
+  mark("process");
+  await prepareFits(model, still);
+  mark("fits");
+  await prepareHolds(model, meshOf, still);
+  mark("holds");
+  if (!still()) return null;
+  const pace = pacer();
+  const geoModel = pace.step(() => (model.geoQueries.length ? evaluate(src, { parsed, geo: result.geo }) : null));
+  let sweep: SweepInputs | null = null;
+  const base = pace.step(() =>
+    during("checks: a fix tried", () =>
+      assembleReport(model, { geoModel, kernel: result, buildErrors: new Map(), geom: (h) => meshes.get(h), mesh: meshOf, sweepLater: (s) => (sweep = s) }),
+    ),
+  );
+  await pace.pause();
+  mark("report");
+  const swept: CheckItem[] = [];
+  const s = sweep as SweepInputs | null;
+  if (s) {
+    for (;;) {
+      if (!still()) return null;
+      const items = sweepChecks(s.model, s.holds, s.kernel, s.mesh, s.ignore, TRIAL_SLICE_MS);
+      if (!items.some((i) => i.id === "sweep:partial")) {
+        swept.push(...items);
+        break;
+      }
+      await breathe();
+    }
+  }
+  mark("sweep");
+  if (!still()) return null;
+  const ctx: ReportContext = { model, live: false, rev: 0, buildErrors: new Map(), process, machines, src };
+  const report = pace.step(() => during("checks: a fix tried", () => composeReport({ ...base, items: [...base.items, ...swept] }, ctx)));
+  mark("passes");
+  return { report, model: geoModel ?? model, steps };
 }
 
 /** The kernel's lists of built solids' faces, by geometry hash (the mate tool asks before any mate needs them). */

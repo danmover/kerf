@@ -21,7 +21,7 @@ import { carriedGroups, findHolds, type MeshLookup } from "./holds";
 import { completeChecks } from "./completeChecks";
 import { holdChecks } from "./holdChecks";
 import { linkChecks } from "./linkChecks";
-import { stashSweep, sweepChecks } from "./sweepChecks";
+import { stashSweep, sweepChecks, type SweepInputs } from "./sweepChecks";
 import { stabilityChecks } from "./stability";
 import { gravityChecks, gravityHolds, gravityLoads } from "./gravityChecks";
 import { roundBeltChecks } from "./roundBeltChecks";
@@ -32,6 +32,7 @@ import { chainChecks } from "./chainChecks";
 import { uciChecks } from "./uciChecks";
 import type { SettingValue } from "../mfg/types";
 import { hexBody, hexPockets, type Hexagon } from "../mfg/dfa";
+import { moveOutIdeas } from "./fixIdeas";
 import { cylEnd, cylMid, lineDistance, partCylinders } from "../analysis/fits/geometry";
 
 export type CheckCategory =
@@ -82,7 +83,19 @@ export interface CheckItem {
   deg?: number;
   /** the number that matters, short, against its limit where it has one: "0.8 mm in", "0.83 mm wall, 1.2 needed" */
   figure?: string;
+  /** changes that should cure it, tried on a copy of the design before one is offered (fixTrials.ts), best first */
+  tryFix?: FixIdea[];
 }
+
+/**
+ * A change a finding expects to cure it, made to the design's source and checked before it is offered: a screw (every
+ * copy its block places) at a length; a hex outline in a part (the one `af` across the flats) turned more by its rot:;
+ * a part's block moved.
+ */
+export type FixIdea =
+  | { k: "screw-length"; block: string; length: number }
+  | { k: "turn-hex"; block: string; af: number; deg: number }
+  | { k: "move"; block: string; by: V3; grown?: number };
 
 /** One-click fixes: for now, a setting of a part's manufacturing process (print upside down, add a setup). */
 export type CheckAction = { kind: "process-setting"; label: string; part: string; setting: string; value: SettingValue };
@@ -242,8 +255,11 @@ export interface ReportInputs {
   geom?: GeomLookup;
   /** part meshes by geometry hash, to measure what each screw clamps */
   mesh?: MeshLookup;
-  /** leave the motion sweep to the live sweep pass (sweepRuntime), which works through it a slice at a time */
-  sweepLater?: boolean;
+  /**
+   * leave the motion sweep to the live sweep pass (sweepRuntime), which works through it a slice at a time; or hand
+   * its inputs to the caller, which does the same for a design it is trying (engine.ts trialReport)
+   */
+  sweepLater?: boolean | ((s: SweepInputs) => void);
 }
 
 /**
@@ -439,6 +455,9 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
           margin: -i.depth,
           at: i.center,
           figure: `turned ${deg}°, corners ${fmtNum(turned.by, 2)} mm in`,
+          // the pocket's hexagon turned by that much (the other way too, should its sketch be drawn mirrored: 30° is
+          // the same either way)
+          ...(turned.in.kind === "part" ? { tryFix: turnIdeas(turned.in.name, turned.af, turned.rot) } : {}),
           basis: "geometry",
         });
         continue;
@@ -459,6 +478,7 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
           margin: -i.depth,
           at: i.center,
           figure: `${by} mm too long`,
+          ...screwIdea(tip),
           basis: "geometry",
         });
         continue;
@@ -477,6 +497,7 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
           margin: -i.depth,
           at: i.center,
           figure: `${fmtNum(i.depth, 2)} mm in, touching is under ${fmtNum(limits.touch, 2)}`,
+          ...ideas(moveOutIdeas(i.mesh, i.depth, partsById.get(i.a), partsById.get(i.b), geom)),
           basis: "geometry",
         });
         continue;
@@ -493,6 +514,7 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
         margin: Number.isFinite(i.depth) ? -i.depth : undefined,
         at: i.center,
         ...(Number.isFinite(i.depth) ? { figure: `${fmtNum(i.depth, 2)} mm in, ${fmtNum(limits.clash, 2)} at most` } : {}),
+        ...ideas(moveOutIdeas(i.mesh, i.depth, partsById.get(i.a), partsById.get(i.b), geom)),
         basis: "geometry",
       });
     }
@@ -591,7 +613,8 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
   items.push(...alone(model, "links"));
   if (kernel && inputs.mesh) {
     const sweep = { model, holds, kernel, mesh: inputs.mesh, ignore: contactPairs(model) };
-    if (inputs.sweepLater) stashSweep(sweep);
+    if (typeof inputs.sweepLater === "function") inputs.sweepLater(sweep);
+    else if (inputs.sweepLater) stashSweep(sweep);
     else items.push(...sweepChecks(sweep.model, sweep.holds, sweep.kernel, sweep.mesh, sweep.ignore));
     items.push(...stabilityChecks(model, holds, kernel, inputs.mesh, volumeOf));
     items.push(...gravityChecks(model, holds, kernel, inputs.mesh, volumeOf));
@@ -632,16 +655,20 @@ const dirName = (d: V3) => {
 };
 
 /** What to do about a screw that bottoms out: the length that fits, and a deeper hole where the hole is ours to make. */
-function bottomsFix(tip: { screw: EvalPart; in: EvalPart; by: number }): string {
+/** The longest a screw that bottoms out could be (half a millimetre left past its tip, as a blind hole wants), and the longest sold for its head and thread that is no longer. */
+function bottomsLength(tip: { screw: EvalPart; by: number }): { fits: number; best?: number } {
   const f = tip.screw.fastener;
-  const size = f?.size ?? "screw";
-  // half a millimetre is left past the tip, as a blind hole wants
   const fits = f?.length ? Math.floor((f.length - tip.by - 0.5) * 10 + 1e-6) / 10 : 0;
-  // the longest that is sold, for its head and thread
   const t = threadSpec(f?.size);
   const head = HEAD_TYPES.find((h) => h === f?.head);
   const sold = t && head && fits > 0 ? stockLengths(head as HeadType, t).filter((L) => L <= fits + 1e-6) : [];
-  const best = sold.length ? sold[sold.length - 1] : undefined;
+  return { fits, best: sold.length ? sold[sold.length - 1] : undefined };
+}
+
+function bottomsFix(tip: { screw: EvalPart; in: EvalPart; by: number }): string {
+  const f = tip.screw.fastener;
+  const size = f?.size ?? "screw";
+  const { fits, best } = bottomsLength(tip);
   const shorter = best
     ? `Use an ${size}×${fmtNum(best, 1)} here (this one is ${fmtNum(f!.length!, 1)} mm long, and ${fmtNum(fits, 1)} mm is the most that fits)`
     : fits > 0
@@ -652,13 +679,29 @@ function bottomsFix(tip: { screw: EvalPart; in: EvalPart; by: number }): string 
   return `${shorter}, or make the hole in ${tip.in.name} at least ${fmtNum(tip.by + 0.5, 1)} mm deeper: a blind hole wants half a millimetre or more past the screw's tip.`;
 }
 
+const ideas = (list: FixIdea[]): { tryFix?: FixIdea[] } => (list.length ? { tryFix: list } : {});
+
+/** A screw that bottoms out, the longest sold that fits: every copy its block places changes, and the trial checks them all. */
+function screwIdea(tip: { screw: EvalPart; by: number }): { tryFix?: FixIdea[] } {
+  const { best } = bottomsLength(tip);
+  return best && tip.screw.libKind === "screw" ? { tryFix: [{ k: "screw-length", block: tip.screw.name, length: best }] } : {};
+}
+
+function turnIdeas(block: string, af: number, rot: number): FixIdea[] {
+  // a hexagon turned 30° one way is turned 30° the other
+  const deg = Math.abs(Math.abs(rot) - 30) < 0.01 ? 30 : Math.round(rot * 100) / 100;
+  const ideas: FixIdea[] = [{ k: "turn-hex", block, af, deg }];
+  if (Math.abs(Math.abs(deg) - 30) > 0.5) ideas.push({ k: "turn-hex", block, af, deg: -deg });
+  return ideas;
+}
+
 /**
  * When an overlap is a nut (or another hex-bodied part) in a hex pocket that fits it across the flats but is turned
  * from it, so its corners stand into the pocket's walls: the nut, the part with the pocket, the least turn that lines
  * them up (degrees, at most 30; `rot` the same turn of the pocket about its axis, with its sign) and how far its
  * corners stand in.
  */
-function turnedInPocket(a: EvalPart | undefined, b: EvalPart | undefined, pocketsOf: (p: EvalPart) => Hexagon[]): { nut: EvalPart; in: EvalPart; turn: number; rot: number; by: number } | null {
+function turnedInPocket(a: EvalPart | undefined, b: EvalPart | undefined, pocketsOf: (p: EvalPart) => Hexagon[]): { nut: EvalPart; in: EvalPart; turn: number; rot: number; by: number; af: number } | null {
   for (const [nut, host] of [
     [a, b],
     [b, a],
@@ -680,7 +723,7 @@ function turnedInPocket(a: EvalPart | undefined, b: EvalPart | undefined, pocket
       const turn = Math.min(ang, 60 - ang);
       // a corner of the nut against the pocket's wall there (the pocket's flats are 30° from its corners)
       const by = hex.af / Math.sqrt(3) - pk.af / 2 / Math.cos(((30 - turn) * Math.PI) / 180);
-      if (by > 0.02) return { nut, in: host, turn, rot: ang <= 30 ? ang : ang - 60, by };
+      if (by > 0.02) return { nut, in: host, turn, rot: ang <= 30 ? ang : ang - 60, by, af: pk.af };
     }
   }
   return null;

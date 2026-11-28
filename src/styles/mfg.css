@@ -113,3 +113,60 @@
     order: 3;
   }
 }
+
+/* a fix Kerf has tried on a copy of the design (TriedFix.tsx) */
+.tried-fix {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 7px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-2);
+  background: rgb(var(--accent-2-rgb) / 0.06);
+  border: 1px solid rgb(var(--accent-2-rgb) / 0.18);
+  cursor: default;
+}
+.tried-fix.trying {
+  align-items: center;
+  background: transparent;
+  border-style: dashed;
+  color: var(--text-3);
+}
+.tried-fix.ok {
+  background: rgb(var(--pass-rgb) / 0.07);
+  border-color: rgb(var(--pass-rgb) / 0.3);
+}
+.tried-fix.no {
+  background: transparent;
+  color: var(--text-3);
+}
+.tried-fix-label {
+  flex: none;
+  padding-top: 2px;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent-2);
+}
+.tried-fix.ok .tried-fix-label {
+  color: var(--pass);
+}
+.tried-fix-text {
+  flex: 1;
+  min-width: 0;
+}
+.tried-fix-text b {
+  color: var(--text);
+  font-weight: 600;
+}
+.tried-fix-shows {
+  color: var(--warn);
+}
+.tried-fix .btn {
+  flex: none;
+  align-self: center;
+}
