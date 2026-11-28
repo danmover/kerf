@@ -7,6 +7,7 @@ import { cleanKeys } from "./keymap";
 import { isMouseScheme, type MouseScheme } from "./mouse";
 import type { TouchpadMode } from "./trackpad";
 import { CAP_DEFAULTS, type CapPrefs } from "./spaceMouse";
+import { LOOK_DEFAULTS, cleanLook, type LookPrefs } from "./lighting";
 
 export const TERMS_VERSION = "2026-10-draft-2";
 
@@ -20,7 +21,8 @@ export const MODELS = [
 ] as const;
 
 /** Lighting presets the viewport offers; kept here so settings stay free of three.js. */
-export const LIGHTING_IDS = ["studio", "showroom", "blueprint", "workshop", "workbench", "daylight"];
+/** The lighting sets (ui/viewport/render/studio.ts LIGHTING), in the order they are shown and stepped through with L. */
+export const LIGHTING_IDS = ["studio", "showroom", "threepoint", "inspection", "lowkey", "neon", "blueprint", "workshop", "workbench", "daylight", "golden", "overcast"];
 
 export type ModelId = (typeof MODELS)[number]["id"];
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -65,6 +67,8 @@ export interface Settings {
   lighting: string;
   /** how far the lighting is turned about the vertical axis, degrees */
   lightAngle: number;
+  /** the person's own lighting on top of the set: the sun at a time of day, the key light, lights of their own, brightness, shadows, background and floor (app/lighting.ts) */
+  look: LookPrefs;
   /** viewport render quality: draft renders one pass; balanced and high refine while the view is still */
   quality: "draft" | "balanced" | "high";
   /** photoreal view: path traces the scene while the camera is still */
@@ -185,6 +189,7 @@ const DEFAULTS: Settings = {
   floorGloss: true,
   lighting: "studio",
   lightAngle: 0,
+  look: LOOK_DEFAULTS,
   quality: "balanced",
   photoreal: false,
   maxSteps: DEFAULT_STEPS,
@@ -280,6 +285,7 @@ function load(): Settings {
     if (!["", "maker", "engineer", "student", "manufacturer"].includes(out.audience)) out.audience = DEFAULTS.audience;
     if (!["draft", "balanced", "high"].includes(out.quality)) out.quality = DEFAULTS.quality;
     out.lightAngle = Number.isFinite(out.lightAngle) ? ((Math.round(out.lightAngle) % 360) + 360) % 360 : 0;
+    out.look = cleanLook(out.look);
     if (out.agentModel !== "same" && !MODELS.some((m) => m.id === out.agentModel)) out.agentModel = "same";
     out.agentParallel = Math.min(8, Math.max(1, Math.round(out.agentParallel)));
     out.agentBudget = Math.min(100, Math.max(0.5, Number(out.agentBudget) || DEFAULTS.agentBudget));

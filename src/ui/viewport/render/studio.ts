@@ -1,11 +1,14 @@
 // Studio lighting: each preset is a small HDR scene of softboxes and a sky
 // dome, baked into an environment map for reflections and fill light, plus
 // a matching key light that casts the shadows. Angles are in the Z-up world:
-// azimuth from +X toward +Y, elevation above the ground.
+// azimuth from +X toward +Y, elevation above the ground. The person's own
+// lighting (app/lighting.ts) goes on top of a set as lookPreset: the key moved,
+// lights of their own, the sun at a time of day, a background and a floor.
 
 import * as THREE from "three";
+import { LOOK_DEFAULTS, aroundToAz, bearingToAz, isPlainLook, kelvinColor, lookHash, luminance, mixHex, sunLight, sunPosition, type GroundChoice, type LookPrefs } from "../../../app/lighting";
 
-export type LightingId = "studio" | "showroom" | "blueprint" | "workshop" | "workbench" | "daylight";
+export type LightingId = "studio" | "showroom" | "threepoint" | "inspection" | "lowkey" | "neon" | "blueprint" | "workshop" | "workbench" | "daylight" | "golden" | "overcast";
 
 interface Panel {
   az: number;
@@ -48,9 +51,16 @@ export interface GroundLook {
 }
 
 export interface LightingPreset {
-  id: LightingId;
+  /** the set's own id; with the person's look on it, the set's id, "~" and a hash of what its baked light depends on */
+  id: string;
   label: string;
   note: string;
+  /** the key is the sun: the person's look can put it where it is at a time of day, a time of year and a latitude */
+  sun?: boolean;
+  /** with its sun following the time of day, the sun starts low in the evening (golden hour) rather than where it was */
+  golden?: boolean;
+  /** how much a cloudy sky keeps its own colours when the sun moves (0: clear, the sky takes the sun's colours) */
+  haze?: number;
   sky: { zenith: string; horizon: string; ground: string; i: number };
   panels: Panel[];
   key: { az: number; el: number; color: string; i: number; /** angular radius of the light, degrees: bigger is softer */ size: number };
@@ -66,6 +76,8 @@ export interface LightingPreset {
   backdrop: { top: string; bottom: string; glow: string; glowAmt: number };
   grid: { minor: string; major: string; alpha: number };
   shadow: number;
+  /** how dark the lights' shadows fall on the model and floor, 0 to 1 (1 unless the person's look lightens them) */
+  shadowStrength?: number;
   edge: { color: string; alpha: number };
   bloom: number;
   vignette: number;
@@ -78,6 +90,18 @@ export interface LightingPreset {
   /** the set in the light theme, for presets whose own set is dark: same lights, a pale backdrop */
   lightSet?: Pick<LightingPreset, "backdrop" | "grid" | "edge" | "vignette" | "bloom" | "shadow" | "contact" | "floorLight" | "gloss">;
 }
+
+/** Floors to stand the model on, at real scale (render/ground.ts): the sets' own, and the person's choice on any set. */
+export const GROUNDS: Record<Exclude<GroundChoice, "set" | "none">, GroundLook> = {
+  // oiled beech
+  wood: { kind: "wood", color: "#c3a27e", color2: "#957255", roughness: 0.42, coat: 0.3 },
+  // sealed concrete
+  concrete: { kind: "concrete", color: "#8a8680", color2: "#5f5c58", roughness: 0.5, coat: 0.25 },
+  // an outdoor pad
+  pavement: { kind: "pavement", color: "#b7b1a6", color2: "#8e897f", roughness: 0.85, coat: 0 },
+};
+/** How much each floor mirrors the model when glossy floors are on. */
+const GROUND_GLOSS: Record<keyof typeof GROUNDS, number> = { wood: 0.12, concrete: 0.2, pavement: 0 };
 
 export const LIGHTING: LightingPreset[] = [
   {
@@ -125,7 +149,7 @@ export const LIGHTING: LightingPreset[] = [
     note: "Bright white cyclorama for presentation shots",
     sky: { zenith: "#ffffff", horizon: "#e6e9ef", ground: "#a7acb4", i: 1.35 },
     panels: [
-      { az: -100, el: 45, w: 4, h: 4, i: 6, color: "#ffffff", soft: 0.4, cast: true },
+      { az: -100, el: 48, w: 4, h: 4, i: 6, color: "#ffffff", soft: 0.4, cast: true },
       { az: -30, el: 88, w: 9, h: 7, i: 3.2, color: "#ffffff", soft: 0.5, cast: true },
       { az: 30, el: 15, w: 6, h: 3.5, i: 2.2, color: "#f4f7ff", soft: 0.6 },
       { az: 135, el: 20, w: 1.1, h: 7, i: 4.5, color: "#ffffff", soft: 0.25 },
@@ -143,6 +167,144 @@ export const LIGHTING: LightingPreset[] = [
     bloom: 0.06,
     vignette: 0.12,
     light: true,
+  },
+  {
+    id: "threepoint",
+    label: "Three-point",
+    note: "Key, fill and rim lights on a grey sweep: the classic product shot",
+    sky: { zenith: "#6c7078", horizon: "#4a4d54", ground: "#2a2b2e", i: 0.8 },
+    panels: [
+      // the key: a big softbox high in front, to the left
+      { az: -125, el: 38, w: 4.5, h: 4.5, i: 8.5, color: "#fff5ea", soft: 0.35, cast: true },
+      // the fill: a wide dim card low on the right, opening up the key's shadows
+      { az: -15, el: 14, w: 8, h: 5, i: 1.7, color: "#eef2ff", soft: 0.6 },
+      // the rim: a tall strip high behind, drawing a bright edge round the top and sides
+      { az: 110, el: 40, w: 1.2, h: 7, i: 11, color: "#f4f7ff", soft: 0.25 },
+      { az: 175, el: 30, w: 1, h: 6, i: 5, color: "#f4f7ff", soft: 0.25 },
+      // the sweep behind
+      { az: 90, el: 6, w: 16, h: 3, i: 0.6, color: "#d8dbe0", soft: 0.8 },
+    ],
+    key: { az: -125, el: 38, color: "#fff3e6", i: 2.6, size: 6 },
+    gloss: 0.35,
+    envIntensity: 1,
+    exposure: 1,
+    backdrop: { top: "#3a3d44", bottom: "#141518", glow: "#5a5f6a", glowAmt: 0.5 },
+    grid: { minor: "#2c2f35", major: "#41454e", alpha: 0.6 },
+    shadow: 0.55,
+    edge: { color: "#06070a", alpha: 0.5 },
+    bloom: 0.1,
+    vignette: 0.3,
+    floorLight: { color: "#9aa0ab", amount: 0.5 },
+    lightSet: {
+      backdrop: { top: "#eceef1", bottom: "#c4c8ce", glow: "#ffffff", glowAmt: 0.4 },
+      grid: { minor: "#cfd2d8", major: "#aab0ba", alpha: 0.75 },
+      shadow: 0.42,
+      edge: { color: "#141820", alpha: 0.42 },
+      bloom: 0.04,
+      vignette: 0.1,
+      floorLight: { color: "#000000", amount: 0 },
+    },
+  },
+  {
+    id: "inspection",
+    label: "Inspection",
+    note: "Even light from every side and faint shadows: every face and edge easy to read",
+    sky: { zenith: "#f2f4f8", horizon: "#c9ced8", ground: "#8f949c", i: 1.2 },
+    panels: [
+      { az: -70, el: 62, w: 9, h: 9, i: 2.1, color: "#ffffff", soft: 0.6, cast: true },
+      { az: 20, el: 30, w: 8, h: 6, i: 1.5, color: "#ffffff", soft: 0.6 },
+      { az: 160, el: 30, w: 8, h: 6, i: 1.5, color: "#ffffff", soft: 0.6 },
+      { az: -160, el: 25, w: 8, h: 6, i: 1.3, color: "#ffffff", soft: 0.6 },
+    ],
+    key: { az: -70, el: 62, color: "#ffffff", i: 1.25, size: 22 },
+    gloss: 0,
+    envIntensity: 1,
+    exposure: 0.92,
+    backdrop: { top: "#2b3039", bottom: "#191c22", glow: "#3b4250", glowAmt: 0.3 },
+    grid: { minor: "#30353f", major: "#454c59", alpha: 0.8 },
+    shadow: 0.25,
+    contact: { near: 0.55, pool: 0.25 },
+    edge: { color: "#05070a", alpha: 0.62 },
+    bloom: 0.02,
+    vignette: 0.08,
+    lightSet: {
+      backdrop: { top: "#f3f4f6", bottom: "#d6d9de", glow: "#ffffff", glowAmt: 0.3 },
+      grid: { minor: "#d0d4da", major: "#a9b0bb", alpha: 0.8 },
+      shadow: 0.2,
+      edge: { color: "#10141b", alpha: 0.55 },
+      bloom: 0.02,
+      vignette: 0.05,
+    },
+  },
+  {
+    id: "lowkey",
+    label: "Low key",
+    note: "One hard light from the side and a cool rim on black: deep, sharp shadows",
+    sky: { zenith: "#1a1c22", horizon: "#111216", ground: "#070708", i: 0.55 },
+    panels: [
+      { az: -122, el: 26, w: 1.6, h: 1.6, i: 42, color: "#fff1de", soft: 0.3, cast: true },
+      // a narrow cold strip behind on the right: an edge of light down the dark side
+      { az: 42, el: 22, w: 0.6, h: 7, i: 16, color: "#9fc0ff", soft: 0.2 },
+      { az: 120, el: 62, w: 3, h: 1, i: 2.4, color: "#c9d6ff", soft: 0.5 },
+    ],
+    key: { az: -122, el: 26, color: "#ffeed8", i: 3.2, size: 2 },
+    gloss: 0.55,
+    envIntensity: 1,
+    exposure: 1,
+    backdrop: { top: "#0c0d10", bottom: "#020203", glow: "#1b1e26", glowAmt: 0.5 },
+    grid: { minor: "#15171c", major: "#22252d", alpha: 0.5 },
+    shadow: 0.8,
+    contact: { near: 0.95, pool: 0.6 },
+    edge: { color: "#000000", alpha: 0.55 },
+    bloom: 0.16,
+    vignette: 0.45,
+    floorLight: { color: "#6d6250", amount: 0.4 },
+    // the same hard light on pale paper
+    lightSet: {
+      backdrop: { top: "#e8e9ec", bottom: "#bfc2c8", glow: "#ffffff", glowAmt: 0.3 },
+      grid: { minor: "#cbced4", major: "#a3a8b2", alpha: 0.7 },
+      shadow: 0.6,
+      edge: { color: "#0c0f14", alpha: 0.5 },
+      bloom: 0.06,
+      vignette: 0.2,
+      floorLight: { color: "#000000", amount: 0 },
+      gloss: 0.4,
+    },
+  },
+  {
+    id: "neon",
+    label: "Neon",
+    note: "Magenta and cyan tubes over a black glossy floor",
+    sky: { zenith: "#1a1030", horizon: "#120c22", ground: "#050308", i: 0.8 },
+    panels: [
+      { az: -105, el: 50, w: 3, h: 3, i: 5, color: "#e9e6ff", soft: 0.35, cast: true },
+      { az: 150, el: 18, w: 0.5, h: 8, i: 18, color: "#ff3fb4", soft: 0.2 },
+      { az: -20, el: 16, w: 0.5, h: 8, i: 15, color: "#2fe6ff", soft: 0.2 },
+      { az: 60, el: 70, w: 6, h: 0.4, i: 9, color: "#8a5cff", soft: 0.2 },
+      { az: -150, el: 8, w: 9, h: 0.35, i: 7, color: "#ff3fb4", soft: 0.25 },
+    ],
+    key: { az: -105, el: 50, color: "#e6e2ff", i: 1.4, size: 6 },
+    gloss: 0.75,
+    envIntensity: 1,
+    exposure: 1.05,
+    backdrop: { top: "#140b26", bottom: "#030206", glow: "#3b1a66", glowAmt: 0.75 },
+    grid: { minor: "#1f1238", major: "#3a2066", alpha: 0.9 },
+    shadow: 0.6,
+    edge: { color: "#d9c9ff", alpha: 0.18 },
+    bloom: 0.35,
+    vignette: 0.4,
+    floorLight: { color: "#7a3cff", amount: 0.45 },
+    // the tubes over a pale lilac set
+    lightSet: {
+      backdrop: { top: "#f1eefa", bottom: "#d3cbe8", glow: "#ffffff", glowAmt: 0.4 },
+      grid: { minor: "#d6cfe9", major: "#b3a6da", alpha: 0.8 },
+      shadow: 0.45,
+      edge: { color: "#2a1d4f", alpha: 0.4 },
+      bloom: 0.12,
+      vignette: 0.12,
+      floorLight: { color: "#000000", amount: 0 },
+      gloss: 0.45,
+    },
   },
   {
     id: "blueprint",
@@ -192,7 +354,7 @@ export const LIGHTING: LightingPreset[] = [
     key: { az: -115, el: 38, color: "#ffcf99", i: 2.55, size: 8 },
     casters: [{ az: 55, el: 24, color: "#cfe0ff", i: 0.5, size: 12 }],
     // a sealed concrete floor
-    ground: { kind: "concrete", color: "#8a8680", color2: "#5f5c58", roughness: 0.5, coat: 0.25 },
+    ground: GROUNDS.concrete,
     gloss: 0.2,
     envIntensity: 1,
     exposure: 1.02,
@@ -229,7 +391,7 @@ export const LIGHTING: LightingPreset[] = [
     ],
     key: { az: -130, el: 58, color: "#ffd6a3", i: 2.4, size: 5 },
     casters: [{ az: 35, el: 28, color: "#dfe9ff", i: 0.65, size: 14 }],
-    ground: { kind: "wood", color: "#c3a27e", color2: "#957255", roughness: 0.42, coat: 0.3 },
+    ground: GROUNDS.wood,
     gloss: 0.12,
     envIntensity: 1,
     exposure: 1,
@@ -252,10 +414,11 @@ export const LIGHTING: LightingPreset[] = [
     id: "daylight",
     label: "Outdoor",
     note: "Clear sky and sun on a concrete pad, crisp shadows",
+    sun: true,
     sky: { zenith: "#5884cc", horizon: "#cddcee", ground: "#7d776c", i: 1.5 },
     panels: [{ az: -120, el: 55, w: 0.9, h: 0.9, i: 160, color: "#fff3df", soft: 0.4, disc: true, cast: true }],
     key: { az: -120, el: 55, color: "#fff1dc", i: 3.3, size: 1.2 },
-    ground: { kind: "pavement", color: "#b7b1a6", color2: "#8e897f", roughness: 0.85, coat: 0 },
+    ground: GROUNDS.pavement,
     envIntensity: 0.85,
     exposure: 0.9,
     backdrop: { top: "#7fa6db", bottom: "#e2e9f1", glow: "#ffffff", glowAmt: 0.25 },
@@ -266,12 +429,223 @@ export const LIGHTING: LightingPreset[] = [
     vignette: 0.15,
     light: true,
   },
+  {
+    id: "golden",
+    label: "Golden hour",
+    note: "A low warm sun, long shadows and a glowing sky",
+    sun: true,
+    golden: true,
+    // a softer blue overhead: the shadows go cool against the warm light
+    sky: { zenith: "#5d74a2", horizon: "#f4b27c", ground: "#7d654d", i: 1.2 },
+    panels: [{ az: -140, el: 12, w: 1.1, h: 1.1, i: 90, color: "#ffb36b", soft: 0.45, disc: true, cast: true }],
+    key: { az: -140, el: 12, color: "#ffb36b", i: 4, size: 1.4 },
+    // a sandstone pad, warm in the low sun
+    ground: { ...GROUNDS.pavement, color: "#d2b793", color2: "#a08866" },
+    envIntensity: 0.9,
+    exposure: 1.5,
+    backdrop: { top: "#5f78a8", bottom: "#f2bb8a", glow: "#ffd2a0", glowAmt: 0.45 },
+    grid: { minor: "#b39679", major: "#8f765e", alpha: 0.3 },
+    shadow: 0.55,
+    edge: { color: "#1a120a", alpha: 0.42 },
+    bloom: 0.2,
+    vignette: 0.2,
+    // the sunlit pad under the view's own text is light
+    light: true,
+  },
+  {
+    id: "overcast",
+    label: "Overcast",
+    note: "A bright cloudy sky: soft shadows and no glare",
+    sun: true,
+    haze: 0.8,
+    sky: { zenith: "#c9ced6", horizon: "#e3e6ea", ground: "#6f706e", i: 1.45 },
+    panels: [{ az: -120, el: 50, w: 7, h: 7, i: 3.2, color: "#f4f6fa", soft: 0.9, disc: true, cast: true }],
+    key: { az: -120, el: 50, color: "#eef1f6", i: 1.1, size: 18 },
+    // a damp pad
+    ground: { kind: "pavement", color: "#a7a49d", color2: "#7f7d77", roughness: 0.7, coat: 0.15 },
+    envIntensity: 1,
+    exposure: 0.95,
+    backdrop: { top: "#b9c0ca", bottom: "#e4e7eb", glow: "#ffffff", glowAmt: 0.2 },
+    grid: { minor: "#b9c0c9", major: "#97a1ad", alpha: 0.35 },
+    shadow: 0.35,
+    contact: { near: 0.8, pool: 0.45 },
+    edge: { color: "#11151b", alpha: 0.42 },
+    bloom: 0.04,
+    vignette: 0.12,
+    light: true,
+  },
 ];
 
 /** A lighting preset as shown in a theme: in the light theme a dark set swaps to its pale backdrop. */
 export function lightingPreset(id: string, theme: "dark" | "light" = "dark"): LightingPreset {
   const p = LIGHTING.find((l) => l.id === id) ?? LIGHTING[0];
   return theme === "light" && p.lightSet ? { ...p, ...p.lightSet, light: true } : p;
+}
+
+/** Whether the view's own text and marks, low on the view (the status line, the view cube), stand on a light backdrop. */
+const lightBehindText = (b: { top: string; bottom: string }) => luminance(mixHex(b.top, b.bottom, 0.75)) > 0.4;
+
+/** About how much light falls on a level floor: the key's and the other shadow lights' from where they stand, and the sky's. */
+function lightOnFloor(p: LightingPreset): number {
+  const on = (i: number, el: number, color: string) => (i * Math.max(0, Math.sin(THREE.MathUtils.degToRad(el))) * luminance(color)) / Math.PI;
+  const sky = p.sky.i * (p.envIntensity || 1) * luminance(mixHex(p.sky.zenith, p.sky.horizon, 0.35));
+  return on(p.key.i, p.key.el, p.key.color) + (p.casters ?? []).reduce((s, c) => s + on(c.i, c.el, c.color), 0) + sky;
+}
+
+/** How light a floor shows under the view's own text once lit and exposed (about 0.28 and up takes dark text). */
+const floorShows = (p: LightingPreset) => (p.ground ? luminance(p.ground.color) * lightOnFloor(p) * p.exposure : 0);
+
+/** The key light and at most this many more lights cast shadows (the floor's shadow catcher weighs four). */
+export const MAX_CASTERS = 3;
+/** How far the set's softboxes stand from the model in its baked scene (panelMesh). */
+const PANEL_DIST = 12;
+/** The lowest a sun stands for its shadows: below it they would run off the floor (its light still dims and reddens). */
+const SUN_LOWEST = 6;
+
+/**
+ * A set with the person's look on it (app/lighting.ts): how bright, the key light's height, strength, colour and
+ * softness, the light from all round, how dark the shadows are, the background and floor, glow and corners, lights of
+ * their own, and in a set with a sun, the sun where it is at a time of day. `p` itself when the look changes nothing.
+ * What changes the set's baked light (its softboxes, sky and sun) gives it a new id, the same for the same look, so
+ * each look is baked once; brightness, shadows, background and the rest keep the set's own.
+ */
+export function lookPreset(p: LightingPreset, look: LookPrefs): LightingPreset {
+  const sunOn = !!p.sun && look.sun.on;
+  const l: LookPrefs = sunOn ? look : { ...look, sun: LOOK_DEFAULTS.sun };
+  if (isPlainLook(l)) return p;
+  const q: LightingPreset = {
+    ...p,
+    sky: { ...p.sky },
+    panels: p.panels.map((pn) => ({ ...pn })),
+    key: { ...p.key },
+    casters: (p.casters ?? []).map((c) => ({ ...c })),
+    backdrop: { ...p.backdrop },
+    grid: { ...p.grid },
+  };
+  // the key light's own softbox, which reflections show
+  const box = q.panels.find((pn) => pn.cast && pn.az === p.key.az && pn.el === p.key.el) ?? q.panels.find((pn) => pn.cast && pn.az === p.key.az);
+
+  // the sun where it is, and the sky's colours with it
+  let sunExposure = 1;
+  if (sunOn) {
+    const { bearing, height } = sunPosition(l.sun.time, l.sun.day, l.sun.latitude);
+    const sun = sunLight(height);
+    const haze = p.haze ?? 0;
+    const az = bearingToAz(bearing);
+    const el = Math.max(SUN_LOWEST, height);
+    const color = mixHex(sun.color, p.key.color, haze);
+    q.key = { ...q.key, az, el, color, i: p.key.i * sun.strength };
+    // once it has set its disc is gone from the sky
+    if (box) Object.assign(box, { az, el, color, i: height > 0 ? box.i * sun.strength : 0 });
+    // the sky dims with the sun: low down, it gives about as much light on the floor as the sun itself
+    q.sky = { ...q.sky, zenith: mixHex(sun.zenith, p.sky.zenith, haze), horizon: mixHex(sun.horizon, p.sky.horizon, haze), i: p.sky.i * (0.25 + 0.75 * Math.min(1, sun.strength)) };
+    q.backdrop = { top: mixHex(q.sky.zenith, "#ffffff", 0.2), bottom: mixHex(q.sky.horizon, "#ffffff", 0.12), glow: q.sky.horizon, glowAmt: p.backdrop.glowAmt };
+    // and the view's exposure follows the light on the floor part of the way, as a camera's would: up to a stop more
+    // for a sun lower than the set's own, a little less for a higher one (golden hour's noon is exposed like a clear day's)
+    sunExposure = Math.min(2, Math.max(0.6, Math.sqrt(lightOnFloor(p) / Math.max(1e-6, lightOnFloor(q)))));
+    if (!p.ground) q.light = lightBehindText(q.backdrop);
+  }
+
+  // the light from all round: the sky and the set's other softboxes, and the shadows they cast
+  if (l.fill !== 1) {
+    q.sky.i *= l.fill;
+    for (const pn of q.panels) if (pn !== box) pn.i *= l.fill;
+    for (const c of q.casters!) c.i *= l.fill;
+  }
+
+  // the key light, and its softbox with it
+  if (l.keyHeight !== null && !sunOn) {
+    q.key.el = l.keyHeight;
+    if (box) box.el = l.keyHeight;
+  }
+  if (l.keyKelvin) {
+    q.key.color = kelvinColor(l.keyKelvin);
+    if (box) box.color = q.key.color;
+  }
+  if (l.keyStrength !== 1) {
+    q.key.i *= l.keyStrength;
+    if (box) box.i *= l.keyStrength;
+  }
+  if (l.keySoftness !== 1) {
+    q.key.size *= l.keySoftness;
+    if (box) {
+      // a bigger box gives as much light over more of the sky, so less from each part of it (up to about 50° across)
+      const k = Math.min(l.keySoftness, (PANEL_DIST * 0.9) / Math.max(box.w, box.h));
+      box.w *= k;
+      box.h *= k;
+      box.i /= k * k;
+    }
+  }
+
+  // lights of the person's own: a softbox each, and shadows for as many as there are shadow lights to spare
+  let spare = MAX_CASTERS - q.casters!.length;
+  for (const o of l.lights) {
+    const az = aroundToAz(o.around);
+    const across = 2 * PANEL_DIST * Math.tan(THREE.MathUtils.degToRad(Math.min(o.size, 120) / 2));
+    // as bright as a light of that strength would be, spread over the box (its soft edge and falloff take about 40%)
+    const i = o.strength * p.key.i;
+    const radiance = i / ((0.6 * across * across) / (PANEL_DIST * PANEL_DIST)) / (q.envIntensity || 1);
+    const color = kelvinColor(o.kelvin);
+    // one from under the floor or skimming it would cast its shadow up through the floor
+    const cast = o.shadows && spare > 0 && o.up >= 5;
+    q.panels.push({ az, el: o.up, w: across, h: across, i: radiance, color, soft: 0.45, disc: o.size < 8, cast });
+    if (cast) {
+      q.casters!.push({ az, el: o.up, color, i, size: Math.max(0.5, o.size / 2) });
+      spare--;
+    }
+  }
+
+  // how dark the shadows are: lighter through the lights' own shadows, darker on the floor
+  if (l.shadows !== 1) {
+    q.shadowStrength = Math.min(1, l.shadows);
+    q.shadow = Math.min(0.95, p.shadow * Math.max(1, l.shadows));
+    const c = p.contact ?? { near: 0.85, pool: 0.5 };
+    q.contact = { near: Math.min(1, c.near * l.shadows), pool: Math.min(1, c.pool * l.shadows) };
+  }
+  q.exposure = p.exposure * 2 ** l.exposure * sunExposure;
+  q.bloom = p.bloom * l.bloom;
+  q.vignette = p.vignette * l.vignette;
+
+  // a background of the person's own, the grid drawn to suit it
+  if (l.background.kind !== "set") {
+    const top = l.background.top;
+    const bottom = l.background.kind === "plain" ? top : l.background.bottom;
+    const mid = mixHex(top, bottom, 0.5);
+    q.backdrop = { top, bottom, glow: mid, glowAmt: 0 };
+    const light = lightBehindText(q.backdrop);
+    q.light = light;
+    const ink = light ? "#000000" : "#ffffff";
+    q.grid = { minor: mixHex(mid, ink, 0.1), major: mixHex(mid, ink, 0.22), alpha: p.grid.alpha };
+    if (light) q.floorLight = { color: "#000000", amount: 0 };
+  }
+
+  // another floor, or none: the backdrop's floor then catches the shadows
+  if (l.ground === "none") q.ground = undefined;
+  else if (l.ground !== "set") {
+    q.ground = GROUNDS[l.ground];
+    q.gloss = GROUND_GLOSS[l.ground];
+    // a grid a shade darker than the floor as lit (the grid itself is drawn unlit)
+    const lit = Math.min(1, lightOnFloor(q));
+    q.grid = { minor: mixHex(q.ground.color, "#000000", 1 - 0.78 * lit), major: mixHex(q.ground.color, "#000000", 1 - 0.62 * lit), alpha: 0.35 };
+    // the light the floor throws back up
+    q.sky.ground = mixHex(q.ground.color, "#000000", 0.45);
+  }
+
+  // the floor under the view's own text (the status line, the view cube): light or dark with the light on it now
+  if (l.background.kind === "set") {
+    if (q.ground) {
+      const now = floorShows(q);
+      const was = floorShows(p);
+      if (!p.ground || now < was * 0.6 || now > was * 1.6) q.light = now > 0.28;
+      // the grid is drawn as it is and the floor as it is lit: a dimmer floor takes a fainter grid
+      const dim = lightOnFloor(q) / lightOnFloor(p);
+      if (dim < 1) q.grid = { ...q.grid, alpha: q.grid.alpha * Math.max(0.05, dim) };
+    } else if (p.ground) q.light = lightBehindText(q.backdrop);
+  }
+
+  const baked = JSON.stringify([q.sky, q.panels]);
+  if (baked !== JSON.stringify([p.sky, p.panels])) q.id = `${p.id}~${lookHash(baked)}`;
+  return q;
 }
 
 export const dirFrom = (azDeg: number, elDeg: number) => {
@@ -364,10 +738,15 @@ function disposeScene(scene: THREE.Scene) {
   });
 }
 
+/** A set with the person's look on it (lookPreset), as against one of the sets themselves. */
+const isLook = (key: string) => key.includes("~");
+/** Looks whose baked maps are kept, the newest: going back and forth between a few stays quick, and a slider dragged through a hundred keeps three. */
+const LOOKS_KEPT = 3;
+
 /** Bakes and caches the environment map for each preset. */
 export class StudioEnvironments {
   private cache = new Map<string, THREE.WebGLRenderTarget>();
-  private cubes = new Map<LightingId, THREE.WebGLCubeRenderTarget>();
+  private cubes = new Map<string, THREE.WebGLCubeRenderTarget>();
   /** one baker for every map: the shader it blurs with is built by the graphics card once */
   private pmrem: THREE.PMREMGenerator | null = null;
   constructor(private renderer: THREE.WebGLRenderer) {}
@@ -417,6 +796,11 @@ export class StudioEnvironments {
   private bake(p: LightingPreset, fill: boolean): THREE.Texture {
     const key = fill ? `${p.id}:fill` : p.id;
     let rt = this.cache.get(key);
+    if (rt && isLook(key)) {
+      // the newest again
+      this.cache.delete(key);
+      this.cache.set(key, rt);
+    }
     if (!rt) {
       const scene = studioScene(p, fill);
       try {
@@ -425,6 +809,7 @@ export class StudioEnvironments {
         disposeScene(scene);
       }
       this.cache.set(key, rt);
+      if (isLook(key)) prune(this.cache, p.id);
     }
     return rt.texture;
   }
@@ -445,6 +830,7 @@ export class StudioEnvironments {
       r.setRenderTarget(prev);
       disposeScene(scene);
       this.cubes.set(p.id, rt);
+      if (isLook(p.id)) prune(this.cubes, p.id);
     }
     return rt.texture;
   }
@@ -473,6 +859,21 @@ export class StudioEnvironments {
 }
 
 /**
+ * Frees the maps of all but the newest LOOKS_KEPT looks in `cache` (ids with "~"; a map holds a look's map and its
+ * fill map), never those of `keep`, the look being put in place. The sets' own maps stay.
+ */
+function prune(cache: Map<string, { dispose(): void }>, keep: string) {
+  const ids = [...new Set([...cache.keys()].filter(isLook).map((k) => k.split(":")[0]))];
+  for (const id of ids.slice(0, Math.max(0, ids.length - LOOKS_KEPT))) {
+    if (id === keep) continue;
+    for (const k of [id, `${id}:fill`]) {
+      cache.get(k)?.dispose();
+      cache.delete(k);
+    }
+  }
+}
+
+/**
  * Where each shadow-casting light stands for sample `i` of a picture, as the sample of its own disc (0: its centre):
  * the key first, then each of `casters` casters. Alone, the key takes a new place at every sample. With casters it
  * moves at even samples and the casters take turns at odd ones, so one shadow map is drawn anew per sample and each
@@ -493,10 +894,11 @@ export function lightSteps(i: number, casters: number): number[] {
 
 /**
  * Sizes a shadow-casting light's map to a model of this size: square and deep enough to hold the model from wherever
- * the light stands (it stands twice the model's diagonal from its middle, see the scene's placeLight). A light made
- * with the renderer's own map sees 10 units across, whatever the model.
+ * the light stands (it stands twice the model's diagonal from its middle, see the scene's placeLight), and the shadow
+ * it throws along the floor, which a low light (`elDeg` above the floor) throws far. A light made with the renderer's
+ * own map sees 10 units across, whatever the model.
  */
-export function fitShadowMap(shadow: THREE.DirectionalLightShadow, size: THREE.Vector3) {
+export function fitShadowMap(shadow: THREE.DirectionalLightShadow, size: THREE.Vector3, elDeg = 45) {
   const r = Math.max(size.x, size.y, size.z, 20);
   const diag = Math.max(size.length(), 20);
   const ext = diag * 0.85;
@@ -506,7 +908,9 @@ export function fitShadowMap(shadow: THREE.DirectionalLightShadow, size: THREE.V
   c.top = ext;
   c.bottom = -ext;
   c.near = diag * 0.2;
-  c.far = diag * 4;
+  // the far end of the shadow on the floor, seen from the light: a model `h` tall throws it h / tan(el) along the floor
+  const el = THREE.MathUtils.degToRad(Math.min(89, Math.max(3, elDeg)));
+  c.far = Math.max(diag * 4, diag * 3 + (Math.max(size.z, 1) * Math.cos(el) ** 2) / Math.sin(el));
   c.updateProjectionMatrix();
   shadow.normalBias = Math.max(0.02, r * 0.0025);
 }

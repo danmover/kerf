@@ -49,7 +49,7 @@ export const FILM_TOOL_DEFS = [
         aspect: { type: "string", enum: ["16:9", "1:1", "4:5", "9:16"], description: "16:9 for YouTube, LinkedIn and slides; 1:1 or 4:5 for feeds; 9:16 for Reels, Shorts and TikTok." },
         size: { type: "integer", enum: [720, 1080, 1440, 2160], description: "Short side in pixels (default 1080)." },
         fps: { type: "integer", enum: [24, 30, 60] },
-        look: { type: "string", enum: ["studio", "showroom", "blueprint", "workshop", "daylight"], description: "The lighting set (default studio: a dark set with softboxes)." },
+        look: { type: "string", enum: ["studio", "showroom", "threepoint", "lowkey", "neon", "blueprint", "workshop", "daylight", "golden", "overcast"], description: "The lighting set (default studio: a dark set with softboxes; threepoint a classic key, fill and rim on grey; lowkey one hard side light on black; neon coloured tubes; golden a low warm sun; overcast soft daylight)." },
         accent: { type: "string", description: "Accent colour for captions and highlights, #rrggbb." },
         music: { type: "string", enum: ["drive", "epic", "calm", "off"] },
         captions: { type: "boolean", description: "Captions, labels and number cards (default true)." },

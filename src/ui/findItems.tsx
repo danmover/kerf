@@ -17,6 +17,8 @@ import { turns } from "../core/model";
 import { useView, requestCamera, select, toggleCode, showGroups, soloGroup, type ViewPreset } from "../app/view";
 import { partGroups } from "../app/partGroups";
 import { useSettings, updateSettings, LIGHTING_IDS, SPEEDS } from "../app/settings";
+import { LIGHTING } from "./viewport/render/studio";
+import { LOOK_DEFAULTS } from "../app/lighting";
 import { openOptions, openSettings, useUi, toast, type SettingsTab } from "../app/ui";
 import { GROUPS, formatOption, optionDefs, optionValue } from "../core/options";
 import { undo, redo, closeProject, duplicateProject, flushPending, useProject, createProject, openProject, openBranch, projectBranches } from "../app/project";
@@ -477,7 +479,8 @@ export function findItems(ctx: FindContext): FindItem[] {
       { id: "view:drawings-views", group: "View", title: "Broken, auxiliary, crop, broken-out and exploded views", detail: "+ on the drawing toolbar, or break_view(), aux_view(), broken_out() and view(crop:, exploded:) in the drawing block", keywords: "broken view break long part shorten conventional break auxiliary view aux inclined face true size crop view partial view broken-out section local section partial section cutaway cut away exploded view explode assembly drawing", icon: <Icon.Doc size={14} />, run: () => openDrawings() },
       { id: "view:photo", group: "View", title: "Photoreal view", detail: "Path-traced light, reflections and soft shadows", keywords: "render rendering realistic ray trace pretty photo", icon: <Icon.Aperture size={14} />, keys: "P", tag: s.photoreal ? "on" : undefined, run: () => updateSettings({ photoreal: !s.photoreal }) },
       { id: "view:turntable", group: "View", title: "Turntable", detail: "Slowly orbit the model, for showing it off", keywords: "spin rotate orbit present show", icon: <Icon.Orbit size={14} />, keys: "T", tag: v.turntable ? "on" : undefined, run: () => useView.setState({ turntable: !v.turntable }) },
-      ...LIGHTING_IDS.map((id): FindItem => ({ id: `view:light:${id}`, group: "View", title: `${cap(id)} lighting`, detail: "Lighting preset", keywords: "lighting light lights backdrop environment scene look", icon: <Icon.Sun size={14} />, keys: id === LIGHTING_IDS[0] ? "L" : undefined, tag: s.lighting === id ? "on" : undefined, run: () => updateSettings({ lighting: id }) })),
+      ...LIGHTING.map((l): FindItem => ({ id: `view:light:${l.id}`, group: "View", title: `${l.label} lighting`, detail: l.note, keywords: `lighting light lights backdrop environment scene look ${l.id}${l.sun ? " sun outdoor time of day" : ""}`, icon: <Icon.Sun size={14} />, keys: l.id === LIGHTING_IDS[0] ? "L" : undefined, tag: s.lighting === l.id ? "on" : undefined, run: () => updateSettings({ lighting: l.id }) })),
+      { id: "view:light:reset", group: "View", title: "Reset your own lighting", detail: "Back to the lighting set as it is: no own lights, sun, exposure or background", keywords: "lighting reset look default exposure brightness background sun own lights", icon: <Icon.Undo size={14} />, run: () => updateSettings({ look: LOOK_DEFAULTS }) },
       { id: "view:grid", group: "View", title: "Grid", detail: "The floor grid under the model", keywords: "floor grid", icon: <Icon.Grid size={14} />, tag: s.grid ? "on" : undefined, run: () => updateSettings({ grid: !s.grid }) },
       { id: "view:edges", group: "View", title: "Edges", detail: "Outline every edge of the model", keywords: "outline lines wireframe", icon: <Icon.Box size={14} />, tag: s.edges ? "on" : undefined, run: () => updateSettings({ edges: !s.edges }) },
     );

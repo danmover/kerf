@@ -3620,7 +3620,7 @@ html[data-material] .lp-rail {
 }
 .light-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 4px;
   padding: 2px 6px;
 }
@@ -3678,6 +3678,201 @@ html[data-material] .lp-rail {
   font-size: 11.5px;
   color: var(--text-3);
   line-height: 1.45;
+}
+
+/* the person's own lighting: sections that open, slider rows, chips and their own lights */
+.look-controls {
+  margin: 8px 6px 2px;
+  border-top: 1px solid var(--line-1);
+}
+.look-sec {
+  border-bottom: 1px solid var(--line-1);
+}
+.look-sec-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 8px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 6px;
+}
+.look-sec-head:hover {
+  color: var(--text);
+}
+.look-sec.open .look-sec-head {
+  color: var(--text);
+}
+.look-chev {
+  flex: none;
+  color: var(--text-3);
+  transition: transform 0.16s ease;
+}
+.look-sec.open .look-chev {
+  transform: rotate(90deg);
+}
+.look-badge {
+  font-size: 10.5px;
+  color: var(--accent-2);
+  font-family: var(--mono);
+}
+.look-sec-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 0 10px;
+}
+.look-sec-body .photo-switch {
+  width: 100%;
+  margin: 0;
+}
+.look-sec-body .light-note {
+  padding: 2px 2px 0;
+}
+.look-row {
+  display: grid;
+  grid-template-columns: 66px 1fr 58px;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 2px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.look-value {
+  text-align: right;
+  font-size: 11px;
+  color: var(--text-3);
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+.slider.tracked {
+  height: 6px;
+}
+.look-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 0;
+}
+.look-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-3);
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.look-chip:hover {
+  border-color: var(--line-3);
+  color: var(--text);
+}
+.look-chip.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.look-chip.add > svg {
+  color: var(--accent-2);
+}
+.look-sub {
+  padding: 6px 2px 0;
+  font-size: 11px;
+  color: var(--text-3);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+.look-colours {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.look-colour {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.look-colour input[type="color"] {
+  width: 28px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+.own-swatch {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25); /* theme: same, the swatch's edge */
+}
+.own-light {
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--bg-3);
+}
+.own-light.open {
+  border-color: var(--line-3);
+}
+.own-light-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 4px;
+}
+.own-light-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.own-light-name .dim {
+  color: var(--text-3);
+  margin-left: 4px;
+}
+.own-light-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 8px 8px;
+}
+.look-reset {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--accent-2);
+  font-size: 11px;
+  letter-spacing: 0;
+  text-transform: none;
+  cursor: pointer;
+}
+.look-reset:hover {
+  background: var(--bg-4);
 }
 
 /* ---------- self-review card ---------- */

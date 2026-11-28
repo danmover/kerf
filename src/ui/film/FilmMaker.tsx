@@ -297,7 +297,14 @@ function FilmMakerBody() {
             <div className="field-label">Look</div>
             <div className="film-field">
               <span>Lighting</span>
-              <Segmented id="film-look" value={opts.look} options={LOOKS.map((l) => ({ value: l.id, label: l.label }))} onChange={(v) => set("look", v)} />
+              {/* ten sets: a list, where a row of buttons would run off the panel */}
+              <select className="select" value={opts.look} aria-label="Lighting" onChange={(e) => set("look", e.target.value as FilmSpec["look"])}>
+                {LOOKS.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
             </div>
             <div className="film-field">
               <span>Accent</span>

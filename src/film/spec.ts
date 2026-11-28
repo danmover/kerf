@@ -42,7 +42,7 @@ export interface FilmSection {
 }
 
 export type FilmAspect = "16:9" | "1:1" | "4:5" | "9:16";
-export type FilmLook = "studio" | "showroom" | "blueprint" | "workshop" | "daylight";
+export type FilmLook = "studio" | "showroom" | "threepoint" | "lowkey" | "neon" | "blueprint" | "workshop" | "daylight" | "golden" | "overcast";
 export type FilmMusic = "drive" | "calm" | "epic" | "off";
 export type FilmQuality = "draft" | "good" | "best";
 
@@ -115,9 +115,14 @@ export const QUALITY_SAMPLES: Record<FilmQuality, number> = { draft: 2, good: 8,
 export const LOOKS: { id: FilmLook; label: string }[] = [
   { id: "studio", label: "Studio" },
   { id: "showroom", label: "Showroom" },
+  { id: "threepoint", label: "Three-point" },
+  { id: "lowkey", label: "Low key" },
+  { id: "neon", label: "Neon" },
   { id: "blueprint", label: "Blueprint" },
   { id: "workshop", label: "Workshop" },
   { id: "daylight", label: "Daylight" },
+  { id: "golden", label: "Golden hour" },
+  { id: "overcast", label: "Overcast" },
 ];
 
 export const MUSIC: { id: FilmMusic; label: string; detail: string }[] = [
@@ -162,7 +167,7 @@ export const FilmInput = z.object({
   aspect: z.enum(["16:9", "1:1", "4:5", "9:16"]).optional(),
   size: z.union([z.literal(720), z.literal(1080), z.literal(1440), z.literal(2160)]).optional(),
   fps: z.union([z.literal(24), z.literal(30), z.literal(60)]).optional(),
-  look: z.enum(["studio", "showroom", "blueprint", "workshop", "daylight"]).optional(),
+  look: z.enum(["studio", "showroom", "threepoint", "lowkey", "neon", "blueprint", "workshop", "daylight", "golden", "overcast"]).optional(),
   accent: z
     .string()
     .regex(/^#[0-9a-fA-F]{6}$/)

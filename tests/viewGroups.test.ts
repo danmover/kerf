@@ -57,7 +57,9 @@ describe("part groups", () => {
     expect(String(missing?.content)).toContain("group_parts");
     expect(QUICK_TOOLS.has("set_view")).toBe(true);
     expect(QUICK_TOOLS.has("group_parts")).toBe(false);
-    expect(VIEW_TOOL_DEFS.map((t) => t.name)).toEqual(["set_view", "group_parts"]);
+    expect(VIEW_TOOL_DEFS.map((t) => t.name)).toEqual(["set_view", "set_lighting", "group_parts"]);
+    // lighting the view changes nothing in the design either
+    expect(QUICK_TOOLS.has("set_lighting")).toBe(true);
   });
 
   beforeEach(() => useView.setState({ soloGroups: [] }));

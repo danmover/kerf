@@ -35,7 +35,8 @@ import { ChangeDepth } from "./render/changeDepth";
 import { readPixelsLater } from "./render/readback";
 import { ContactShadow } from "./render/contactShadow";
 import { FloorMirror, Ground, mirrorPlane, shadowCatcher } from "./render/ground";
-import { StudioEnvironments, concentricDisc, dirFrom, fitShadowMap, halton, lightSteps, lightingPreset, type LightingPreset } from "./render/studio";
+import { StudioEnvironments, concentricDisc, dirFrom, fitShadowMap, halton, lightSteps, lightingPreset, lookPreset, type LightingPreset } from "./render/studio";
+import { LOOK_DEFAULTS, type LookPrefs } from "../../app/lighting";
 import type { PhotoRenderer, PhotoPart, PhotoQuality, PhotoStage } from "./render/photoreal";
 import { MOUSE_SCHEMES, sketchButtons, type MouseAction, type MouseScheme } from "../../app/mouse";
 import { HOLD_MS as RADIAL_HOLD_MS, STILL as RADIAL_STILL } from "../../app/radial";
@@ -302,6 +303,8 @@ export interface RenderSettings {
   lighting: string;
   /** degrees the lighting is turned about the vertical axis */
   lightAngle: number;
+  /** the person's own lighting on top of the set (app/lighting.ts); none: the set as it is */
+  look?: LookPrefs;
   quality: Quality;
   /** path trace the view while it is still */
   photoreal: boolean;
@@ -908,7 +911,7 @@ export class SceneController {
   setRenderSettings(s: RenderSettings) {
     const prev = this.render$;
     this.render$ = { ...s };
-    if (prev.lighting !== s.lighting || prev.lightAngle !== s.lightAngle || prev.theme !== s.theme || prev.floorGloss !== s.floorGloss) this.applyLighting();
+    if (prev.lighting !== s.lighting || prev.lightAngle !== s.lightAngle || prev.theme !== s.theme || prev.floorGloss !== s.floorGloss || JSON.stringify(prev.look) !== JSON.stringify(s.look)) this.applyLighting();
     if (prev.photoreal !== s.photoreal) {
       if (!s.photoreal) {
         // the image buffers go now; the compiled shader and scene copy are freed a minute later,
@@ -947,7 +950,7 @@ export class SceneController {
    * (frame() comes back when it has). Until then the set before stays, or at the start nothing is drawn.
    */
   private applyLighting(wait = true) {
-    const p = lightingPreset(this.render$.lighting, this.render$.theme);
+    const p = lookPreset(lightingPreset(this.render$.lighting, this.render$.theme), this.render$.look ?? LOOK_DEFAULTS);
     if (wait && !this.envs.has(p)) {
       const before = this.lightingDue;
       // (nothing new for the card to build, and builds from a moment ago still going: those are waited for)
@@ -980,6 +983,8 @@ export class SceneController {
       this.casters[k].color.set(c.color);
       this.casters[k].intensity = c.i;
     });
+    // how dark every light's shadow falls, on the parts and the floor alike
+    for (const l of [this.key, ...this.casters]) l.shadow.intensity = p.shadowStrength ?? 1;
     const total = p.key.i + casters.reduce((a, c) => a + c.i, 0);
     this.shadowWeights.value = [p.key.i, ...casters.map((c) => c.i), 0, 0, 0].slice(0, 4).map((i) => i / total);
     FILL_ENV.value = this.envs.fill(p);
@@ -2696,7 +2701,9 @@ export class SceneController {
    */
   private fitShadows() {
     const size = this.bounds.getSize(new THREE.Vector3());
-    for (const l of [this.key, ...this.casters]) fitShadowMap(l.shadow, size);
+    // a low light throws its shadow far along the floor: each map reaches as far as its light's shadow does
+    fitShadowMap(this.key.shadow, size, this.preset.key.el);
+    this.casters.forEach((l, k) => fitShadowMap(l.shadow, size, this.preset.casters?.[k]?.el));
   }
 
   private layoutStage() {
@@ -4256,10 +4263,10 @@ export class SceneController {
     this.finishEffects();
     this.interGroup.visible = false;
     this.measure.group.visible = false;
-    // a film's look is the lighting set as it is, whatever the app's theme
+    // a film's look is the lighting set as it is, whatever the app's theme and the person's own lighting
     const look = opts.look ?? this.render$.lighting;
-    if (look !== this.render$.lighting || this.render$.theme === "light") {
-      this.render$ = { ...this.render$, lighting: look, theme: "dark" };
+    if (look !== this.render$.lighting || this.render$.theme === "light" || this.render$.look) {
+      this.render$ = { ...this.render$, lighting: look, theme: "dark", look: undefined };
       this.applyLighting(false);
     }
     this.photoLookOn = true;
@@ -4533,8 +4540,8 @@ export class SceneController {
           this.key.shadow.map?.dispose();
           this.key.shadow.map = null;
         }
-        if (this.render$.lighting !== saved.render.lighting || this.render$.theme !== saved.render.theme) {
-          this.render$ = { ...this.render$, lighting: saved.render.lighting, theme: saved.render.theme };
+        if (this.render$.lighting !== saved.render.lighting || this.render$.theme !== saved.render.theme || this.render$.look !== saved.render.look) {
+          this.render$ = { ...this.render$, lighting: saved.render.lighting, theme: saved.render.theme, look: saved.render.look };
           this.applyLighting(false);
         }
         this.photoLookOn = saved.photoLookOn;

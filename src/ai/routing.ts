@@ -30,8 +30,9 @@ export const QUICK_TOOLS: ReadonlySet<string> = new Set([
   "read_reference",
   "run_checks",
   "capture_view",
-  // changes only what the user's view shows, never the design
+  // change only what the user's view shows and how it is lit, never the design
   "set_view",
+  "set_lighting",
   "measure",
   "mass_properties",
   "inspect_import",

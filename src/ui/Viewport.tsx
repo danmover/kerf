@@ -17,7 +17,7 @@ import { useSettings, updateSettings } from "../app/settings";
 import { useReduceMotion } from "../app/motion";
 import { useChat } from "../ai/chat";
 import { useTheme } from "../app/theme";
-import { lightingPreset } from "./viewport/render/studio";
+import { lightingPreset, lookPreset } from "./viewport/render/studio";
 import { buildsYieldTo } from "./viewport/render/shaderQueue";
 import { registerViewport, viewport } from "../app/viewportApi";
 import { openFind } from "../app/ui";
@@ -344,8 +344,8 @@ export function Viewport() {
   }, [glNote]);
 
   useEffect(() => {
-    ctl.current?.setRenderSettings({ lighting: settings.lighting, lightAngle: settings.lightAngle, quality: settings.quality, photoreal: settings.photoreal, theme, focusBlur: settings.focusBlur, floorGloss: settings.floorGloss });
-  }, [settings.lighting, settings.lightAngle, settings.quality, settings.photoreal, theme, settings.focusBlur, settings.floorGloss, scene]);
+    ctl.current?.setRenderSettings({ lighting: settings.lighting, lightAngle: settings.lightAngle, look: settings.look, quality: settings.quality, photoreal: settings.photoreal, theme, focusBlur: settings.focusBlur, floorGloss: settings.floorGloss });
+  }, [settings.lighting, settings.lightAngle, settings.look, settings.quality, settings.photoreal, theme, settings.focusBlur, settings.floorGloss, scene]);
 
   useEffect(() => {
     ctl.current?.setMouse(settings.mouseScheme, settings.wheelReverse);
@@ -542,7 +542,7 @@ export function Viewport() {
   }, [sketching]);
 
   return (
-    <div className={`viewport ${inSketch ? "sketching" : ""}`} data-backdrop={lightingPreset(settings.lighting, theme).light ? "light" : "dark"}>
+    <div className={`viewport ${inSketch ? "sketching" : ""}`} data-backdrop={lookPreset(lightingPreset(settings.lighting, theme), settings.look).light ? "light" : "dark"}>
       <div className="vp-mount" ref={mount} />
       {hold && <div key={hold.n} className="vp-hold" style={{ left: hold.x, top: hold.y }} aria-hidden="true" />}
       {scene && <ViewCube scene={scene} />}
