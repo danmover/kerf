@@ -23,6 +23,7 @@ import { NO_SLIP_GAP, isSoft, ownAxis, radial, rollsOnEachOther, slipAt, squeeze
 import { xformMatrix, type V3 } from "../kernel/recipe";
 import { fmtNum } from "../lang/values";
 import { motionOfPart, type Holds, type MeshLookup } from "./holds";
+import { overlapLimits } from "./overlapLimits";
 
 /** Deeper than this into another part is a collision: two preview meshes together can be off by about 0.5 mm. */
 export const HIT_DEPTH = 0.75;
@@ -862,8 +863,10 @@ export function sweepChecks(model: Model, holds: Holds, kernel: ChecksResult, me
   if (!movers.length) return [];
   const skip = new Set(ignore.map(([a, b]) => (a < b ? `${a}|${b}` : `${b}|${a}`)));
   const touching = new Set((kernel.contacts ?? []).map((c) => (c.a < c.b ? `${c.a}|${c.b}` : `${c.b}|${c.a}`)));
-  // parts that already overlap where they are drawn are the interference check's (it knows a tyre pressed on its track)
-  const overlapping = new Set(kernel.interferences.map((i) => (i.a < i.b ? `${i.a}|${i.b}` : `${i.b}|${i.a}`)));
+  // parts that already overlap where they are drawn are the interference check's (it knows a tyre pressed on its track):
+  // the overlaps it speaks of, not those too shallow to count for parts made this way
+  const made = new Map(bodies.map((b) => [b.p.id, b.p]));
+  const overlapping = new Set(kernel.interferences.filter((i) => i.depth > overlapLimits(made.get(i.a), made.get(i.b)).touch).map((i) => (i.a < i.b ? `${i.a}|${i.b}` : `${i.b}|${i.a}`)));
   const pairKey = (a: EvalPart, b: EvalPart) => (a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`);
   const meshes = (a: EvalPart, b: EvalPart) => !!a.gear && !!b.gear && (a.gear.meshWith === b.name || b.gear.meshWith === a.name);
 

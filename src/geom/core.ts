@@ -16,6 +16,8 @@ export interface PairVerdict {
    * Null: not proved either way, the kernel has to say.
    */
   atMost: number | null;
+  /** when they overlap by no more than a film: the deepest it can be, mm (0 otherwise) */
+  depth: number;
   why: (typeof WHY)[number];
   /** pairs of triangles looked at */
   candidates: number;
@@ -115,7 +117,7 @@ export class GeomCore {
     const out = this.scratch + 32 * 8;
     const why = this.x.pair_classify(a, b, this.scratch, this.scratch + 16 * 8, out);
     const o = new Float64Array(this.x.memory.buffer, out, 8);
-    return { clear: why === 0, atMost: o[6] >= 0 ? o[6] : null, why: WHY[why] ?? "close", candidates: o[0], kinds: [o[1], o[2]], gap: o[5] };
+    return { clear: why === 0, atMost: o[6] >= 0 ? o[6] : null, depth: o[7], why: WHY[why] ?? "close", candidates: o[0], kinds: [o[1], o[2]], gap: o[5] };
   }
 
   /**

@@ -104,6 +104,38 @@ describe("interference check", () => {
     expect(r.interferences).toEqual([]);
   });
 
+  it("says how deep an overlap is", () => {
+    const r = check(`part a { body box(20, 20, 20) }\npart b { body box(20, 20, 20, at: (10, 0, 18)) }`);
+    // b sits 2 mm into the top of a, over a 10 × 20 mm patch
+    expect(r.interferences[0].volume).toBeCloseTo(400, 0);
+    expect(r.interferences[0].depth).toBeCloseTo(2, 2);
+  });
+
+  it("takes a film as touching, however large the face it covers", () => {
+    // a plate sunk a hundredth of a millimetre into its seat: 144 mm³ of overlap, and nothing that matters
+    const r = check(`part bed { body box(120, 120, 10) }\npart plate { body box(120, 120, 4, at: (0, 0, 9.99)) }`);
+    expect(r.pairsTested).toBe(1);
+    expect(r.interferences).toEqual([]);
+    // and a shaft a hundredth larger than its bore
+    const fit = check(`part hub { body tube(od: 30, id: 8, h: 20) }\npart shaft { body cylinder(d: 8.01, h: 40, at: (0, 0, -10)) }`);
+    expect(fit.interferences).toEqual([]);
+  });
+
+  it("finds a small deep overlap between two large parts", () => {
+    // a 3 mm peg standing 2 mm into a block with no hole for it: 14 mm³, a ten-thousandth of either part
+    const r = check(`part base { body box(200, 200, 40) }\npart lid {\n  body box(200, 200, 40, at: (0, 0, 40))\n  add cylinder(d: 3, h: 2, at: (50, 50, 38))\n}`);
+    expect(r.interferences).toHaveLength(1);
+    expect(r.interferences[0].volume).toBeCloseTo(14.1, 0);
+    expect(r.interferences[0].depth).toBeCloseTo(2, 1);
+  });
+
+  it("measures a shaft drawn larger than its bore by the wall of the overlap, not its diameter", () => {
+    const r = check(`part hub { body tube(od: 30, id: 8, h: 20) }\npart shaft { body cylinder(d: 8.2, h: 40, at: (0, 0, -10)) }`);
+    expect(r.interferences).toHaveLength(1);
+    expect(r.interferences[0].depth).toBeGreaterThan(0.08);
+    expect(r.interferences[0].depth).toBeLessThan(0.13);
+  });
+
   it("keeps results across checks and hands out a fresh overlap mesh each time", () => {
     const core = new KernelCore();
     const src = `part a { body box(20, 20, 20) }\npart b { body box(20, 20, 20, at: (10, 0, 0)) }`;

@@ -325,7 +325,9 @@ component z_carriage_l_screws_2 = lib.screw(M5, 16) { at: [(-134, -31, zn + 72),
 component z_carriage_l_screws_3 = lib.screw(M3, 16) { at: [(-188, -38, zn + 65), (-196, -46, zn + 65), (-188, -54, zn + 65)], axis: -Z }
 component z_carriage_l_washers = lib.washer(M5) { at: [(-134, -32, zn + 72), (-134, -31, zn + 72), (-134, -32, zn + 92), (-134, -31, zn + 92)], axis: -Y }
 component z_carriage_l_tnuts = lib.nut(M5, type: "tslot20") { at: [(-134, -41, zn + 72), (-134, -41, zn + 92)], axis: -Y, rotate: -90 }
-component z_carriage_l_nuts = lib.nut(M3) { at: [(-188, -38, zn + 53.5), (-196, -46, zn + 53.5), (-188, -54, zn + 53.5)], axis: -Z }
+// the two nuts fore and aft of the lead screw are turned a flat towards its nut's barrel: corner on, they will not go in beside it
+component z_carriage_l_nuts = lib.nut(M3) { at: [(-188, -38, zn + 53.5), (-188, -54, zn + 53.5)], axis: -Z, rotate: 30 }
+component z_carriage_l_nut_out = lib.nut(M3) { at: (-196, -46, zn + 53.5), axis: -Z }
 
 part z_carriage_r {
   group: "Z axis"
@@ -355,7 +357,8 @@ component z_carriage_r_screws_2 = lib.screw(M5, 16) { at: [(134, -31, zn + 72), 
 component z_carriage_r_screws_3 = lib.screw(M3, 16) { at: [(196, -46, zn + 65), (188, -38, zn + 65), (188, -54, zn + 65)], axis: -Z }
 component z_carriage_r_washers = lib.washer(M5) { at: [(134, -32, zn + 72), (134, -31, zn + 72), (134, -32, zn + 92), (134, -31, zn + 92)], axis: -Y }
 component z_carriage_r_tnuts = lib.nut(M5, type: "tslot20") { at: [(134, -41, zn + 72), (134, -41, zn + 92)], axis: -Y, rotate: -90 }
-component z_carriage_r_nuts = lib.nut(M3) { at: [(196, -46, zn + 53.5), (188, -38, zn + 53.5), (188, -54, zn + 53.5)], axis: -Z }
+component z_carriage_r_nuts = lib.nut(M3) { at: [(188, -38, zn + 53.5), (188, -54, zn + 53.5)], axis: -Z, rotate: 30 }
+component z_carriage_r_nut_out = lib.nut(M3) { at: (196, -46, zn + 53.5), axis: -Z }
 note "X belt tension: loosen the idler's M5 axle nut, pull the belt through the carriage clamp by hand and pinch it, then pluck it and tune to the frequency in the test plan (phone tuner app). Change x_tension and the belt checks, frequency and cut length follow."
 
 part x_stop_mount {

@@ -72,10 +72,20 @@ export interface ChecksRequest {
   ignorePairs: [string, string][];
 }
 
+/**
+ * Two parts drawn no deeper into each other than this only touch, mm. It is less than any way of making a part can
+ * hold, and it is how parts placed from rounded numbers (or sunk a hundredth into their seats to be sure they meet)
+ * come out. How deep is the widest ball that fits in the overlap (overlapDepth.ts), not how much of it there is: a
+ * film this thin over a large face is still a film, and a lug a millimetre into a wall is a clash however small.
+ * (The geometry core proves films up to 0.012 mm, clash.rs FILM: those never reach the kernel.)
+ */
+export const TOUCH_DEPTH = 0.02;
 export interface Interference {
   a: string;
   b: string;
   volume: number;
+  /** how deep the two are into each other: the widest ball that fits in the overlap, mm (kernel/overlapDepth.ts) */
+  depth: number;
   center: V3;
   mesh?: MeshData;
 }

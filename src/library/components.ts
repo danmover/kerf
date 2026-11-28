@@ -864,10 +864,17 @@ export const LIBRARY: Record<string, LibEntry> = {
       if (!STANDOFF_LENGTHS.some((x) => Math.abs(x - L) < 0.05)) throw new Error(`Standoffs come in ${STANDOFF_LENGTHS.join(", ")} mm`);
       const grade = gradeArg(a, "brass", ["brass", "nylon", "A2-70", "7075"]);
       const g = GRADES[grade];
-      const depth = Math.min(L / 2 - 0.3, 1.5 * t.d + 1);
-      const ops: PartRecipe["ops"] = [{ op: "cut", shape: { t: "thread", spec: isoThread(t), length: depth + 0.1, at: [0, 0, L - depth], dir: ZP, internal: true, lead: 0, fastD: t.tap } }];
-      if (type === "FF") ops.push({ op: "cut", shape: { t: "thread", spec: isoThread(t), length: depth + 0.1, at: [0, 0, -0.1], dir: ZP, internal: true, lead: 0, fastD: t.tap } });
-      else ops.push({ op: "add", shape: { t: "thread", spec: isoThread(t), length: sd.stud + 0.01, at: [0, 0, -sd.stud], dir: ZP, internal: false, lead: 0, fastD: t.tap } });
+      // how far each end is tapped: as deep as a screw needs (1.5 diameters and a little), or, in a short one, as far as
+      // there is metal. A male-female standoff has its whole length for the one thread, less a floor over the stud;
+      // a female-female one too short for two blind threads is tapped right through, as they are sold.
+      const deep = 1.5 * t.d + 1;
+      const through = type === "FF" && 2 * deep > L - 0.6;
+      const depth = type === "MF" ? Math.min(L - 1, deep) : through ? L / 2 : deep;
+      const tap = (from: number, length: number): PartRecipe["ops"][number] => ({ op: "cut", shape: { t: "thread", spec: isoThread(t), length, at: [0, 0, from], dir: ZP, internal: true, lead: 0, fastD: t.tap } });
+      const ops: PartRecipe["ops"] = through ? [tap(-0.1, L + 0.2)] : [tap(L - depth, depth + 0.1)];
+      if (type === "FF" && !through) ops.push(tap(-0.1, depth + 0.1));
+      if (type === "MF")
+        ops.push({ op: "add", shape: { t: "thread", spec: isoThread(t), length: sd.stud + 0.01, at: [0, 0, -sd.stud], dir: ZP, internal: false, lead: 0, fastD: t.tap } });
       const price = Math.round((0.12 + 0.008 * L) * GRADES[grade].priceFactor * 100) / 100;
       const label = `${t.name}×${fmt(L)} standoff`;
       return {

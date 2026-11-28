@@ -4,10 +4,11 @@
 
 import { absRate, massVolume, partMass, type Model, type EvalPart, type ReqStatus } from "./model";
 import type { Span } from "../lang/ast";
-import type { ChecksRequest, ChecksResult, PlacedItem } from "../kernel/protocol";
+import type { ChecksRequest, ChecksResult, Interference, PlacedItem } from "../kernel/protocol";
 import { applyXforms, frameFor, vdot, vsub, vlen, type V2, type V3 } from "../kernel/recipe";
 import { preloadOverlap } from "./preload";
-import { rollSqueeze } from "./rolling";
+import { isSoft, rollSqueeze, squeezeAllowed } from "./rolling";
+import { overlapLimits } from "./overlapLimits";
 import { centerDistance, densify, gearOutline, maxPenetration, tipDiameter } from "../library/gears";
 import { materialDensity } from "../library/standards";
 import { isPrinted } from "../library/materials";
@@ -364,6 +365,24 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
         });
         continue;
       }
+      // no deeper than the looser of the two parts is made to: they touch
+      if (i.depth <= overlapLimits(partsById.get(i.a), partsById.get(i.b)).touch) continue;
+      // something soft pressed against what it sits on, no deeper than rubber or foam of its size gives: a grommet in its
+      // hole, a gasket under a lid, a pad under a board
+      const soft = softSqueeze(partsById.get(i.a), partsById.get(i.b), geom);
+      if (!sq && soft && i.depth <= soft.allowed) {
+        items.push({
+          id: `int:${i.a}|${i.b}`,
+          category: "interference",
+          status: "pass",
+          title: `${label(soft.soft.id)} is squeezed by ${label(soft.on.id)}`,
+          detail: `${label(soft.soft.id)} is drawn ${fmtNum(i.depth, 2)} mm into ${label(soft.on.id)} (${fmtNum(i.volume, 1)} mm³): ${soft.soft.material ?? "its material"} gives that much (up to about ${fmtNum(soft.allowed, 1)} mm for a part its size), so it is a squeeze, not a clash`,
+          parts: [i.a, i.b],
+          span: soft.soft.span,
+          basis: "geometry",
+        });
+        continue;
+      }
       clashes++;
       if (sq) {
         const deep = Number.isFinite(sq.depth) ? `${fmtNum(sq.depth, 1)} mm` : `${fmtNum(i.volume, 1)} mm³`;
@@ -384,15 +403,53 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
         });
         continue;
       }
+      const deep = Number.isFinite(i.depth) ? `${fmtNum(i.depth, 2)} mm deep at its thickest` : undefined;
+      const amount = `${fmtNum(i.volume, i.volume < 1 ? 2 : 1)} mm³ of solid overlap`;
+      const limits = overlapLimits(partsById.get(i.a), partsById.get(i.b));
+      // a screw longer than its hole is deep: its tip in the bottom of the hole
+      const tip = screwBottoms(i, partsById.get(i.a), partsById.get(i.b), kernel);
+      if (tip) {
+        const by = fmtNum(tip.by, 2);
+        items.push({
+          id: `int:${i.a}|${i.b}`,
+          category: "interference",
+          status: i.depth > limits.clash ? "fail" : "warn",
+          title: `${label(tip.screw.id)} bottoms out in ${label(tip.in.id)}`,
+          detail: `It is ${by} mm longer than its hole is deep: the tip meets the bottom of the hole before the head is down, so it cannot clamp what it holds (${amount}).`,
+          fix: bottomsFix(tip),
+          parts: [i.a, i.b],
+          span: tip.screw.span,
+          margin: -i.depth,
+          basis: "geometry",
+        });
+        continue;
+      }
+      // too shallow to stop the parts going together, deep enough that parts made to these sizes are tight there
+      if (i.depth <= limits.clash) {
+        items.push({
+          id: `int:${i.a}|${i.b}`,
+          category: "interference",
+          status: "warn",
+          title: `${label(i.a)} is drawn ${fmtNum(i.depth, 2)} mm into ${label(i.b)}`,
+          detail: `${amount}, ${deep}. That is more than parts that only touch come out at (under ${fmtNum(limits.touch, 2)} mm for parts made this way) and less than would stop them going together: made to these sizes they are tight there, or one sits ${fmtNum(i.depth, 2)} mm proud.`,
+          fix: `${overlapFix(i, partsById.get(i.a), partsById.get(i.b), kernel, geom) ?? "Place them from the same numbers as the faces they meet, so they touch without overlapping."} If they are meant to be pressed together, draw them touching and say how they are held with held:.`,
+          parts: [i.a, i.b],
+          span: partsById.get(i.a)?.span,
+          margin: -i.depth,
+          basis: "geometry",
+        });
+        continue;
+      }
       items.push({
         id: `int:${i.a}|${i.b}`,
         category: "interference",
         status: "fail",
         title: `${label(i.a)} overlaps ${label(i.b)}`,
-        detail: `${fmtNum(i.volume, 1)} mm³ of solid overlap`,
+        detail: deep ? `${amount}, ${deep}` : amount,
         fix: overlapFix(i, partsById.get(i.a), partsById.get(i.b), kernel, geom),
         parts: [i.a, i.b],
         span: partsById.get(i.a)?.span,
+        margin: Number.isFinite(i.depth) ? -i.depth : undefined,
         basis: "geometry",
       });
     }
@@ -534,7 +591,63 @@ const dirName = (d: V3) => {
  * What to do about an overlap, worked out from where the parts overlap: the same part twice, one part sunk
  * wholly in another (a pocket or bore not cut), or a slab of overlap whose thinnest side says how far to move.
  */
-function overlapFix(i: NonNullable<ReportInputs["kernel"]>["interferences"][number], a: EvalPart | undefined, b: EvalPart | undefined, kernel: NonNullable<ReportInputs["kernel"]>, geom: GeomLookup): string | undefined {
+/**
+ * When an overlap is the tip of a screw in the bottom of its hole: the screw, what it is in and how much too long it is.
+ * The overlap starts at the screw's tip and is short beside the screw.
+ */
+/** What to do about a screw that bottoms out: the length that fits, and a deeper hole where the hole is ours to make. */
+function bottomsFix(tip: { screw: EvalPart; in: EvalPart; by: number }): string {
+  const f = tip.screw.fastener;
+  const size = f?.size ?? "screw";
+  // half a millimetre is left past the tip, as a blind hole wants
+  const fits = f?.length ? Math.floor((f.length - tip.by - 0.5) * 10 + 1e-6) / 10 : 0;
+  const shorter = fits > 0 ? `Use an ${size} screw no longer than ${fmtNum(fits, 1)} mm here (it is ${fmtNum(f!.length!, 1)} mm)` : `Use a shorter ${size} screw`;
+  const bought = tip.in.kind === "component" || tip.in.processNone || tip.in.imported;
+  if (bought) return `${shorter}, or put more under its head: the thread in ${tip.in.label || tip.in.name} is as deep as it comes.`;
+  return `${shorter}, or make the hole in ${tip.in.name} at least ${fmtNum(tip.by + 0.5, 1)} mm deeper: a blind hole wants half a millimetre or more past the screw's tip.`;
+}
+
+function screwBottoms(i: Interference, a: EvalPart | undefined, b: EvalPart | undefined, kernel: NonNullable<ReportInputs["kernel"]>): { screw: EvalPart; in: EvalPart; by: number } | null {
+  const P = i.mesh?.positions;
+  if (!a || !b || !P || P.length < 9) return null;
+  for (const [screw, other] of [
+    [a, b],
+    [b, a],
+  ] as const) {
+    const f = screw.fastener;
+    const box = kernel.boxes?.[screw.id];
+    if (!f || !box || other.fastener) continue;
+    const u = f.outward;
+    // the screw's tip: the end of it furthest from where its head faces
+    let tip = Infinity;
+    for (let c = 0; c < 8; c++) tip = Math.min(tip, box[c & 1][0] * u[0] + box[(c >> 1) & 1][1] * u[1] + box[(c >> 2) & 1][2] * u[2]);
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let k = 0; k < P.length; k += 3) {
+      const h = P[k] * u[0] + P[k + 1] * u[1] + P[k + 2] * u[2];
+      lo = Math.min(lo, h);
+      hi = Math.max(hi, h);
+    }
+    const along = hi - lo;
+    if (lo <= tip + 0.05 && along > 0 && along <= Math.max(0.5, 0.4 * (f.length ?? 0)) && along <= 1.5 * i.depth + 0.05) return { screw, in: other, by: along };
+  }
+  return null;
+}
+
+/**
+ * When one of two overlapping parts is rubber or foam and the other is not: which, and how deep it may be pressed
+ * (a quarter of its own smallest side, as a gasket or a grommet is, and never more than rubber gives anywhere).
+ */
+function softSqueeze(a: EvalPart | undefined, b: EvalPart | undefined, geom: GeomLookup): { soft: EvalPart; on: EvalPart; allowed: number } | null {
+  if (!a || !b || isSoft(a) === isSoft(b)) return null;
+  const [soft, on] = isSoft(a) ? [a, b] : [b, a];
+  const box = geom(soft.hash)?.bbox;
+  if (!box) return null;
+  const least = Math.min(box[1][0] - box[0][0], box[1][1] - box[0][1], box[1][2] - box[0][2]);
+  return { soft, on, allowed: Math.min(squeezeAllowed(a, b, undefined), 0.25 * least) };
+}
+
+function overlapFix(i: Interference, a: EvalPart | undefined, b: EvalPart | undefined, kernel: NonNullable<ReportInputs["kernel"]>, geom: GeomLookup): string | undefined {
   if (!a || !b) return undefined;
   const va = geom(a.hash)?.volume;
   const vb = geom(b.hash)?.volume;

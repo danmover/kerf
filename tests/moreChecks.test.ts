@@ -109,6 +109,60 @@ part f { body cylinder(d: 10, h: 10, at: (0, 200, 5)) }
   }, 60_000);
 });
 
+describe("overlaps by how deep they are", () => {
+  it("fails a deep one with its depth, warns of a slight one, and passes a film and squeezed rubber", async () => {
+    const { report } = await fullCheck(`
+design "depths"
+part a { body box(40, 40, 10) }
+part deep { body box(40, 40, 10, at: (0, 0, 9)) }
+part b { body box(40, 40, 10, at: (100, 0, 0)) }
+part slight { body box(40, 40, 10, at: (100, 0, 9.94)) }
+part c { body box(40, 40, 10, at: (200, 0, 0)) }
+part film { body box(40, 40, 10, at: (200, 0, 9.99)) }
+part board { body box(40, 40, 2, at: (300, 0, 0)) }
+part pad {
+  material: "Silicone"
+  body box(10, 10, 3, at: (300, 0, 1.5))
+}
+`);
+    const deep = find(report.items, "int:a|deep");
+    expect(deep.status).toBe("fail");
+    expect(deep.detail).toMatch(/1600 mm³ of solid overlap, 1 mm deep at its thickest/);
+    const slight = find(report.items, "int:b|slight");
+    expect(slight.status).toBe("warn");
+    expect(slight.title).toBe("b is drawn 0.06 mm into slight");
+    expect(slight.fix).toMatch(/Move b 0\.16 mm along -Z/);
+    expect(report.items.find((i) => i.id === "int:c|film")).toBeUndefined();
+    const pad = find(report.items, "int:board|pad");
+    expect(pad.status).toBe("pass");
+    expect(pad.title).toBe("pad is squeezed by board");
+  }, 60_000);
+
+  it("says a screw longer than its hole is deep bottoms out, and by how much", async () => {
+    // a 15 mm male-female standoff is tapped 5.55 mm deep: a 10 mm screw through a 2 mm lid wants 8, an 8 mm one
+    // through a 2.35 mm lid wants 5.65, and an 8 mm one through a 3 mm lid has room to spare
+    const post = (x: number, lid: number, screw: number, n: number) => `
+component post${n} = lib.standoff(M3, 15, type: "MF") { at: (${x}, 0, 0), axis: Z }
+part lid${n} {
+  body box(20, 20, ${lid}, at: (${x}, 0, 15))
+  cut hole(M3, through: true, at: (${x}, 0, ${15 + lid}), dir: -Z)
+}
+component screw${n} = lib.screw(M3, ${screw}) { at: (${x}, 0, ${15 + lid}), axis: -Z }
+`;
+    const { report } = await fullCheck(`design "bottoming"\n${post(0, 2, 10, 1)}${post(40, 2.35, 8, 2)}${post(80, 3, 8, 3)}`);
+    const of = (n: number) => report.items.find((i) => i.category === "interference" && i.parts?.includes(`screw${n}`));
+    const long = of(1)!;
+    expect(long.status).toBe("fail");
+    expect(long.title).toBe("M3×10 bottoms out in M3×15 standoff");
+    expect(long.detail).toMatch(/It is 2\.45 mm longer than its hole is deep/);
+    expect(long.fix).toBe("Use an M3 screw no longer than 7 mm here (it is 10 mm), or put more under its head: the thread in M3×15 standoff is as deep as it comes.");
+    const just = of(2)!;
+    expect(just.status).toBe("warn");
+    expect(just.detail).toMatch(/It is 0\.1 mm longer than its hole is deep/);
+    expect(of(3)).toBeUndefined();
+  }, 60_000);
+});
+
 describe("wiring that only fails once it runs", () => {
   const base = `
 design "x"

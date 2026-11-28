@@ -6,7 +6,7 @@ import type { Shape3D } from "replicad";
 import { applyXf, bboxOf, buildPartFull, importFaceColors, importFaceted, isTrap, meshShape, solidVolume, type MeshData, type MeshQuality } from "./build";
 import { displayBuilt, threadMarks, type ThreadMark } from "./threadMarks";
 import { applyXforms, hasDetail, recipeHash, stableStringify, vadd, vnorm, vscale, xformMatrix, type V3, type Xform } from "./recipe";
-import type { BuildItem, ChecksRequest, ChecksResult, ExportItem, InspectRequest, InspectResult, Interference, PlacedItem } from "./protocol";
+import { TOUCH_DEPTH, type BuildItem, type ChecksRequest, type ChecksResult, type ExportItem, type InspectRequest, type InspectResult, type Interference, type PlacedItem } from "./protocol";
 import { inspectPart as inspectForReview, solidPieces, type PartInspection } from "./inspect";
 import { inspectShape } from "./selectInspect";
 import { geoKey, type GeoQuery } from "../lang/values";
@@ -18,6 +18,7 @@ import type { FaceCatalogue } from "../core/mates";
 import { CONTACT_GAP, apart, closedSurface, placeSurface, touching, type PlacedSurface, type Touch } from "./apart";
 import { geomCore, poseKey, type GeomCore } from "../geom/core";
 import { exactFaces } from "./exactFaces";
+import { overlapDepth } from "./overlapDepth";
 
 /**
  * How far a preview mesh may stray from a face the kernel gives the geometry core no exact shape for, mm: twice what
@@ -25,11 +26,8 @@ import { exactFaces } from "./exactFaces";
  */
 const STRAY = 1;
 
-/**
- * The geometry core's proof that two parts overlap by no more than a film is taken when the most it allows is this
- * much of what would count as a clash. Under 1 only so that rounding in the bound cannot tip an answer.
- */
-const ACCEPT = 0.9;
+/** Less overlap than this is not looked at, mm³: a speck the boolean leaves where two faces lie on each other. */
+const SPECK = 0.01;
 
 interface CacheEntry {
   shape: Shape3D;
@@ -68,9 +66,11 @@ interface World {
   mat: number[];
 }
 
-/** How much two placed solids overlap; the centre and mesh only when it counts as an interference. */
+/** How much two placed solids overlap; how deep, the centre and the mesh only when it counts as an interference. */
 interface PairResult {
   volume: number;
+  /** the widest ball that fits in the overlap, mm */
+  depth?: number;
   center?: V3;
   mesh?: MeshData;
 }
@@ -371,14 +371,13 @@ export class KernelCore {
         // parts of the same multi-solid component never interfere with themselves
         if (A.item.id.split(".")[0] === B.item.id.split(".")[0]) continue;
         pairsTested++;
-        const threshold = Math.max(0.5, 1e-4 * Math.min(A.volume || 1, B.volume || 1));
         const key = A.key < B.key ? `${A.key}#${B.key}` : `${B.key}#${A.key}`;
-        const r = this.pairs.get(key) ?? this.overlap(A, B, threshold, surfaceOf, stats);
+        const r = this.pairs.get(key) ?? this.overlap(A, B, surfaceOf, stats);
         // most recently used last, so trimming drops the pairs of old edits first
         this.pairs.delete(key);
         this.pairs.set(key, r);
         // a copy of the mesh: the worker hands it over to the page, and the kept one stays here
-        if (r.volume > threshold && r.center) interferences.push({ a: A.item.id, b: B.item.id, volume: r.volume, center: r.center, mesh: r.mesh && copyMesh(r.mesh) });
+        if (r.center && r.depth !== undefined) interferences.push({ a: A.item.id, b: B.item.id, volume: r.volume, depth: r.depth, center: r.center, mesh: r.mesh && copyMesh(r.mesh) });
       }
     }
     for (const key of this.pairs.keys()) {
@@ -557,7 +556,7 @@ export class KernelCore {
   }
 
   /** How much two placed solids overlap: exactly, unless their meshes show they are well apart. */
-  private overlap(A: World, B: World, threshold: number, surfaceOf: (w: World) => PlacedSurface | null, stats: Settled): PairResult {
+  private overlap(A: World, B: World, surfaceOf: (w: World) => PlacedSurface | null, stats: Settled): PairResult {
     const core = this.geomCore();
     const ga = core && this.geomOf(core, A.item.hash);
     const gb = core && ga?.closed ? this.geomOf(core, B.item.hash) : null;
@@ -574,9 +573,9 @@ export class KernelCore {
         stats.reused++;
         return { volume: known };
       }
-      // proved clear, or proved to overlap by no more than a film well under what counts
+      // proved clear, or proved to overlap nowhere deeper than a film: however wide the film, the parts only touch
       const v = core.classify(ga.handle, gb.handle, A.mat, B.mat);
-      if (v.atMost !== null && v.atMost <= ACCEPT * threshold) {
+      if (v.atMost !== null && v.depth <= TOUCH_DEPTH) {
         if (v.clear) stats.proved++;
         else stats.film++;
         if (this.audit) {
@@ -603,16 +602,21 @@ export class KernelCore {
         volume = 0;
         measured = false;
       }
-      if (pose && measured && volume <= threshold) this.remember(pose, volume);
       const out: PairResult = { volume };
-      if (volume > threshold) {
-        out.center = mid(bboxOf(inter));
-        try {
-          out.mesh = meshShape(inter, "preview");
-        } catch {
-          out.mesh = undefined;
+      if (measured && volume > SPECK) {
+        const depth = depthOf(inter, volume);
+        if (depth > TOUCH_DEPTH) {
+          out.depth = depth;
+          out.center = mid(bboxOf(inter));
+          try {
+            out.mesh = meshShape(inter, "preview");
+          } catch {
+            out.mesh = undefined;
+          }
         }
       }
+      // (an overlap that counts is kept with its mesh by the pair, in this.pairs)
+      if (pose && measured && !out.center) this.remember(pose, volume);
       safeDelete(inter);
       return out;
     } catch {
@@ -735,6 +739,29 @@ function downKey(m: ArrayLike<number>): string {
   const d = [-m[2], -m[6], -m[10]];
   const l = Math.hypot(d[0], d[1], d[2]) || 1;
   return d.map((x) => Math.round((x / l) * 1e9) + 0).join(",");
+}
+
+/**
+ * How deep an overlap is: the widest ball that fits inside it, mm. The overlap is meshed for this alone, finely
+ * enough for its own thickness (twice its volume over its surface is the thickness of a film, and no more than the
+ * widest ball in anything else). Where it cannot be meshed that figure stands in.
+ */
+function depthOf(inter: Shape3D, volume: number): number {
+  let thin = 0;
+  try {
+    const area = R.measureArea(inter);
+    if (area > 0) thin = (2 * volume) / area;
+  } catch {
+    thin = 0;
+  }
+  try {
+    const m = inter.mesh({ tolerance: Math.min(0.25, Math.max(0.002, thin / 5)), angularTolerance: thin > 0.5 ? 25 : 8 });
+    const depth = overlapDepth(m.vertices, m.triangles);
+    return Math.max(depth, thin);
+  } catch {
+    // not measured: by volume, as overlaps were told before depth was looked at
+    return thin > 0 ? thin : volume > 0.5 ? Infinity : 0;
+  }
 }
 
 function exactOverlap(a: Shape3D, b: Shape3D): { solid: Shape3D; volume: number } | null {

@@ -699,8 +699,12 @@ async function runPipeline(rev: number, src: string, model: Model, parsed: Retur
     report,
     reportRev: rev,
     checksError,
-    // a sprung blade pressing on its mate by its preload is drawn into it on purpose: not shown as a clash
-    interferences: (result?.interferences ?? []).filter((i) => base.items.find((x) => x.id === `int:${i.a}|${i.b}`)?.status !== "pass"),
+    // shown as clashes: the overlaps the report warns of or fails (not a sprung blade pressing on its mate by its
+    // preload, drawn into it on purpose, nor one too shallow for parts made this way, which the report passes over)
+    interferences: (result?.interferences ?? []).filter((i) => {
+      const item = base.items.find((x) => x.id === `int:${i.a}|${i.b}`);
+      return !!item && item.status !== "pass";
+    }),
     process,
     stage: "refining",
     timings: {
