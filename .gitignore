@@ -12,3 +12,6 @@ server/dist/
 .desktop/
 release/
 target/
+
+# picture tests: the pictures of the last run (tests/looks/ref holds the references)
+tests/looks/out/

@@ -1,0 +1,60 @@
+name: Picture tests
+
+# Every change that can change how the 3D view looks: a picture of a small scene under every lighting set, and a ball
+# of every material and finish, each compared by FLIP with its reference (tests/looks). After a change that is meant
+# to change the look, run `node tests/looks/run.cjs --update` and commit the new references with it.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/ui/viewport/**"
+      - "src/library/materials.ts"
+      - "src/library/materialDb.ts"
+      - "tests/looks/**"
+      - "vite.config.ts"
+      - "package-lock.json"
+      - ".github/workflows/looks.yml"
+  pull_request:
+    paths:
+      - "src/ui/viewport/**"
+      - "src/library/materials.ts"
+      - "src/library/materialDb.ts"
+      - "tests/looks/**"
+      - "vite.config.ts"
+      - "package-lock.json"
+      - ".github/workflows/looks.yml"
+
+concurrency:
+  group: looks-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+
+jobs:
+  looks:
+    name: Pictures against their references
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # the browser the references were made with (software graphics, as here)
+      - run: npm i --no-save playwright@1.63.0
+      - run: npx playwright install --with-deps chromium
+      - run: node tests/looks/run.cjs
+      - name: Keep the pictures of a failed run
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: looks
+          path: tests/looks/out/
+          retention-days: 5
