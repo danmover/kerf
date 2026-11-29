@@ -19,6 +19,10 @@ import { useAccount } from "../cloud/account";
 import { importStepFiles, isStepFile } from "../app/imports";
 import { cleanName } from "../kernel/stepText";
 import { ThemeSwitch } from "../ui/ThemeSwitch";
+import { LiveThumb } from "../ui/home/LiveThumb";
+import { projectKey, templateKey } from "../persist/previews";
+import { makeTemplatePack } from "../app/designPreview";
+import { lessonProgress } from "../learn/runtime";
 
 export function Home() {
   useTick();
@@ -278,12 +282,14 @@ function Examples({ onStart }: { onStart: (id: string) => void }) {
       <div className="cards">
         {list.map((t, i) => (
           <motion.div key={t.id} className="card clickable" onClick={() => onStart(t.id)} initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: Math.min(0.04 * i, 0.3) }} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && onStart(t.id)}>
-            <div className="thumb">
+            <LiveThumb previewKey={templateKey(t.id)} make={(wanted) => makeTemplatePack(t.id, wanted)}>
               <TemplateArt id={t.id} />
-            </div>
+            </LiveThumb>
             <div className="body">
               <div className="title">{t.name}</div>
-              <div className="sub">{t.tagline}</div>
+              <div className="sub clamp" title={t.tagline}>
+                {t.tagline}
+              </div>
               <div className="foot">
                 {t.id === audience?.recommended && <span className="chip accent">for you</span>}
                 {(t.shows ?? []).map((x) => (
@@ -312,7 +318,7 @@ function ProjectCard({ p, index }: { p: ProjectRecord; index: number }) {
   };
   return (
     <motion.div className="card clickable" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: Math.min(0.03 * index, 0.3) }} onClick={() => !renaming && void openProject(p.id)} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && !renaming && void openProject(p.id)}>
-      <div className="thumb">{p.thumbnail ? <img src={p.thumbnail} alt="" /> : <TemplateArt id={p.template} />}</div>
+      <LiveThumb previewKey={projectKey(p.id)}>{p.thumbnail ? <img src={p.thumbnail} alt="" /> : <TemplateArt id={p.template} />}</LiveThumb>
       <CloudTag id={p.id} />
       <div className="body">
         {renaming ? (
@@ -321,6 +327,7 @@ function ProjectCard({ p, index }: { p: ProjectRecord; index: number }) {
           <div className="title">{p.name}</div>
         )}
         <div className="sub">Edited {timeAgo(p.updatedAt)}</div>
+        <LessonChip id={p.id} />
       </div>
       <div className="more" onClick={(e) => e.stopPropagation()}>
         <Menu
@@ -368,6 +375,20 @@ function ProjectCard({ p, index }: { p: ProjectRecord; index: number }) {
         </Menu>
       </div>
     </motion.div>
+  );
+}
+
+/** How far a design made from a tutorial got: it carries on from there when it opens. */
+function LessonChip({ id }: { id: string }) {
+  const got = lessonProgress(id);
+  if (!got || got.lesson.kind !== "tutorial") return null;
+  const done = got.step >= got.steps;
+  return (
+    <div className="foot">
+      <span className={`chip ${done ? "" : "accent"}`} title={done ? `${got.lesson.name}: finished` : `${got.lesson.name}: carries on from step ${got.step + 1} when it opens`}>
+        {done ? "Tutorial done" : `Tutorial · step ${got.step + 1} of ${got.steps}`}
+      </span>
+    </div>
   );
 }
 

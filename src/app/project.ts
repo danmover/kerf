@@ -23,6 +23,7 @@ import type { ProjectImport } from "../kernel/imports";
 import { go, toast, errorText } from "./ui";
 import { resetView, useView } from "./view";
 import { forgetAllRuns, forgetRuns } from "../agents/progress";
+import { clearPacks, dropPack, getPack, projectKey, putPack } from "../persist/previews";
 
 export type SaveState = "saved" | "saving" | "unsaved" | "error" | "memory";
 
@@ -76,6 +77,22 @@ export const onProjectOpen = (fn: (p: ProjectRecord) => void) => {
   openListeners.add(fn);
   return () => openListeners.delete(fn);
 };
+/** told just before the open project is left (closed, or another opened), with its design still open */
+const leaveListeners = new Set<() => void>();
+export const onProjectLeave = (fn: () => void) => {
+  leaveListeners.add(fn);
+  return () => leaveListeners.delete(fn);
+};
+function leaving() {
+  if (!get().current) return;
+  for (const l of leaveListeners) {
+    try {
+      l();
+    } catch {
+      /* a listener's trouble does not hold the project open */
+    }
+  }
+}
 const deleteListeners = new Set<(id: string) => void>();
 export const onProjectDeleted = (fn: (id: string) => void) => {
   deleteListeners.add(fn);
@@ -122,6 +139,7 @@ export async function createProject(templateId: string, name?: string, source?: 
 }
 
 export async function openProject(id: string) {
+  leaving();
   await flushPending();
   const p = await db.getOne<ProjectRecord>("projects", id);
   if (!p) {
@@ -148,6 +166,7 @@ export async function openProject(id: string) {
 }
 
 export async function closeProject() {
+  leaving();
   endPreview();
   await flushPending();
   set({ current: null, versions: [], undo: [], redo: [] });
@@ -643,12 +662,15 @@ export async function duplicateProject(id: string) {
   const copy = await createProject(p.template, `${p.name} copy`, p.source, p.imports, { ...(p.scripts?.length ? { scripts: p.scripts } : {}), ...(p.firmware?.length ? { firmware: p.firmware } : {}) });
   await copyAssets(p.id, copy.id);
   if (p.thumbnail) await db.put("projects", { ...copy, thumbnail: p.thumbnail });
+  const live = await getPack(projectKey(p.id));
+  if (live) await putPack(projectKey(copy.id), live);
   await refreshProjects();
   toast({ kind: "success", title: "Project duplicated" });
 }
 
 export async function deleteProject(id: string) {
   await db.deleteProjectData(id);
+  void dropPack(projectKey(id));
   forgetRuns(id);
   if (get().current?.id === id) set({ current: null });
   for (const l of deleteListeners) l(id);
@@ -775,6 +797,7 @@ export async function clearAllData() {
   await db.clearEverything();
   await clearKeptMeshes();
   await clearKeptAnswers();
+  await clearPacks();
   forgetAllRuns();
   setImports([]);
   set({ projects: [], current: null, versions: [], undo: [], redo: [] });

@@ -11,6 +11,7 @@ import { Dock } from "../ui/Dock";
 import { Splitter, usePersistentNumber } from "../ui/common";
 import { useDesign } from "../core/engine";
 import { useProject, saveThumbnail } from "../app/project";
+import { saveProjectPreview } from "../app/designPreview";
 import { useView } from "../app/view";
 import { viewport } from "../app/viewportApi";
 import { Icon } from "../ui/icons";
@@ -255,6 +256,8 @@ function Thumbnails() {
       // a preview is not the design: keep the thumbnail of the real one
       if (!vp || useDesign.getState().rev !== rev || useProject.getState().preview) return;
       if (!useDesign.getState().model?.parts.length) return;
+      // the design itself for the home screen's live preview, packed between frames (it does not wait for the picture)
+      saveProjectPreview();
       try {
         // drawn between frames once the view is at rest, however long that takes: the page is not held for it
         const url = await vp.captureBetweenFrames({ view: "iso", width: 480, height: 300, mime: "image/webp", quality: 0.82, samples: 12, key: "thumbnail", patience: Infinity, wanted: () => useDesign.getState().rev === rev });

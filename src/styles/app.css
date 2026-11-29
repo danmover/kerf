@@ -2333,6 +2333,38 @@ html[data-material] .lp-rail {
   height: 100%;
   object-fit: cover;
 }
+/* the design itself in 3D over its picture, once its preview is ready (ui/home/LiveThumb.tsx) */
+.card .thumb {
+  position: relative;
+}
+.card .thumb > .thumb-live {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transition: opacity 0.5s ease;
+  touch-action: pan-y;
+}
+.card .thumb > :not(.thumb-live) {
+  transition: opacity 0.5s ease;
+}
+.card .thumb.live > .thumb-live {
+  opacity: 1;
+  cursor: grab;
+}
+.card .thumb.live > .thumb-live:active {
+  cursor: grabbing;
+}
+.card .thumb.live > :not(.thumb-live) {
+  opacity: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .card .thumb > .thumb-live,
+  .card .thumb > :not(.thumb-live) {
+    transition: none;
+  }
+}
 .card .body {
   padding: 12px 14px 14px;
 }
@@ -2344,6 +2376,13 @@ html[data-material] .lp-rail {
   color: var(--text-3);
   font-size: 12px;
   margin-top: 3px;
+}
+.card .sub.clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  overflow: hidden;
 }
 .card .foot {
   display: flex;

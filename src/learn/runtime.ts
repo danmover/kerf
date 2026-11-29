@@ -163,6 +163,13 @@ export function lessonToResume(): Lesson | null {
   return lessonById(load().projects[p.id]?.lesson ?? p.template) ?? null;
 }
 
+/** How far a project's lesson got, for its card on the home screen; null when it has none. */
+export function lessonProgress(projectId: string): { lesson: Lesson; step: number; steps: number } | null {
+  const was = load().projects[projectId];
+  const lesson = was ? lessonById(was.lesson) : undefined;
+  return lesson && was ? { lesson, step: Math.min(was.step, lesson.steps.length), steps: lesson.steps.length } : null;
+}
+
 /** Show the open design's lesson again, where it was left (or from the start once finished). */
 export function resumeLesson() {
   const p = useProject.getState().current;
