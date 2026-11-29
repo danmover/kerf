@@ -2,6 +2,7 @@
 // its wiring mostly comes back the same: building every cable again each time held the page for a good part of a
 // second on a large harness.
 
+import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -48,6 +49,69 @@ describe("the cables in the 3D view", () => {
     // a wire fewer
     expect(o.set({ ...h, wires: h.wires.slice(1) }, new Map(), moved)).toBe(true);
     expect(o.size).toBe(h.wires.length - 1);
+    o.dispose();
+  });
+
+  it("are drawn together while none of them moves and every cable looks alike, and each by itself again otherwise", () => {
+    const model = demo("printer");
+    const groups = new Map<string, THREE.Group>();
+    const partGroup = (id: string) => {
+      let g = groups.get(id);
+      if (!g) groups.set(id, (g = new THREE.Group()));
+      return g;
+    };
+    const o = new WiringOverlay({ partGroup, requestRender: () => undefined });
+    const h = buildHarness(model);
+    o.set(h, null, model.parts);
+    const together = () => o.object.children.find((c) => c.name === "wiring drawn together") as THREE.Group | undefined;
+    /** the cables' and plugs' meshes drawn each by itself (shown, and all they are in shown) */
+    const ownDraws = () => {
+      let n = 0;
+      o.object.traverseVisible((m) => {
+        if ((m as THREE.Mesh).isMesh && m.userData.wire && !m.userData.xray) n++;
+      });
+      return n;
+    };
+    let t = performance.now();
+    const still = (frames: number) => {
+      for (let i = 0; i < frames && !together(); i++) o.tick((t += 16));
+    };
+    o.tick(t);
+    const own = ownDraws();
+    expect(own).toBeGreaterThan(h.wires.length);
+    still(400);
+    const g = together();
+    expect(g).toBeDefined();
+    // a mesh for each material (cables, plastic, metal) in place of all of theirs
+    expect(g!.children.length).toBeLessThanOrEqual(3);
+    expect(ownDraws()).toBe(0);
+    // and every cable is still there to be picked
+    const cable = (() => {
+      let c: THREE.Mesh | null = null;
+      o.object.traverse((m) => {
+        if (!c && (m as THREE.Mesh).isMesh && m.userData.wire && m.userData.end === undefined && !m.userData.xray) c = m as THREE.Mesh;
+      });
+      return c as THREE.Mesh | null;
+    })();
+    expect(cable).not.toBeNull();
+    const p = new THREE.Vector3().fromBufferAttribute(cable!.geometry.getAttribute("position") as THREE.BufferAttribute, 0).applyMatrix4(cable!.matrixWorld);
+    const n = new THREE.Vector3().fromBufferAttribute(cable!.geometry.getAttribute("normal") as THREE.BufferAttribute, 0).transformDirection(cable!.matrixWorld);
+    const ray = new THREE.Raycaster(p.clone().addScaledVector(n, 0.5), n.clone().negate());
+    expect(o.hitTest(ray)?.wire).toBeTruthy();
+    // a cable picked: each draws itself, the picked one standing out
+    o.setFocus(h.wires[0].id, null);
+    expect(together()).toBeUndefined();
+    expect(ownDraws()).toBe(own);
+    o.setFocus(null, null);
+    still(400);
+    expect(together()).toBeDefined();
+    // a part moves: its plugs and cables follow it at once, each drawn by itself
+    const moved = groups.get(h.wires[0].ends[0].partId)!;
+    moved.position.x += 10;
+    moved.updateMatrixWorld();
+    o.tick((t += 16));
+    expect(together()).toBeUndefined();
+    expect(ownDraws()).toBe(own);
     o.dispose();
   });
 

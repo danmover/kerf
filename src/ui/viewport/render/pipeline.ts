@@ -21,6 +21,16 @@ export type Quality = "draft" | "balanced" | "high";
 
 export const SAMPLES: Record<Quality, number> = { draft: 1, balanced: 64, high: 256 };
 
+/** A turning view's frames take their place a little to one side of each other, in turn: this many places. */
+export const TAA_STEPS = 8;
+/**
+ * and each takes at least this share of the picture (so a change the camera shows settles in a few frames, and the
+ * picture so far, resampled at every frame, is not softened by many resamples)
+ */
+export const TAA_MIN_WEIGHT = 0.2;
+/** and up to this share where the picture so far is resampled half way between its texels, where it softens most */
+export const TAA_SUB_WEIGHT = 0.4;
+
 export interface Look {
   exposure: number;
   bloom: number;
@@ -143,6 +153,129 @@ void main() {
   cur.a = 1.0 - (1.0 - cur.a) * ao;
   if (uWeight >= 1.0) { gl_FragColor = cur; return; }
   gl_FragColor = mix(texture2D(tPrev, vUv), cur, uWeight);
+}`;
+
+// A frame of a view that turns, blended into the picture drawn so far (the accumulation, of the view before): each of
+// its pixels is found where the view before had it (through this frame's depth, or the floor where nothing was
+// drawn), the picture there taken (Catmull-Rom, from its texels: it is kept unfiltered) unless something stood in
+// front of it then, kept to what this frame's neighbourhood could be (so a highlight that moved does not smear), and
+// blended with this frame. Colour is premultiplied by coverage, as in the accumulation.
+const TAA_FRAG = /* glsl */ `
+#include <packing>
+uniform sampler2D tPrev;
+uniform sampler2D tCur;
+uniform sampler2D tAO;
+uniform sampler2D tDepth;
+uniform sampler2D tPrevDepth;
+uniform mat4 uCurInv;
+uniform mat4 uPrevPV;
+uniform vec2 uPrevZ;
+uniform vec2 uRes;
+uniform float uFloor;
+uniform float uAO;
+uniform float uWeight;
+varying vec2 vUv;
+
+vec4 cur(ivec2 p) {
+  p = clamp(p, ivec2(0), ivec2(uRes) - 1);
+  vec4 c = texelFetch(tCur, p, 0);
+  float ao = mix(1.0, texelFetch(tAO, p, 0).r, uAO);
+  c.rgb *= ao;
+  c.a = 1.0 - (1.0 - c.a) * ao;
+  return c;
+}
+vec4 ycocg(vec4 c) {
+  return vec4(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.r - 0.5 * c.b, -0.25 * c.r + 0.5 * c.g - 0.25 * c.b, c.a);
+}
+vec4 rgba(vec4 c) {
+  return vec4(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z, c.w);
+}
+// how far along the view before a depth is, from its projection's z terms
+float dist(float ndc) {
+  return uPrevZ.y / (ndc + uPrevZ.x);
+}
+float cw(int i, vec2 f, int axis) {
+  float t = axis == 0 ? f.x : f.y;
+  if (i == 0) return t * (-0.5 + t * (1.0 - 0.5 * t));
+  if (i == 1) return 1.0 + t * t * (-2.5 + 1.5 * t);
+  if (i == 2) return t * (0.5 + t * (2.0 - 1.5 * t));
+  return t * t * (-0.5 + 0.5 * t);
+}
+vec4 history(vec2 uv) {
+  vec2 p = uv * uRes - 0.5;
+  vec2 f = fract(p);
+  ivec2 b = ivec2(floor(p)) - 1;
+  ivec2 hi = ivec2(uRes) - 1;
+  vec4 s = vec4(0.0);
+  for (int j = 0; j < 4; j++) {
+    float wy = cw(j, f, 1);
+    for (int i = 0; i < 4; i++) s += texelFetch(tPrev, clamp(b + ivec2(i, j), ivec2(0), hi), 0) * (cw(i, f, 0) * wy);
+  }
+  return s;
+}
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec4 c = cur(p);
+  if (uWeight >= 1.0) { gl_FragColor = c; return; }
+  vec4 m1 = vec4(0.0);
+  vec4 m2 = vec4(0.0);
+  vec4 lo = vec4(1e20);
+  vec4 hi = vec4(-1e20);
+  // the nearest surface around: a pixel at a part's edge goes where the part goes
+  float d = 1.0;
+  for (int j = -1; j <= 1; j++) {
+    for (int i = -1; i <= 1; i++) {
+      ivec2 q = p + ivec2(i, j);
+      vec4 s = ycocg(cur(q));
+      m1 += s;
+      m2 += s * s;
+      lo = min(lo, s);
+      hi = max(hi, s);
+      d = min(d, texelFetch(tDepth, clamp(q, ivec2(0), ivec2(uRes) - 1), 0).x);
+    }
+  }
+  vec2 ndc = vUv * 2.0 - 1.0;
+  vec3 world;
+  if (d < 0.999999) {
+    vec4 w = uCurInv * vec4(ndc, d * 2.0 - 1.0, 1.0);
+    world = w.xyz / w.w;
+  } else {
+    // nothing drawn here but the floor: where the ray meets it
+    vec4 a = uCurInv * vec4(ndc, -1.0, 1.0);
+    vec4 b = uCurInv * vec4(ndc, 1.0, 1.0);
+    vec3 a3 = a.xyz / a.w;
+    vec3 b3 = b.xyz / b.w;
+    float t = abs(b3.z - a3.z) > 1e-9 ? (uFloor - a3.z) / (b3.z - a3.z) : -1.0;
+    if (t <= 0.0 || t > 1.0) { gl_FragColor = c; return; }
+    world = mix(a3, b3, t);
+  }
+  vec4 pc = uPrevPV * vec4(world, 1.0);
+  if (pc.w <= 1e-6) { gl_FragColor = c; return; }
+  vec3 pn = pc.xyz / pc.w;
+  vec2 puv = pn.xy * 0.5 + 0.5;
+  if (puv.x < 0.0 || puv.y < 0.0 || puv.x > 1.0 || puv.y > 1.0 || pn.z > 1.0) { gl_FragColor = c; return; }
+  // hidden from the view before: something stood in front of it there
+  float kept = unpackRGBAToDepth(texture2D(tPrevDepth, puv));
+  float want = dist(pn.z);
+  if (kept < 0.999999 && dist(kept * 2.0 - 1.0) < want - (0.015 * want + 0.2)) { gl_FragColor = c; return; }
+  vec4 h = ycocg(history(puv));
+  // kept to what this frame's neighbourhood could be: clipped toward the middle of its box
+  vec4 mean = m1 / 9.0;
+  vec4 sd = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
+  vec4 bl = max(lo, mean - 1.25 * sd);
+  vec4 bh = min(hi, mean + 1.25 * sd);
+  vec4 mid = 0.5 * (bl + bh);
+  vec4 ext = 0.5 * (bh - bl) + 1e-5;
+  vec4 off = h - mid;
+  vec4 r = abs(off / ext);
+  float k = max(max(r.x, r.y), max(r.z, r.w));
+  if (k > 1.0) h = mid + off / k;
+  // the picture so far, resampled between its texels, is softened a little (the most half way): there this frame
+  // takes more of it
+  vec2 f = fract(puv * uRes - 0.5);
+  vec2 b = 4.0 * f * (1.0 - f);
+  float w = mix(uWeight, max(uWeight, ${TAA_SUB_WEIGHT.toFixed(3)}), 0.5 * (b.x + b.y));
+  gl_FragColor = max(rgba(mix(h, ycocg(c), w)), 0.0);
 }`;
 
 const BLOOM_PRE = /* glsl */ `
@@ -347,6 +480,143 @@ void main() {
   gl_FragColor = sum / max(wsum, 1e-6);
 }`;
 
+// The denoiser's guide, from the unjittered view's kept depth: each pixel's surface direction (view space) and its
+// distance along the view; -1 where nothing is drawn (the floor and the sky, which the path tracer's floor shadow
+// and empty background fill). The direction comes from the neighbour on the nearer side in depth each way, so a
+// silhouette's far side does not bend it.
+const GUIDE_FRAG = /* glsl */ `
+#include <packing>
+uniform sampler2D tDepth;
+uniform vec2 uTexel;
+// the kept depth's projection: P[0], P[5], P[10], P[14]
+uniform vec4 uProj;
+varying vec2 vUv;
+vec3 viewPos(vec2 uv, out bool empty) {
+  float d = unpackRGBAToDepth(texture2D(tDepth, uv));
+  empty = d >= 0.999999;
+  float dist = uProj.w / (d * 2.0 - 1.0 + uProj.z);
+  vec2 ndc = uv * 2.0 - 1.0;
+  return vec3(ndc.x * dist / uProj.x, ndc.y * dist / uProj.y, -dist);
+}
+void main() {
+  bool e0, el, er, ed, eu;
+  vec3 c = viewPos(vUv, e0);
+  if (e0) {
+    gl_FragColor = vec4(0.0, 0.0, 1.0, -1.0);
+    return;
+  }
+  vec3 l = viewPos(vUv - vec2(uTexel.x, 0.0), el);
+  vec3 r = viewPos(vUv + vec2(uTexel.x, 0.0), er);
+  vec3 d = viewPos(vUv - vec2(0.0, uTexel.y), ed);
+  vec3 u = viewPos(vUv + vec2(0.0, uTexel.y), eu);
+  vec3 dx = !er && (el || abs(r.z - c.z) < abs(c.z - l.z)) ? r - c : c - l;
+  vec3 dy = !eu && (ed || abs(u.z - c.z) < abs(c.z - d.z)) ? u - c : c - d;
+  vec3 n = cross(dx, dy);
+  n = dot(n, n) > 0.0 ? normalize(n) : vec3(0.0, 0.0, 1.0);
+  if (dot(n, c) > 0.0) n = -n;
+  gl_FragColor = vec4(n, -c.z);
+}`;
+
+// What the denoiser compares: a pixel's brightness (squashed into 0..1, so a hot highlight does not dominate) and
+// its coverage (the floor's shadow lives in the alpha of a path traced image).
+const DENOISE_COMMON = /* glsl */ `
+float sigOf(vec4 c) {
+  float l = c.a > 1e-4 ? dot(max(c.rgb, 0.0) / c.a, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
+  return l / (1.0 + l);
+}
+// how alike two pixels' surfaces are: the same kind (both drawn, or both floor and sky), facing the same way,
+// at the distance the slope here would put the neighbour
+float geoWeight(vec4 g0, vec4 g, vec2 off, vec2 slope) {
+  bool e0 = g0.w < 0.0;
+  bool e = g.w < 0.0;
+  if (e0 != e) return 0.0;
+  if (e0) return 1.0;
+  float wn = pow(max(dot(g0.xyz, g.xyz), 0.0), 32.0);
+  float expect = abs(off.x) * slope.x + abs(off.y) * slope.y;
+  return wn * exp(-abs(g.w - g0.w) / (1.5 * expect + 0.002 * g0.w + 1e-3));
+}
+// how fast the distance changes across a pixel here, each way (the smaller side: a silhouette is not a slope)
+vec2 slopeAt(sampler2D tGuide, vec2 uv, vec2 texel, vec4 g0) {
+  if (g0.w < 0.0) return vec2(0.0);
+  vec4 l = texture2D(tGuide, uv - vec2(texel.x, 0.0));
+  vec4 r = texture2D(tGuide, uv + vec2(texel.x, 0.0));
+  vec4 d = texture2D(tGuide, uv - vec2(0.0, texel.y));
+  vec4 u = texture2D(tGuide, uv + vec2(0.0, texel.y));
+  float sx = min(l.w < 0.0 ? 1e9 : abs(l.w - g0.w), r.w < 0.0 ? 1e9 : abs(r.w - g0.w));
+  float sy = min(d.w < 0.0 ? 1e9 : abs(d.w - g0.w), u.w < 0.0 ? 1e9 : abs(u.w - g0.w));
+  return vec2(sx > 1e8 ? 0.0 : sx, sy > 1e8 ? 0.0 : sy);
+}`;
+
+// The noise around each pixel: how much brightness and coverage vary among its neighbours on the same surface.
+const NOISE_FRAG = /* glsl */ `
+uniform sampler2D tSrc;
+uniform sampler2D tGuide;
+uniform vec2 uTexel;
+varying vec2 vUv;
+${DENOISE_COMMON}
+void main() {
+  vec4 g0 = texture2D(tGuide, vUv);
+  vec2 slope = slopeAt(tGuide, vUv, uTexel, g0);
+  float w0 = 0.0, s1 = 0.0, s2 = 0.0, a1 = 0.0, a2 = 0.0;
+  for (int j = -2; j <= 2; j++) {
+    for (int i = -2; i <= 2; i++) {
+      vec2 off = vec2(float(i), float(j));
+      vec2 uv = vUv + off * uTexel;
+      float w = geoWeight(g0, texture2D(tGuide, uv), off, slope);
+      if (w < 1e-3) continue;
+      vec4 c = texture2D(tSrc, uv);
+      float s = sigOf(c);
+      w0 += w;
+      s1 += w * s;
+      s2 += w * s * s;
+      a1 += w * c.a;
+      a2 += w * c.a * c.a;
+    }
+  }
+  w0 = max(w0, 1e-6);
+  s1 /= w0;
+  a1 /= w0;
+  gl_FragColor = vec4(max(s2 / w0 - s1 * s1, 0.0), max(a2 / w0 - a1 * a1, 0.0), 0.0, 1.0);
+}`;
+
+// One level of the edge-aware a-trous filter: a 5x5 B3 spline kernel spread `uStep` pixels apart, each neighbour
+// weighed by how alike its surface is and by how far its brightness and coverage are from this pixel's, in units of
+// the noise measured here (uSigma scales it, smaller each level as the image smooths).
+const ATROUS_FRAG = /* glsl */ `
+uniform sampler2D tSrc;
+uniform sampler2D tGuide;
+uniform sampler2D tNoise;
+uniform vec2 uTexel;
+uniform float uStep;
+uniform float uSigma;
+varying vec2 vUv;
+${DENOISE_COMMON}
+float b3(int i) { return i == 0 ? 0.375 : (i == 1 ? 0.25 : 0.0625); }
+void main() {
+  vec4 g0 = texture2D(tGuide, vUv);
+  vec4 c0 = texture2D(tSrc, vUv);
+  vec2 v0 = texture2D(tNoise, vUv).xy;
+  vec2 slope = slopeAt(tGuide, vUv, uTexel, g0);
+  float s0 = sigOf(c0);
+  float ks = 1.0 / (uSigma * sqrt(v0.x) + 2e-3);
+  float ka = 1.0 / (uSigma * sqrt(v0.y) + 2e-3);
+  vec4 sum = vec4(0.0);
+  float wsum = 0.0;
+  for (int j = -2; j <= 2; j++) {
+    for (int i = -2; i <= 2; i++) {
+      vec2 off = vec2(float(i), float(j)) * uStep;
+      vec2 uv = vUv + off * uTexel;
+      float w = b3(i < 0 ? -i : i) * b3(j < 0 ? -j : j) * geoWeight(g0, texture2D(tGuide, uv), off, slope);
+      if (w < 1e-5) continue;
+      vec4 c = texture2D(tSrc, uv);
+      w *= exp(-abs(sigOf(c) - s0) * ks - abs(c.a - c0.a) * ka);
+      sum += c * w;
+      wsum += w;
+    }
+  }
+  gl_FragColor = wsum > 1e-6 ? sum / wsum : c0;
+}`;
+
 const PHOTO_MIX_FRAG = /* glsl */ `
 uniform sampler2D tAccum;
 uniform sampler2D tRaw;
@@ -432,6 +702,19 @@ export class RenderPipeline {
    */
   lens: { radius: number; focus: number } | null = null;
   private savedPos = new THREE.Vector3();
+  /**
+   * How many samples the accumulation holds that a view which only turned carries on with (see moved): 0 when the
+   * picture starts afresh. Each frame of a turning view is one more, a little to one side of the last (`taaFrame`).
+   */
+  private carry = 0;
+  private taaFrame = 0;
+  /** the kept depth's projection: its z terms, to tell how far along its view a depth is */
+  private viewDepthZ = new THREE.Vector2();
+  /** and its P[0], P[5], P[10], P[14], to find where each kept depth is in the view (the photoreal denoiser's guide) */
+  private viewDepthP = new THREE.Vector4();
+  /** where the floor is (world z): a pixel with nothing drawn on it is found on it in the view before */
+  floorZ = 0;
+  private tmpInv = new THREE.Matrix4();
   private sampleRT: THREE.WebGLRenderTarget;
   private aoRT: THREE.WebGLRenderTarget;
   private aoBlurRT: THREE.WebGLRenderTarget;
@@ -450,6 +733,20 @@ export class RenderPipeline {
   private aoMat = mat(AO_FRAG, { tDepth: { value: null }, uProj: { value: new THREE.Matrix4() }, uProjInv: { value: new THREE.Matrix4() }, uRes: { value: new THREE.Vector2() }, uRadius: { value: 10 }, uSeed: { value: 0 } });
   private blurMat = mat(BLUR_FRAG, { tAO: { value: null }, tDepth: { value: null }, uRes: { value: new THREE.Vector2() }, uNear: { value: 1 }, uFar: { value: 1000 } });
   private accumMat = mat(ACCUM_FRAG, { tPrev: { value: null }, tCur: { value: null }, tAO: { value: null }, uWeight: { value: 1 }, uAO: { value: 0.8 } });
+  private taaMat = mat(TAA_FRAG, {
+    tPrev: { value: null },
+    tCur: { value: null },
+    tAO: { value: null },
+    tDepth: { value: null },
+    tPrevDepth: { value: null },
+    uCurInv: { value: new THREE.Matrix4() },
+    uPrevPV: { value: new THREE.Matrix4() },
+    uPrevZ: { value: new THREE.Vector2() },
+    uRes: { value: new THREE.Vector2() },
+    uFloor: { value: 0 },
+    uAO: { value: 0.8 },
+    uWeight: { value: 1 },
+  });
   private preMat = mat(BLOOM_PRE, { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() }, uThreshold: { value: 1.2 } });
   private downMat = mat(DOWN_FRAG, { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() } });
   private upMat = mat(UP_FRAG, { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() } }, { blending: THREE.AdditiveBlending, transparent: true });
@@ -457,6 +754,15 @@ export class RenderPipeline {
   private depthPackMat = mat(DEPTH_PACK_FRAG, { tDepth: { value: null } });
   private depthWriteMat = mat(DEPTH_WRITE_FRAG, { tDepth: { value: null } }, { depthTest: true, depthWrite: true, depthFunc: THREE.AlwaysDepth, colorWrite: false });
   private denoiseMat = mat(DENOISE_FRAG, { tSrc: { value: null }, tDepth: { value: null }, uTexel: { value: new THREE.Vector2() }, uStep: { value: 1 }, uSigma: { value: 0.2 }, uNear: { value: 1 }, uFar: { value: 1000 } });
+  private guideMat = mat(GUIDE_FRAG, { tDepth: { value: null }, uTexel: { value: new THREE.Vector2() }, uProj: { value: new THREE.Vector4() } });
+  private noiseMat = mat(NOISE_FRAG, { tSrc: { value: null }, tGuide: { value: null }, uTexel: { value: new THREE.Vector2() } });
+  private atrousMat = mat(ATROUS_FRAG, { tSrc: { value: null }, tGuide: { value: null }, tNoise: { value: null }, uTexel: { value: new THREE.Vector2() }, uStep: { value: 1 }, uSigma: { value: 4 } });
+  /** which denoiser the photoreal view's first samples get: 2 guided by surface direction and noise, 1 the first one (colour and depth), 0 none */
+  photoDenoise = 2;
+  /** the guide was drawn from this kept depth (its camera): drawn again only for a new view */
+  private guideFor = new THREE.Matrix4();
+  private guideOk = false;
+  private texel = new THREE.Vector2();
   private photoMixMat = mat(PHOTO_MIX_FRAG, { tAccum: { value: null }, tRaw: { value: null }, tClean: { value: null }, uMix: { value: 0 }, uClean: { value: 0 } });
   /** path traced image, denoise ping-pong and the blend that composite() shows */
   private photoRTs: THREE.WebGLRenderTarget[] = [];
@@ -546,6 +852,7 @@ export class RenderPipeline {
     this.viewDepthRT.setSize(w, h);
     this.viewDepthReady = false;
     for (const rt of this.photoRTs) rt.setSize(w, h);
+    this.guideOk = false;
     let bw = w;
     let bh = h;
     for (const rt of this.bloomRTs) {
@@ -558,6 +865,21 @@ export class RenderPipeline {
 
   reset() {
     this.samples = 0;
+    this.carry = 0;
+  }
+
+  /**
+   * Only the camera moved: the picture so far is carried over to the new view (reprojected) and the next sample is
+   * blended into it, instead of the picture starting afresh. With nothing drawn yet, it starts afresh.
+   */
+  moved() {
+    this.carry = this.samples > 0 && this.viewDepthReady ? Math.min(Math.max(this.carry, this.samples), SAMPLES.balanced) : 0;
+    this.samples = 0;
+  }
+
+  /** The share a turning view's next frame takes of the picture: all of it with nothing carried, a tenth at least. */
+  static carryWeight(carry: number): number {
+    return Math.max(1 / (carry + 1), TAA_MIN_WEIGHT);
   }
 
   get done() {
@@ -583,15 +905,18 @@ export class RenderPipeline {
     const r = this.r;
     const i = this.samples;
     before?.(i);
-    const jitter = i > 0;
+    // a turning view's frame: the first sample of its view, lit as one, but a little to one side of the frame before
+    const carried = i === 0 && this.carry > 0 && this.viewDepthReady;
+    const k = carried ? (this.taaFrame++ % TAA_STEPS) + 1 : i;
+    const jitter = i > 0 || carried;
     if (jitter) {
       this.savedProj.copy(camera.projectionMatrix);
       this.savedProjInv.copy(camera.projectionMatrixInverse);
-      const jx = (halton(i, 2) - 0.5) * 2;
-      const jy = (halton(i, 3) - 0.5) * 2;
+      const jx = (halton(k, 2) - 0.5) * 2;
+      const jy = (halton(k, 3) - 0.5) * 2;
       camera.projectionMatrix.elements[8] += jx / this.width;
       camera.projectionMatrix.elements[9] += jy / this.height;
-      if (this.lens) {
+      if (this.lens && i > 0) {
         const [lx, ly] = concentricDisc(halton(i, 11), halton(i, 13));
         this.savedPos.copy(camera.position);
         shiftLens(camera, lx * this.lens.radius, ly * this.lens.radius, this.lens.focus);
@@ -603,12 +928,9 @@ export class RenderPipeline {
     r.setClearColor(0x000000, 0);
     r.clear(true, true, true);
     r.render(scene, camera);
-    if (i === 0) {
-      this.depthPackMat.uniforms.tDepth.value = this.sampleRT.depthTexture;
-      this.pass(this.depthPackMat, this.viewDepthRT);
-      this.viewDepthReady = true;
-      this.viewDepthPV.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-    }
+    // where this frame's pixels are (to be found in the view before): their centres, not where the jittered sample
+    // fell, or the picture would shift by the jitter at every frame, and smear
+    if (carried) this.tmpInv.multiplyMatrices(this.savedProj, camera.matrixWorldInverse).invert();
 
     const useAO = this.look.ao > 0.01;
     if (useAO) {
@@ -618,7 +940,7 @@ export class RenderPipeline {
       u.uProjInv.value.copy(camera.projectionMatrixInverse);
       u.uRes.value.set(this.width, this.height);
       u.uRadius.value = this.look.aoRadius;
-      u.uSeed.value = i === 0 ? 0 : halton(i, 5) * 13.0;
+      u.uSeed.value = k === 0 ? 0 : halton(k, 5) * 13.0;
       this.pass(this.aoMat, this.aoRT);
       const b = this.blurMat.uniforms;
       b.tAO.value = this.aoRT.texture;
@@ -631,7 +953,7 @@ export class RenderPipeline {
     if (jitter) {
       camera.projectionMatrix.copy(this.savedProj);
       camera.projectionMatrixInverse.copy(this.savedProjInv);
-      if (this.lens) {
+      if (this.lens && i > 0) {
         camera.position.copy(this.savedPos);
         camera.updateMatrixWorld();
       }
@@ -639,13 +961,41 @@ export class RenderPipeline {
 
     const prev = this.accum[this.cur];
     const next = this.accum[1 - this.cur];
-    const a = this.accumMat.uniforms;
-    a.tPrev.value = prev.texture;
-    a.tCur.value = this.sampleRT.texture;
-    a.tAO.value = useAO ? this.aoBlurRT.texture : this.black;
-    a.uAO.value = useAO ? this.look.ao : 0;
-    a.uWeight.value = 1 / (i + 1);
-    this.pass(this.accumMat, next);
+    if (carried) {
+      const t = this.taaMat.uniforms;
+      t.tPrev.value = prev.texture;
+      t.tCur.value = this.sampleRT.texture;
+      t.tAO.value = useAO ? this.aoBlurRT.texture : this.black;
+      t.tDepth.value = this.sampleRT.depthTexture;
+      t.tPrevDepth.value = this.viewDepthRT.texture;
+      t.uCurInv.value.copy(this.tmpInv);
+      t.uPrevPV.value.copy(this.viewDepthPV);
+      t.uPrevZ.value.copy(this.viewDepthZ);
+      t.uRes.value.set(this.width, this.height);
+      t.uFloor.value = this.floorZ;
+      t.uAO.value = useAO ? this.look.ao : 0;
+      t.uWeight.value = RenderPipeline.carryWeight(this.carry);
+      this.pass(this.taaMat, next);
+      this.carry = Math.min(this.carry + 1, SAMPLES.balanced);
+    } else {
+      const a = this.accumMat.uniforms;
+      a.tPrev.value = prev.texture;
+      a.tCur.value = this.sampleRT.texture;
+      a.tAO.value = useAO ? this.aoBlurRT.texture : this.black;
+      a.uAO.value = useAO ? this.look.ao : 0;
+      a.uWeight.value = 1 / (i + 1);
+      this.pass(this.accumMat, next);
+    }
+    // the first sample's depth is kept (after a turning view's frame has found its pixels in the depth before)
+    if (i === 0) {
+      this.depthPackMat.uniforms.tDepth.value = this.sampleRT.depthTexture;
+      this.pass(this.depthPackMat, this.viewDepthRT);
+      this.viewDepthReady = true;
+      this.viewDepthPV.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      this.viewDepthZ.set(camera.projectionMatrix.elements[10], camera.projectionMatrix.elements[14]);
+      const pe = camera.projectionMatrix.elements;
+      this.viewDepthP.set(pe[0], pe[5], pe[10], pe[14]);
+    }
     this.cur = 1 - this.cur;
     this.samples++;
     this.bloomFresh = false;
@@ -720,7 +1070,7 @@ export class RenderPipeline {
     const quad = (this.quad as unknown as { _mesh: THREE.Mesh })._mesh.geometry;
     const of = (mats: THREE.Material[]) => new THREE.Group().add(...mats.map((m) => Object.assign(new THREE.Mesh(quad, m), { frustumCulled: false })));
     return [
-      of([this.aoMat, this.blurMat, this.accumMat, this.preMat, this.downMat, this.upMat, this.copyMat, this.depthPackMat, this.depthWriteMat, this.compMat, this.denoiseMat, this.photoMixMat]),
+      of([this.aoMat, this.blurMat, this.accumMat, this.taaMat, this.preMat, this.downMat, this.upMat, this.copyMat, this.depthPackMat, this.depthWriteMat, this.compMat, this.denoiseMat, this.guideMat, this.noiseMat, this.atrousMat, this.photoMixMat]),
       of([this.compMat, this.depthWriteMat]),
     ];
   }
@@ -871,12 +1221,49 @@ export class RenderPipeline {
       this.photoSrc = null;
       return;
     }
-    if (!this.photoRTs.length)
+    if (!this.photoRTs.length) {
       for (let i = 0; i < 3; i++) this.photoRTs.push(new THREE.WebGLRenderTarget(this.width, this.height, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter }));
-    const [a, b, out] = this.photoRTs;
-    const clean = Math.min(1, Math.max(0, 1 - opts.samples / 128));
+      // the guide and the noise: read texel by texel
+      for (let i = 0; i < 2; i++) this.photoRTs.push(new THREE.WebGLRenderTarget(this.width, this.height, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter }));
+      this.guideOk = false;
+    }
+    const [a, b, out, guide, noise] = this.photoRTs;
+    const n = Math.max(1, opts.samples);
+    // how much of the denoised image shows: all of it over the first samples, then less as the noise clears
+    const clean = this.photoDenoise === 2 ? Math.min(1, Math.max(0, 1 - Math.log2(n / 16) / Math.log2(512 / 16))) : this.photoDenoise === 1 ? Math.min(1, Math.max(0, 1 - opts.samples / 128)) : 0;
     let cleanTex = src;
-    if (clean > 0.01) {
+    if (clean > 0.01 && this.photoDenoise === 2 && this.viewDepthReady) {
+      const texel = this.texel.set(1 / this.width, 1 / this.height);
+      if (!this.guideOk || !this.guideFor.equals(this.viewDepthPV)) {
+        const g = this.guideMat.uniforms;
+        g.tDepth.value = this.viewDepthRT.texture;
+        g.uTexel.value.copy(texel);
+        g.uProj.value.copy(this.viewDepthP);
+        this.pass(this.guideMat, guide);
+        this.guideFor.copy(this.viewDepthPV);
+        this.guideOk = true;
+      }
+      const nz = this.noiseMat.uniforms;
+      nz.tSrc.value = src;
+      nz.tGuide.value = guide.texture;
+      nz.uTexel.value.copy(texel);
+      this.pass(this.noiseMat, noise);
+      const t = this.atrousMat.uniforms;
+      t.tGuide.value = guide.texture;
+      t.tNoise.value = noise.texture;
+      t.uTexel.value.copy(texel);
+      let from = src;
+      for (let i = 0; i < 5; i++) {
+        const to = i % 2 ? b : a;
+        t.tSrc.value = from;
+        t.uStep.value = 1 << i;
+        // each level sees an image already smoothed by the ones before: judge it against less noise
+        t.uSigma.value = 4 / Math.pow(2, i * 0.5);
+        this.pass(this.atrousMat, to);
+        from = to.texture;
+      }
+      cleanTex = from;
+    } else if (clean > 0.01 && this.photoDenoise === 1) {
       const d = this.denoiseMat.uniforms;
       d.tDepth.value = this.sampleRT.depthTexture;
       d.uTexel.value.set(1 / this.width, 1 / this.height);
@@ -921,7 +1308,7 @@ export class RenderPipeline {
   dispose() {
     this.sampleRT.depthTexture?.dispose();
     for (const rt of [this.sampleRT, this.aoRT, this.aoBlurRT, ...this.accum, this.maskRT, this.viewDepthRT, ...this.bloomRTs, ...this.photoRTs]) rt.dispose();
-    for (const m of [this.aoMat, this.blurMat, this.accumMat, this.preMat, this.downMat, this.upMat, this.copyMat, this.depthPackMat, this.depthWriteMat, this.compMat, this.denoiseMat, this.photoMixMat]) m.dispose();
+    for (const m of [this.aoMat, this.blurMat, this.accumMat, this.taaMat, this.preMat, this.downMat, this.upMat, this.copyMat, this.depthPackMat, this.depthWriteMat, this.compMat, this.denoiseMat, this.guideMat, this.noiseMat, this.atrousMat, this.photoMixMat]) m.dispose();
     this.quad.dispose();
     this.scratchRT?.dispose();
     this.gate?.dispose();

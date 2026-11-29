@@ -6,6 +6,7 @@
 // drum and off it as the load goes up and down.
 
 import * as THREE from "three";
+import { soloMesh } from "./render/batches";
 
 type V3 = [number, number, number];
 
@@ -27,7 +28,8 @@ export class RopeLine {
     readonly d: number,
     mat: THREE.Material,
   ) {
-    this.mesh = new THREE.Mesh(this.geo, mat);
+    // instanced, as every part's solid is: drawn with the shader the rope's solid is drawn with (render/batches.ts)
+    this.mesh = soloMesh(this.geo, mat) as THREE.InstancedMesh;
     this.mesh.castShadow = true;
     this.mesh.receiveShadow = true;
     this.mesh.frustumCulled = false;

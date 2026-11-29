@@ -70,6 +70,8 @@ export interface PartUniforms {
   uFillOn: { value: number };
   /** shared by every part: the block of random values the finishes' noise is read from (noiseValues) */
   tNoise: { value: THREE.Data3DTexture | null };
+  /** shared by every part: the looks of the lots of copies drawn together, a row each (LOOK_ROWS) */
+  tKRows: { value: THREE.DataTexture | null };
 }
 
 /** One for all parts (see PartUniforms.uBevelPx): the view sets it when its size or lens changes. */
@@ -81,6 +83,87 @@ export const BEVEL_PX = { value: new THREE.Vector2(0.002, 0.7) };
  */
 export const FILL_ENV = { value: null as THREE.Texture | null };
 export const FILL_ON = { value: 0 };
+
+/**
+ * One for all parts: the looks of the lots of copies drawn together (render/batches.ts), a row of LOOK_TEXELS texels
+ * each (writeLook). A lot's copies carry their row in their instance colour (its red, less one), and the shader takes
+ * their look from that row (kTakeLook) rather than from its material's uniforms. Every lot can then be drawn with one
+ * material, whose hundred-odd uniforms three.js sends once in a pass instead of again at every lot's draw. Row 0 is
+ * nobody's: a part drawn on its own has a white instance colour and its own look, from its material.
+ */
+export const LOOK_ROWS = { value: null as THREE.DataTexture | null };
+/** texels (four numbers each) in a look's row */
+export const LOOK_TEXELS = 10;
+
+/**
+ * Write a part's look as its own material draws it (its values and Kerf's uniforms, as three.js sends them: a sheen's
+ * colour by its strength, a layer that is not there as none) into `d` from `o`, laid out as kTakeLook reads a row.
+ */
+export function writeLook(d: Float32Array, o: number, mat: THREE.MeshPhysicalMaterial, u: PartUniforms) {
+  const c = mat.color;
+  const sheen = mat.sheen > 0 ? mat.sheen : 0;
+  const s = mat.sheenColor;
+  const aniso = mat.anisotropy > 0 ? mat.anisotropy : 0;
+  const coat = mat.clearcoat > 0;
+  const t = u.uTint2.value;
+  // 0: colour, metalness
+  d[o] = c.r;
+  d[o + 1] = c.g;
+  d[o + 2] = c.b;
+  d[o + 3] = mat.metalness;
+  // 1: roughness, clear coat and its roughness, the sheen's roughness
+  d[o + 4] = mat.roughness;
+  d[o + 5] = coat ? mat.clearcoat : 0;
+  d[o + 6] = coat ? mat.clearcoatRoughness : 0;
+  d[o + 7] = mat.sheenRoughness;
+  // 2: the sheen's colour (by its strength), the index of refraction
+  d[o + 8] = s.r * sheen;
+  d[o + 9] = s.g * sheen;
+  d[o + 10] = s.b * sheen;
+  d[o + 11] = mat.ior;
+  // 3: the specular strength, the grain's stretch (anisotropyVector), the environment's extra strength
+  d[o + 12] = mat.specularIntensity;
+  const turn = mat.anisotropyRotation ?? 0;
+  d[o + 13] = aniso * Math.cos(turn);
+  d[o + 14] = aniso * Math.sin(turn);
+  d[o + 15] = u.uEnvBoost.value;
+  // 4: the finish's detail
+  u.uDetail.value.toArray(d, o + 16);
+  // 5: its second tint and how much
+  d[o + 20] = t.r;
+  d[o + 21] = t.g;
+  d[o + 22] = t.b;
+  d[o + 23] = u.uTintAmt.value;
+  // 6: plywood's plies
+  u.uPly.value.toArray(d, o + 24);
+  // 7: how it was made, the noise's scale, threads
+  d[o + 28] = u.uMake.value.x;
+  d[o + 29] = u.uMake.value.y;
+  d[o + 30] = u.uNoiseScale.value;
+  d[o + 31] = u.uThreads.value;
+  // 8: its box's low corner, its rounds' radius (read by the vertex shader too)
+  u.uKBox0.value.toArray(d, o + 32);
+  d[o + 35] = u.uBevelR.value;
+  // 9: its box's high corner
+  u.uKBox1.value.toArray(d, o + 36);
+  d[o + 39] = 0;
+}
+
+/** three's uniforms a part's look sets: the shader reads them from the lot's row when a copy has one (kTakeLook) */
+const LOOK_THREE: [string, string][] = [
+  ["vec3", "diffuse"],
+  ["float", "roughness"],
+  ["float", "metalness"],
+  ["float", "ior"],
+  ["float", "specularIntensity"],
+  ["float", "clearcoat"],
+  ["float", "clearcoatRoughness"],
+  ["vec3", "sheenColor"],
+  ["float", "sheenRoughness"],
+  ["vec2", "anisotropyVector"],
+];
+/** and Kerf's */
+const LOOK_KERF = ["uDetail", "uTint2", "uTintAmt", "uNoiseScale", "uEnvBoost", "uPly", "uThreads", "uMake", "uKBox0", "uKBox1"] as const;
 
 /** Set BEVEL_PX for a perspective camera drawing `heightPx` device pixels high. */
 export function setBevelPixel(camera: THREE.PerspectiveCamera, heightPx: number) {
@@ -120,6 +203,7 @@ export function partUniforms(): PartUniforms {
     tFillEnv: FILL_ENV,
     uFillOn: FILL_ON,
     tNoise: NOISE_TEX,
+    tKRows: LOOK_ROWS,
   };
 }
 
@@ -272,18 +356,80 @@ vec2 kThread() {
 `;
 
 const DETAIL = /* glsl */ `
-uniform vec4 uDetail;
-uniform vec3 uTint2;
-uniform float uTintAmt;
+// The part's look: its own (its material's uniforms, named ...Own) or, for a copy drawn with its lot, its lot's row
+// of the looks' table (see LOOK_ROWS). kTakeLook puts the one it draws with in these at the top of main.
+uniform vec4 uDetailOwn;
+vec4 uDetail;
+uniform vec3 uTint2Own;
+vec3 uTint2;
+uniform float uTintAmtOwn;
+float uTintAmt;
+uniform float uNoiseScaleOwn;
+float uNoiseScale;
+uniform float uEnvBoostOwn;
+float uEnvBoost;
+uniform vec4 uPlyOwn;
+vec4 uPly;
+uniform float uThreadsOwn;
+float uThreads;
+uniform vec2 uMakeOwn;
+vec2 uMake;
+uniform vec3 uKBox0Own;
+vec3 uKBox0;
+uniform vec3 uKBox1Own;
+vec3 uKBox1;
+uniform highp sampler2D tKRows;
+flat varying float vKRow;
+void kTakeLook() {
+  // every texel read whether it is used or not (no read inside a branch, see kPx); row 0 is nobody's
+  ivec2 r = ivec2(0, int(max(vKRow, 0.0) + 0.5));
+  vec4 t0 = texelFetch(tKRows, r, 0);
+  vec4 t1 = texelFetch(tKRows, r + ivec2(1, 0), 0);
+  vec4 t2 = texelFetch(tKRows, r + ivec2(2, 0), 0);
+  vec4 t3 = texelFetch(tKRows, r + ivec2(3, 0), 0);
+  vec4 t4 = texelFetch(tKRows, r + ivec2(4, 0), 0);
+  vec4 t5 = texelFetch(tKRows, r + ivec2(5, 0), 0);
+  vec4 t6 = texelFetch(tKRows, r + ivec2(6, 0), 0);
+  vec4 t7 = texelFetch(tKRows, r + ivec2(7, 0), 0);
+  vec4 t8 = texelFetch(tKRows, r + ivec2(8, 0), 0);
+  vec4 t9 = texelFetch(tKRows, r + ivec2(9, 0), 0);
+  bool lot = vKRow > 0.5;
+  diffuse = lot ? t0.rgb : diffuseOwn;
+  metalness = lot ? t0.w : metalnessOwn;
+  roughness = lot ? t1.x : roughnessOwn;
+#ifdef USE_CLEARCOAT
+  clearcoat = lot ? t1.y : clearcoatOwn;
+  clearcoatRoughness = lot ? t1.z : clearcoatRoughnessOwn;
+#endif
+#ifdef USE_SHEEN
+  sheenRoughness = lot ? t1.w : sheenRoughnessOwn;
+  sheenColor = lot ? t2.rgb : sheenColorOwn;
+#endif
+#ifdef IOR
+  ior = lot ? t2.w : iorOwn;
+#endif
+#ifdef USE_SPECULAR
+  specularIntensity = lot ? t3.x : specularIntensityOwn;
+#endif
+#ifdef USE_ANISOTROPY
+  anisotropyVector = lot ? t3.yz : anisotropyVectorOwn;
+#endif
+  uEnvBoost = lot ? t3.w : uEnvBoostOwn;
+  uDetail = lot ? t4 : uDetailOwn;
+  uTint2 = lot ? t5.rgb : uTint2Own;
+  uTintAmt = lot ? t5.w : uTintAmtOwn;
+  uPly = lot ? t6 : uPlyOwn;
+  uMake = lot ? t7.xy : uMakeOwn;
+  uNoiseScale = lot ? t7.z : uNoiseScaleOwn;
+  uThreads = lot ? t7.w : uThreadsOwn;
+  uKBox0 = lot ? t8.xyz : uKBox0Own;
+  uKBox1 = lot ? t9.xyz : uKBox1Own;
+}
 uniform float uDissolve;
-uniform float uNoiseScale;
 uniform vec3 uGlow;
 uniform vec3 uScan;
 uniform vec4 uScanDir;
 uniform float uFlash;
-uniform float uEnvBoost;
-uniform vec4 uPly;
-uniform float uThreads;
 uniform vec4 uChange;
 uniform sampler2D tChange;
 uniform vec4 uChangeView;
@@ -293,9 +439,6 @@ uniform vec4 uSweep;
 uniform vec4 uSweepDir;
 uniform vec2 uSweepFront;
 uniform vec4 uPulse;
-uniform vec2 uMake;
-uniform vec3 uKBox0;
-uniform vec3 uKBox1;
 varying vec3 vKObj;
 varying vec3 vKObjN;
 // 1 on a rounded-edge band (bevel.ts)
@@ -730,35 +873,71 @@ export function patchPartMaterial(mat: THREE.MeshPhysicalMaterial, u: PartUnifor
     shader.vertexShader = shader.vertexShader
       .replace(
         "#include <common>",
-        "#include <common>\nvarying vec3 vKObj;\nvarying vec3 vKObjN;\nvarying float vKBand;\nvarying vec3 vKWorld;\nvarying vec3 vKX;\nvarying vec3 vKY;\nvarying vec3 vKZ;\nattribute vec4 aThread;\nflat varying float vThreadCode;\nvarying vec3 vThread;\nattribute vec4 aBevel;\nuniform float uBevelR;\nuniform vec2 uBevelPx;",
+        "#include <common>\nvarying vec3 vKObj;\nvarying vec3 vKObjN;\nvarying float vKBand;\nvarying vec3 vKWorld;\nvarying vec3 vKX;\nvarying vec3 vKY;\nvarying vec3 vKZ;\nattribute vec4 aThread;\nflat varying float vThreadCode;\nvarying vec3 vThread;\nattribute vec4 aBevel;\nuniform float uBevelROwn;\nfloat uBevelR;\nuniform vec2 uBevelPx;\nuniform highp sampler2D tKRows;\nflat varying float vKRow;",
+      )
+      .replace(
+        "#include <color_vertex>",
+        `#if defined( USE_COLOR_ALPHA )
+  vColor = vec4(1.0);
+#elif defined( USE_COLOR ) || defined( USE_INSTANCING_COLOR )
+  vColor = vec3(1.0);
+#endif
+#ifdef USE_COLOR
+  vColor *= color;
+#endif
+  // A part's instance colour is no colour: it names the row of the lots' looks a copy is drawn with (its red less
+  // one; 0, white, for a part's own look), see LOOK_ROWS.
+#ifdef USE_INSTANCING_COLOR
+  float kRow = instanceColor.r - 1.0;
+#else
+  float kRow = 0.0;
+#endif
+  vKRow = kRow;
+  uBevelR = kRow > 0.5 ? texelFetch(tKRows, ivec2(8, int(kRow + 0.5)), 0).w : uBevelROwn;`,
       )
       .replace(
         "#include <begin_vertex>",
         `#include <begin_vertex>
+  // where this copy is in the mesh's frame: its own place among copies drawn together, else the mesh's own frame
+#ifdef USE_INSTANCING
+  mat4 kCopy = instanceMatrix;
+#else
+  mat4 kCopy = mat4(1.0);
+#endif
   // a rounded-edge band (bevel.ts): its inner side moves into the face by the round's width, never under a fraction of
   // a pixel (so far edges still catch the light) and never past what the face allows
   if (aBevel.w > 0.5) {
     float kL = length(aBevel.xyz);
     if (kL > 0.0 && uBevelR > 0.0) {
-      float kDist = max(0.0, -(modelViewMatrix * vec4(transformed, 1.0)).z);
+      float kDist = max(0.0, -(modelViewMatrix * (kCopy * vec4(transformed, 1.0))).z);
       transformed += aBevel.xyz * (min(kL, max(uBevelR, kDist * uBevelPx.x * uBevelPx.y)) / kL);
     }
   }
 vKObj = transformed;
 vKObjN = normal;
 vKBand = aBevel.w;
-vKX = normalize(normalMatrix * vec3(1.0, 0.0, 0.0));
-vKY = normalize(normalMatrix * vec3(0.0, 1.0, 0.0));
-vKZ = normalize(normalMatrix * vec3(0.0, 0.0, 1.0));
+vKX = normalize(normalMatrix * kCopy[0].xyz);
+vKY = normalize(normalMatrix * kCopy[1].xyz);
+vKZ = normalize(normalMatrix * kCopy[2].xyz);
 vThreadCode = aThread.x;
 vThread = aThread.yzw;`,
       )
       .replace(
         "#include <project_vertex>",
         // the band lies on its face: drawn a hair nearer so the face never shows through it
-        "#include <project_vertex>\nvKWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;\nif (aBevel.w > 0.5) gl_Position.z -= 2e-6 * gl_Position.w;",
+        "#include <project_vertex>\nvKWorld = (modelMatrix * (kCopy * vec4(transformed, 1.0))).xyz;\nif (aBevel.w > 0.5) gl_Position.z -= 2e-6 * gl_Position.w;",
       );
+    // the look's uniforms by their own names (...Own), and the values the shader reads by the old ones (kTakeLook)
+    for (const [type, name] of LOOK_THREE) {
+      const decl = `uniform ${type} ${name};`;
+      if (shader.fragmentShader.split(decl).length !== 2) throw new Error(`part shader: no single ${decl}`);
+      shader.fragmentShader = shader.fragmentShader.replace(decl, `uniform ${type} ${name}Own;\n${type} ${name};`);
+      if (shader.uniforms[name]) shader.uniforms[name + "Own"] = shader.uniforms[name];
+    }
+    for (const name of LOOK_KERF) shader.uniforms[name + "Own"] = u[name];
+    shader.uniforms.uBevelROwn = u.uBevelR;
     shader.fragmentShader = shader.fragmentShader
+      .replace("void main() {", "void main() {\n\tkTakeLook();")
       .replace("#include <common>", "#include <common>\n" + DETAIL)
       .replace(
         "#include <clipping_planes_fragment>",
@@ -852,7 +1031,7 @@ vThread = aThread.yzw;`,
   };
   // a mesh without threads has no aThread: its default, zero, draws none (whatever another program left at its slot)
   (mat as unknown as { defaultAttributeValues: Record<string, number[]> }).defaultAttributeValues = { aThread: [0, 0, 0, 0], aBevel: [0, 0, 0, 0] };
-  mat.customProgramCacheKey = () => "kerf-part-14";
+  mat.customProgramCacheKey = () => "kerf-part-16";
 }
 
 /**
@@ -868,7 +1047,8 @@ export function patchEdgeMaterial(mat: THREE.LineBasicMaterial, u: PartUniforms)
     shader.vertexShader = shader.vertexShader
       .replace("#include <common>", "#include <common>\nattribute float aOrder;\nvarying float vKOrder;\nvarying vec3 vKWorldE;")
       .replace("#include <begin_vertex>", "#include <begin_vertex>\nvKOrder = aOrder;")
-      .replace("#include <project_vertex>", "#include <project_vertex>\nvKWorldE = (modelMatrix * vec4(transformed, 1.0)).xyz;");
+      // where the edge is, also as one of a lot of copies drawn together (USE_INSTANCING: InstancedLines)
+      .replace("#include <project_vertex>", "#include <project_vertex>\n#ifdef USE_INSTANCING\nvKWorldE = (modelMatrix * (instanceMatrix * vec4(transformed, 1.0))).xyz;\n#else\nvKWorldE = (modelMatrix * vec4(transformed, 1.0)).xyz;\n#endif");
     shader.fragmentShader = shader.fragmentShader
       .replace("#include <common>", "#include <common>\nuniform vec4 uTrace;\nuniform vec3 uScan;\nuniform vec4 uScanDir;\nuniform vec3 uGlow;\nvarying float vKOrder;\nvarying vec3 vKWorldE;")
       .replace(
@@ -887,7 +1067,7 @@ export function patchEdgeMaterial(mat: THREE.LineBasicMaterial, u: PartUniforms)
   };
   // edges drawn before their order is worked out (and the old ones of a rebuilt part) draw whole
   (mat as unknown as { defaultAttributeValues: Record<string, number[]> }).defaultAttributeValues = { aOrder: [0] };
-  mat.customProgramCacheKey = () => "kerf-edge-1";
+  mat.customProgramCacheKey = () => "kerf-edge-2";
 }
 
 /** Copy an appearance into a material and its uniforms. */

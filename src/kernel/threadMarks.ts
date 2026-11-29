@@ -5,7 +5,7 @@
 // keep a plain cylinder where each thread is; this file finds those cylinders' faces in a built shape and gives
 // each of their vertices what the part shader needs to draw the thread on it: which thread (its form, starts and
 // hand, and how many turns long it is), how far along it the vertex is in pitches, and its angle round the axis.
-// Real threads are still built for STEP and STL export, drawings, photoreal, films and close-ups.
+// Real threads are still built for STEP and STL export, drawings, films and close-ups (photoreal draws them as a map).
 
 import { hasDetail, mul, vlen, vnorm, vscale, vsub, xformMatrix, type PartRecipe, type ShapeRecipe, type ThreadForm, type ThreadSpec3, type V3 } from "./recipe";
 import { pitchDiameter } from "./threadMath";

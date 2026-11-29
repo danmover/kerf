@@ -24,6 +24,7 @@ import { endAxes, slotPoint, type FlexLink, type PieceEnd, type TravelPlan } fro
 import { MeshBuilder, norm } from "./builder";
 import { plugBody, socketBody } from "./bodies";
 import { FlexDrawing } from "./flex";
+import { MergedWiring, type Piece } from "./merged";
 
 interface Host {
   partGroup(id: string): THREE.Group | undefined;
@@ -112,6 +113,11 @@ const XRAY = 0.42;
 /** heat-shrink over a splice, and a black nylon cable tie */
 const SLEEVE_COLOR = "#26282c";
 const TIE_COLOR = "#1a1a1a";
+/** how long the wiring is still before it is drawn together, ms, and how long a frame may spend copying it, ms */
+const MERGE_AFTER_MS = 300;
+const MERGE_STEP_MS = 2;
+/** how far a part's placement moves before its plugs and cables follow (each number of its matrix) */
+const FOLLOW_EPS = 5e-4;
 
 export class WiringOverlay implements SceneOverlay {
   readonly object = new THREE.Group();
@@ -141,6 +147,14 @@ export class WiringOverlay implements SceneOverlay {
   private byWire = new Map<string, HarnessWire>();
   private plastic = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0 });
   private metal = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.32, metalness: 0.55 });
+  /** every cable while the wiring is drawn together (as each cable's own is at rest) */
+  private cables = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42, metalness: 0 });
+  /** the wiring drawn together while it is at rest (see merged.ts), and since when nothing of it has moved */
+  private merged = new MergedWiring();
+  private stillSince = 0;
+  /** placements followed so far, each a new one (what a follow's key is) */
+  private moves = 0;
+  private readonly delta = new THREE.Matrix4();
   private picked: string | null = null;
   private hovered: string | null = null;
   private pickedLink: string | null = null;
@@ -150,6 +164,12 @@ export class WiringOverlay implements SceneOverlay {
 
   constructor(private host: Host) {
     this.object.name = "wiring";
+    // Never moved itself: its pieces' places are worked out again only when they move (tick flags them), not for
+    // every piece at every draw.
+    this.object.matrixAutoUpdate = false;
+    // what each piece is drawn with at rest, kept by the copies made of these for each cable's plugs
+    this.plastic.userData.kind = "plastic";
+    this.metal.userData.kind = "metal";
   }
 
   get size() {
@@ -313,8 +333,8 @@ export class WiringOverlay implements SceneOverlay {
       for (const s of list) socketBody(p, m, placeFrame(f.base.toArray(), s.local), s.kind, s.ways, s.pitch, s.used);
       const group = new THREE.Group();
       group.matrixAutoUpdate = false;
-      if (p.vertexCount) group.add(new THREE.Mesh(p.build(), this.plastic));
-      if (m.vertexCount) group.add(new THREE.Mesh(m.build(), this.metal));
+      if (p.vertexCount) group.add(still(new THREE.Mesh(p.build(), this.plastic)));
+      if (m.vertexCount) group.add(still(new THREE.Mesh(m.build(), this.metal)));
       this.object.add(group);
       this.sockets.push({ group, follow: f });
     }
@@ -345,11 +365,12 @@ export class WiringOverlay implements SceneOverlay {
     for (const [id, b] of ties) {
       const group = new THREE.Group();
       group.matrixAutoUpdate = false;
-      group.add(new THREE.Mesh(b.build(), this.plastic));
+      group.add(still(new THREE.Mesh(b.build(), this.plastic)));
       this.object.add(group);
       this.sockets.push({ group, follow: follow(id) });
     }
     this.addXrays();
+    this.stillSince = performance.now();
     if (this.tint) this.setTint(this.tint);
     this.applyLook();
     this.host.requestRender();
@@ -367,6 +388,7 @@ export class WiringOverlay implements SceneOverlay {
       copy.userData.xray = true;
       copy.renderOrder = 6;
       copy.raycast = () => undefined;
+      copy.matrixAutoUpdate = false;
       src.add(copy);
       this.xrays.push({ src, copy, wire: src.userData.wire as string | undefined });
     }
@@ -379,6 +401,7 @@ export class WiringOverlay implements SceneOverlay {
 
   private buildWire(w: HarnessWire, runs: { a: { end: SegEnd; follow: Follow }; b: { end: SegEnd; follow: Follow }; route?: RoutedWire }[], plugFollows: [Follow, Follow]): WireObj {
     const cableMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42, metalness: 0 });
+    cableMat.userData.kind = "cable";
     const segs = runs.map((r) => this.buildSeg(w, r.a.end, r.b.end, r.route, [r.a.follow, r.b.follow], cableMat));
     const marks: THREE.Object3D[] = [];
     const plugMats = [this.plastic.clone(), this.metal.clone()];
@@ -411,6 +434,7 @@ export class WiringOverlay implements SceneOverlay {
         const mesh = new THREE.Mesh(b.build(), mat);
         mesh.userData.wire = w.id;
         mesh.userData.end = k;
+        mesh.matrixAutoUpdate = false;
         g.add(mesh);
       }
       this.object.add(g);
@@ -544,6 +568,78 @@ export class WiringOverlay implements SceneOverlay {
     this.xrayMat.clippingPlanes = this.planes;
     // a faded cable does not show through: only the ones in focus do
     for (const x of this.xrays) x.copy.visible = this.mode === "solid" && !(x.wire && (this.dimmed(x.wire) || (this.shown && !this.shown.has(x.wire))));
+    // drawn together while every cable looks alike; otherwise each draws itself, as just set
+    if (!this.alike()) this.unmerge();
+    else if (this.merged.whole) this.showMerged();
+  }
+
+  /** Every cable drawn alike and all of them shown: nothing picked, hovered, lit or filtered, no colours of their own, nothing shown through parts. */
+  private alike(): boolean {
+    return this.wires.size > 0 && this.mode !== "solid" && !this.tint && !this.picked && !this.hovered && !this.pickedLink && !this.lit && !this.shown;
+  }
+
+  /** The pieces drawn together: each cable run, plug, header and tie, with the material it has at rest. */
+  private pieces(): Piece[] {
+    const out: Piece[] = [];
+    const base = (m: THREE.Mesh): THREE.Material | null => {
+      const k = (m.material as THREE.Material).userData.kind;
+      return k === "plastic" ? this.plastic : k === "metal" ? this.metal : k === "cable" ? this.cables : null;
+    };
+    const add = (m: THREE.Object3D) => {
+      const mesh = m as THREE.Mesh;
+      if (!mesh.isMesh || mesh.userData.pin1 || mesh.userData.xray) return;
+      const mat = base(mesh);
+      if (mat) out.push({ mesh, mat });
+    };
+    for (const o of this.wires.values()) {
+      for (const sg of o.segs) add(sg.cable);
+      for (const g of o.plugs) g.children.forEach(add);
+    }
+    for (const s of this.sockets) s.group.children.forEach(add);
+    return out;
+  }
+
+  /** The wiring drawn together in place of its pieces, which stay (hidden) to be picked. */
+  private showMerged() {
+    const c = this.cables;
+    const glow = this.mode !== "model";
+    c.emissive.setRGB(glow ? 0.05 : 0, glow ? 0.05 : 0, glow ? 0.06 : 0);
+    if ((c.clippingPlanes?.length ?? 0) !== (this.planes?.length ?? 0)) c.needsUpdate = true;
+    c.clippingPlanes = this.planes;
+    if (this.merged.group.parent !== this.object) this.object.add(this.merged.group);
+    this.showPieces(false);
+  }
+
+  /** The pieces drawn each by itself again (as they were: a filter's hidden cables stay hidden). */
+  private unmerge() {
+    if (!this.merged.busy && !this.merged.whole) return;
+    const was = this.merged.whole;
+    this.object.remove(this.merged.group);
+    this.merged.clear();
+    if (was) this.showPieces(true);
+  }
+
+  private showPieces(on: boolean) {
+    for (const o of this.wires.values()) {
+      const shown = on && (!this.shown || this.shown.has(o.w.id));
+      for (const sg of o.segs) sg.cable.visible = shown;
+      for (const g of o.plugs) g.visible = shown;
+    }
+    for (const s of this.sockets) s.group.visible = on;
+  }
+
+  /** The wiring is still to be copied together (see settle): the view keeps drawing frames for it. */
+  busy(): boolean {
+    return !this.merged.whole && this.alike();
+  }
+
+  /** While nothing moves: the wiring copied together a little each frame, then drawn so. True when that changed what is drawn. */
+  private settle(now: number): boolean {
+    if (this.merged.whole || !this.alike() || now - this.stillSince < MERGE_AFTER_MS) return false;
+    if (!this.merged.busy) this.merged.start(this.pieces(), this.object);
+    if (!this.merged.step(MERGE_STEP_MS)) return false;
+    this.showMerged();
+    return true;
   }
 
   setClipping(planes: THREE.Plane[] | null) {
@@ -611,15 +707,16 @@ export class WiringOverlay implements SceneOverlay {
       const g = this.host.partGroup(f.partId);
       if (!g) continue;
       g.updateWorldMatrix(true, false);
-      const delta = new THREE.Matrix4().multiplyMatrices(g.matrixWorld, f.inv);
-      const key = delta.elements.map((v) => v.toFixed(3)).join(",");
-      if (key !== f.key) {
-        f.key = key;
+      const delta = this.delta.multiplyMatrices(g.matrixWorld, f.inv);
+      if (!f.key || !near(delta, f.delta)) {
+        f.key = String(++this.moves);
         f.delta.copy(delta);
         moved = true;
       }
     }
-    if (!moved) return false;
+    if (!moved) return this.settle(now);
+    this.stillSince = now;
+    this.unmerge();
     const seatOff = (o: WireObj, k: 0 | 1) => (o.seat[k] ? new THREE.Vector3(...o.w.ends[k].frame.z).transformDirection(o.plugFollows[k].delta).multiplyScalar(o.seat[k]) : null);
     for (const s of this.sockets) {
       s.group.matrix.copy(s.follow.delta);
@@ -653,6 +750,8 @@ export class WiringOverlay implements SceneOverlay {
 
   private clear() {
     this.from = "";
+    this.object.remove(this.merged.group);
+    this.merged.clear();
     for (const o of this.wires.values()) {
       for (const sg of o.segs) sg.cable.geometry.dispose();
       for (const g of o.plugs) for (const c of g.children) (c as THREE.Mesh).geometry.dispose();
@@ -675,8 +774,23 @@ export class WiringOverlay implements SceneOverlay {
     this.markMat.dispose();
     this.plastic.dispose();
     this.metal.dispose();
+    this.cables.dispose();
     this.xrayMat.dispose();
   }
+}
+
+/** A mesh that never moves in its group (a header on its part, a tie on its bundle): no matrix of its own to work out each draw. */
+function still<T extends THREE.Object3D>(o: T): T {
+  o.matrixAutoUpdate = false;
+  return o;
+}
+
+/** Two placements the same, near enough that nothing drawn would move (each number within FOLLOW_EPS). */
+function near(a: THREE.Matrix4, b: THREE.Matrix4): boolean {
+  const x = a.elements;
+  const y = b.elements;
+  for (let k = 0; k < 16; k++) if (Math.abs(x[k] - y[k]) > FOLLOW_EPS) return false;
+  return true;
 }
 
 const NO_GHOSTS: ReadonlyMap<string, number> = new Map();

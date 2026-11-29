@@ -5,6 +5,7 @@
 // sprockets with the rollers dropping into each tooth gap.
 
 import * as THREE from "three";
+import { ownLooks } from "./render/batches";
 import { plateOffsets, rollerPlaces, type ChainInfo } from "../../machine/chains";
 
 /** One plate's outline along x, centred: two round ends joined by a waist (the kernel's plateProfile). */
@@ -49,6 +50,8 @@ export class ChainLinks {
     };
     const add = (g: THREE.BufferGeometry, count: number) => {
       const m = new THREE.InstancedMesh(g, mat, count);
+      // drawn with the parts' shader as their solids are, which reads an instance colour (render/batches.ts)
+      m.instanceColor = ownLooks(count);
       m.castShadow = true;
       m.receiveShadow = true;
       m.frustumCulled = false;

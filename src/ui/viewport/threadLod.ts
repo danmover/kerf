@@ -1,7 +1,7 @@
 // Which of a part's meshes the 3D view shows. A part with threads has a display mesh (exact tolerance, the threads
 // drawn by the part shader on plain cylinders) and a final one with the real helical threads. The view shows the
-// display mesh, and the real one for photoreal, films and when the camera is close enough for a thread's ridges to
-// stand out (about seven pixels a pitch).
+// display mesh, and the real one for films and when the camera is close enough for a thread's ridges to stand out
+// (about seven pixels a pitch). The photoreal view draws the display mesh's threads as a map (render/photoreal.ts).
 
 import type { MeshEntry } from "../../core/engine";
 import type { MeshData } from "../../kernel/build";

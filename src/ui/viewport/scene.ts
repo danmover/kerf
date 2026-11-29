@@ -28,6 +28,7 @@ import { buildShare } from "../../film/timeline";
 import { appearanceFor, Detail, makeFor, processFinish, type Appearance } from "./render/appearance";
 import { applyAppearance, applyMake, capMaterial, cutsOf, FILL_ENV, FILL_ON, partUniforms, patchEdgeMaterial, patchPartMaterial, plyLayout, setBevelPixel, setSeeThrough, type PartUniforms } from "./render/partShader";
 import { BevelBuilder, bevelGeometry, type BevelBands } from "./render/bevel";
+import { byShader, CopyBatch, lookRows, MergedDecor, MergedOutlines, setGeometry, soloMesh, walkWhenMoved, withBevel } from "./render/batches";
 import { ARRIVE_MS, DROP_LAND, arrivalKind, dropHeight, fillAt, fillAxis, screwLeft, screwTravel, traceAt, traceOrder } from "./arrival";
 import { edgeSweep, editSweep, type Sweep } from "./editSweep";
 import { RenderPipeline, SAMPLES, type Quality } from "./render/pipeline";
@@ -57,11 +58,56 @@ const L_SEL = 2;
 const L_HOVER = 3;
 /** process marks, drawn again over the photoreal image (which has none of its own) */
 const L_MARKS = 4;
+/** the layers of a part at rest: drawn, and solid (neither selected nor hovered) */
+const PLAIN_LAYERS = (1 << 0) | (1 << L_OPAQUE);
 
+/** How long copies drawn together are kept ready once none of them is at rest, ms (a hover ends, an effect plays out) */
+const BATCH_KEEP_MS = 5000;
+/** how long a frame may spend putting solids and their rounded edges together (withBevel), ms */
+const TOGETHER_MS = 2;
+/**
+ * how soon the copies are sorted again once rounded edges came or were put together, ms: they come a mesh at a time
+ * for seconds in a large assembly, and each would sort every part again
+ */
+const SORT_SOON_MS = 250;
+/** how long the copies stay sorted before their outlines are drawn together (MergedOutlines), and how long a frame copies them for, ms */
+const OUTLINES_AFTER_MS = 300;
+const OUTLINES_STEP_MS = 2;
+
+/** The outlines of the lots at rest drawn together (MergedOutlines): as a lot's own are, with nothing playing on them. */
+function outlineMaterial(): THREE.LineBasicMaterial {
+  const m = new THREE.LineBasicMaterial({ transparent: true, depthWrite: false });
+  patchEdgeMaterial(m, partUniforms());
+  return m;
+}
+
+/**
+ * Which lots can share a material (scene's lotMaterials): those drawn with the same shader, as far as a part's look
+ * changes it. Null for a look whose shader is its own (see-through glass, iridescence): such a lot keeps a material of
+ * its own, as each lot did before.
+ */
+function lotFamily(m: THREE.MeshPhysicalMaterial): string | null {
+  if (m.transmission > 0 || m.iridescence > 0 || m.dispersion > 0) return null;
+  return `${m.vertexColors ? 1 : 0}${m.clearcoat > 0 ? 1 : 0}${m.sheen > 0 ? 1 : 0}${m.anisotropy > 0 ? 1 : 0}`;
+}
+
+/** A part placed as a mirror image of its mesh (a mirror in its placement): drawn the other way out (CopyBatch.flip). */
+function mirrored(o: { group: THREE.Object3D; mesh: THREE.Object3D }): boolean {
+  return o.group.matrix.determinant() * o.mesh.matrix.determinant() < 0;
+}
+/**
+ * Parts smaller than this share of the design's size are left out of the floor's mirror image, with the boards'
+ * components: at half the view's size and blurred, they are a pixel or two there, and each is a draw.
+ */
+const MIRROR_SMALL = 0.015;
 /** How many removed parts' materials are kept so their shaders stay compiled (see retire()). */
 const RETIRED_MAX = 48;
 /** frames in a row that may throw before the view counts as broken (about a third of a second) */
 const FRAME_FAILS = 20;
+/** frames in a row with nothing to do before the view stops asking for frames (see SceneController.sleep) */
+const IDLE_FRAMES = 6;
+/** and how often, asleep, it looks for something to do that nobody woke it for, ms */
+const IDLE_CHECK_MS = 250;
 /** How long a rebuilt part's new surfaces glow, and how long its lost ones take to dissolve, ms */
 const CHANGE_MS = 1100;
 const CHANGE_FADE_MS = 620;
@@ -100,6 +146,11 @@ interface GeoEntry {
   users: number;
   /** its rounded-edge bands (render/bevel.ts), once found; null when it has none */
   bevel?: THREE.BufferGeometry | null;
+  /**
+   * the solid and its bands in one geometry, for the parts at rest to be drawn with in one draw (withBevel): made a
+   * few a frame once the bands are found; null when it cannot be
+   */
+  together?: THREE.BufferGeometry | null;
 }
 
 interface Spring {
@@ -154,6 +205,12 @@ interface PartObj {
   links?: ChainLinks | null;
   /** a rope's line, drawn in place of its solid while what it runs on is away from where it is drawn */
   line?: RopeLine | null;
+  /** what it shares with its copies while it is at rest (see plainKey), and what that was worked out from */
+  bk?: { geoKey: string; look: Appearance; mx: number; my: number; vc: boolean; an: number; ed: boolean; bv: boolean; fl: boolean; key: string };
+  /** drawn together with its copies (render/batches.ts): its own draws are hidden meanwhile */
+  batched?: boolean;
+  /** placed at this count of the scene's (quietStamp) and settled there: passed over by animate until it changes */
+  quiet?: number;
 }
 
 /** A rope as the 3D view needs it to draw it moving: its nodes, and the part each is (or is tied to). */
@@ -271,6 +328,8 @@ export interface SceneOverlay {
   readonly replaces: ReadonlySet<string>;
   /** advance animations; return true while more frames are needed */
   tick?(now: number, dt: number): boolean;
+  /** work it does a little each frame is waiting (the view keeps drawing frames while it is) */
+  busy?(): boolean;
   /** the section planes in use, or null */
   setClipping?(planes: THREE.Plane[] | null): void;
   /** jump to the end state of any animation, for a still image (an arrival carries on from where it was next frame) */
@@ -335,12 +394,14 @@ const PHOTO_QUALITY: Record<Quality, (pixelRatio: number) => PhotoQuality> = {
 const PHOTO_PREVIEW = 8;
 /** stillness before path tracing starts, ms */
 const PHOTO_DELAY = 250;
-/** samples by which the path traced image has fully replaced the interactive one */
-const PHOTO_TAKEOVER = 12;
+/** samples by which the path traced image has fully replaced the interactive one (denoised, it is clean early) */
+const PHOTO_TAKEOVER = 2;
 /** longest the trace waits for a model to finish building, ms: detail builds can take a while, but one that stalls must not hold it for good */
 const PHOTO_SETTLE_MAX = 60_000;
 /** how long a path tracer turned off is kept ready (its shader compiled, its scene built), ms: turning photoreal back on meanwhile starts tracing at once */
 const PHOTO_KEEP = 60_000;
+/** how long the view rests before the path tracer is made ahead of time (see warmPhoto), ms */
+const PHOTO_WARM_MS = 2_000;
 
 /** The GPU is emulated on the CPU: fine for the interactive view, far too slow to path trace. */
 function softwareRenderer(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
@@ -376,6 +437,8 @@ export class SceneController {
   private photo: PhotoRenderer | null = null;
   /** how much of the frame is the path traced image (fades in) */
   private photoMix = 0;
+  /** samples by which the path traced image has taken over (see PHOTO_TAKEOVER; open for comparing) */
+  photoTakeover = PHOTO_TAKEOVER;
   private photoStatusKey = "";
   private photoStatusAt = 0;
   /** the photoreal view's state as of the last frame */
@@ -392,6 +455,8 @@ export class SceneController {
   private photoError = "";
   /** when photoreal was last turned off (ms): the path tracer is freed a while later */
   private photoOffAt = 0;
+  /** the timer that makes the path tracer ahead of time at rest */
+  private photoWarm = 0;
   /** the GPU is emulated in software (SwiftShader, llvmpipe): far too slow to path trace */
   private softwareGL = false;
   private sketching = false;
@@ -405,6 +470,51 @@ export class SceneController {
   private interGroup = new THREE.Group();
   private parts = new Map<string, PartObj>();
   private ghosts: Ghost[] = [];
+  /** copies of a part at rest, drawn together (render/batches.ts), by what they share */
+  /**
+   * Lots of copies drawn together, by what they share (plainKey). `row` is the lot's row of the looks' table when it
+   * draws with a material it shares with other lots (`own` false, see lotMaterials).
+   */
+  private batches = new Map<string, { b: CopyBatch; mat: THREE.MeshPhysicalMaterial; edgeMat: THREE.LineBasicMaterial; edgePlanes: THREE.Plane[]; idle: number; row: number; own: boolean }>();
+  /**
+   * The materials lots share, one for each shader they are drawn with (lotFamily): a lot's look is its row of the
+   * looks' table (LOOK_ROWS), and three.js sends a material's uniforms once for all the lots drawn with it.
+   */
+  private lotMaterials = new Map<string, { mat: THREE.MeshPhysicalMaterial; u: PartUniforms }>();
+  private batchGroup = new THREE.Group();
+  /** the parts at rest by what they share, gathered afresh each time (the lists are kept) */
+  private batchWant = new Map<string, PartObj[]>();
+  /** each part's key as last sorted, in the parts' order (kept to save making it) */
+  private restKeys: (string | null)[] = [];
+  /** something that decides which parts are drawn together has changed since they were last sorted (anything moving or playing sets it) */
+  private batchesDirty = true;
+  /** the parts drawn with their copies, as last sorted */
+  private members: PartObj[] = [];
+  /** what is hidden for the draw of the scene going on, and whether each was shown before (see syncBatches) */
+  private hiddenNow: THREE.Object3D[] = [];
+  private hiddenWas: boolean[] = [];
+  /** the floor's mirror image is being drawn (it leaves the smallest things out) */
+  private mirroring = false;
+  /**
+   * The scene's matrices were worked out for a draw of this sample a moment ago (the floor's mirror image), and
+   * nothing has moved since: the sample's own draw takes them as they are instead of walking them all again.
+   */
+  private walkFresh = false;
+  /**
+   * Parts are placed again (animate) only when something they are placed by may have changed since: the count goes
+   * up then, and a part placed at the count with nothing playing on it is passed over until it does.
+   */
+  private quietStamp = 0;
+  private quietAngle = 0;
+  /** meshes whose rounded edges were found, to be put together with them for the parts at rest (a few a frame) */
+  private togetherDue: string[] = [];
+  /** every lot's outlines in one draw, once the copies have been sorted a moment (outlinesAt) */
+  private outlines = new MergedOutlines(this.batchGroup, outlineMaterial());
+  /** the decorations of the parts at rest drawn together, once the copies have been sorted a moment (outlinesAt) */
+  private decorTogether = new MergedDecor(this.batchGroup);
+  /** the parts drawn with their copies whose decoration is all drawn with the others' (decorTogether), once it is whole */
+  private decorAllTogether = new Set<PartObj>();
+  private outlinesAt = 0;
   private changeDepth: ChangeDepth | null = null;
   /** where the camera is drawing back to, to keep a design's arriving parts in view (see growView) */
   private growTo: { pos: THREE.Vector3; target: THREE.Vector3; at: number } | null = null;
@@ -454,8 +564,21 @@ export class SceneController {
   /** the selection mask tested against the view's kept depth (see keptMask): no depth pass of every part each frame */
   private keptMaskU = { tViewDepth: { value: null as THREE.Texture | null }, uRes: { value: new THREE.Vector2(1, 1) }, uHover: { value: 0 } };
   private keptMaskMat = keptMask(this.keptMaskU);
-  /** something in the scene changed: restart the accumulation */
-  private changed = true;
+  private changedNow = true;
+  /** something in the scene changed: restart the accumulation (and wake the view) */
+  private get changed(): boolean {
+    return this.changedNow;
+  }
+  private set changed(v: boolean) {
+    this.changedNow = v;
+    if (v) this.wake();
+  }
+  /** this frame, something in the scene moved or played (not the camera): set by animate */
+  private sceneMoved = false;
+  /** this frame, only the camera moved: the picture so far is carried on into the new view (RenderPipeline.moved) */
+  private viewOnly = false;
+  /** a turning view carries its picture on (off: each frame of it starts afresh, as before) */
+  taa = true;
   /** since when the picture has been held for shaders the card is building; null when it is not */
   private shadersHeld: number | null = null;
   /** a light set chosen and not in place yet, while the card builds what its maps are baked with: says true once it has */
@@ -464,8 +587,23 @@ export class SceneController {
   private lit = false;
   private shadersTold = false;
   private maskDirty = true;
-  private needComposite = true;
+  private composeNow = true;
+  /** the picture on screen is to be composed again (and the view woken) */
+  private get needComposite(): boolean {
+    return this.composeNow;
+  }
+  private set needComposite(v: boolean) {
+    this.composeNow = v;
+    if (v) this.wake();
+  }
   private raf = 0;
+  /** the frame loop, asleep when nothing is to be done (see sleep, wake) */
+  private loop: (() => void) | null = null;
+  private idleFrames = 0;
+  private asleep = false;
+  private nap = 0;
+  /** the last frame's camera or scene moved */
+  private frameMoving = true;
   private last = performance.now();
   private camAnim: { t0: number; dur: number; fromDir: THREE.Vector3; toDir: THREE.Vector3; fromDist: number; toDist: number; fromTarget: THREE.Vector3; toTarget: THREE.Vector3 } | null = null;
   /** a mouse wheel's notch still to zoom, in wheel pixels, and where the pointer was */
@@ -598,6 +736,8 @@ export class SceneController {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.autoClear = false;
+    // opaque draws with one shader together (render/batches.ts)
+    this.renderer.setOpaqueSort(byShader);
     container.appendChild(this.renderer.domElement);
     this.renderer.domElement.classList.add("vp-canvas");
     this.softwareGL = softwareRenderer(this.renderer.getContext());
@@ -660,6 +800,26 @@ export class SceneController {
     this.scene.add(this.contact.mesh);
 
     this.scene.add(this.root);
+    this.batchGroup.name = "copies drawn together";
+    this.root.add(this.batchGroup);
+    // Neither the scene nor the parts' root ever moves: the walk of matrices before each draw then works out again
+    // only what moved (a part's group, flagged when it is placed) instead of every matrix in the scene, every draw.
+    // A part's own pieces sit in its group as they are (see createPart).
+    this.scene.matrixAutoUpdate = false;
+    this.root.matrixAutoUpdate = false;
+    this.batchGroup.matrixAutoUpdate = false;
+    // the overlays' scene neither (the wiring's pieces, a thousand in a large design, are then left as they are)
+    this.overlay.matrixAutoUpdate = false;
+    // before every draw of the scene (the view, its mirror image, shadows, pictures between frames, films): which
+    // parts are drawn with their copies, hidden from that draw; after it, shown again
+    this.scene.onBeforeRender = () => this.syncBatches();
+    this.scene.onAfterRender = () => this.showHidden();
+    const walk = this.scene.updateMatrixWorld.bind(this.scene);
+    this.scene.updateMatrixWorld = (force?: boolean) => {
+      const fresh = this.walkFresh && !force;
+      this.walkFresh = false;
+      if (!fresh) walk(force);
+    };
     this.overlay.add(this.interGroup);
     const frameGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-0.5, -0.5, 0), new THREE.Vector3(0.5, -0.5, 0), new THREE.Vector3(0.5, 0.5, 0), new THREE.Vector3(-0.5, 0.5, 0)]);
     this.sectionFrame = new THREE.LineLoop(frameGeo, new THREE.LineBasicMaterial({ color: ACCENT, transparent: true, opacity: 0, depthTest: false }));
@@ -820,6 +980,14 @@ export class SceneController {
     });
     el.addEventListener("dblclick", (e) => this.onDoublePick(this.pick(e)));
 
+    // anything done to the view by hand wakes it (the controls move the camera from these at once)
+    const wake = () => this.wake();
+    for (const ev of ["pointerdown", "pointermove", "pointerup", "wheel", "keydown", "contextmenu", "dblclick", "touchstart"]) el.addEventListener(ev, wake, { passive: true });
+    window.addEventListener("keydown", wake, { passive: true });
+    this.unwake = () => window.removeEventListener("keydown", wake);
+    this.controls.addEventListener("change", wake);
+    this.controls.addEventListener("start", wake);
+
     const loop = () => {
       if (this.disposed) return;
       this.raf = requestAnimationFrame(loop);
@@ -829,8 +997,87 @@ export class SceneController {
       } catch (e) {
         this.frameFailed(e);
       }
+      // nothing to do for a few frames in a row: no more frames until something wakes the view
+      if (this.idle()) {
+        if (++this.idleFrames >= IDLE_FRAMES) this.sleep();
+      } else this.idleFrames = 0;
     };
+    this.loop = loop;
     this.raf = requestAnimationFrame(loop);
+  }
+
+  private unwake: (() => void) | null = null;
+
+  /**
+   * Whether the view has nothing to do: its picture is finished (the photoreal one too), nothing moves, plays, glides
+   * or fades, no work waits between frames (copies to put together, rounded edges coming, pictures between frames, a
+   * light set waiting for the card) and no overlay is busy.
+   */
+  private idle(): boolean {
+    if (this.changed || this.needComposite || this.frameMoving || this.filming || !this.lit || this.shadersHeld !== null || this.lightingDue) return false;
+    if (this.controls.autoRotate || this.camAnim || this.zoomGlide || this.keyGlide || this.driving || this.growTo || this.visit) return false;
+    if (this.explodeTween || this.assembly || this.playing || this.shots.length || this.maskDirty) return false;
+    if (this.outlinesAt || this.batchSweepAt || this.sortSoonAt || this.lodDue || this.togetherDue.length || this.outlines.busy || this.decorTogether.busy || this.batchesDirty) return false;
+    if (this.bevels.pending > 0) return false;
+    for (const o of this.overlays) if (o.busy?.()) return false;
+    if (this.render$.photoreal && !this.photoError && !this.photoBlocked()) {
+      const p = this.photo;
+      if (this.photoLoading || !p || p.busy || !(p.done || p.failed)) return false;
+    }
+    const max = this.photo && this.render$.photoreal ? Math.min(this.pipe.maxSamples, PHOTO_PREVIEW) : this.pipe.maxSamples;
+    if (this.pipe.samples < max) return false;
+    return !this.effectsRunning();
+  }
+
+  /** No frames until woken (see wake): only a look now and then for anything nobody woke it for. */
+  private sleep() {
+    cancelAnimationFrame(this.raf);
+    this.asleep = true;
+    this.nap = window.setTimeout(() => this.wake(true), IDLE_CHECK_MS);
+    if (!this.photo && !this.photoLoading && !this.photoWarm) this.photoWarm = window.setTimeout(() => this.warmPhoto(), PHOTO_WARM_MS);
+  }
+
+  /**
+   * At rest, with a model open, the path tracer is made ahead of time, so that switching photoreal on starts tracing
+   * at once: its shader is very large (with Direct3D one compile takes many seconds). Only on a card that compiles
+   * shaders alongside the page (KHR_parallel_shader_compile), where the compile costs the page nothing. Only the
+   * shader: the scene is copied in when photoreal is switched on.
+   */
+  private warmPhoto() {
+    this.photoWarm = 0;
+    if (this.disposed || !this.asleep || this.photo || this.photoLoading || this.contextLost || this.render$.photoreal) return;
+    if (this.photoBlocked() || !this.renderer.extensions.has("KHR_parallel_shader_compile")) return;
+    this.photoLoading = true;
+    import("./render/photoreal")
+      .then((m) => {
+        if (this.disposed || this.photo || this.photoError || this.contextLost) return;
+        this.photo = new m.PhotoRenderer(this.renderer, this.camera);
+        this.photo.quality = this.photoQuality();
+        this.photoOffAt = performance.now();
+        // switched on while it loaded
+        if (this.render$.photoreal) this.changed = true;
+      })
+      // switching photoreal on tries again, and says what went wrong
+      .catch(() => {})
+      .finally(() => {
+        this.photoLoading = false;
+      });
+  }
+
+  /** Frames again after a sleep. `look`: one frame to look for anything to do, and asleep again if there is none. */
+  wake(look = false) {
+    if (!this.asleep || this.disposed || !this.loop) return;
+    this.asleep = false;
+    clearTimeout(this.nap);
+    this.idleFrames = look ? IDLE_FRAMES - 1 : 0;
+    // the first frame's step is a frame's, not the whole sleep
+    this.last = performance.now() - 1000 / 60;
+    this.raf = requestAnimationFrame(this.loop);
+  }
+
+  /** The view is asleep: no frames are being drawn or asked for (tests and diagnostics). */
+  get sleeping(): boolean {
+    return this.asleep;
   }
 
   /**
@@ -867,10 +1114,20 @@ export class SceneController {
   dispose() {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    clearTimeout(this.nap);
+    clearTimeout(this.photoWarm);
+    this.unwake?.();
     this.ro.disconnect();
     this.controls.dispose();
     for (const p of [...this.parts.values()]) this.disposePart(p);
     for (const g of [...this.ghosts]) this.disposeGhost(g);
+    this.outlines.clear();
+    this.outlines.mat.dispose();
+    this.decorTogether.clear();
+    this.decorAllTogether.clear();
+    for (const k of [...this.batches.keys()]) this.dropBatch(k);
+    for (const f of this.lotMaterials.values()) f.mat.dispose();
+    this.lotMaterials.clear();
     this.changeDepth?.dispose();
     this.measure.clear();
     for (const g of this.geos.values()) {
@@ -955,7 +1212,10 @@ export class SceneController {
       const before = this.lightingDue;
       // (nothing new for the card to build, and builds from a moment ago still going: those are waited for)
       this.lightingDue = this.pipe.rehearse(() => this.envs.rehearse(p)) ?? (before && !before() ? before : null);
-      if (this.lightingDue) return;
+      if (this.lightingDue) {
+        this.wake();
+        return;
+      }
     }
     this.lightingDue = null;
     this.lit = true;
@@ -1010,6 +1270,7 @@ export class SceneController {
       o.edgeMat.color.set(p.edge.color);
       this.applyMaterial(o);
     }
+    this.batchesDirty = true;
     this.placeKey(0);
     this.swatchCache.clear();
     this.changed = true;
@@ -1017,6 +1278,7 @@ export class SceneController {
 
   /** Before each accumulated sample: the key light where that sample has it, and the floor's contact shadow on the first sample when the model changed (or always, for a capture or film frame that posed the model its own way). */
   private beforeSample(i: number, fresh = false, cam: THREE.PerspectiveCamera = this.camera, heightPx = this.pipe.height) {
+    this.walkFresh = false;
     // a capture or film frame poses the model its own way: every shadow is drawn again for it
     if (i === 0 && fresh) this.shadowStamp++;
     // The bevels' width and the floor's mirror are of one camera: set at a picture's first sample, and again when a
@@ -1084,7 +1346,14 @@ export class SceneController {
       return;
     }
     const aspect = cam.aspect || 1;
-    this.mirror.render(this.scene, cam, this.floorZ, L_OPAQUE, Math.round(heightPx * aspect), heightPx);
+    this.mirroring = true;
+    try {
+      this.mirror.render(this.scene, cam, this.floorZ, L_OPAQUE, Math.round(heightPx * aspect), heightPx);
+      // its walk of the matrices serves the sample's own draw, which comes next with nothing moved between
+      this.walkFresh = true;
+    } finally {
+      this.mirroring = false;
+    }
   }
 
   /**
@@ -1131,6 +1400,7 @@ export class SceneController {
     this.turntable = on;
     this.controls.autoRotate = on;
     if (on) this.autoFit = false;
+    this.wake();
   }
 
   // ---------- hooks for 2D overlays (sketch editing) ----------
@@ -1160,7 +1430,7 @@ export class SceneController {
     this.takeCamera();
     const g = this.keyGlide ?? { yaw: 0, pitch: 0, x: 0, y: 0 };
     this.keyGlide = { ...g, yaw: g.yaw + px(yawDeg), pitch: g.pitch + px(pitchDeg) };
-    this.changed = true;
+    this.wake();
   }
 
   /** Slide the view by shares of its height, the model moving that way (the keyboard): glides there, or jumps with reduced motion. */
@@ -1169,7 +1439,7 @@ export class SceneController {
     this.takeCamera();
     const g = this.keyGlide ?? { yaw: 0, pitch: 0, x: 0, y: 0 };
     this.keyGlide = { ...g, x: g.x + fx, y: g.y + fy };
-    this.changed = true;
+    this.wake();
   }
 
   /** Zoom by wheel notches at the middle of the view (the keyboard; in is positive), gliding as a notch does. */
@@ -1182,19 +1452,19 @@ export class SceneController {
     const c = this.controls as unknown as { _handleMouseWheel(e: { deltaY: number; clientX: number; clientY: number }): void };
     if (this.display.reduceMotion) {
       c._handleMouseWheel({ deltaY: px, clientX: x, clientY: y });
-      this.changed = true;
+      this.wake();
       return;
     }
     const left = this.zoomGlide && Math.sign(this.zoomGlide.left) === Math.sign(px) ? this.zoomGlide.left : 0;
     this.zoomGlide = { left: left + px, x, y };
-    this.changed = true;
+    this.wake();
   }
 
   /** A SpaceMouse's motion while its cap is pushed (null: let go). The view moves by it every frame until it stops. */
   drive(d: Drive | null) {
     if (d && !this.driving) this.takeCamera();
     this.driving = d;
-    this.changed = true;
+    this.wake();
   }
 
   /** Slide the camera and its target by shares of the view's height, so the model moves right (x) and down (y) on screen. */
@@ -1281,18 +1551,18 @@ export class SceneController {
 
   /** Slide the camera and its target together (a camera that follows something). */
   panBy(d: [number, number, number]) {
+    this.wake();
     const v = new THREE.Vector3(...d);
     if (this.camAnim) {
       // mid-swing: move where it is swinging from and to
       this.camAnim.fromTarget.add(v);
       this.camAnim.toTarget.add(v);
-      this.changed = true;
       return;
     }
+    // (the next frame sees the camera moved: the picture goes on in the new view)
     this.camera.position.add(v);
     this.controls.target.add(v);
     this.controls.update();
-    this.changed = true;
   }
 
   /** Take a mouse wheel's notch to zoom smoothly over the next frames (see animate). */
@@ -1352,7 +1622,8 @@ export class SceneController {
       const toOff = pos.clone().sub(target);
       this.camAnim = { t0: performance.now(), dur, fromDir: fromOff.clone().normalize(), toDir: toOff.clone().normalize(), fromDist: fromOff.length(), toDist: toOff.length(), fromTarget: this.controls.target.clone(), toTarget: target.clone() };
     }
-    this.changed = true;
+    // (a swing carries the picture on, frame by frame)
+    this.wake();
   }
 
   // ---------- parts ----------
@@ -1396,6 +1667,7 @@ export class SceneController {
         obj = this.createPart(part, geoKey, data);
         this.parts.set(part.id, obj);
         obj.placement.fromArray(xformMatrix(part.xf));
+        this.quietStamp++;
         if (transitions && isNewGeometry) {
           if (prevHash) this.startDissolveIn(obj, now);
           else {
@@ -1426,6 +1698,7 @@ export class SceneController {
       obj.part = part;
       obj.hash = part.hash;
       obj.placement.fromArray(xformMatrix(part.xf));
+      this.quietStamp++;
       this.decorate(obj);
       this.applyMaterial(obj);
       if (isNewGeometry) this.seenHashByPart.set(part.id, part.hash);
@@ -1568,9 +1841,15 @@ export class SceneController {
   private bevelReady(key: string, bands: BevelBands | null) {
     const g = this.geos.get(key);
     if (!g || this.disposed) return;
+    g.together?.dispose();
+    g.together = undefined;
     g.bevel = bands ? bevelGeometry(bands) : null;
+    if (g.bevel) this.togetherDue.push(key);
     for (const obj of this.parts.values()) if (obj.geoKey === key) this.attachBevel(obj);
     this.edgesCame = true;
+    // the copies drawing it show them once sorted again (soon)
+    this.bevelsCame = true;
+    this.sortSoon();
   }
 
   /** Give a part its mesh's rounded edges (hidden until they are found, and while the part is see-through). */
@@ -1581,16 +1860,19 @@ export class SceneController {
       return;
     }
     if (!obj.bevel) {
-      const m = new THREE.Mesh(geo, obj.mat);
+      const m = soloMesh(geo, obj.mat);
       m.castShadow = false;
       m.receiveShadow = true;
       m.userData.bevel = true;
-      // picking and every pass but the colour one see the part's own mesh
+      // picking sees the part's own mesh; the colour passes (the view's and the floor's mirror image) draw it as
+      // they draw the part, as a part drawn with its copies has its rounded edges in the mirror image too
       m.raycast = () => {};
-      m.layers.set(0);
+      m.layers.mask = obj.mesh.layers.mask & PLAIN_LAYERS;
+      m.matrixAutoUpdate = false;
+      m.matrixWorldNeedsUpdate = true;
       obj.bevel = m;
       obj.mesh.add(m);
-    } else obj.bevel.geometry = geo;
+    } else setGeometry(obj.bevel, geo);
     obj.bevel.visible = !obj.mat.transparent;
   }
 
@@ -1602,6 +1884,7 @@ export class SceneController {
       g.mesh.dispose();
       g.edges.dispose();
       g.bevel?.dispose();
+      g.together?.dispose();
       this.bevels.drop(key);
       this.geos.delete(key);
     }
@@ -1630,7 +1913,7 @@ export class SceneController {
     const cap$ = capMaterial();
     const edgeMat = new THREE.LineBasicMaterial({ color: this.preset.edge.color, transparent: true, opacity: this.preset.edge.alpha, depthWrite: false });
     patchEdgeMaterial(edgeMat, u);
-    const mesh = new THREE.Mesh(g.mesh, mat);
+    const mesh = soloMesh(g.mesh, mat);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.userData.partId = part.id;
@@ -1640,13 +1923,15 @@ export class SceneController {
     edges.renderOrder = 1;
     const group = new THREE.Group();
     group.matrixAutoUpdate = false;
+    // they sit in the group as they are: worked out again only when the group moves
+    for (const o of [mesh, cap, edges]) o.matrixAutoUpdate = false;
     group.add(mesh, cap, edges);
     this.root.add(group);
     const center = new THREE.Vector3();
     g.mesh.boundingBox!.getCenter(center);
     u.uNoiseScale.value = 7 / Math.max(g.mesh.boundingSphere!.radius * 2, 1);
     u.uThreads.value = g.mesh.getAttribute("aThread") ? 1 : 0;
-    return {
+    const obj: PartObj = {
       id: part.id,
       part,
       group,
@@ -1678,14 +1963,17 @@ export class SceneController {
       decor: null,
       bevel: null,
     };
+    walkWhenMoved(group, mesh, () => !!obj.links || !!obj.line);
+    return obj;
   }
 
   private swapGeometry(obj: PartObj, geoKey: string, data: MeshData) {
     const g = this.geometry(geoKey, data);
     this.release(obj.geoKey);
     obj.geoKey = geoKey;
-    obj.mesh.geometry = g.mesh;
+    setGeometry(obj.mesh, g.mesh);
     obj.cap.geometry = g.mesh;
+    this.batchesDirty = true;
     obj.edges.geometry = g.edges;
     g.mesh.boundingBox!.getCenter(obj.center);
     obj.u.uNoiseScale.value = 7 / Math.max(g.mesh.boundingSphere!.radius * 2, 1);
@@ -1697,9 +1985,13 @@ export class SceneController {
     this.attachBevel(obj);
   }
 
-  /** Real threads for photoreal (the path tracer draws geometry, not the shader's threads), films and close-ups. */
+  /**
+   * Real threads for films and close-ups. The photoreal view draws the plain cylinders with the thread as a map
+   * (render/photoreal.ts threadProjected): real ones are tens of thousands of triangles a screw, which its ray tracing
+   * tree, its textures and every sample pay for, unseen at any normal zoom.
+   */
   private realThreads(id: string): boolean {
-    return this.photoLookOn || this.filming || this.closeUps.has(id);
+    return this.filming || this.closeUps.has(id);
   }
 
   /** Show each part's drawn or real threads as realThreads() now says. True when any part changed. */
@@ -1779,6 +2071,7 @@ export class SceneController {
     if (obj.links.object.visible !== on) {
       obj.links.object.visible = on;
       obj.mesh.visible = !on;
+      this.batchesDirty = true;
       const d = this.display;
       obj.edges.visible = !on && ((d.edges && !this.photoLookOn) || d.selected.has(obj.id) || d.hovered === obj.id);
       changed = true;
@@ -1819,12 +2112,14 @@ export class SceneController {
       const on = !!line;
       if (on && !obj.line) {
         obj.line = new RopeLine(info!.d, obj.mat);
+        obj.line.mesh.matrixWorldNeedsUpdate = true;
         obj.group.add(obj.line.mesh);
       }
       if (!obj.line) continue;
       if (obj.line.mesh.visible !== on) {
         obj.line.mesh.visible = on;
         obj.mesh.visible = !on;
+        this.batchesDirty = true;
         obj.edges.visible = !on && ((d.edges && !this.photoLookOn) || d.selected.has(obj.id) || d.hovered === obj.id);
         changed = true;
       }
@@ -1863,6 +2158,7 @@ export class SceneController {
     }
     this.undecorate(obj);
     this.root.remove(obj.group);
+    this.batchesDirty = true;
     this.retire(obj.mat);
     obj.cap$.mat.dispose();
     obj.edgeMat.dispose();
@@ -1885,7 +2181,7 @@ export class SceneController {
     u.uKBox1.value.copy(obj.u.uKBox1.value);
     mat.anisotropy = obj.mat.anisotropy;
     mat.clippingPlanes = obj.mat.clippingPlanes;
-    const mesh = new THREE.Mesh(g.mesh, mat);
+    const mesh = soloMesh(g.mesh, mat);
     mesh.castShadow = true;
     const edgeMat = obj.edgeMat.clone();
     const edges = new THREE.LineSegments(g.edges, edgeMat);
@@ -1893,6 +2189,9 @@ export class SceneController {
     const group = new THREE.Group();
     group.matrixAutoUpdate = false;
     group.matrix.copy(obj.group.matrix);
+    group.matrixWorldNeedsUpdate = true;
+    mesh.matrixAutoUpdate = false;
+    edges.matrixAutoUpdate = false;
     group.add(mesh, edges);
     this.root.add(group);
     const ghost: Ghost = { group, mesh, mat, u, edgeMat, edgeAlpha: edgeMat.opacity, geoKey: obj.geoKey, t0: now, dur: 520, fade: 520, change: false, sweep: false };
@@ -1938,6 +2237,281 @@ export class SceneController {
       u.uSweep.value.set(o.x, o.y, o.z, mode);
       u.uSweepDir.value.set(d.x, d.y, d.z, sw.range);
     }
+  }
+
+  /**
+   * What a part shares with its copies while it is at rest: they are drawn together (render/batches.ts). Null for a
+   * part that is not at rest: hidden or replaced, see-through or fading, selected or hovered, with any effect
+   * playing on it (arriving, changing, a check's pulse, a ripple), drawn as chain links or a rope's line, or glass.
+   * Those are drawn on their own, as is a part with no copy at rest.
+   */
+  private plainKey(o: PartObj): string | null {
+    if (o.removing || !o.group.visible || !o.mesh.visible || o.mesh.layers.mask !== PLAIN_LAYERS || !o.mesh.castShadow) return null;
+    if (o.reveal || o.arrive || o.dissolve || o.flash || o.change || o.pulse || o.ripple) return null;
+    if (o.opacity < 0.999 || o.opacityTarget < 0.999 || o.mat.transparent || o.look.transmission > 0) return null;
+    if (o.u.uTrace.value.y !== 0 || o.links?.object.visible || o.line?.mesh.visible) return null;
+    const mk = o.u.uMake.value;
+    const bv = !!o.bevel?.visible;
+    const fl = mirrored(o);
+    const k = o.bk;
+    if (k && k.geoKey === o.geoKey && k.look === o.look && k.mx === mk.x && k.my === mk.y && k.vc === o.mat.vertexColors && k.an === o.mat.anisotropy && k.ed === o.edges.visible && k.bv === bv && k.fl === fl) return k.key;
+    const key = `${o.geoKey}|${o.look.key}|${mk.x}|${mk.y}|${o.mat.vertexColors ? 1 : 0}|${o.mat.anisotropy}|${o.edges.visible ? 1 : 0}|${bv ? 1 : 0}|${fl ? 1 : 0}`;
+    o.bk = { geoKey: o.geoKey, look: o.look, mx: mk.x, my: mk.y, vc: o.mat.vertexColors, an: o.mat.anisotropy, ed: o.edges.visible, bv, fl, key };
+    return key;
+  }
+
+  /**
+   * Before each draw of the scene: the parts at rest sorted into their copies when anything that decides it has
+   * changed (a part moved, came or went, began or ended an effect, changed its look), each lot drawn together, and
+   * the parts drawn with their copies hidden from this draw. A part alone, or not at rest, draws itself.
+   *
+   * They are hidden only while the scene is drawn: three.js then passes over them at once (a hidden material would
+   * still have each one culled and readied, every draw), while the pickers, measuring and every tool between draws
+   * see them as they are. The floor's mirror image also leaves out the smallest things (MIRROR_SMALL).
+   */
+  private syncBatches() {
+    // what a draw that failed part way left hidden
+    this.showHidden();
+    if (this.batchesDirty) {
+      this.batchesDirty = false;
+      this.sortCopies();
+    }
+    const together = this.decorAllTogether;
+    for (const o of this.members) {
+      // drawn all by others: its solid, outline and rounded edges by its lot, its decoration with the others' (and
+      // nothing else hangs from it, a finding's marks or a chain's links, and it shows no section's cap)
+      if (!o.cap.visible && o.group.children.length === (o.decor ? 4 : 3) && (!o.decor || together.has(o))) this.hideNow(o.group);
+      else {
+        this.hideNow(o.mesh);
+        this.hideNow(o.edges);
+      }
+    }
+    // decorations drawn together: their own meshes draw nothing meanwhile
+    for (const m of this.decorTogether.sources) this.hideNow(m);
+    if (this.mirroring) this.hideFromMirror();
+  }
+
+  private hideNow(o: THREE.Object3D) {
+    this.hiddenNow.push(o);
+    this.hiddenWas.push(o.visible);
+    o.visible = false;
+  }
+
+  /** After each draw of the scene: what it hid, as it was. */
+  private showHidden() {
+    const h = this.hiddenNow;
+    if (!h.length) return;
+    const was = this.hiddenWas;
+    for (let i = h.length - 1; i >= 0; i--) h[i].visible = was[i];
+    h.length = 0;
+    was.length = 0;
+  }
+
+  /** Left out of the floor's mirror image: the boards' components, and parts (and lots of copies) too small to show there. */
+  private hideFromMirror() {
+    const limit = this.bounds.isEmpty() ? 0 : this.bounds.getSize(this.mirrorSize).length() * 0.5 * MIRROR_SMALL;
+    const small = (g: THREE.BufferGeometry) => (g.boundingSphere?.radius ?? Infinity) < limit;
+    for (const o of this.parts.values()) {
+      if (o.decor) this.hideNow(o.decor.d.object);
+      if (!o.batched && small(o.mesh.geometry)) this.hideNow(o.mesh);
+    }
+    for (const e of this.batches.values()) if (e.b.count && small(e.b.mesh.geometry)) this.hideNow(e.b.mesh);
+    for (const m of this.decorTogether.meshes) this.hideNow(m);
+  }
+  private readonly mirrorSize = new THREE.Vector3();
+
+  /** Sort the parts at rest into their copies and draw each lot together. */
+  private sortCopies() {
+    this.outlines.clear();
+    this.decorTogether.clear();
+    this.decorAllTogether.clear();
+    this.outlinesAt = performance.now() + OUTLINES_AFTER_MS;
+    const want = this.batchWant;
+    const keys = this.restKeys;
+    keys.length = 0;
+    for (const l of want.values()) l.length = 0;
+    for (const o of this.parts.values()) {
+      const key = this.plainKey(o);
+      keys.push(key);
+      if (key === null) continue;
+      let l = want.get(key);
+      if (!l) want.set(key, (l = []));
+      l.push(o);
+    }
+    const section = this.sectionAnim.on ? this.sectionPlane : null;
+    const now = performance.now();
+    for (const [key, l] of want) {
+      let e = this.batches.get(key);
+      // A lot for every part at rest, one of a kind too: its solid and rounded edges are drawn in one draw there.
+      // It is kept while none of its parts is at rest for a while (a hover ends).
+      if (!l.length) {
+        if (!e) want.delete(key);
+        continue;
+      }
+      const first = l[0];
+      if (!e) {
+        const look = this.batchLook(first);
+        e = { ...look, b: new CopyBatch(key, this.batchGroup, look.mat, look.edgeMat, first, l.length, mirrored(first), look.row), edgePlanes: [this.sectionPlane], idle: 0 };
+        this.batches.set(key, e);
+      }
+      // its look as its first part's is now (a colour shown by, a finish changed): the lot's row says it
+      if (!e.own) lookRows.write(e.row, first.mat, first.u);
+      e.idle = 0;
+      // what all its parts have, as it may be now (a section, the set's outline colour)
+      e.mat.clippingPlanes = cutsOf(section, null, e.mat.clippingPlanes);
+      e.edgeMat.clippingPlanes = section ? e.edgePlanes : null;
+      e.edgeMat.color.copy(first.edgeMat.color);
+      e.edgeMat.opacity = first.edgeMat.opacity;
+      e.b.set(l, first.edges.visible, !!first.bevel?.visible, this.geos.get(first.geoKey)?.together ?? null);
+    }
+    lookRows.flush();
+    // a lot none of whose parts is at rest draws nothing, and goes after a while (they may well be back: a hover ends)
+    let idle = false;
+    for (const [key, e] of [...this.batches]) {
+      if (want.get(key)?.length) continue;
+      if (!e.idle) {
+        e.idle = now;
+        e.b.set([], false, false);
+      } else if (now - e.idle > BATCH_KEEP_MS) this.dropBatch(key);
+      if (this.batches.has(key)) idle = true;
+    }
+    // sorted again once it is time for an idle lot to go
+    if (idle) this.batchSweepAt = now + BATCH_KEEP_MS;
+    const members = this.members;
+    members.length = 0;
+    let i = 0;
+    for (const o of this.parts.values()) {
+      const key = keys[i++];
+      o.batched = key !== null && this.batches.has(key);
+      if (o.batched) members.push(o);
+    }
+  }
+  /** when lots none of whose parts is at rest are next looked at, to let them go */
+  private batchSweepAt = 0;
+  /** when the copies are next sorted for rounded edges that came (SORT_SOON_MS), and whether the picture then starts again */
+  private sortSoonAt = 0;
+  private bevelsCame = false;
+
+  private sortSoon() {
+    if (!this.sortSoonAt) this.sortSoonAt = performance.now() + SORT_SOON_MS;
+    this.wake();
+  }
+
+  /** Begin drawing the outlines of the lots at rest in one draw: those drawn alike (colour, strength, cut), as the first is. */
+  private mergeOutlines() {
+    let ref: THREE.LineBasicMaterial | null = null;
+    const lots: CopyBatch[] = [];
+    for (const e of this.batches.values()) {
+      if (!e.b.count || !e.b.edges.visible) continue;
+      ref ??= e.edgeMat;
+      const a = e.edgeMat.clippingPlanes ?? [];
+      const b = ref.clippingPlanes ?? [];
+      if (e.edgeMat.color.equals(ref.color) && e.edgeMat.opacity === ref.opacity && a.length === b.length && a.every((p, i) => p === b[i])) lots.push(e.b);
+    }
+    if (!ref || lots.length < 2) return;
+    const m = this.outlines.mat;
+    m.color.copy(ref.color);
+    m.opacity = ref.opacity;
+    m.clippingPlanes = ref.clippingPlanes ? [...ref.clippingPlanes] : null;
+    this.outlines.start(lots);
+  }
+
+  /** Begin drawing the decorations of the parts drawn with their copies together, those drawn alike in one draw. */
+  private mergeDecor() {
+    const meshes: THREE.Mesh[] = [];
+    for (const o of this.members) {
+      if (!o.decor || !o.decor.d.object.visible || !o.group.visible) continue;
+      for (const m of o.decor.meshes) {
+        // shown: it and everything it hangs from in the decoration
+        let shown = true;
+        for (let p: THREE.Object3D | null = m; p && p !== o.group; p = p.parent) if (!p.visible) shown = false;
+        if (shown) meshes.push(m);
+      }
+    }
+    this.decorTogether.start(meshes);
+  }
+
+  /** The parts whose decoration, all of it that shows, is now drawn with the others' (each of its meshes, lines too). */
+  private noteDecorTogether() {
+    const merged = new Set<THREE.Object3D>(this.decorTogether.sources);
+    const all = this.decorAllTogether;
+    all.clear();
+    for (const o of this.members) {
+      if (!o.decor) continue;
+      let whole = true;
+      o.decor.d.object.traverseVisible((x) => {
+        const drawn = (x as THREE.Mesh).isMesh || (x as THREE.Line).isLine || (x as THREE.Points).isPoints || (x as THREE.Sprite).isSprite;
+        if (drawn && !merged.has(x)) whole = false;
+      });
+      if (whole) all.add(o);
+    }
+  }
+
+  /** Solids put together with their rounded edges (withBevel), for at most TOGETHER_MS: the lots drawing them then draw them so. */
+  private putTogether(now: number) {
+    const end = now + TOGETHER_MS;
+    while (this.togetherDue.length && performance.now() < end) {
+      const g = this.geos.get(this.togetherDue.shift()!);
+      if (!g?.bevel || g.together !== undefined) continue;
+      g.together = withBevel(g.mesh, g.bevel);
+      if (g.together) this.sortSoon();
+    }
+  }
+
+  /** The material copies at rest are drawn with together: theirs, as it is at rest. */
+  /**
+   * What a lot is drawn with: the material shared by the lots drawn with its shader (lotMaterials), its look in a row
+   * of the looks' table; or, for a look with a shader of its own, a material of its own with its first part's look.
+   */
+  private batchLook(first: PartObj): { mat: THREE.MeshPhysicalMaterial; edgeMat: THREE.LineBasicMaterial; row: number; own: boolean } {
+    const family = lotFamily(first.mat);
+    if (family !== null) {
+      let shared = this.lotMaterials.get(family);
+      if (!shared) {
+        shared = this.newPartMaterial(first.look);
+        // drawn with the shader the family is drawn with (its look is the lots' rows)
+        const m = shared.mat;
+        m.vertexColors = first.mat.vertexColors;
+        m.clearcoat = first.mat.clearcoat;
+        m.sheen = first.mat.sheen;
+        m.anisotropy = first.mat.anisotropy;
+        this.lotMaterials.set(family, shared);
+      }
+      const edgeMat = new THREE.LineBasicMaterial({ color: first.edgeMat.color, transparent: true, opacity: first.edgeMat.opacity, depthWrite: false });
+      patchEdgeMaterial(edgeMat, shared.u);
+      const row = lookRows.take();
+      lookRows.write(row, first.mat, first.u);
+      return { mat: shared.mat, edgeMat, row, own: false };
+    }
+    const { mat, u } = this.newPartMaterial(first.look);
+    const f = first.u;
+    u.uDetail.value.copy(f.uDetail.value);
+    u.uTint2.value.copy(f.uTint2.value);
+    u.uTintAmt.value = f.uTintAmt.value;
+    u.uNoiseScale.value = f.uNoiseScale.value;
+    u.uEnvBoost.value = f.uEnvBoost.value;
+    u.uPly.value.copy(f.uPly.value);
+    u.uThreads.value = f.uThreads.value;
+    u.uBevelR.value = f.uBevelR.value;
+    u.uMake.value.copy(f.uMake.value);
+    u.uKBox0.value.copy(f.uKBox0.value);
+    u.uKBox1.value.copy(f.uKBox1.value);
+    mat.anisotropy = first.mat.anisotropy;
+    mat.vertexColors = first.mat.vertexColors;
+    mat.color.copy(first.mat.color);
+    const edgeMat = new THREE.LineBasicMaterial({ color: first.edgeMat.color, transparent: true, opacity: first.edgeMat.opacity, depthWrite: false });
+    patchEdgeMaterial(edgeMat, u);
+    return { mat, edgeMat, row: 0, own: true };
+  }
+
+  private dropBatch(key: string) {
+    const e = this.batches.get(key);
+    if (!e) return;
+    e.b.dispose();
+    if (e.own) this.retire(e.mat);
+    else lookRows.give(e.row);
+    e.edgeMat.dispose();
+    this.batches.delete(key);
   }
 
   /** Before a sample, while parts show what changed: the depth their shaders test against. */
@@ -2034,6 +2608,7 @@ export class SceneController {
       const o = this.parts.get(id);
       if (!o || o.removing) continue;
       o.pulse = { t0: now + Math.min(i++ * 30, 300), dur: PULSE_MS };
+      this.wake();
       o.u.uPulse.value.set(c.r, c.g, c.b, 0);
     }
     this.changed = true;
@@ -2165,6 +2740,7 @@ export class SceneController {
   }
 
   private applyMaterial(obj: PartObj) {
+    this.batchesDirty = true;
     const d = this.display;
     const p = obj.part;
     const look = this.lookFor(p);
@@ -2203,6 +2779,7 @@ export class SceneController {
       if (hovered && !selected) obj.mesh.layers.enable(L_HOVER);
     }
     if (obj.decor) for (const m of obj.decor.meshes) m.layers.mask = obj.mesh.layers.mask;
+    if (obj.bevel) obj.bevel.layers.mask = obj.mesh.layers.mask & PLAIN_LAYERS;
     this.applyOpacity(obj);
     this.updateClipping(obj);
     const sig = `${visible}|${obj.opacityTarget}|${obj.edges.visible}`;
@@ -2213,6 +2790,7 @@ export class SceneController {
   }
 
   private applyOpacity(obj: PartObj) {
+    this.batchesDirty = true;
     const o = obj.opacity;
     const transparent = o < 0.999;
     // (its shader is the same either way: nothing for the card to build)
@@ -2235,6 +2813,7 @@ export class SceneController {
   }
 
   private updateClipping(obj: PartObj) {
+    this.batchesDirty = true;
     const planes: THREE.Plane[] = [];
     if (this.sectionAnim.on) planes.push(this.sectionPlane);
     if (obj.reveal) planes.push(obj.reveal.plane);
@@ -2409,6 +2988,7 @@ export class SceneController {
     });
     obj.group.add(d.object);
     obj.decor = { d, key, meshes, mats: [...mats] };
+    this.batchesDirty = true;
     // drawn as the part is from the first: see-through or solid, and cut as it is (one shader for each, see partShader.ts)
     this.applyOpacity(obj);
     this.updateClipping(obj);
@@ -2419,6 +2999,7 @@ export class SceneController {
   private undecorate(obj: PartObj) {
     const dc = obj.decor;
     if (!dc) return;
+    this.batchesDirty = true;
     obj.group.remove(dc.d.object);
     dc.d.dispose();
     obj.decor = null;
@@ -2719,6 +3300,7 @@ export class SceneController {
     this.ground.scale.set(r * 8, r * 8, 1);
     this.ground.position.set(center.x, center.y, zFloor + 0.01);
     this.floorZ = zFloor;
+    this.pipe.floorZ = zFloor;
     this.groundLit.layout(center, zFloor - Math.max(0.01, r * 0.0002), r * 1.6, r * 5);
     this.mirrorPlane.mesh.scale.set(r * 8, r * 8, 1);
     this.mirrorPlane.mesh.position.set(center.x, center.y, zFloor + 0.005);
@@ -2847,6 +3429,8 @@ export class SceneController {
       this.controls.target.copy(target);
       this.controls.update();
       this.camAnim = null;
+      // a jump: the picture starts afresh (a swing carries it on, frame by frame)
+      this.changed = true;
     } else {
       // swing around the target along an arc rather than cutting through the model
       const fromOff = this.camera.position.clone().sub(this.controls.target);
@@ -2862,8 +3446,8 @@ export class SceneController {
         fromTarget: this.controls.target.clone(),
         toTarget: target,
       };
+      this.wake();
     }
-    this.changed = true;
   }
 
   /**
@@ -2912,6 +3496,7 @@ export class SceneController {
 
   /** The user has taken the camera: stop any move towards a view, the first framing and the turntable. */
   takeCamera() {
+    this.wake();
     this.camAnim = null;
     this.growTo = null;
     this.visit = null;
@@ -2944,8 +3529,8 @@ export class SceneController {
     const phi = THREE.MathUtils.clamp(Math.acos(THREE.MathUtils.clamp(off.z / r, -1, 1)) - dy * ORBIT_PER_PX, 1e-4, Math.PI - 1e-4);
     this.camera.position.set(t.x + r * Math.sin(phi) * Math.cos(theta), t.y + r * Math.sin(phi) * Math.sin(theta), t.z + r * Math.cos(phi));
     this.camera.lookAt(t);
+    // (the next frame sees the camera moved: the picture goes on in the new view)
     this.controls.update();
-    this.changed = true;
   }
 
   // ---------- picking ----------
@@ -3076,8 +3661,13 @@ export class SceneController {
   }
 
   /** Advance every animation by one frame. Returns true while anything is still moving. */
+  /** where each part is going and where it is put, worked out in turn for each part each frame (kept, not made each time) */
+  private readonly animTarget = new THREE.Vector3();
+  private readonly animM = new THREE.Matrix4();
+
   private animate(now: number, dt: number): boolean {
     let moving = false;
+    this.sceneMoved = false;
     const rm = this.display.reduceMotion;
 
     // a wheel notch, a fraction each frame, towards the pointer: zoom is
@@ -3162,6 +3752,7 @@ export class SceneController {
     if (this.playing) {
       this.angle += dt * 90 * this.speed;
       moving = true;
+      this.sceneMoved = true;
     }
 
     // section plane slides in and out
@@ -3172,11 +3763,13 @@ export class SceneController {
       if (Math.abs(sa.t - tTarget) < 1e-3) sa.t = tTarget;
       this.placeSection();
       moving = true;
+      this.sceneMoved = true;
     } else if (!this.section.on && sa.on) {
       sa.on = false;
       for (const obj of this.parts.values()) this.updateClipping(obj);
       this.clipOverlays();
       moving = true;
+      this.sceneMoved = true;
     }
     const fadeTarget = this.section.on ? 1 : 0;
     if (Math.abs(sa.fade - fadeTarget) > 1e-3) {
@@ -3199,13 +3792,30 @@ export class SceneController {
       this.explodeShown = k >= 1 ? tw.to : tw.from + (tw.to - tw.from) * k;
       if (k >= 1) this.explodeTween = null;
       moving = true;
+      this.sceneMoved = true;
     }
     const shown = this.explodeShown;
     const plan = shown > 0 || asm ? this.explodePlan() : null;
     const asmStep = asm ? Math.min(160, 2600 / Math.max(1, asm.order.length)) : 0;
     const homeAt = (id: string) => asm!.t0 + Math.max(0, asm!.at.get(id) ?? 0) * asmStep;
     const planned = plan ? (asm ? explodeOffsets(plan, shown, (m) => (now < homeAt(m.id) ? 1 : stepProgress(m.stage, plan.stages, shown))) : explodeOffsets(plan, shown)) : null;
+    // Where the parts are placed from: while nothing of it moves (no explode, assembly or playback, the same angle,
+    // nothing changed since the last draw: a pose, a let-go, the design), a part placed since with nothing playing on
+    // it is where it was, and is passed over.
+    const quiet = shown === 0 && !asm && !tw && !this.playing && !this.changed && this.angle === this.quietAngle;
+    if (!quiet) this.quietStamp++;
+    this.quietAngle = this.angle;
+    const stamp = this.quietStamp;
+    const wasMoving = moving;
+    let partsMoved = false;
+    moving = false;
     for (const obj of [...this.parts.values()]) {
+      // a part with anything playing on it draws itself, and goes back to its copies once it is done
+      const fx = !!(obj.reveal || obj.arrive || obj.dissolve || obj.flash || obj.change || obj.pulse || obj.ripple) || obj.u.uTrace.value.y !== 0;
+      if (fx) this.batchesDirty = true;
+      else if (obj.quiet === stamp) continue;
+      if (moving) partsMoved = true;
+      moving = false;
       // a part made in place: its outline traces, then it fills the way it is made
       if (obj.reveal) {
         const r = obj.reveal;
@@ -3300,7 +3910,7 @@ export class SceneController {
         amount = now < home ? Math.max(shown, 0.6) : shown;
         if (now < home) assemblyDone = false;
       }
-      const target = new THREE.Vector3();
+      const target = this.animTarget.set(0, 0, 0);
       const at = planned?.get(obj.part.id);
       if (at) target.set(at[0], at[1], at[2]);
       else if (amount > 0) {
@@ -3333,7 +3943,7 @@ export class SceneController {
 
       // motion about the part's axis, after the machine's pose
       const po = this.pose?.get(obj.part.id);
-      const m = po instanceof THREE.Matrix4 ? new THREE.Matrix4().makeTranslation(sp.pos.x, sp.pos.y, sp.pos.z).multiply(po) : new THREE.Matrix4().makeTranslation(sp.pos.x + (po?.[0] ?? 0), sp.pos.y + (po?.[1] ?? 0), sp.pos.z + (po?.[2] ?? 0));
+      const m = po instanceof THREE.Matrix4 ? this.animM.makeTranslation(sp.pos.x, sp.pos.y, sp.pos.z).multiply(po) : this.animM.makeTranslation(sp.pos.x + (po?.[0] ?? 0), sp.pos.y + (po?.[1] ?? 0), sp.pos.z + (po?.[2] ?? 0));
       // its own motion or the one it is fastened to (a screw turns with the part it holds), riding on its carrier
       const mo = turns(obj.part.motion) ? obj.part.motion : this.carried?.get(obj.part.id)?.motion;
       // let go, gravity has it: where the run put it, not where the drive would
@@ -3378,12 +3988,23 @@ export class SceneController {
       if (!m.equals(obj.group.matrix)) {
         obj.group.matrix.copy(m);
         obj.group.matrixWorldNeedsUpdate = true;
+        // drawn with its copies: where it is goes into theirs
+        if (obj.batched) this.batchesDirty = true;
         moving = true;
       }
+      // settled where it is: passed over until something it is placed by changes
+      obj.quiet = !moving && !fx && !obj.part.chain ? stamp : -1;
     }
+    if (moving) partsMoved = true;
+    moving = wasMoving || partsMoved;
+    if (partsMoved) this.sceneMoved = true;
     if (asm && assemblyDone) this.assembly = null;
-    if ((this.ropes || this.hasRopeLines) && this.ropeLines()) moving = true;
+    if ((this.ropes || this.hasRopeLines) && this.ropeLines()) {
+      moving = true;
+      this.sceneMoved = true;
+    }
     this.hasRopeLines = !!this.ropes;
+    if (this.ghosts.length) this.sceneMoved = true;
 
     for (const g of [...this.ghosts]) {
       const age = now - g.t0;
@@ -3405,14 +4026,36 @@ export class SceneController {
     // the film maker has the renderer: it draws its own frames
     if (this.filming) return;
     const now = performance.now();
+    this.walkFresh = false;
+    if (this.batchSweepAt && now >= this.batchSweepAt) {
+      this.batchSweepAt = 0;
+      this.batchesDirty = true;
+    }
+    if (this.togetherDue.length) this.putTogether(now);
+    if (this.outlinesAt && now >= this.outlinesAt) {
+      this.outlinesAt = 0;
+      this.mergeOutlines();
+      this.mergeDecor();
+    }
+    if (this.outlines.busy) this.outlines.step(OUTLINES_STEP_MS);
+    else if (this.decorTogether.busy && this.decorTogether.step(OUTLINES_STEP_MS)) this.noteDecorTogether();
+    if (this.sortSoonAt && now >= this.sortSoonAt) {
+      this.sortSoonAt = 0;
+      this.batchesDirty = true;
+      // parts drawn with their copies show their rounded edges from now: the picture starts again with them
+      if (this.bevelsCame) this.edgesCame = true;
+      this.bevelsCame = false;
+    }
     const frameMs = now - this.last;
     const dt = Math.min(0.05, frameMs / 1000);
     this.last = now;
     const controlsMoved = this.controls.update();
     const animating = this.animate(now, dt);
     const moving = animating || controlsMoved;
+    this.frameMoving = moving;
     // anything but the camera changed the scene: the contact shadow and the key light's shadow map are drawn again
-    if (this.changed || animating) {
+    // (a camera moving alone, a turn, a wheel's zoom or a fly to a part, changes neither)
+    if (this.changed || this.sceneMoved) {
       this.contact.dirty = true;
       this.shadowStamp++;
     }
@@ -3423,6 +4066,8 @@ export class SceneController {
       this.edgesCame = false;
       this.changed = true;
     }
+    // nothing changed so far but where the camera is: the picture goes on in the new view instead of starting afresh
+    let viewOnly = this.taa && !this.changed && !this.sceneMoved;
     if (import.meta.env.DEV && (moving || this.changed)) this.debugReason = `${moving ? "moving " : ""}${controlsMoved ? "controls " : ""}${this.changed ? "changed" : ""}`;
     if (moving) this.changed = true;
     this.camera.updateMatrixWorld();
@@ -3437,6 +4082,7 @@ export class SceneController {
       for (const o of this.parts.values()) this.applyMaterial(o);
       this.grid.visible = this.display.grid && !look;
       this.changed = true;
+      viewOnly = false;
       this.repickMeshes();
     }
     if (this.pipe.cameraMoved(this.camera)) {
@@ -3444,6 +4090,7 @@ export class SceneController {
       this.changed = true;
       this.lodDue = now + 200;
     }
+    this.viewOnly = viewOnly;
     if (this.lodDue && now >= this.lodDue) {
       this.lodDue = 0;
       this.updateCloseUps();
@@ -3466,6 +4113,8 @@ export class SceneController {
     // missing a turn. While a design is built, a part arrives at most frames.
     if (!whole && this.pipe.ready(this.scene, this.camera, this.overlay)) {
       this.changed = true;
+      // (what was left out is not to linger in a picture carried on)
+      this.viewOnly = false;
       this.contact.dirty = true;
       this.shadowStamp++;
       whole = this.drawWatched(now, frameMs, 0);
@@ -3492,7 +4141,8 @@ export class SceneController {
     let restarted = false;
     if (this.changed) {
       this.changed = false;
-      this.pipe.reset();
+      if (this.viewOnly) this.pipe.moved();
+      else this.pipe.reset();
       this.maskDirty = true;
       restarted = true;
     }
@@ -3505,7 +4155,8 @@ export class SceneController {
         this.pipe.reset();
       }
     }
-    if (this.photo && !this.render$.photoreal && now - this.photoOffAt > PHOTO_KEEP && !this.photo.busy) this.dropPhoto();
+    // (one made ahead of time and never used holds only its shader: it stays)
+    if (this.photo && !this.render$.photoreal && this.photo.holdsScene && now - this.photoOffAt > PHOTO_KEEP && !this.photo.busy) this.dropPhoto();
     let photo = this.photoActive();
     // while the model builds, the trace waits for its final meshes instead of restarting on each
     const held = !!photo && this.settlingSince !== null && now - this.settlingSince < PHOTO_SETTLE_MAX;
@@ -3556,7 +4207,7 @@ export class SceneController {
     }
     // anything that moves restarts the photo image, so waiting on the restart covers motion too
     let traced = false;
-    if (photo && !held && now - photo.changedAt > PHOTO_DELAY && this.pipe.samples >= 1) {
+    if (photo && !held && (photo.startNow || now - photo.changedAt > PHOTO_DELAY) && this.pipe.samples >= 1) {
       // the last frame's length sizes the tracer's tiles, when tracing was all that frame did
       if (photo.render(this.traceOnly ? frameMs : undefined)) this.needComposite = true;
       traced = true;
@@ -3569,16 +4220,17 @@ export class SceneController {
       }
     }
     // the path traced image takes over as its noise clears, and leaves at once when anything moves
-    const mixTarget = photo && !held && photo.samples >= 2 ? Math.min(1, (photo.samples - 1) / PHOTO_TAKEOVER) : 0;
+    const mixTarget = photo && !held && photo.samples >= 1 ? Math.min(1, Math.floor(photo.samples) / this.photoTakeover) : 0;
     if (!mixTarget) {
       if (this.photoMix) this.needComposite = true;
       this.photoMix = 0;
     } else if (this.photoMix < mixTarget - 1e-3) {
-      this.photoMix = this.display.reduceMotion ? mixTarget : Math.min(mixTarget, this.photoMix + dt * 4);
+      this.photoMix = this.display.reduceMotion ? mixTarget : Math.min(mixTarget, this.photoMix + dt * 7);
       this.needComposite = true;
     }
     this.reportPhoto(photo, held, now);
-    this.traceOnly = traced && !rastered && !this.needComposite;
+    // (showing each new sample is part of a traced frame's cost, so it counts too)
+    this.traceOnly = traced && !rastered;
     if (!this.needComposite) return;
     // a frame with a draw left out (its shader is not built yet) is not a picture to show: it is drawn again, whole.
     // What showing it draws with is gone through undrawn, so the card builds that too meanwhile.
@@ -3785,7 +4437,7 @@ export class SceneController {
       const max = photo.quality.maxSamples;
       const samples = Math.floor(photo.samples);
       // "preparing" goes out before the first trace, so it is on screen while the shader compiles
-      const state = photo.done ? "done" : photo.preparing ? "preparing" : now - photo.changedAt <= PHOTO_DELAY ? "waiting" : "rendering";
+      const state = photo.done ? "done" : photo.preparing ? "preparing" : !photo.startNow && now - photo.changedAt <= PHOTO_DELAY ? "waiting" : "rendering";
       s = { state, samples, max };
     }
     this.photoNow = s;
@@ -4047,6 +4699,7 @@ export class SceneController {
         },
       };
       this.shots.push(t);
+      this.wake();
       // a film has the renderer and no frames are drawn; the picture is drawn at once, as before
       if (this.filming) this.shotAtOnce(t);
     });
@@ -4224,6 +4877,7 @@ export class SceneController {
       obj.group.matrix.copy(m.multiply(obj.placement));
       obj.group.matrixWorldNeedsUpdate = true;
     }
+    this.batchesDirty = true;
   }
 
   // ---------- films ----------
@@ -4391,6 +5045,7 @@ export class SceneController {
         o.group.matrix.copy(m);
         o.group.matrixWorldNeedsUpdate = true;
       }
+      this.batchesDirty = true;
       if (this.ropes) this.ropeLines();
       // the section plane
       if (s.section) {

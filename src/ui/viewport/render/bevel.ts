@@ -316,6 +316,11 @@ export class BevelBuilder {
 
   constructor(private done: Done) {}
 
+  /** meshes whose rounded edges are still to be found */
+  get pending(): number {
+    return this.queue.length + (this.busy ? 1 : 0);
+  }
+
   request(key: string, data: MeshData) {
     if (this.failed || !data.faceGroups?.length || typeof Worker === "undefined") return;
     if (this.busy === key || this.queue.some((j) => j.key === key)) return;

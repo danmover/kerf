@@ -24,7 +24,12 @@ void main() {
   #include <begin_vertex>
   #include <project_vertex>
   #include <clipping_planes_vertex>
-  vH = (modelMatrix * vec4(position, 1.0)).z - uFloor;
+  // how high this point is: a part drawn with its copies is placed by its copy's matrix as well (render/batches.ts)
+  vec4 kAt = vec4(transformed, 1.0);
+#ifdef USE_INSTANCING
+  kAt = instanceMatrix * kAt;
+#endif
+  vH = (modelMatrix * kAt).z - uFloor;
 }`;
 
 const HEIGHT_FRAG = /* glsl */ `
