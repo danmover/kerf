@@ -21,7 +21,7 @@ import { addBlockLine, ensureBlock, removeStatement, setBlockProp, setDimToleran
 import { keyBoxes } from "../../drawing/compose";
 import { fmtNum, type Sheet, type SheetDim } from "../../drawing/sheet";
 import { generalClass, scaleText } from "../../drawing/spec";
-import { Menu, MenuItem } from "../common";
+import { Menu, MenuItem, Slide } from "../common";
 import { Icon } from "../icons";
 import { BLUEPRINT, SheetCanvas, WHITE, type CanvasApi } from "./SheetCanvas";
 import { useTheme } from "../../app/theme";
@@ -57,7 +57,7 @@ export function DrawingSwitch() {
           }}
           data-tip="3D model"
         >
-          {in3d && <motion.div layoutId="seg-dwg" className="seg-bg" transition={{ type: "spring", stiffness: 500, damping: 38 }} />}
+          {in3d && <Slide id="seg-dwg" className="seg-bg" as="div" />}
           <span>3D</span>
         </button>
         <button
@@ -70,12 +70,12 @@ export function DrawingSwitch() {
           }}
           data-tip="Engineering drawings (D)"
         >
-          {open && <motion.div layoutId="seg-dwg" className="seg-bg" transition={{ type: "spring", stiffness: 500, damping: 38 }} />}
+          {open && <Slide id="seg-dwg" className="seg-bg" as="div" />}
           <span>Drawings</span>
         </button>
         {apps.length > 0 && (
           <button className={app ? "active" : ""} role="tab" aria-selected={!!app} onClick={() => openApp(app ?? apps[0].name)} data-tip="The design's apps: live views and controls for the machine">
-            {!!app && <motion.div layoutId="seg-dwg" className="seg-bg" transition={{ type: "spring", stiffness: 500, damping: 38 }} />}
+            {!!app && <Slide id="seg-dwg" className="seg-bg" as="div" />}
             <span>App</span>
           </button>
         )}

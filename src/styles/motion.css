@@ -353,10 +353,10 @@
 
 /* the model panel's pages slide in from the side of the tab picked and settle */
 .lp .lp-page.from-right {
-  animation: lp-page-right 0.42s var(--spring-settle) both;
+  animation: lp-page-right 0.42s var(--spring-settle) backwards;
 }
 .lp .lp-page.from-left {
-  animation: lp-page-left 0.42s var(--spring-settle) both;
+  animation: lp-page-left 0.42s var(--spring-settle) backwards;
 }
 .lp .lp-tab-icon {
   transition: color 0.15s, transform 0.45s var(--spring-pop);
@@ -375,7 +375,7 @@
 
 /* tree rows: they arrive on a spring, lean in under the pointer, and the selection bar springs open */
 .lp .lp-row {
-  animation: lp-row-in 0.5s var(--spring-settle) both;
+  animation: lp-row-in 0.5s var(--spring-settle) backwards;
 }
 .lp .lp-row-text,
 .lp .lp-kind {
@@ -443,6 +443,47 @@
 .check-mark {
   display: inline-grid;
   place-items: center;
+}
+/* a check new to the open panel slides in; its mark pops in when its result changes, a failure with a shake */
+.check-item.enter {
+  animation: check-in 0.42s var(--spring-settle) backwards;
+}
+@keyframes check-in {
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+}
+.check-mark.pop {
+  animation: check-pop 0.4s var(--spring-pop) backwards;
+}
+.check-mark.pop.shake {
+  animation: check-shake 0.6s ease-out backwards;
+}
+@keyframes check-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.3);
+  }
+}
+@keyframes check-shake {
+  0% {
+    opacity: 0;
+    transform: scale(0.3) rotate(-20deg);
+  }
+  35% {
+    opacity: 1;
+    transform: scale(1.12) rotate(10deg);
+  }
+  55% {
+    transform: scale(0.97) rotate(-6deg);
+  }
+  75% {
+    transform: scale(1.02) rotate(3deg);
+  }
+  90% {
+    transform: rotate(-1deg);
+  }
 }
 .count-up {
   font-variant-numeric: tabular-nums;

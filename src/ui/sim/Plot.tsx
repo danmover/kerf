@@ -44,13 +44,14 @@ export function Plot({ frames, names, events, onRemove }: { frames: Frames; name
     return [lo - pad, hi + pad] as const;
   }, [frames, names]);
 
-  // the width follows the panel
+  // the width follows the panel. The first one comes with the observer's first report, once the panel is laid out,
+  // and the plot is drawn after the panel's first frame (fading in) rather than holding it back: on the robot dog the
+  // plots were a third of the simulate tab's opening
   useEffect(() => {
     const el = canvas.current;
     if (!el) return;
     const ro = new ResizeObserver(() => setW(el.clientWidth));
     ro.observe(el);
-    setW(el.clientWidth);
     return () => ro.disconnect();
   }, []);
 
@@ -184,7 +185,7 @@ export function Plot({ frames, names, events, onRemove }: { frames: Frames; name
           </button>
         )}
       </div>
-      <canvas ref={canvas} onPointerDown={drag} onPointerMove={drag} aria-label={`Plot of ${names.join(", ")}`} />
+      <canvas ref={canvas} className={w ? "drawn" : undefined} onPointerDown={drag} onPointerMove={drag} aria-label={`Plot of ${names.join(", ")}`} />
     </div>
   );
 }

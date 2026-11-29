@@ -1,14 +1,15 @@
 // Engineering check results, with the conflict solver's proposals on top.
 
-import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { motion } from "framer-motion";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useProgressive } from "./useProgressive";
 import { useDesign, setHold, evaluateOnly } from "../core/engine";
 import { useView, revealSpan } from "../app/view";
 import { commitSource, endPreview, previewSource, realSource, useProject } from "../app/project";
 import { setParamValue } from "../core/sourceEdit";
 import { StatusIcon, Icon } from "./icons";
 import { CountUp, Segmented } from "./common";
-import type { CheckItem } from "../core/checks";
+import type { CheckItem, CheckReport } from "../core/checks";
 import type { Model } from "../core/model";
 import { PROCESSES } from "../mfg/profiles";
 import type { FixOption } from "../core/feasibility";
@@ -22,6 +23,7 @@ import { openAnalysis } from "./AnalysisPanel";
 import { TriedFix, triedWords } from "./TriedFix";
 import { openOptions } from "../app/ui";
 import { formatOption, optionValue, optionsForFinding, type OptionDef } from "../core/options";
+import { reduceMotionNow } from "../app/motion";
 
 export const CATEGORY_LABEL: Record<string, string> = {
   brief: "Brief",
@@ -64,16 +66,42 @@ function fixRequest(i: CheckItem, model: Model | null) {
   return `Fix this ${i.status === "fail" ? "failing check" : "warning"}${how}: ${i.title} (${i.detail}).${at}${i.fix ? ` Suggested fix: ${i.fix}` : ""}${triedWords(i)}`;
 }
 
+/** rows drawn with the click that opens the panel (a tall panel's worth); the rest follow a batch at a time when the
+ * page is idle, so a design with hundreds of checks opens as fast as one with ten */
+const FIRST_ROWS = 24;
+const MORE_ROWS = 40;
+
+/** Picks a check (or puts it down): the parts it is about light up in the 3D view, and its line in the code shows. */
+function focusItem(i: CheckItem) {
+  const same = useView.getState().focusCheck === i.id;
+  useView.setState({ focusCheck: same ? null : i.id, focusParts: same ? [] : i.parts ?? [] });
+  if (!same && i.span) revealSpan(i.span);
+  // a stress result opens on the model
+  const fea = /^fea:(.*):(strength|stiffness|notes)$/.exec(i.id);
+  if (!same && fea) openAnalysis(fea[1]);
+}
+
+/** Where the rows in sight stand, from the top of the list (so scrolling is not a move); only those in `only` if given. */
+function rowTops(box: HTMLElement, only?: Map<string, number>): Map<string, number> {
+  const top0 = box.getBoundingClientRect().top;
+  const h = window.innerHeight;
+  const out = new Map<string, number>();
+  for (const el of box.querySelectorAll<HTMLElement>(".check-item[data-id]")) {
+    const id = el.dataset.id!;
+    if (only && !only.has(id)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.bottom < 0 || r.top > h) continue;
+    out.set(id, r.top - top0);
+  }
+  return out;
+}
+
 export function ChecksPanel() {
   const report = useDesign((s) => s.report);
   const reportRev = useDesign((s) => s.reportRev);
   const rev = useDesign((s) => s.rev);
   const stage = useDesign((s) => s.stage);
   const checksError = useDesign((s) => s.checksError);
-  const focusCheck = useView((s) => s.focusCheck);
-  const busy = useChat((s) => s.busy);
-  const hasKey = !!useApiKey();
-  const model = useDesign((s) => s.model);
   const [filter, setFilter] = useState<"all" | "issues">("all");
   const stale = reportRev < rev;
   // results that are new to this panel cascade in, one after another (the ones it opened with are just there)
@@ -90,15 +118,6 @@ export function ChecksPanel() {
     for (const i of items) m.set(i.category, [...(m.get(i.category) ?? []), i]);
     return [...m.entries()];
   }, [report, filter]);
-
-  const focus = (i: CheckItem) => {
-    const same = focusCheck === i.id;
-    useView.setState({ focusCheck: same ? null : i.id, focusParts: same ? [] : i.parts ?? [] });
-    if (!same && i.span) revealSpan(i.span);
-    // a stress result opens on the model
-    const fea = /^fea:(.*):(strength|stiffness|notes)$/.exec(i.id);
-    if (!same && fea) openAnalysis(fea[1]);
-  };
 
   return (
     <div className="checks">
@@ -141,96 +160,162 @@ export function ChecksPanel() {
       <ConflictCard />
       <ManufacturingCard />
 
-      <div style={{ opacity: stale ? 0.6 : 1, transition: "opacity .2s" }}>
-        {groups.map(([cat, items]) => (
-          <div key={cat}>
-            <div className="tree-group-head" style={{ padding: "10px 14px 4px", cursor: "default" }}>
-              {CATEGORY_LABEL[cat] ?? cat} <span className="dim">{items.length}</span>
-            </div>
-            <AnimatePresence initial={false}>
-              {items.map((i) => (
-                <motion.div
-                  key={i.id}
-                  layout="position"
-                  initial={{ opacity: 0, x: -10 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ type: "spring", stiffness: 420, damping: 32, delay: Math.min(order.get(i.id) ?? 0, 16) * 0.035 }}
-                  className={`check-item ${focusCheck === i.id ? "focused" : ""}`}
-                  onClick={() => focus(i)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => e.key === "Enter" && focus(i)}
-                >
-                  {/* a result lands: its mark pops in when it changes (a failure with a shake) */}
-                  <motion.span
-                    key={i.status}
-                    className="check-mark"
-                    initial={{ scale: 0.3, opacity: 0, rotate: i.status === "fail" ? -20 : 0 }}
-                    animate={{ scale: 1, opacity: 1, rotate: 0 }}
-                    transition={{ type: "spring", stiffness: 600, damping: i.status === "fail" ? 12 : 22, delay: Math.min(order.get(i.id) ?? 0, 16) * 0.035 + 0.05 }}
-                  >
-                    <StatusIcon status={i.status} />
-                  </motion.span>
-                  <div style={{ minWidth: 0 }}>
-                    <div className="title">
-                      {i.title}
-                      {i.level === "soft" && <span className="chip" style={{ marginLeft: 6, height: 16, fontSize: 9.5 }}>soft</span>}
-                      {i.at && (i.status === "fail" || i.status === "warn") && (
-                        <span className="check-where" data-tip="Shows where in the 3D view">
-                          <Icon.Pin size={11} />
-                          {i.figure && <span className="mono">{i.figure}</span>}
-                        </span>
-                      )}
-                    </div>
-                    <div className="detail">{i.detail}</div>
-                    {i.fix && <CheckFix item={i} />}
-                    {focusCheck === i.id && (i.status === "fail" || i.status === "warn") && <TriedFix item={i} />}
-                    {i.category === "requirement" && i.uses && (
-                      <div className="row" style={{ gap: 4, marginTop: 3, flexWrap: "wrap" }}>
-                        {i.uses.map((u) => (
-                          <span key={u} className="chip" style={{ height: 16, fontSize: 9.5 }} title="Brief use this requirement checks">
-                            for {u}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {focusCheck === i.id && (i.action || ((i.status === "fail" || i.status === "warn") && (hasKey || limitFor(i)))) && (
-                      <div className="row" style={{ gap: 4, marginTop: 6, flexWrap: "wrap" }} onClick={(e) => e.stopPropagation()}>
-                        {i.action && <FixAction action={i.action} />}
-                        {(i.status === "fail" || i.status === "warn") && limitFor(i) && <LimitButton item={i} />}
-                        {(i.status === "fail" || i.status === "warn") && hasKey && (
-                          <>
-                            <button className="btn sm" disabled={busy} onClick={() => void sendMessage(fixRequest(i, model), { design: true })}>
-                              <Icon.Sparkle size={12} /> Ask Claude to fix
-                            </button>
-                            {i.parts?.[0] && model?.parts.some((p) => p.id === i.parts![0]) && (
-                              <button className="btn sm ghost" onClick={() => openSpot({ partId: i.parts![0], label: model.parts.find((p) => p.id === i.parts![0])!.label })}>
-                                <Icon.Pin size={12} /> Talk about it
-                              </button>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  <div className="basis">{BASIS_LABEL[i.basis] ?? i.basis}</div>
-                </motion.div>
-              ))}
-            </AnimatePresence>
-          </div>
-        ))}
+      <CheckList report={report} groups={groups} order={order} stale={stale}>
         {report && groups.length === 0 && (
           <div className="empty-state" style={{ margin: 16 }}>
             {filter === "issues" ? "No issues. Every check passes." : "This design has no checks yet. Add require statements, or ask Claude to add them."}
           </div>
         )}
-      </div>
+      </CheckList>
+    </div>
+  );
+}
+
+/**
+ * The checks by kind. A long list is drawn a batch at a time after the first rows, each batch when the page is idle
+ * (and at a low priority, so it gives way to anything the user does); only the list draws again for a batch, or for a
+ * check picked, not the summary and cards above it.
+ */
+function CheckList({ report, groups, order, stale, children }: { report: CheckReport | null; groups: [string, CheckItem[]][]; order: Map<string, number>; stale: boolean; children?: ReactNode }) {
+  const focusCheck = useView((s) => s.focusCheck);
+  const total = useMemo(() => groups.reduce((n, [, l]) => n + l.length, 0), [groups]);
+  const limit = useProgressive(total, FIRST_ROWS, MORE_ROWS);
+
+  // when new results move rows about, the rows in sight glide from where they were: where they stand is read just
+  // before the new results go in (the page is laid out then, so it costs nothing) and again once they are in
+  const list = useRef<HTMLDivElement>(null);
+  const shownReport = useRef(report);
+  const before = useRef<Map<string, number> | null>(null);
+  if (report !== shownReport.current) {
+    shownReport.current = report;
+    before.current = list.current ? rowTops(list.current) : null;
+  }
+  useLayoutEffect(() => {
+    const was = before.current;
+    before.current = null;
+    if (!was?.size || !list.current || reduceMotionNow()) return;
+    const now = rowTops(list.current, was);
+    for (const [id, top] of now) {
+      const dy = was.get(id)! - top;
+      if (Math.abs(dy) < 0.5) continue;
+      list.current.querySelector<HTMLElement>(`.check-item[data-id="${CSS.escape(id)}"]`)?.animate?.([{ transform: `translateY(${dy}px)` }, { transform: "none" }], { duration: 340, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" });
+    }
+  }, [report]);
+
+  let left = limit;
+  return (
+    <div ref={list} style={{ opacity: stale ? 0.6 : 1, transition: "opacity .2s" }}>
+      {groups.map(([cat, items]) => {
+        if (left <= 0) return null;
+        const drawn = items.length > left ? items.slice(0, left) : items;
+        left -= drawn.length;
+        return (
+          <div key={cat}>
+            <div className="tree-group-head" style={{ padding: "10px 14px 4px", cursor: "default" }}>
+              {CATEGORY_LABEL[cat] ?? cat} <span className="dim">{items.length}</span>
+            </div>
+            {drawn.map((i) => (
+              <CheckRow key={i.id} item={i} focused={focusCheck === i.id} enter={order.get(i.id)} />
+            ))}
+          </div>
+        );
+      })}
+      {children}
     </div>
   );
 }
 
 /** The option whose value decides this finding (an overlap's clash depth, a supply's margin), when one does. */
+/**
+ * One check. Drawn plainly: a list of hundreds of animated rows took the robot dog's panel 200 ms to open. A check new
+ * to the open panel slides in (one after another when several land), and its mark pops in when its result changes (a
+ * failure with a shake); as the panel opens they are simply there.
+ */
+const CheckRow = memo(function CheckRow({ item: i, focused, enter: enterNow }: { item: CheckItem; focused: boolean; enter: number | undefined }) {
+  // a row keeps the entrance it came in with: the next report (often a moment later) must not cut it short
+  const entered = useRef(enterNow);
+  const enter = entered.current;
+  const delay = enter === undefined ? 0 : Math.min(enter, 16) * 0.035;
+  return (
+    <div
+      data-id={i.id}
+      className={`check-item ${focused ? "focused" : ""} ${enter !== undefined ? "enter" : ""}`}
+      style={delay ? { animationDelay: `${delay}s` } : undefined}
+      onClick={() => focusItem(i)}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => e.key === "Enter" && focusItem(i)}
+    >
+      <CheckMark status={i.status} enter={enter === undefined ? undefined : delay + 0.05} />
+      <div style={{ minWidth: 0 }}>
+        <div className="title">
+          {i.title}
+          {i.level === "soft" && <span className="chip" style={{ marginLeft: 6, height: 16, fontSize: 9.5 }}>soft</span>}
+          {i.at && (i.status === "fail" || i.status === "warn") && (
+            <span className="check-where" data-tip="Shows where in the 3D view">
+              <Icon.Pin size={11} />
+              {i.figure && <span className="mono">{i.figure}</span>}
+            </span>
+          )}
+        </div>
+        <div className="detail">{i.detail}</div>
+        {i.fix && <CheckFix item={i} />}
+        {focused && (i.status === "fail" || i.status === "warn") && <TriedFix item={i} />}
+        {i.category === "requirement" && i.uses && (
+          <div className="row" style={{ gap: 4, marginTop: 3, flexWrap: "wrap" }}>
+            {i.uses.map((u) => (
+              <span key={u} className="chip" style={{ height: 16, fontSize: 9.5 }} title="Brief use this requirement checks">
+                for {u}
+              </span>
+            ))}
+          </div>
+        )}
+        {focused && <CheckActions item={i} />}
+      </div>
+      <div className="basis">{BASIS_LABEL[i.basis] ?? i.basis}</div>
+    </div>
+  );
+});
+
+/** A check's mark: still as the panel opens, popping in when the result changes while it is open (or with a new row). */
+function CheckMark({ status, enter }: { status: CheckItem["status"]; enter: number | undefined }) {
+  const first = useRef(status);
+  const changed = status !== first.current;
+  const pop = changed || enter !== undefined;
+  return (
+    <span key={changed ? status : "first"} className={`check-mark ${pop ? "pop" : ""} ${pop && status === "fail" ? "shake" : ""}`} style={!changed && enter ? { animationDelay: `${enter}s` } : undefined}>
+      <StatusIcon status={status} />
+    </span>
+  );
+}
+
+/** The picked check's buttons: its one-click fix, its limit, and asking Claude. */
+function CheckActions({ item: i }: { item: CheckItem }) {
+  const busy = useChat((s) => s.busy);
+  const hasKey = !!useApiKey();
+  const model = useDesign((s) => s.model);
+  const bad = i.status === "fail" || i.status === "warn";
+  if (!(i.action || (bad && (hasKey || limitFor(i))))) return null;
+  return (
+    <div className="row" style={{ gap: 4, marginTop: 6, flexWrap: "wrap" }} onClick={(e) => e.stopPropagation()}>
+      {i.action && <FixAction action={i.action} />}
+      {bad && limitFor(i) && <LimitButton item={i} />}
+      {bad && hasKey && (
+        <>
+          <button className="btn sm" disabled={busy} onClick={() => void sendMessage(fixRequest(i, model), { design: true })}>
+            <Icon.Sparkle size={12} /> Ask Claude to fix
+          </button>
+          {i.parts?.[0] && model?.parts.some((p) => p.id === i.parts![0]) && (
+            <button className="btn sm ghost" onClick={() => openSpot({ partId: i.parts![0], label: model.parts.find((p) => p.id === i.parts![0])!.label })}>
+              <Icon.Pin size={12} /> Talk about it
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 function limitFor(i: CheckItem): OptionDef | undefined {
   const found = optionsForFinding(i.id);
   return found.find((d) => d.group === "limits") ?? found[0];

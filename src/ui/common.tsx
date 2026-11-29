@@ -10,12 +10,64 @@ export function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boo
   return <button type="button" role="switch" aria-checked={on} aria-label={label} className={`toggle ${on ? "on" : ""}`} onClick={() => onChange(!on)} />;
 }
 
+/** Where each sliding mark is on show, by its id (one for each row of tabs or choices). */
+const marks = new Map<string, HTMLElement>();
+let springEase: string | null = null;
+const slideEase = () => (springEase ??= getComputedStyle(document.documentElement).getPropertyValue("--spring-settle").trim() || "cubic-bezier(0.2, 0.8, 0.2, 1)");
+
+/**
+ * The mark of the picked tab or choice: the line under an open tab, the pill behind a picked option. When the pick
+ * moves, the mark glides there from the one before as a transform animation the compositor plays, so it stays smooth
+ * while the page is busy drawing what was picked (framer's shared layout moved it from script, a frame at a time).
+ */
+export function Slide({ id, className, as: Tag = "span" }: { id: string; className: string; as?: "span" | "div" }) {
+  const ref = useRef<HTMLElement>(null);
+  // where the mark it takes over from stands: read as this one is drawn, before the page changes (laid out already,
+  // so it costs nothing)
+  const from = useRef<DOMRect | null | undefined>(undefined);
+  if (from.current === undefined) {
+    const old = marks.get(id);
+    from.current = old?.isConnected ? old.getBoundingClientRect() : null;
+  }
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    marks.set(id, el);
+    const was = from.current;
+    let raf = 0;
+    if (was && was.width + was.height > 0 && !reduceMotionNow()) {
+      // where it lands is read in the frame that draws it: asked for now, the page would be laid out there and then
+      el.style.visibility = "hidden";
+      raf = requestAnimationFrame(() => {
+        el.style.visibility = "";
+        const now = el.getBoundingClientRect();
+        const dx = was.left - now.left;
+        const dy = was.top - now.top;
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(was.width - now.width) < 0.5 && Math.abs(was.height - now.height) < 0.5) return;
+        const sx = now.width ? was.width / now.width : 1;
+        const sy = now.height ? was.height / now.height : 1;
+        try {
+          el.animate([{ transformOrigin: "0 0", transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})` }, { transformOrigin: "0 0", transform: "none" }], { duration: 380, easing: slideEase() });
+        } catch {
+          // an easing this browser does not take: the mark is simply there
+        }
+      });
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      el.style.visibility = "";
+      if (marks.get(id) === el) marks.delete(id);
+    };
+  }, [id]);
+  return <Tag ref={ref as never} className={className} />;
+}
+
 export function Segmented<T extends string>({ value, options, onChange, id }: { value: T; options: { value: T; label: ReactNode; title?: string }[]; onChange: (v: T) => void; id: string }) {
   return (
     <div className="segmented" role="tablist">
       {options.map((o) => (
         <button key={o.value} type="button" role="tab" aria-selected={value === o.value} className={value === o.value ? "active" : ""} onClick={() => onChange(o.value)} data-tip={o.title}>
-          {value === o.value && <motion.div layoutId={`seg-${id}`} className="seg-bg" transition={{ type: "spring", stiffness: 500, damping: 38 }} />}
+          {value === o.value && <Slide id={`seg-${id}`} className="seg-bg" as="div" />}
           <span>{o.label}</span>
         </button>
       ))}

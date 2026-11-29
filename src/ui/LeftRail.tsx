@@ -3,11 +3,11 @@
 // fold button at the top, folds the panel away so the 3D view and the chat
 // get the room. The panel's own tab row is hidden while the rail is shown.
 
-import { motion } from "framer-motion";
 import { useView } from "../app/view";
 import { panelDef, useAreaIds } from "./panelDefs";
 import { PanelCount } from "./FloatPanels";
 import { Icon } from "./icons";
+import { Slide } from "./common";
 
 export function LeftRail({ open, onOpen }: { open: boolean; onOpen: (open: boolean) => void }) {
   const active = useView((s) => s.leftTab);
@@ -42,7 +42,7 @@ export function LeftRail({ open, onOpen }: { open: boolean; onOpen: (open: boole
               )}
             </span>
             <span className="lp-rail-label">{t.label}</span>
-            {on && <motion.span layoutId="lp-rail-line" className="lp-rail-line" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
+            {on && <Slide id="lp-rail-line" className="lp-rail-line" />}
           </button>
         );
       })}

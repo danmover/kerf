@@ -22,6 +22,7 @@ import { NO_FILTER, pickWire, useWiringView, type WiringFilter } from "../wiring
 import { kindColor, KIND_NAME, loadColor } from "./colours";
 import { filtering, matches, roundV } from "./filter";
 import { wireIssues } from "../WiringLayer";
+import { sizerRows, useProgressive } from "../useProgressive";
 import "../../styles/wiring-tab.css";
 
 const KINDS: WireKind[] = ["power", "ground", "signal", "motor", "cable"];
@@ -261,6 +262,64 @@ function CableList({
     box.current?.querySelector(`[data-wire="${picked}"]`)?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
   }, [picked]);
   const at = step !== null ? new Map(order.map((w, i) => [w.id, i])) : null;
+  // a long harness opens as fast as a short one: the cables in sight straight away, the rest when the page is idle
+  const limit = useProgressive(rows.length, 30, 40);
+  const sizers = useMemo(() => sizerRows(rows, limit, cableCols), [rows, limit]);
+  const line = (w: HarnessWire, sizer?: boolean) => {
+    const l = loads.get(w.id);
+    const f = l?.amps !== undefined && l.rating ? l.amps / l.rating : undefined;
+    const bad = issues.get(w.id);
+    const later = at && (at.get(w.id) ?? 0) > (step ?? 0);
+    const run = wireRun(w.id);
+    const cut = w.row.lead ? undefined : run !== undefined ? cutLength(run) : w.row.lengthMm;
+    return (
+      <tr
+        key={sizer ? `size:${w.id}` : w.id}
+        data-wire={sizer ? undefined : w.id}
+        aria-hidden={sizer || undefined}
+        className={sizer ? "sizer" : `${picked === w.id ? "on" : ""}${hovered === w.id ? " hover" : ""}${later ? " later" : ""}`}
+        onClick={() => (step !== null ? stepTo(at!.get(w.id) ?? 0) : pickWire(picked === w.id ? null : w.id, { fly: true }))}
+        onPointerEnter={() => useWiringView.setState({ hovered: w.id })}
+        onPointerLeave={() => useWiringView.getState().hovered === w.id && useWiringView.setState({ hovered: null })}
+      >
+        <td className="wt-id">
+          <span className="wt-sw">
+            {[...new Set(w.wires.map((x) => x.color))].slice(0, 4).map((c) => (
+              <i key={c} style={{ background: colours === "kind" ? kindColor(carriesOf(w.row)) : colours === "load" ? loadColor(f) : c }} />
+            ))}
+          </span>
+          <span className="mono">{w.id}</span>
+          {bad && (
+            <span className="wt-bad" data-tip={bad.join("; ")}>
+              <Icon.Alert size={11} />
+            </span>
+          )}
+        </td>
+        <td>
+          <End e={w.ends[0]} />
+        </td>
+        <td>
+          <End e={w.ends[1]} />
+        </td>
+        <td>
+          <span className="wt-kind" style={{ ["--k" as string]: kindColor(carriesOf(w.row)) }}>
+            {w.row.cable ?? (w.row.label || w.row.net)}
+          </span>
+        </td>
+        <td className="num mono">{w.row.gauge ?? "–"}</td>
+        <td className="num mono">{cut !== undefined ? cut : w.row.lead ? "lead" : "–"}</td>
+        <td>
+          {f !== undefined && (l?.amps ?? 0) >= 0.05 ? (
+            <span className="wt-load" data-tip={`${l!.amps!.toFixed(2)} A of ${l!.rating} A`}>
+              <span style={{ width: `${Math.min(100, f * 100)}%`, background: loadColor(f) }} />
+            </span>
+          ) : (
+            <span className="dim">{carriesOf(w.row) === "signal" ? "signal" : ""}</span>
+          )}
+        </td>
+      </tr>
+    );
+  };
   return (
     <div className="wt-list" ref={box}>
       <table className="wt-table">
@@ -276,60 +335,8 @@ function CableList({
           </tr>
         </thead>
         <tbody>
-          {rows.map((w) => {
-            const l = loads.get(w.id);
-            const f = l?.amps !== undefined && l.rating ? l.amps / l.rating : undefined;
-            const bad = issues.get(w.id);
-            const later = at && (at.get(w.id) ?? 0) > (step ?? 0);
-            const run = wireRun(w.id);
-            const cut = w.row.lead ? undefined : run !== undefined ? cutLength(run) : w.row.lengthMm;
-            return (
-              <tr
-                key={w.id}
-                data-wire={w.id}
-                className={`${picked === w.id ? "on" : ""}${hovered === w.id ? " hover" : ""}${later ? " later" : ""}`}
-                onClick={() => (step !== null ? stepTo(at!.get(w.id) ?? 0) : pickWire(picked === w.id ? null : w.id, { fly: true }))}
-                onPointerEnter={() => useWiringView.setState({ hovered: w.id })}
-                onPointerLeave={() => useWiringView.getState().hovered === w.id && useWiringView.setState({ hovered: null })}
-              >
-                <td className="wt-id">
-                  <span className="wt-sw">
-                    {[...new Set(w.wires.map((x) => x.color))].slice(0, 4).map((c) => (
-                      <i key={c} style={{ background: colours === "kind" ? kindColor(carriesOf(w.row)) : colours === "load" ? loadColor(f) : c }} />
-                    ))}
-                  </span>
-                  <span className="mono">{w.id}</span>
-                  {bad && (
-                    <span className="wt-bad" data-tip={bad.join("; ")}>
-                      <Icon.Alert size={11} />
-                    </span>
-                  )}
-                </td>
-                <td>
-                  <End e={w.ends[0]} />
-                </td>
-                <td>
-                  <End e={w.ends[1]} />
-                </td>
-                <td>
-                  <span className="wt-kind" style={{ ["--k" as string]: kindColor(carriesOf(w.row)) }}>
-                    {w.row.cable ?? (w.row.label || w.row.net)}
-                  </span>
-                </td>
-                <td className="num mono">{w.row.gauge ?? "–"}</td>
-                <td className="num mono">{cut !== undefined ? cut : w.row.lead ? "lead" : "–"}</td>
-                <td>
-                  {f !== undefined && (l?.amps ?? 0) >= 0.05 ? (
-                    <span className="wt-load" data-tip={`${l!.amps!.toFixed(2)} A of ${l!.rating} A`}>
-                      <span style={{ width: `${Math.min(100, f * 100)}%`, background: loadColor(f) }} />
-                    </span>
-                  ) : (
-                    <span className="dim">{carriesOf(w.row) === "signal" ? "signal" : ""}</span>
-                  )}
-                </td>
-              </tr>
-            );
-          })}
+          {(rows.length > limit ? rows.slice(0, limit) : rows).map((w) => line(w))}
+          {sizers.map((w) => line(w, true))}
         </tbody>
       </table>
       {rows.length < all && (
@@ -343,6 +350,16 @@ function CableList({
     </div>
   );
 }
+
+/** a cable's text per column, for sizing the columns before every row is in */
+const cableCols = (w: HarnessWire) => [
+  w.id + (w.wires.length > 1 ? "  " : ""),
+  `${w.ends[0].comp}.${w.ends[0].pin} ${w.ends[0].label !== w.ends[0].pin ? w.ends[0].label : ""}`,
+  `${w.ends[1].comp}.${w.ends[1].pin} ${w.ends[1].label !== w.ends[1].pin ? w.ends[1].label : ""}`,
+  w.row.cable ?? (w.row.label || w.row.net),
+  w.row.gauge,
+  w.row.lengthMm ?? (w.row.lead ? "lead" : undefined),
+];
 
 function End({ e }: { e: HarnessWire["ends"][number] }) {
   return (

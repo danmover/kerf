@@ -146,6 +146,11 @@ a:hover {
 .dim {
   color: var(--text-3);
 }
+/* a table drawn a batch at a time: rows holding each column's longest text, there only to size the columns (see
+   useProgressive) */
+tr.sizer {
+  visibility: collapse;
+}
 .muted {
   color: var(--text-2);
 }
@@ -3344,23 +3349,61 @@ html[data-material] .lp-rail {
   inset: 0;
   overflow: auto;
 }
-.graph-node rect {
-  transition: stroke 0.2s, fill 0.2s;
+.graph-node {
+  cursor: pointer;
+}
+.graph-node.enter {
+  animation: graph-in 0.25s var(--ease) backwards;
+}
+@keyframes graph-in {
+  from {
+    opacity: 0;
+    transform: translateX(-8px);
+  }
+}
+/* a hover: one veil the panel's colour over the whole graph (so everything under it reads at a quarter), with the
+   hovered node's family drawn again above it; see GraphView */
+.graph-stage {
+  position: relative;
+}
+.graph-veil {
+  position: absolute;
+  inset: 0;
+  background: var(--bg-1);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s;
+}
+.graph-veil.on {
+  opacity: 0.75;
+}
+.graph-lit {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+.graph-lit .graph-node.hot > rect:first-child {
+  animation: graph-hot 0.2s ease-out backwards;
+}
+@keyframes graph-hot {
+  from {
+    stroke: var(--line-2);
+  }
 }
 .graph-edge {
   fill: none;
   stroke: var(--line-2);
   stroke-width: 1.2;
-  transition: stroke 0.2s, opacity 0.2s;
 }
 .graph-edge.hot {
   stroke: var(--accent);
   stroke-width: 1.6;
   stroke-dasharray: 6 6;
-  animation: dash 0.6s linear infinite;
 }
-.graph-edge.dim {
-  opacity: 0.18;
+.graph-edge.hot.flow {
+  animation: dash 0.6s linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -3415,7 +3458,7 @@ html[data-material] .lp-rail {
   pointer-events: none;
   z-index: 300;
   box-shadow: 0 6px 18px rgb(var(--shade-rgb) / 0.4);
-  animation: tip-in 0.12s ease-out 0.35s both;
+  animation: tip-in 0.12s ease-out 0.35s backwards;
 }
 [data-tip=""]:hover::after {
   display: none;

@@ -31,7 +31,9 @@ import { hasCircuit } from "../machine/circuit/netlist";
 import { servicePlanFor } from "../machine/runtime";
 import { intervalText, lifeText, schedule, type ServicePlan } from "../machine/service";
 import { useSim } from "../sim/runtime";
-import { useOwnCode } from "../app/firmwareCode";
+import { useOwnCode, withOwnCode } from "../app/firmwareCode";
+import { cableLoads } from "../machine/harness/details";
+import { whenIdle } from "./useProgressive";
 import { Firmware, showFirmwareFile } from "./firmware/FirmwareView";
 
 type Section = "overview" | "sound" | "board" | "belts" | "wiring" | "calcs" | "firmware" | "tests" | "service";
@@ -61,6 +63,74 @@ export function openSchematic() {
 
 const money = (n: number) => `$${n.toFixed(2)}`;
 const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+
+/** What the panel works out (the test plan, the firmware, the wire list...), kept with the design it was worked out
+ * for rather than with the mounted panel: going back to the build tab on the same design works none of it out again
+ * (on the robot dog it was about 20 ms of each opening). Like useMemo: the same `deps`, the same answer. */
+const kept = new WeakMap<object, Map<string, { deps: unknown[]; v: unknown }>>();
+function keep<T>(name: string, key: object, deps: unknown[], work: () => T): T {
+  let byName = kept.get(key);
+  if (!byName) kept.set(key, (byName = new Map()));
+  const hit = byName.get(name);
+  if (hit && hit.deps.length === deps.length && hit.deps.every((d, i) => Object.is(d, deps[i]))) return hit.v as T;
+  const v = work();
+  byName.set(name, { deps, v });
+  return v;
+}
+
+/**
+ * Works out what the build and wiring tabs show while the page is idle after a change to a machine design, a piece
+ * per idle moment (given up if the design changes again first), so the tabs open with it done: on the robot dog it
+ * was about 20 ms of the build tab's opening and 10 ms of the wiring tab's. Each piece goes through `keep` with what
+ * the panel passes (or the currents' own cache), so whichever comes first, the tab or this, the other finds it.
+ */
+export function MachinePrep() {
+  const model = useDesign((s) => s.model);
+  const settled = useDesign((s) => !!s.report && s.reportRev >= s.rev);
+  const harness = useHarness((s) => s.harness);
+  const routed = useHarness((s) => s.status === "done");
+  useEffect(() => {
+    const m = model?.machine;
+    if (!model || !m || !settled) return;
+    const report = useDesign.getState().report;
+    const items = () => keep("items", model, [report], () => checkItems(model, report));
+    const plan = () => keep("plan", m, [], () => testPlan(m));
+    const steps: (() => unknown)[] = [
+      items,
+      plan,
+      () => keep("ready", model, [items(), plan()], () => readiness(model, items(), plan())),
+      () => {
+        const { routes, status } = useHarness.getState();
+        if (status === "done") keep("rows", model, [m, routes, status], () => wireList(m, componentPositions(model), routedRuns(model), componentBodies(model)));
+      },
+      () => {
+        const own = withOwnCode(m);
+        const name = useProject.getState().current?.name ?? model.name ?? "Design";
+        keep("fw", own, [model, name], () => generateFirmware(own, model.name || name));
+      },
+      () => keep("service", model, [m, useSim.getState().runs], () => servicePlanFor(model)),
+      () => {
+        const have = useSettings.getState().onHand;
+        keep("bom", model, [have], () => bomRows(model, have));
+      },
+      () => keep("made", model, [], () => madeParts(model)),
+      () => keep("cuts", model, [], () => cutList(model)),
+      () => keep("electronics", m, [], () => electronicsOf(m)),
+      () => harness && routed && cableLoads(m, harness),
+    ];
+    let stop = () => {};
+    const run = (i: number) => {
+      if (i < steps.length)
+        stop = whenIdle(() => {
+          steps[i]();
+          run(i + 1);
+        }, 4000);
+    };
+    run(0);
+    return () => stop();
+  }, [model, settled, harness, routed]);
+  return null;
+}
 const lineText = (l: CalcLine) => `${fmtNum(l.value)}${l.unit ? ` ${l.unit}` : ""}`;
 
 /** Part ids (instances) of a component, for selecting it in the 3D view. */
@@ -81,9 +151,9 @@ export function MachinePanel() {
   const m = model?.machine;
   const name = project ?? model?.name ?? "Design";
 
-  const items = useMemo(() => (model ? checkItems(model, report) : []), [model, report]);
-  const plan = useMemo(() => (m ? testPlan(m) : []), [m]);
-  const ready = useMemo(() => (model ? readiness(model, items, plan) : null), [model, items, plan]);
+  const items = useMemo(() => (model ? keep("items", model, [report], () => checkItems(model, report)) : []), [model, report]);
+  const plan = useMemo(() => (m ? keep("plan", m, [], () => testPlan(m)) : []), [m]);
+  const ready = useMemo(() => (model ? keep("ready", model, [items, plan], () => readiness(model, items, plan)) : null), [model, items, plan]);
   // cut lengths come from the 3D cable routes once they are routed (in a worker, about half a second)
   const stage = useDesign((s) => s.stage);
   const meshVersion = useDesign((s) => s.meshVersion);
@@ -95,16 +165,16 @@ export function MachinePanel() {
     return () => clearTimeout(t);
   }, [model, stage, meshVersion]);
   const rows = useMemo(
-    () => (model && m ? wireList(m, componentPositions(model), routedRuns(model), componentBodies(model)) : []),
+    () => (model && m ? keep("rows", model, [m, routes, routeStatus], () => wireList(m, componentPositions(model), routedRuns(model), componentBodies(model))) : []),
     // the routes are read through routedRuns
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [model, m, routes, routeStatus],
   );
   const own = useOwnCode(m);
-  const fw = useMemo(() => (model && own ? generateFirmware(own, model.name || name) : []), [model, own, name]);
+  const fw = useMemo(() => (model && own ? keep("fw", own, [model, name], () => generateFirmware(own, model.name || name)) : []), [model, own, name]);
   // lives count runs of the machine's job once its simulation has run
   const simRuns = useSim((s) => s.runs);
-  const service = useMemo(() => (model && m ? servicePlanFor(model) : null), [model, m, simRuns]);
+  const service = useMemo(() => (model && m ? keep("service", model, [m, simRuns], () => servicePlanFor(model)) : null), [model, m, simRuns]);
 
   if (!model || !m || !ready) {
     return (
@@ -200,6 +270,14 @@ const countsSub = (fail: number, warn: number, rest: string) => (fail && warn ? 
 
 const COLUMN: Partial<Record<CatalogKind, number>> = { battery: 0, psu: 0, fuse: 1, switch: 1, connector: 1, regulator: 2, controller: 3, host: 3, motor_driver: 4, stepper_driver: 4, sensor: 5 };
 
+/** The parts with pins, in the order power flows (supplies first, sensors last). */
+function electronicsOf(m: MachineData) {
+  return m.components
+    .map((c) => ({ c, p: catalogPart(c.catalogId) }))
+    .filter((x) => x.p && x.p.pins.length > 0)
+    .sort((a, b) => (COLUMN[a.c.kind] ?? 6) - (COLUMN[b.c.kind] ?? 6));
+}
+
 function focusItem(model: Model, i: CheckItem) {
   const ids = (i.parts ?? []).flatMap((n) => {
     const own = partIds(model, n);
@@ -213,18 +291,11 @@ function focusItem(model: Model, i: CheckItem) {
 function Overview({ model, m, ready, rows, plan, fw, checking }: { model: Model; m: MachineData; ready: Readiness; rows: WireRow[]; plan: PlanItem[]; fw: FirmwareOutput[]; checking: boolean }) {
   const focusCheck = useView((s) => s.focusCheck);
   const have = useSettings((s) => s.onHand);
-  const bom = useMemo(() => bomRows(model, have), [model, have]);
+  const bom = useMemo(() => keep("bom", model, [have], () => bomRows(model, have)), [model, have]);
   const cost = useMemo(() => bomTotal(bom), [bom]);
-  const made = useMemo(() => madeParts(model), [model]);
-  const cuts = useMemo(() => cutList(model), [model]);
-  const electronics = useMemo(
-    () =>
-      m.components
-        .map((c) => ({ c, p: catalogPart(c.catalogId) }))
-        .filter((x) => x.p && x.p.pins.length > 0)
-        .sort((a, b) => (COLUMN[a.c.kind] ?? 6) - (COLUMN[b.c.kind] ?? 6)),
-    [m],
-  );
+  const made = useMemo(() => keep("made", model, [], () => madeParts(model)), [model]);
+  const cuts = useMemo(() => keep("cuts", model, [], () => cutList(model)), [model]);
+  const electronics = useMemo(() => keep("electronics", m, [], () => electronicsOf(m)), [m]);
   const roles = electronics.some((x) => x.c.role);
   const issues = [...ready.fails, ...ready.warns];
   const rough = m.calcs.filter((c) => c.confidence === "rough").length;

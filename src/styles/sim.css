@@ -321,6 +321,15 @@
   height: 96px;
   cursor: crosshair;
 }
+/* drawn a frame after the panel opens (see Plot) */
+.sim-plot canvas.drawn {
+  animation: plot-in 0.2s ease-out backwards;
+}
+@keyframes plot-in {
+  from {
+    opacity: 0;
+  }
+}
 .sim-plot-head {
   display: flex;
   align-items: center;

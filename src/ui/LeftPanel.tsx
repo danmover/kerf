@@ -8,12 +8,12 @@
 // pulled out of its row floats, a panel from elsewhere can be docked here, and
 // right-click on a tab offers every place it can go.
 
-import { motion } from "framer-motion";
 import { useRef, useState, type FC, type ReactNode } from "react";
 import { useView, type LeftTab } from "../app/view";
 import { useDesign } from "../core/engine";
 import { useProject } from "../app/project";
 import { Icon } from "./icons";
+import { Slide } from "./common";
 import { G } from "./left/glyphs";
 import { PartsTab } from "./left/PartsTab";
 import { ParamsTab } from "./left/ParamsTab";
@@ -115,7 +115,7 @@ export function LeftPanel({ homeOnly = false }: { homeOnly?: boolean }) {
               <span className="lp-tab-icon">{t.icon}</span>
               <span className="lp-tab-label">{t.label}</span>
               <PanelCount def={t} look="lp" />
-              {on && <motion.span layoutId="lp-tab-line" className="lp-tab-line" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
+              {on && <Slide id="lp-tab-line" className="lp-tab-line" />}
             </button>
           );
         })}

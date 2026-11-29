@@ -3,7 +3,7 @@
 // stay in step with the viewport selection.
 
 import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useDesign } from "../../core/engine";
 import { useView, revealSpan, select, soloGroup } from "../../app/view";
 import type { EvalPart } from "../../core/model";
@@ -77,6 +77,17 @@ export function PartsTab({ filter }: { filter: string }) {
     for (const i of report?.items ?? []) if (i.status === "fail") for (const id of i.parts ?? []) m.set(id, [...(m.get(id) ?? []), i.title]);
     return m;
   }, [report]);
+
+  // each row's failing checks, kept between draws so a row is drawn again only when its own state changes
+  const rowFails = useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const rows of groups.values())
+      for (const r of rows) {
+        const f = r.ids.flatMap((id) => failing.get(id) ?? []);
+        if (f.length) m.set(r.name, f);
+      }
+    return m;
+  }, [groups, failing]);
 
   const visibleGroups = useMemo(() => {
     if (!filter) return [...groups.entries()];
@@ -183,7 +194,7 @@ export function PartsTab({ filter }: { filter: string }) {
               {!isCollapsed && (
                 <motion.div className="lp-group-body" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.2, ease: [0.2, 0.8, 0.2, 1] }}>
                   {rows.map((r, idx) => (
-                    <PartRow key={r.name} r={r} filter={filter} delay={Math.min((gi * 3 + idx) * 0.018, 0.3)} selected={r.ids.some((id) => selected.includes(id))} hidden={r.ids.every((id) => hiddenIds.includes(id)) || r.part.hidden} fails={r.ids.flatMap((id) => failing.get(id) ?? [])} />
+                    <PartRow key={r.name} r={r} filter={filter} delay={Math.min((gi * 3 + idx) * 0.018, 0.3)} selected={r.ids.some((id) => selected.includes(id))} hidden={r.ids.every((id) => hiddenIds.includes(id)) || r.part.hidden} fails={rowFails.get(r.name) ?? NO_FAILS} />
                   ))}
                 </motion.div>
               )}
@@ -216,10 +227,12 @@ function DesignHeader({ name, notes }: { name: string; notes: string[] }) {
   );
 }
 
-function PartRow({ r, filter, delay, selected, hidden, fails }: { r: Row; filter: string; delay: number; selected: boolean; hidden: boolean; fails: string[] }) {
+const NO_FAILS: string[] = [];
+
+/** One row of the tree: drawn again only when its own state changes (a long design has hundreds of them). */
+const PartRow = memo(function PartRow({ r, filter, delay, selected, hidden, fails }: { r: Row; filter: string; delay: number; selected: boolean; hidden: boolean; fails: string[] }) {
   const playing = useView((s) => s.playing);
   const speed = useView((s) => s.speed);
-  const selectedIds = useView((s) => s.selected);
   const ratio = r.part.motion?.ratio ?? 0;
   const spinStyle = { "--spin": `${Math.min(30, Math.max(0.4, 2.4 / (Math.abs(ratio) * Math.max(speed, 0.1))))}s`, "--spin-dir": ratio < 0 ? "reverse" : "normal" } as CSSProperties;
   const tip = [r.desc, r.part.kind === "component" && r.part.material ? r.part.material : "", r.count > 1 ? `${r.count} placed` : ""].filter(Boolean).join(" · ");
@@ -232,6 +245,7 @@ function PartRow({ r, filter, delay, selected, hidden, fails }: { r: Row; filter
       aria-pressed={selected}
       tabIndex={0}
       onClick={(e) => {
+        const selectedIds = useView.getState().selected;
         if (e.shiftKey || e.metaKey || e.ctrlKey) select(selected ? selectedIds.filter((x) => !r.ids.includes(x)) : [...selectedIds, ...r.ids]);
         else select(r.ids);
       }}
@@ -298,4 +312,4 @@ function PartRow({ r, filter, delay, selected, hidden, fails }: { r: Row; filter
       </span>
     </div>
   );
-}
+});

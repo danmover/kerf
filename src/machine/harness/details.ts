@@ -260,18 +260,27 @@ function rowCurrents(m: MachineData, rows: WireRow[]): Map<string, { amps?: numb
     const edges = [...list.map((r) => ({ a: pinKey(r.from), b: pinKey(r.to), r })), ...cm.links(n).map((l) => ({ a: l.a.key, b: l.b.key, r: undefined as WireRow | undefined }))];
     const joined = (p: NetPin, q: NetPin) => (!!p.mc.pcb && p.mc.pcb.board === q.mc.pcb?.board) || (!!p.pin.stack && p.pin.stack === q.pin.stack);
     n.pins.forEach((p, i) => n.pins.slice(i + 1).forEach((q) => joined(p, q) && edges.push({ a: p.key, b: q.key, r: undefined })));
+    // each pin's links, so a walk looks only at the pin it stands on (scanning every link at each step was half of
+    // the 10 ms these currents took on the robot dog's harness)
+    const adj = new Map<string, { q: string; r: WireRow | undefined }[]>();
+    const link = (a: string, b: string, r: WireRow | undefined) => {
+      const l = adj.get(a);
+      if (l) l.push({ q: b, r });
+      else adj.set(a, [{ q: b, r }]);
+    };
+    for (const e of edges) {
+      link(e.a, e.b, e.r);
+      if (e.b !== e.a) link(e.b, e.a, e.r);
+    }
     const reach = (from: string[], skip: WireRow) => {
       const seen = new Set(from);
       const todo = [...from];
       while (todo.length) {
         const k = todo.pop()!;
-        for (const e of edges) {
-          if (e.r === skip) continue;
-          const q = e.a === k ? e.b : e.b === k ? e.a : undefined;
-          if (q && !seen.has(q)) {
-            seen.add(q);
-            todo.push(q);
-          }
+        for (const { q, r } of adj.get(k) ?? []) {
+          if (r === skip || !q || seen.has(q)) continue;
+          seen.add(q);
+          todo.push(q);
         }
       }
       return seen;

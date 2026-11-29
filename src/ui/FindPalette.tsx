@@ -98,9 +98,18 @@ export function FindPalette() {
   const drawn = later === rows ? rows : rows.slice(0, FIRST_ROWS);
 
   useEffect(() => setActive(0), [q]);
+  // typing starts the list at its top: only moved there when it was scrolled, as asking where rows are makes the
+  // keystroke lay the new rows out there and then; moving with the keys or the pointer keeps the active row in view
+  const scrolled = useRef(false);
   useLayoutEffect(() => {
+    if (scrolled.current && list.current) list.current.scrollTop = 0;
+  }, [rows]);
+  const moved = useRef(false);
+  useLayoutEffect(() => {
+    if (!moved.current) return;
+    moved.current = false;
     list.current?.querySelector(`[data-i="${active}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [active, rows]);
+  }, [active]);
 
   const close = (restore = true) => {
     useUi.setState({ findOpen: false });
@@ -134,7 +143,10 @@ export function FindPalette() {
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
                 const n = rows.length;
-                if (n) setActive((a) => (a + (e.key === "ArrowDown" ? 1 : n - 1)) % n);
+                if (n) {
+                  moved.current = true;
+                  setActive((a) => (a + (e.key === "ArrowDown" ? 1 : n - 1)) % n);
+                }
               } else if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 run(rows[active]);
@@ -147,7 +159,7 @@ export function FindPalette() {
           />
           <Kbd>Esc</Kbd>
         </div>
-        <div className="find-list" id="find-list" role="listbox" ref={list}>
+        <div className="find-list" id="find-list" role="listbox" ref={list} onScroll={(e) => (scrolled.current = e.currentTarget.scrollTop > 0)}>
           {drawn.map((it, i) => {
             const head = !q && it.group !== lastGroup ? it.group : null;
             lastGroup = it.group;

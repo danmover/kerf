@@ -3,13 +3,13 @@
 // tab each area shows and how big they are; right-click puts one back the
 // way Kerf sets it out.
 
-import { motion } from "framer-motion";
 import type { ReactNode } from "react";
 import { resetTask, setTask, TASKS, usePanels, type TaskId } from "../app/panels";
 import { useSettings } from "../app/settings";
 import { effectiveKeys } from "../app/keymap";
 import { openContextMenu } from "./ContextMenu";
 import { Icon } from "./icons";
+import { Slide } from "./common";
 
 export const TASK_ICONS: Record<TaskId, ReactNode> = {
   model: <Icon.Cube size={14} />,
@@ -46,7 +46,7 @@ export function TaskSwitch() {
             }}
             data-tip={`${t.label}: ${t.detail}${key ? ` (${key})` : ""}`}
           >
-            {on && <motion.span layoutId="task-pill" className="ts-pill" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
+            {on && <Slide id="task-pill" className="ts-pill" />}
             <span className="ts-icon">{TASK_ICONS[t.id]}</span>
             <span className="ts-label">{t.label}</span>
           </button>

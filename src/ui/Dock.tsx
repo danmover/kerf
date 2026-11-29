@@ -9,7 +9,6 @@
 // can be pulled out to float or docked elsewhere, and other panels docked here.
 
 import { useEffect, useRef, type ReactNode } from "react";
-import { motion } from "framer-motion";
 import { useDesign } from "../core/engine";
 import { useView } from "../app/view";
 import { CodeEditor } from "./CodeEditor";
@@ -23,13 +22,14 @@ import { BriefPanel } from "./BriefPanel";
 import { Overview, OverviewGlyph } from "./Overview";
 import { BIcon } from "./briefIcons";
 import { briefData, openAssumptions } from "../core/brief";
-import { MachinePanel } from "./MachinePanel";
+import { MachinePanel, MachinePrep } from "./MachinePanel";
 import { WiringTab } from "./wiring/WiringTab";
 import { useHarness } from "../machine/harness/runtime";
 import { SimPanel } from "./sim/SimPanel";
 import { MakePanel } from "./make/MakePanel";
 import { useSim } from "../sim/runtime";
 import { Icon } from "./icons";
+import { Slide } from "./common";
 import { AppsPanel } from "./apps/AppsPanel";
 import { AppGlyph } from "./apps/actions";
 import { lineCol } from "../lang/lexer";
@@ -172,9 +172,17 @@ export const DOCK_TABS: DockTabDef[] = [
 export function TabButton({ id, active, onClick, movable = true, layoutId = "dock-tab" }: { id: string; active: boolean; onClick: () => void; movable?: boolean; layoutId?: string }) {
   const t = panelDef(id)!;
   const ref = useRef<HTMLButtonElement>(null);
-  // a tab opened from elsewhere (Find, a button) scrolls into the row's view
+  // a tab opened from elsewhere (Find, a button) scrolls into the row's view: once the frame showing its panel is
+  // drawn, when the page's layout is already worked out (asked for at once, it made the click lay out the new panel
+  // there and then: 70 ms for the robot dog's checks)
   useEffect(() => {
-    if (active) ref.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    if (!active) return;
+    let t = 0;
+    const raf = requestAnimationFrame(() => (t = window.setTimeout(() => ref.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" }))));
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(t);
+    };
   }, [active]);
   return (
     <button
@@ -197,7 +205,7 @@ export function TabButton({ id, active, onClick, movable = true, layoutId = "doc
       {t.icon}
       {t.label}
       <PanelCount def={t} />
-      {active && <motion.div layoutId={layoutId} className="tab-line" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
+      {active && <Slide id={layoutId} className="tab-line" as="div" />}
     </button>
   );
 }
@@ -217,8 +225,14 @@ export function Dock({ projectKey, homeOnly = false }: { projectKey: string; hom
   const def = current ? panelDef(current) : undefined;
   const hasCode = ids.includes("code");
   const click = (id: string) => (current === id && open ? useView.setState({ dockOpen: false }) : set(id));
+  // the code editor, once made, stays when the dock folds (hidden, as behind another tab): making it again on the
+  // robot dog's code was 13 ms of every unfolding, and it keeps its own undo history and place
+  const editorMade = useRef(open);
+  if (open) editorMade.current = true;
+  const keepEditor = hasCode && editorMade.current;
   return (
     <div className="dock" data-area={homeOnly ? undefined : "bottom"}>
+      {!homeOnly && <MachinePrep />}
       <div className="dock-head">
         <div className="tabs" role="tablist">
           {main.map((id) => (
@@ -242,14 +256,14 @@ export function Dock({ projectKey, homeOnly = false }: { projectKey: string; hom
           </span>
         </button>
       </div>
-      {open && (
-        <div className="dock-body">
-          {hasCode && (
-            <div className={`dock-file ${current === "code" ? "shown" : ""}`} style={{ display: current === "code" ? "block" : "none", position: "absolute", inset: 0 }}>
-              <CodeEditor key={projectKey} shown={current === "code"} />
+      {(open || keepEditor) && (
+        <div className="dock-body" style={open ? undefined : { display: "none" }}>
+          {keepEditor && (
+            <div className={`dock-file ${open && current === "code" ? "shown" : ""}`} style={{ display: open && current === "code" ? "block" : "none", position: "absolute", inset: 0 }}>
+              <CodeEditor key={projectKey} shown={open && current === "code"} />
             </div>
           )}
-          {def && !def.file && (
+          {open && def && !def.file && (
             <div key={current} className="dock-pane">
               {def.home === "bottom" ? <def.Body filter="" /> : <PanelFrame def={def} />}
             </div>

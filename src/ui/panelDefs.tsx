@@ -66,9 +66,11 @@ export const panelDef = (id: string) => panelDefs().find((d) => d.id === id);
  * its own panels, whatever the desktop layouts did with them.
  */
 export function useAreaIds(area: Area, homeOnly = false): string[] {
-  const layout = usePanels((s) => s.layouts[s.task]);
+  // where the panels are, only: which one an area shows changes with every tab picked, and reading the whole layout
+  // here re-drew the workspace, and every row of the parts tree, each time
+  const moved = usePanels((s) => s.layouts[s.task].moved);
   const shown = useShownPanels();
-  const ids = homeOnly ? panelDefs().filter((d) => d.home === area).map((d) => d.id) : panelsIn(layout, area);
+  const ids = homeOnly ? panelDefs().filter((d) => d.home === area).map((d) => d.id) : panelsIn({ moved }, area);
   return ids.filter((id) => shown[id] !== false && !!panelDef(id));
 }
 

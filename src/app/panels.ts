@@ -62,7 +62,7 @@ export function placeOf(l: TaskLayout, id: string): Place | null {
 }
 
 /** The panels docked in an area: its own in their usual order, then the ones moved there. */
-export function panelsIn(l: TaskLayout, area: Area): string[] {
+export function panelsIn(l: Pick<TaskLayout, "moved">, area: Area): string[] {
   const own = homes.filter((h) => h.home === area && !l.moved[h.id]).map((h) => h.id);
   const came = Object.keys(l.moved).filter((id) => l.moved[id] === area && homeOf(id));
   return [...own, ...came];

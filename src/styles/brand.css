@@ -76,7 +76,7 @@
   animation: km-fade-in 0.4s 0.6s ease-out backwards;
 }
 .kerf-mark.intro .km-laser {
-  animation: km-laser 1.15s 0.22s ease-in-out both;
+  animation: km-laser 1.15s 0.22s ease-in-out backwards;
 }
 @keyframes km-rise {
   from {
