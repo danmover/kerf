@@ -1,6 +1,7 @@
 // The cables in the 3D view are built once for what they are built from. A design is read again at every edit and
 // its wiring mostly comes back the same: building every cable again each time held the page for a good part of a
-// second on a large harness.
+// second on a large harness. Each cable is kept while it is built from the same (the wiring tab draws the model
+// view's cables and the rest), and those to build are built a few a frame.
 
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
@@ -23,7 +24,9 @@ describe("the cables in the 3D view", () => {
     const h = buildHarness(model);
     const routes = new Map(h.wires.slice(0, 3).map((w) => [w.id, run(w.id, 5)]));
     expect(o.set(h, routes, model.parts)).toBe(true);
+    o.still();
     expect(o.size).toBe(h.wires.length);
+    expect(o.waiting).toBe(0);
     const cables = [...o.object.children];
     // the design read again: another harness and other routes, saying the same
     const again = buildHarness(demo("printer"));
@@ -43,9 +46,15 @@ describe("the cables in the 3D view", () => {
     // a route that goes another way
     expect(o.set(h, new Map([[id, run(id, 9)]]), model.parts)).toBe(true);
     expect(o.set(h, new Map([[id, run(id, 9)]]), model.parts)).toBe(false);
-    // a part moved
-    const moved = model.parts.map((p, i) => (i === 0 ? { ...p, xf: [...p.xf, { kind: "translate", v: [1, 0, 0] }] } : p)) as typeof model.parts;
+    // a part moved that a cable plugs into
+    const on = h.wires[1].ends[0].partId;
+    const moved = model.parts.map((p) => (p.id === on ? { ...p, xf: [...p.xf, { op: "translate", v: [1, 0, 0] }] } : p)) as typeof model.parts;
     expect(o.set(h, new Map([[id, run(id, 9)]]), moved)).toBe(true);
+    // one that nothing of the wiring is on: nothing to do
+    const used = new Set([...h.wires.flatMap((w) => w.ends.map((e) => e.partId)), ...h.sockets.map((x) => x.partId)]);
+    const free = model.parts.find((p) => !used.has(p.id))!;
+    const away = moved.map((p) => (p.id === free.id ? { ...p, xf: [...p.xf, { op: "translate", v: [0, 5, 0] }] } : p)) as typeof model.parts;
+    expect(o.set(h, new Map([[id, run(id, 9)]]), away)).toBe(false);
     // a wire fewer
     expect(o.set({ ...h, wires: h.wires.slice(1) }, new Map(), moved)).toBe(true);
     expect(o.size).toBe(h.wires.length - 1);
@@ -63,6 +72,7 @@ describe("the cables in the 3D view", () => {
     const o = new WiringOverlay({ partGroup, requestRender: () => undefined });
     const h = buildHarness(model);
     o.set(h, null, model.parts);
+    o.still();
     const together = () => o.object.children.find((c) => c.name === "wiring drawn together") as THREE.Group | undefined;
     /** the cables' and plugs' meshes drawn each by itself (shown, and all they are in shown) */
     const ownDraws = () => {
@@ -112,6 +122,56 @@ describe("the cables in the 3D view", () => {
     o.tick((t += 16));
     expect(together()).toBeUndefined();
     expect(ownDraws()).toBe(own);
+    o.dispose();
+  });
+
+  it("keep those drawn when more are asked for (the wiring tab), and build the others a few a frame, one wanted at once then", () => {
+    const model = demo("printer");
+    const o = new WiringOverlay(host());
+    // a cable each time (in the view: as many as are built in a few milliseconds)
+    o.buildNowMs = o.buildFrameMs = 0;
+    const h = buildHarness(model);
+    expect(h.wires.length).toBeGreaterThanOrEqual(5);
+    const some = { ...h, wires: h.wires.filter((_, i) => i % 2 === 0) };
+    expect(o.set(some, null, model.parts)).toBe(true);
+    expect([o.size, o.waiting, o.busy()]).toEqual([some.wires.length, some.wires.length - 1, true]);
+    // (asked again for the same meanwhile: they wait on)
+    expect(o.set(some, null, model.parts)).toBe(false);
+    expect(o.waiting).toBe(some.wires.length - 1);
+    let t = performance.now();
+    for (let k = 1; k < some.wires.length; k++) o.tick((t += 16));
+    expect(o.waiting).toBe(0);
+    const meshes = () => {
+      const m = new Map<string, THREE.Object3D[]>();
+      o.object.traverse((x) => {
+        if ((x as THREE.Mesh).isMesh && x.userData.wire && !x.userData.xray) m.set(x.userData.wire, [...(m.get(x.userData.wire) ?? []), x]);
+      });
+      return m;
+    };
+    const before = meshes();
+    expect(before.size).toBe(some.wires.length);
+    // every cable: those drawn stay as they are, and the others are built in turn
+    expect(o.set(h, null, model.parts)).toBe(true);
+    const others = h.wires.filter((_, i) => i % 2 === 1);
+    expect([o.size, o.waiting]).toEqual([h.wires.length, others.length - 1]);
+    const after = meshes();
+    for (const [id, list] of before) expect(after.get(id)!.every((m, k) => m === list[k])).toBe(true);
+    // the last in line, wanted at once (framed): built then
+    const last = others[others.length - 1].id;
+    expect(after.has(last)).toBe(false);
+    expect(o.wireBox(last)).not.toBeNull();
+    expect(meshes().has(last)).toBe(true);
+    expect(o.waiting).toBe(others.length - 2);
+    while (o.waiting) o.tick((t += 16));
+    const all = meshes();
+    expect(all.size).toBe(h.wires.length);
+    // back to some (the wiring tab closed), and to all again: the others are kept aside meanwhile, and come back as they were
+    expect(o.set(some, null, model.parts)).toBe(true);
+    expect([o.size, meshes().size]).toEqual([some.wires.length, some.wires.length]);
+    expect(o.set(h, null, model.parts)).toBe(true);
+    expect([o.size, o.waiting]).toEqual([h.wires.length, 0]);
+    const again = meshes();
+    for (const [id, list] of all) expect(again.get(id)!.every((m, k) => m === list[k])).toBe(true);
     o.dispose();
   });
 

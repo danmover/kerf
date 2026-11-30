@@ -1011,10 +1011,34 @@ function signature(parts: PhotoPart[], st: PhotoStage) {
   return out.join("|");
 }
 
+/** A part's keys in the signature, each by itself (to say which changed: see PhotoRenderer.partsChanged). */
+interface PartKeys {
+  shape: string;
+  look: string;
+  numbers: string;
+  place: string;
+}
+
+const partKeys = (p: PhotoPart): PartKeys => ({ shape: p.geoKey, look: p.material?.uuid ?? p.look.key, numbers: p.row ? String(rowHash(p.row)) : "", place: Array.from(p.matrix.elements, (e) => e.toFixed(4)).join(",") });
+
 const lampSignature = (k: PhotoLamp) => [k.dir.x.toFixed(5), k.dir.y.toFixed(5), k.dir.z.toFixed(5), k.color.getHexString(), k.intensity.toFixed(4), k.size];
 
 function stageSignature(st: PhotoStage) {
   return [st.env.uuid, st.envIntensity, st.envRotation.toFixed(5), ...lampSignature(st.key), ...st.casters.flatMap(lampSignature), st.shadow, st.floor.getHexString(), st.center.x.toFixed(2), st.center.y.toFixed(2), st.center.z.toFixed(2), st.radius.toFixed(2), ...[st.pool.center.x, st.pool.center.y, st.pool.half.x, st.pool.half.y].map((v) => v.toFixed(2)), st.pool.color.getHexString(), st.pool.amount, st.gloss.amount, st.gloss.near.toFixed(2), st.gloss.far.toFixed(2)].join("|");
+}
+
+/** The set's signature by its parts' names (to say which changed: see PhotoRenderer.setChanged). */
+function stageParts(st: PhotoStage): Record<string, string> {
+  return {
+    "the environment": `${st.env.uuid} ${st.envIntensity} ${st.envRotation.toFixed(5)}`,
+    "the key": lampSignature(st.key).join(" "),
+    "the other lamps": st.casters.map((c) => lampSignature(c).join(" ")).join(", "),
+    "the shadow": String(st.shadow),
+    "the floor's colour": st.floor.getHexString(),
+    "the middle": [st.center.x, st.center.y, st.center.z, st.radius].map((v) => v.toFixed(2)).join(" "),
+    "the spot of light": `${[st.pool.center.x, st.pool.center.y, st.pool.half.x, st.pool.half.y].map((v) => v.toFixed(2)).join(" ")} ${st.pool.color.getHexString()} ${st.pool.amount}`,
+    "the gloss": `${st.gloss.amount} ${st.gloss.near.toFixed(2)} ${st.gloss.far.toFixed(2)}`,
+  };
 }
 
 /**
@@ -1057,6 +1081,12 @@ export class PhotoRenderer {
   private floorU = { kerfPool: { value: new THREE.Vector4(0, 0, 1, 1) }, kerfLight: { value: new THREE.Vector4() }, kerfGloss: { value: new THREE.Vector4(0, 1, 2, 0) } };
   private sig = "";
   private stageSig = "";
+  /** each part's keys and the set's at the last change of either, to say what changed (see sync) */
+  private lastParts = new Map<string, PartKeys>();
+  private lastFloor = "";
+  private lastSet: Record<string, string> = {};
+  /** the last times the picture started again, and why (for the timing benches: bench/photoreal.cjs) */
+  readonly restarts: { at: number; why: string }[] = [];
   private needScene = true;
   private needStage = true;
   private needCamera = true;
@@ -1098,6 +1128,12 @@ export class PhotoRenderer {
   startNow = false;
   /** tiles traced each frame (see adaptTiles) */
   private perFrame = 1;
+  /** the tiles sent to the card and not yet traced by it, by their fences, oldest first (see render) */
+  private fences: { sync: WebGLSync; at: number }[] = [];
+  /** when the card was last seen to have traced all it was sent (ms) */
+  private doneAt = 0;
+  /** frames that sent no tiles because the card was still tracing the ones before (diagnostics) */
+  waits = 0;
   /** until when (ms) the frames may run longer, to have the first samples soon after a start */
   private burstUntil = 0;
   /** the shortest frame seen lately (ms): about the screen's refresh */
@@ -1243,12 +1279,14 @@ export class PhotoRenderer {
   /** Bring the path traced scene up to date; returns true when it had to restart. */
   sync(parts: PhotoPart[], st: PhotoStage, now: number): boolean {
     let restart = this.released;
+    const why: string[] = this.released ? ["switched on"] : [];
     // switched on (again): nothing is moving, so there is nothing to wait for
     const fresh = this.released || !Number.isFinite(this.lastPos.x);
     this.released = false;
     const sig = signature(parts, st);
     if (sig !== this.sig) {
       this.sig = sig;
+      why.push(`the scene: ${this.partsChanged(parts, st)}`);
       // with the workers, as the build's first part (buildInSlices)
       if (this.builder) this.pending = { parts, st };
       else this.rebuild(parts, st);
@@ -1258,6 +1296,7 @@ export class PhotoRenderer {
     const ss = stageSignature(st);
     if (ss !== this.stageSig) {
       this.stageSig = ss;
+      why.push(`the set: ${this.setChanged(st)}`);
       this.applyStage(st);
       this.needStage = true;
       restart = true;
@@ -1272,15 +1311,64 @@ export class PhotoRenderer {
       this.lastProj.copy(cam.projectionMatrix);
       this.needCamera = true;
       restart = true;
+      why.push("the camera");
     }
-    if (this.fadeDetail(st)) restart = true;
+    if (this.fadeDetail(st)) {
+      restart = true;
+      why.push("the finish's detail at this distance");
+    }
     if (restart) {
       this.changedAt = now;
       this.burstUntil = now + BURST_MS;
       this.pt.reset();
       this.startNow = fresh;
+      this.restarts.push({ at: now, why: why.join("; ") });
+      if (this.restarts.length > 40) this.restarts.shift();
     }
     return restart;
+  }
+
+  /** What changed in the parts since the scene was last made from them, in a few words (a change is rare: once an edit). */
+  private partsChanged(parts: PhotoPart[], st: PhotoStage): string {
+    const now = new Map(parts.map((p) => [p.id, partKeys(p)]));
+    const was = this.lastParts;
+    const floor = `${st.floorZ.toFixed(3)} ${st.below ? "below" : "above"}`;
+    const wasFloor = this.lastFloor;
+    this.lastParts = now;
+    this.lastFloor = floor;
+    if (!was.size) return `${now.size} parts`;
+    const kinds: Record<string, string[]> = { new: [], gone: [], shape: [], look: [], "look's numbers": [], place: [] };
+    for (const [id, k] of now) {
+      const o = was.get(id);
+      if (!o) {
+        kinds.new.push(id);
+        continue;
+      }
+      if (o.shape !== k.shape) kinds.shape.push(id);
+      if (o.look !== k.look) kinds.look.push(id);
+      if (o.numbers !== k.numbers) kinds["look's numbers"].push(id);
+      if (o.place !== k.place) kinds.place.push(id);
+    }
+    for (const id of was.keys()) if (!now.has(id)) kinds.gone.push(id);
+    const out = Object.entries(kinds)
+      .filter(([, ids]) => ids.length)
+      .map(([k, ids]) => `${k} of ${ids.length} (${ids.slice(0, 3).join(", ")}${ids.length > 3 ? ", ..." : ""})`);
+    if (floor !== wasFloor) out.push(`the floor ${wasFloor} to ${floor}`);
+    return out.join(", ") || "nothing";
+  }
+
+  /** What changed in the set since it was last taken in, in a few words. */
+  private setChanged(st: PhotoStage): string {
+    const now = stageParts(st);
+    const was = this.lastSet;
+    this.lastSet = now;
+    if (!Object.keys(was).length) return "taken in";
+    return (
+      Object.keys(now)
+        .filter((k) => now[k] !== was[k])
+        .map((k) => `${k} ${was[k]} to ${now[k]}`)
+        .join(", ") || "nothing"
+    );
   }
 
   /**
@@ -1512,7 +1600,7 @@ export class PhotoRenderer {
    * animation frame took when it only traced: the frame is split into more
    * tiles while frames run long, so the app stays responsive.
    */
-  render(frameMs?: number) {
+  render() {
     const pt = this.pt;
     if (!this.update("on")) return false;
     if (this.needCamera) {
@@ -1523,7 +1611,30 @@ export class PhotoRenderer {
     const traceH = Math.max(1, this.renderer.domElement.height * this.quality.scale);
     this.rowsU.kerfPx.value = (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2)) / (traceH * this.camera.zoom);
     if (this.done) return false;
-    this.adaptTiles(frameMs, performance.now());
+    // At the card's own pace. Each frame's tiles have a fence after them, and no more are sent while it is still
+    // tracing the last CARD_QUEUE frames' (the screen is drawn between them); the time it took for them sizes the
+    // next. Sent at the pace frames came, which says little of the card's while it runs behind, a large model's
+    // tiles queued up on it for seconds, and the page stopped while it caught up (the robot dog on an RX 7800 XT: a
+    // frame of 2 s, one in twenty over 0.2 s).
+    const now = performance.now();
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    let seen = 0;
+    let from = 0;
+    while (this.fences.length) {
+      const f = this.fences[0];
+      // (one that never says, on a card that never does, is taken as traced after a while)
+      if (gl.getSyncParameter(f.sync, gl.SYNC_STATUS) !== gl.SIGNALED && now - f.at < FENCE_MAX_MS) break;
+      gl.deleteSync(f.sync);
+      this.fences.shift();
+      // the card started on these once they were sent and it had traced those before them
+      if (!seen++) from = Math.max(f.at, this.doneAt);
+      this.doneAt = now;
+    }
+    if (this.fences.length >= CARD_QUEUE) {
+      this.waits++;
+      return false;
+    }
+    this.adaptTiles(seen ? (now - from) / seen : undefined, now);
     // report only whole samples: a part-traced frame isn't worth a composite
     const before = Math.floor(pt.samples + 1e-6);
     for (let k = 0; k < this.perFrame; k++) {
@@ -1531,6 +1642,11 @@ export class PhotoRenderer {
       if (this.done) break;
     }
     this.renderer.setRenderTarget(null);
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (sync) {
+      this.fences.push({ sync, at: now });
+      gl.flush();
+    }
     if (pt.samples > 0) this.warm = true;
     return Math.floor(pt.samples + 1e-6) !== before;
   }
@@ -1585,9 +1701,10 @@ export class PhotoRenderer {
 
   /**
    * How the work is cut up. Each draw traces one tile of the frame (so no single draw holds the card for long), and
-   * a frame traces as many tiles as keep it within its time: about a frame and a quarter of the screen's refresh, or
-   * up to 34 ms for two seconds after a start, so the first samples come soon. Only when one tile a frame is still
-   * too slow are the tiles made smaller.
+   * a frame sends as many tiles as the card traces within its time: about a frame and a quarter of the screen's
+   * refresh, or up to 34 ms for two seconds after a start, so the first samples come soon. Only when one tile is
+   * still too slow are the tiles made smaller. `frameMs`: the card's time for the last frame's tiles (render), seen at
+   * the frames' pace.
    */
   private adaptTiles(frameMs: number | undefined, now: number) {
     if (!this.tiles) {
@@ -1746,6 +1863,9 @@ export class PhotoRenderer {
   dispose() {
     // a build in slices stops at its next
     this.disposed = true;
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    for (const f of this.fences) gl.deleteSync(f.sync);
+    this.fences = [];
     this.equirect?.dispose();
     // the library's own dispose() trips over a missing quad in this version,
     // and leaves the scene's data textures behind: free it all here
@@ -1794,6 +1914,10 @@ const MAX_TILES = 12;
 const TRACE_FRAME_MS = 20;
 const BURST_FRAME_MS = 34;
 const BURST_MS = 2000;
+/** how many frames' tiles may wait on the card at once (the next is sent while it traces the last), and how long a
+ * frame's fence is waited for before its tiles are taken as traced (ms) */
+const CARD_QUEUE = 2;
+const FENCE_MAX_MS = 1000;
 
 function near(a: THREE.Matrix4, b: THREE.Matrix4) {
   const x = a.elements;

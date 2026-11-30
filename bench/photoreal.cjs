@@ -18,7 +18,8 @@
 // graphics, where every sample takes seconds). FIRST=1: as someone switching photoreal on for the first time (the
 // model is taken in when it is switched on, not ahead). The page's stops while it rested before switching on are
 // given too; CPUPROFILE=rest: a CPU profile of that rest (where the tracer is made and takes the model in), saved
-// beside the results and put after them by function, with its stretches of STRETCH ms or more (50 here).
+// beside the results and put after them by function, with its stretches of STRETCH ms or more (50 here);
+// CPUPROFILE=on: one of the first ONSECS seconds (8) after switching on. Both: CPUPROFILE=rest,on.
 // On Windows it drives the installed Microsoft Edge in a window, as measure.cjs does; leave the window alone.
 const find = (name) => { try { return require(name); } catch { try { return require(require.resolve(name, { paths: [process.cwd()] })); } catch { return null; } } };
 const pw = find('playwright-core') ?? find('playwright');
@@ -178,7 +179,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   console.log(`rounded edges and lots in at ${at()}`);
   // from here to switching on, the page rests: what it stops for meanwhile (making the tracer, taking the model in)
   const restFrom = await page.evaluate(() => performance.now());
-  const restProfile = (process.env.CPUPROFILE || '').split(',').map((x) => x.trim()).includes('rest') ? await ctx.newCDPSession(page) : null;
+  const profiled = (what) => (process.env.CPUPROFILE || '').split(',').map((x) => x.trim()).includes(what);
+  const restProfile = profiled('rest') ? await ctx.newCDPSession(page) : null;
   if (restProfile) {
     await restProfile.send('Profiler.enable');
     await restProfile.send('Profiler.setSamplingInterval', { interval: 500 });
@@ -229,7 +231,14 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
 
   // 1. photoreal on, from rest, timed
   const cap = +(process.env.MAX || 0) || Infinity;
-  const run = await page.evaluate(async (cap) => {
+  const onProfile = profiled('on') ? await ctx.newCDPSession(page) : null;
+  const onSecs = +(process.env.ONSECS || 8);
+  if (onProfile) {
+    await onProfile.send('Profiler.enable');
+    await onProfile.send('Profiler.setSamplingInterval', { interval: 500 });
+    await onProfile.send('Profiler.start');
+  }
+  const running = page.evaluate(async (cap) => {
     const v = window.__kerfViewport;
     const rec = { events: [], samples: [], gaps: [] };
     let t0 = 0;
@@ -268,11 +277,24 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     rec.status = v.photoStatus ?? null;
     const p = v.photo;
     rec.bvh = p?.builder?.last ?? null;
+    // frames the tracer sent no tiles in, the card still busy with the last ones (PhotoRenderer.render)
+    rec.cardWaits = p?.waits ?? null;
+    // each time the picture started again, and what the tracer saw change
+    rec.restarts = (p?.restarts ?? []).filter((r) => r.at >= t0 - 1).map((r) => [+(r.at - t0).toFixed(1), r.why]);
     rec.quality = p?.quality ?? null;
     rec.trace = p ? [Math.round(v.renderer.domElement.width * p.quality.scale), Math.round(v.renderer.domElement.height * p.quality.scale)] : null;
     rec.takeover = v.photoTakeover;
     return rec;
   }, cap);
+  // (the first seconds after switching on, while it runs)
+  let onText = '';
+  if (onProfile) {
+    await Promise.race([running.catch(() => {}), new Promise((ok) => setTimeout(ok, onSecs * 1000))]);
+    const { profile } = await onProfile.send('Profiler.stop');
+    fs.writeFileSync(`${out}-on.cpuprofile`, JSON.stringify(profile));
+    onText = busiest(profile, +(process.env.STRETCH || 50));
+  }
+  const run = await running;
   const longs = await page.evaluate(() => window.__m.longs);
   run.stops = longs.filter(([t, d]) => t + d >= run.t0 && t <= run.t0 + run.finishedMs).map(([t, d]) => [Math.round(t - run.t0), d]);
   res.restStops = longs.filter(([t, d]) => t + d >= restFrom && t < run.t0).map(([t, d]) => [Math.round(t - run.t0), d]);
@@ -370,15 +392,17 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   }
   const gaps = run.gaps.slice().sort((a, b) => a - b);
   const q = (f) => (gaps.length ? gaps[Math.min(gaps.length - 1, Math.floor(gaps.length * f))] : 0);
-  console.log(`frames while it traced: ${gaps.length}, median ${q(0.5)} ms, 95th ${q(0.95)} ms, longest ${q(1)} ms`);
+  console.log(`frames while it traced: ${gaps.length}, median ${q(0.5)} ms, 95th ${q(0.95)} ms, longest ${q(1)} ms${run.cardWaits !== null && run.cardWaits !== undefined ? `; frames it sent no tiles in, the card still busy with the last ones: ${run.cardWaits}` : ''}`);
   console.log(`page stops of 50 ms or more while it rested before (ms before switching on, ms): ${JSON.stringify(res.restStops.map(([t, d]) => [-t, d]))}`);
   const b = res.rest.build;
   if (b?.slices) console.log(`the model taken in at rest a slice at a time (${b.meshes} meshes, ${b.materials} materials, ${b.triangles} triangles): ${b.slices} slices over ${(b.ms / 1000).toFixed(2)} s, the longest ${b.longest} ms; those over twice their time (step, ms): ${JSON.stringify(b.long)}`);
   console.log(`page stops of 50 ms or more from switching on to finished (ms after switching on, ms): ${JSON.stringify(run.stops)}`);
   console.log(`events (ms after switching on): ${JSON.stringify(run.events)}`);
+  if (run.restarts) console.log(`the picture started again (ms after switching on, why): ${JSON.stringify(run.restarts.slice(0, 20))}`);
   console.log(`samples (count, ms, tiles across, tiles a frame): ${JSON.stringify(run.samples.slice(0, 24))}${run.samples.length > 24 ? ' ...' : ''}`);
   if (errs.length) console.log(`errors: ${JSON.stringify(errs.slice(0, 10))}`);
   if (restText) console.log(`CPU profile while it rested before switching on (${out}-rest.cpuprofile):\n${restText}`);
+  if (onText) console.log(`CPU profile of the first ${onSecs} s after switching on (${out}-on.cpuprofile):\n${onText}`);
   await page.evaluate(async (was) => { const { P, Set } = window.__kerfDbg; try { Set.updateSettings({ photoreal: false, ...(was ? { quality: was } : {}) }); await P.closeProject(); await P.deleteProject(window.__project); } catch {} }, quality).catch(() => {});
   await ctx.close();
   if (browser) await browser.close();

@@ -17,7 +17,7 @@ import type { SceneOverlay, OverlayHit } from "../scene";
 import type { V3 } from "../../../kernel/recipe";
 import { xformMatrix } from "../../../kernel/recipe";
 import type { EvalPart } from "../../../core/model";
-import { PLUG_BACK, contactX, leadLength, placeFrame, type Harness, type HarnessWire, type PlugEnd } from "../../../machine/harness/harness";
+import { PLUG_BACK, contactX, leadLength, placeFrame, type Harness, type HarnessWire, type PlugEnd, type Splice } from "../../../machine/harness/harness";
 import type { RoutedWire } from "../../../machine/harness/route";
 import type { WiringFindings } from "../../../machine/harness/clash";
 import { endAxes, slotPoint, type FlexLink, type PieceEnd, type TravelPlan } from "../../../machine/harness/travel";
@@ -47,6 +47,8 @@ export interface WireHit extends OverlayHit {
 
 interface Follow {
   partId: string;
+  /** where the design placed the part (its xf, as text) when it was first followed: followed afresh once that changes */
+  at: string;
   /** the part's placement when the harness was built */
   base: THREE.Matrix4;
   inv: THREE.Matrix4;
@@ -85,12 +87,24 @@ interface WireObj {
   /** a plug being pushed home: when it started */
   seating: number | null;
   key: string;
+  /** what it was built from (see set) */
+  from: string;
+}
+
+/** A cable waiting its turn to be built (see build): what it is built from, its runs and the parts its plugs follow. */
+interface Todo {
+  w: HarnessWire;
+  from: string;
+  runs: { id: string; a: { end: SegEnd; follow: Follow }; b: { end: SegEnd; follow: Follow }; route?: RoutedWire }[];
+  plugFollows: [Follow, Follow];
 }
 
 interface FlexObj {
   d: FlexDrawing;
   parent: Follow;
   child: Follow;
+  /** the two placements it was last drawn between */
+  key: string;
 }
 
 /** One end of a run: a plug, or where it leaves a chain or loop (its slot point and the way it leaves). */
@@ -139,10 +153,24 @@ export class WiringOverlay implements SceneOverlay {
   private xrays: { src: THREE.Mesh; copy: THREE.Mesh; wire?: string }[] = [];
   private xrayMat = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: XRAY, depthWrite: false, depthFunc: THREE.GreaterDepth, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4 });
   private wires = new Map<string, WireObj>();
-  /** everything the cables drawn now were built from, as text (see set) */
-  private from = "";
+  /** cables built and no longer drawn, kept aside out of the view in case they are drawn again (see set) */
+  private spare = new Map<string, WireObj>();
+  /** cables still to be built, from `next` on, a few a frame (see build) */
+  private todo: Todo[] = [];
+  private next = 0;
+  /** how long cables may be built in the task that asks for them, and in each frame after it, ms (a cable at least) */
+  buildNowMs = 6;
+  buildFrameMs = 4;
+  /** pieces built since the last frame, to be put where the parts they follow are now (see tick) */
+  private unplaced = false;
   private flexes: FlexObj[] = [];
+  /** headers and terminals, and cable ties, each on its part */
   private sockets: SocketObj[] = [];
+  private ties: SocketObj[] = [];
+  /** what the chains and loops, the headers and the ties drawn now were built from (see set) */
+  private flexFrom = "";
+  private socketFrom = "";
+  private tieFrom = "";
   private follows = new Map<string, Follow>();
   private byWire = new Map<string, HarnessWire>();
   private plastic = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0 });
@@ -172,8 +200,14 @@ export class WiringOverlay implements SceneOverlay {
     this.metal.userData.kind = "metal";
   }
 
+  /** how many cables are drawn, or waiting their turn to be built */
   get size() {
-    return this.wires.size;
+    return this.wires.size + this.waiting;
+  }
+
+  /** how many cables are waiting their turn to be built */
+  get waiting() {
+    return this.todo.length - this.next;
   }
 
   get ghosts(): ReadonlyMap<string, number> {
@@ -225,7 +259,7 @@ export class WiringOverlay implements SceneOverlay {
 
   /** Show a cable's plugs going into their sockets (both ends), from SEAT_FROM mm out. */
   seatIn(id: string) {
-    const o = this.wires.get(id);
+    const o = this.wireNow(id);
     if (!o) return;
     o.seat = [SEAT_FROM, SEAT_FROM];
     o.seating = performance.now();
@@ -235,7 +269,7 @@ export class WiringOverlay implements SceneOverlay {
 
   /** The cable's box in the assembly as it is drawn now (plugs included), for the camera to frame it. */
   wireBox(id: string): THREE.Box3 | null {
-    const o = this.wires.get(id);
+    const o = this.wireNow(id);
     if (!o) return null;
     const box = new THREE.Box3();
     for (const sg of o.segs) {
@@ -248,7 +282,7 @@ export class WiringOverlay implements SceneOverlay {
 
   /** One end's plug: its box in the assembly, and the way it goes in (for a close-up of it). */
   plugView(id: string, end: 0 | 1): { box: THREE.Box3; out: THREE.Vector3; across: THREE.Vector3; latch: THREE.Vector3 } | null {
-    const o = this.wires.get(id);
+    const o = this.wireNow(id);
     if (!o) return null;
     const g = o.plugs[end];
     const box = new THREE.Box3().expandByObject(g);
@@ -266,43 +300,63 @@ export class WiringOverlay implements SceneOverlay {
    * Draw a harness. Covers (removable parts) fade so the plugs under them show,
    * and so, less, do made parts that a plug sits inside (an electronics box, a
    * carriage around the hotend's leads). `boxOf` is a part's box in its own frame.
+   * True when anything drawn changed.
    */
   set(h: Harness, routes: Map<string, RoutedWire> | null, parts: EvalPart[], boxOf?: (p: EvalPart) => [V3, V3] | undefined, plan?: TravelPlan | null, findings?: WiringFindings | null): boolean {
-    // A design is read again at every edit, and its wiring comes back the same from most: built from exactly what
-    // it is built from now, every cable stays as it is. (Building them all takes a large harness a good part of a
-    // second, with the page held.)
-    const from = builtFrom(h, routes, parts, boxOf, plan, findings);
-    if (from === this.from) return false;
-    this.clear();
-    this.from = from;
-    this.byWire = new Map(h.wires.map((w) => [w.id, w]));
+    // A design is read again at every edit, and its wiring comes back the same from most; the wiring tab draws the
+    // cables the model view draws and the rest. A cable built from exactly what it is built from now stays as it is,
+    // and the others are built a few a frame (see build): building every cable of the robot dog's harness held the
+    // page for a quarter of a second as the wiring tab opened.
     const byId = new Map(parts.map((p) => [p.id, p]));
-    for (const p of parts) if (p.removable) this.fade.set(p.id, 0.14);
+    const placed = (id: string) => {
+      const p = byId.get(id);
+      return p ? text(p.xf) : "-";
+    };
+    // (how long the planning took is not what was planned)
+    const planText = plan ? text(plan, () => JSON.stringify({ ...plan, ms: 0 })) : "";
+    this.byWire = new Map(h.wires.map((w) => [w.id, w]));
+    const fade = new Map<string, number>();
+    const ghostAll = new Map<string, number>();
+    for (const p of parts) if (p.removable) fade.set(p.id, 0.14);
     // the ghosted look fades every part the cables do not plug into: frame, covers, brackets. The boards, motors and
     // sensors the plugs go into stay
     const ends = h.wires.flatMap((w) => w.ends);
     const plugged = new Set(ends.map((e) => e.partId));
-    for (const p of parts) if (!plugged.has(p.id) && !p.hidden) this.ghostAll.set(p.id, GHOST);
+    for (const p of parts) if (!plugged.has(p.id) && !p.hidden) ghostAll.set(p.id, GHOST);
     for (const p of parts) {
       const box = p.kind === "component" || p.removable || p.hidden ? undefined : boxOf?.(p);
       if (!box) continue;
       const [lo, hi] = worldBox(xformMatrix(p.xf), box);
-      if (ends.some((e) => e.partId !== p.id && e.frame.o.every((v, k) => v > lo[k] + 1 && v < hi[k] - 1))) this.fade.set(p.id, 0.3);
+      if (ends.some((e) => e.partId !== p.id && e.frame.o.every((v, k) => v > lo[k] + 1 && v < hi[k] - 1))) fade.set(p.id, 0.3);
     }
+    let changed = !sameMap(fade, this.fade) || !sameMap(ghostAll, this.ghostAll);
+    this.fade = fade;
+    this.ghostAll = ghostAll;
+    // the parts followed: the same follow while a part is placed where it was (its pieces are built there)
+    const old = this.follows;
+    this.follows = new Map();
     const follow = (id: string): Follow => {
       let f = this.follows.get(id);
-      if (!f) {
+      if (f) return f;
+      const at = placed(id);
+      const was = old.get(id);
+      if (was && was.at === at) f = was;
+      else {
         const p = byId.get(id);
         const base = new THREE.Matrix4().fromArray(p ? xformMatrix(p.xf) : new THREE.Matrix4().toArray());
-        f = { partId: id, base, inv: base.clone().invert(), delta: new THREE.Matrix4(), key: "" };
-        this.follows.set(id, f);
+        f = { partId: id, at, base, inv: base.clone().invert(), delta: new THREE.Matrix4(), key: "" };
       }
+      this.follows.set(id, f);
       return f;
     };
     const links = new Map((plan?.links ?? []).map((l) => [l.id, l]));
     const rep = new Map((plan?.carriers ?? []).map((c) => [c.id, c.rep]));
     // a link's fixed end moves with the part it is fastened to, or its carrier; the moving end with its part
     const fixedPart = (l: FlexLink) => l.fixedOn ?? (l.parent ? (rep.get(l.parent) ?? "") : "");
+    const keep = new Map<string, WireObj>();
+    const todo: Todo[] = [];
+    // (cables still waiting their turn from before wait on, where they are to be built from the same)
+    const waiting = new Map(this.todo.slice(this.next).map((t) => [t.w.id, t]));
     for (const w of h.wires) {
       const pieces = plan?.pieces[w.id];
       const segEnd = (e: PieceEnd): { end: SegEnd; follow: Follow } => {
@@ -315,84 +369,239 @@ export class WiringOverlay implements SceneOverlay {
         const l = links.get(e.link)!;
         return { end: { at: slotPoint(plan!, l, e.end, w.id), dir: e.end === "F" ? l.outF : l.outG, across: endAxes(l, e.end).e1 }, follow: follow(e.end === "F" ? fixedPart(l) : l.movingOn) };
       };
-      const runs = pieces ? pieces.map((pc) => ({ id: pc.id, a: segEnd(pc.a), b: segEnd(pc.b) })) : [{ id: w.id, a: segEnd({ plug: 0 }), b: segEnd({ plug: 1 }) }];
-      this.wires.set(w.id, this.buildWire(w, runs.map((r) => ({ ...r, route: routes?.get(r.id) })), [follow(w.ends[0].partId), follow(w.ends[1].partId)]));
-    }
-    for (const l of plan?.links ?? []) {
-      const d = new FlexDrawing(l, plan!, h.wires.filter((w) => l.wires.includes(w.id)));
-      d.update(l.G0);
-      this.object.add(d.group, d.moving);
-      this.flexes.push({ d, parent: follow(fixedPart(l)), child: follow(l.movingOn) });
-    }
-    // headers and terminals, one mesh pair per part, in the part's frame
-    const byPart = new Map<string, Harness["sockets"]>();
-    for (const s of h.sockets) byPart.set(s.partId, [...(byPart.get(s.partId) ?? []), s]);
-    for (const [id, list] of byPart) {
-      const f = follow(id);
-      const p = new MeshBuilder();
-      const m = new MeshBuilder();
-      for (const s of list) socketBody(p, m, placeFrame(f.base.toArray(), s.local), s.kind, s.ways, s.pitch, s.used);
-      const group = new THREE.Group();
-      group.matrixAutoUpdate = false;
-      if (p.vertexCount) group.add(still(new THREE.Mesh(p.build(), this.plastic)));
-      if (m.vertexCount) group.add(still(new THREE.Mesh(m.build(), this.metal)));
-      this.object.add(group);
-      this.sockets.push({ group, follow: f });
-    }
-    // cable ties round the bundles, on the parts they are tied to
-    const ties = new Map<string, MeshBuilder>();
-    for (const t of findings?.ties ?? []) {
-      const ws = t.wires.map((id) => this.byWire.get(id)).filter((x): x is HarnessWire => !!x);
-      if (!ws.length) continue;
-      const r = Math.max(...ws.map((x) => x.d / 2)) * Math.sqrt(ws.length) * 0.75 + 0.5;
-      const b = ties.get(t.part) ?? new MeshBuilder();
-      ties.set(t.part, b);
-      const d = norm(t.dir);
-      const u = norm(Math.abs(d[2]) < 0.9 ? [d[1], -d[0], 0] : [0, d[2], -d[1]]);
-      const v: V3 = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]];
-      const ring: V3[] = [];
-      const nrm: V3[] = [];
-      const bin: V3[] = [];
-      for (let k = 0; k <= 24; k++) {
-        const a = (k / 24) * Math.PI * 2;
-        const c = Math.cos(a);
-        const sn = Math.sin(a);
-        ring.push([t.at[0] + (u[0] * c + v[0] * sn) * r, t.at[1] + (u[1] * c + v[1] * sn) * r, t.at[2] + (u[2] * c + v[2] * sn) * r]);
-        nrm.push([u[0] * c + v[0] * sn, u[1] * c + v[1] * sn, u[2] * c + v[2] * sn]);
-        bin.push(d);
+      const runs = (pieces ? pieces.map((pc) => ({ id: pc.id, a: segEnd(pc.a), b: segEnd(pc.b) })) : [{ id: w.id, a: segEnd({ plug: 0 }), b: segEnd({ plug: 1 }) }]).map((r) => ({ ...r, route: routes?.get(r.id) }));
+      const plugFollows: [Follow, Follow] = [follow(w.ends[0].partId), follow(w.ends[1].partId)];
+      // what it is built from: the wire, its splices as they are now (the router moves them in the harness itself:
+      // runtime.ts placeSplices) and the sleeves of those it hosts, its routes, the plan it runs through chains and
+      // loops by, and where the parts it follows were placed
+      const followed = new Set([...plugFollows, ...runs.flatMap((r) => [r.a.follow, r.b.follow])]);
+      const from = [text(w), ...w.ends.map((e) => (e.splice ? `${JSON.stringify(e.splice)} ${e.splice.host === w.id ? sleeveR(e.splice, this.byWire, w) : ""}` : "-")), ...runs.map((r) => (r.route ? text(r.route) : "-")), pieces ? planText : "", ...[...followed].map((f) => `${f.partId}@${f.at}`)].join("\n");
+      const had = this.wires.get(w.id) ?? this.spare.get(w.id);
+      if (had && had.from === from) {
+        // (following the parts by their follows as they are now: the same places)
+        had.plugFollows = plugFollows;
+        had.segs.forEach((sg, k) => (sg.follows = [runs[k].a.follow, runs[k].b.follow]));
+        if (this.spare.delete(w.id)) {
+          // drawn again as it was: put where its parts are now at the next frame
+          this.attach(had);
+          had.key = "";
+          for (const sg of had.segs) sg.key = "";
+          changed = true;
+        }
+        keep.set(w.id, had);
+        this.wires.delete(w.id);
+        continue;
       }
-      b.tube(ring, nrm, bin, 0.45, TIE_COLOR, 5, ring.map(() => 0));
+      todo.push({ w, from, runs, plugFollows });
+      if (waiting.get(w.id)?.from !== from) changed = true;
     }
-    for (const [id, b] of ties) {
-      const group = new THREE.Group();
-      group.matrixAutoUpdate = false;
-      group.add(still(new THREE.Mesh(b.build(), this.plastic)));
-      this.object.add(group);
-      this.sockets.push({ group, follow: follow(id) });
+    // The cables no longer drawn are kept aside, out of the view (the wiring tab closed: its own cables are there again
+    // as they were when it opens again); those drawn otherwise now go, and so do the ones kept aside before and not
+    // drawn again.
+    for (const o of this.spare.values()) this.dropWire(o);
+    this.spare = new Map();
+    for (const o of this.wires.values()) {
+      if (this.byWire.has(o.w.id)) this.dropWire(o);
+      else {
+        this.stow(o);
+        this.spare.set(o.w.id, o);
+      }
     }
-    this.addXrays();
+    if (this.wires.size) changed = true;
+    this.wires = keep;
+    this.todo = todo;
+    this.next = 0;
+    // the drag chains and service loops, with the cables of this harness inside them
+    const flexFrom = (plan?.links ?? []).map((l) => [planText, l.id, placed(fixedPart(l)), placed(l.movingOn), ...h.wires.filter((w) => l.wires.includes(w.id)).map((w) => text(w))].join("\n")).join("\n\n");
+    if (flexFrom !== this.flexFrom) {
+      for (const f of this.flexes) {
+        f.d.dispose();
+        this.object.remove(f.d.group, f.d.moving);
+      }
+      this.flexes = [];
+      for (const l of plan?.links ?? []) {
+        const d = new FlexDrawing(l, plan!, h.wires.filter((w) => l.wires.includes(w.id)));
+        d.update(l.G0);
+        this.object.add(d.group, d.moving);
+        this.flexes.push({ d, parent: follow(fixedPart(l)), child: follow(l.movingOn), key: "" });
+      }
+      this.flexFrom = flexFrom;
+      changed = true;
+    } else
+      for (const f of this.flexes) {
+        follow(f.parent.partId);
+        follow(f.child.partId);
+      }
+    // headers and terminals, one mesh pair per part, in the part's frame
+    const socketParts = [...new Set(h.sockets.map((s) => s.partId))];
+    const socketFrom = [text(h.sockets), ...socketParts.map((id) => `${id}@${placed(id)}`)].join("\n");
+    if (socketFrom !== this.socketFrom) {
+      this.dropFixed(this.sockets);
+      this.sockets = [];
+      const byPart = new Map<string, Harness["sockets"]>();
+      for (const s of h.sockets) byPart.set(s.partId, [...(byPart.get(s.partId) ?? []), s]);
+      for (const [id, list] of byPart) {
+        const f = follow(id);
+        const p = new MeshBuilder();
+        const m = new MeshBuilder();
+        for (const s of list) socketBody(p, m, placeFrame(f.base.toArray(), s.local), s.kind, s.ways, s.pitch, s.used);
+        const group = new THREE.Group();
+        group.matrixAutoUpdate = false;
+        if (p.vertexCount) group.add(still(new THREE.Mesh(p.build(), this.plastic)));
+        if (m.vertexCount) group.add(still(new THREE.Mesh(m.build(), this.metal)));
+        this.object.add(group);
+        this.sockets.push({ group, follow: f });
+      }
+      this.socketFrom = socketFrom;
+      changed = true;
+    } else for (const s of this.sockets) follow(s.follow.partId);
+    // cable ties round the bundles, on the parts they are tied to
+    const tieFrom = (findings?.ties ?? []).map((t) => [text(t), placed(t.part), ...t.wires.map((id) => this.byWire.get(id)?.d ?? "-")].join(" ")).join("\n");
+    if (tieFrom !== this.tieFrom) {
+      this.dropFixed(this.ties);
+      this.ties = [];
+      const ties = new Map<string, MeshBuilder>();
+      for (const t of findings?.ties ?? []) {
+        const ws = t.wires.map((id) => this.byWire.get(id)).filter((x): x is HarnessWire => !!x);
+        if (!ws.length) continue;
+        const r = Math.max(...ws.map((x) => x.d / 2)) * Math.sqrt(ws.length) * 0.75 + 0.5;
+        const b = ties.get(t.part) ?? new MeshBuilder();
+        ties.set(t.part, b);
+        const d = norm(t.dir);
+        const u = norm(Math.abs(d[2]) < 0.9 ? [d[1], -d[0], 0] : [0, d[2], -d[1]]);
+        const v: V3 = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]];
+        const ring: V3[] = [];
+        const nrm: V3[] = [];
+        const bin: V3[] = [];
+        for (let k = 0; k <= 24; k++) {
+          const a = (k / 24) * Math.PI * 2;
+          const c = Math.cos(a);
+          const sn = Math.sin(a);
+          ring.push([t.at[0] + (u[0] * c + v[0] * sn) * r, t.at[1] + (u[1] * c + v[1] * sn) * r, t.at[2] + (u[2] * c + v[2] * sn) * r]);
+          nrm.push([u[0] * c + v[0] * sn, u[1] * c + v[1] * sn, u[2] * c + v[2] * sn]);
+          bin.push(d);
+        }
+        b.tube(ring, nrm, bin, 0.45, TIE_COLOR, 5, ring.map(() => 0));
+      }
+      for (const [id, b] of ties) {
+        const group = new THREE.Group();
+        group.matrixAutoUpdate = false;
+        group.add(still(new THREE.Mesh(b.build(), this.plastic)));
+        this.object.add(group);
+        this.ties.push({ group, follow: follow(id) });
+      }
+      this.tieFrom = tieFrom;
+      changed = true;
+    } else for (const s of this.ties) follow(s.follow.partId);
+    if (!changed) return false;
+    // what was drawn together is not what is drawn now: each piece draws itself until it is again
+    this.unmerge();
     this.stillSince = performance.now();
-    if (this.tint) this.setTint(this.tint);
-    this.applyLook();
-    this.host.requestRender();
+    this.unplaced = true;
+    // as many cables as fit in a moment now, the rest a few a frame
+    if (!this.build(this.buildNowMs)) {
+      this.addXrays();
+      if (this.tint) this.setTint(this.tint);
+      this.applyLook();
+      this.host.requestRender();
+    }
     return true;
   }
 
-  /** A see-through copy of every wiring mesh, drawn only where a part is in front of it (the solid look). */
-  private addXrays() {
-    const meshes: THREE.Mesh[] = [];
-    this.object.traverse((o) => {
-      if ((o as THREE.Mesh).isMesh && !o.userData.xray && !o.userData.pin1) meshes.push(o as THREE.Mesh);
-    });
-    for (const src of meshes) {
-      const copy = new THREE.Mesh(src.geometry, this.xrayMat);
-      copy.userData.xray = true;
-      copy.renderOrder = 6;
-      copy.raycast = () => undefined;
-      copy.matrixAutoUpdate = false;
-      src.add(copy);
-      this.xrays.push({ src, copy, wire: src.userData.wire as string | undefined });
+  /**
+   * Build the cables waiting their turn, for about `ms` milliseconds (one at least), and draw them as the rest are
+   * drawn. False when none were waiting.
+   */
+  private build(ms: number): boolean {
+    if (this.next >= this.todo.length) return false;
+    const end = performance.now() + ms;
+    do {
+      const t = this.todo[this.next++];
+      this.wires.set(t.w.id, this.buildWire(t.w, t.runs, t.plugFollows, t.from));
+    } while (this.next < this.todo.length && performance.now() < end);
+    if (this.next >= this.todo.length) {
+      this.todo = [];
+      this.next = 0;
     }
+    this.built();
+    return true;
+  }
+
+  /** Cables just built: their see-through copies, their colours and look, and their places at the next frame. */
+  private built() {
+    this.addXrays();
+    this.unplaced = true;
+    if (this.tint) this.setTint(this.tint);
+    else {
+      this.applyLook();
+      this.host.requestRender();
+    }
+  }
+
+  /** A cable drawn, built now if it was still waiting its turn (it is wanted at once: framed, its plugs shown). */
+  private wireNow(id: string): WireObj | undefined {
+    const had = this.wires.get(id);
+    if (had) return had;
+    const k = this.todo.findIndex((t, i) => i >= this.next && t.w.id === id);
+    if (k < 0) return undefined;
+    const [t] = this.todo.splice(k, 1);
+    const o = this.buildWire(t.w, t.runs, t.plugFollows, t.from);
+    this.wires.set(id, o);
+    this.built();
+    this.place(o);
+    return o;
+  }
+
+  /** A cable out of the view, kept as it is. */
+  private stow(o: WireObj) {
+    for (const sg of o.segs) this.object.remove(sg.cable);
+    for (const g of o.plugs) this.object.remove(g);
+  }
+
+  /** And back in it. */
+  private attach(o: WireObj) {
+    for (const sg of o.segs) this.object.add(sg.cable);
+    for (const g of o.plugs) this.object.add(g);
+  }
+
+  private dropWire(o: WireObj) {
+    for (const sg of o.segs) {
+      sg.cable.geometry.dispose();
+      this.object.remove(sg.cable);
+    }
+    for (const g of o.plugs) {
+      for (const c of g.children) (c as THREE.Mesh).geometry?.dispose();
+      this.object.remove(g);
+    }
+    for (const m of o.mats) m.dispose();
+  }
+
+  private dropFixed(list: SocketObj[]) {
+    for (const s of list) {
+      for (const c of s.group.children) (c as THREE.Mesh).geometry?.dispose();
+      this.object.remove(s.group);
+    }
+  }
+
+  /** A see-through copy of every wiring mesh, drawn only where a part is in front of it (the solid look): made for each new one. */
+  private addXrays() {
+    const list: { src: THREE.Mesh; copy: THREE.Mesh; wire?: string }[] = [];
+    this.object.traverse((o) => {
+      const src = o as THREE.Mesh;
+      if (!src.isMesh || src.userData.xray || src.userData.pin1 || src.userData.merged) return;
+      let copy = src.userData.xrayCopy as THREE.Mesh | undefined;
+      if (!copy) {
+        copy = new THREE.Mesh(src.geometry, this.xrayMat);
+        copy.userData.xray = true;
+        copy.renderOrder = 6;
+        copy.raycast = () => undefined;
+        copy.matrixAutoUpdate = false;
+        src.add(copy);
+        src.userData.xrayCopy = copy;
+      }
+      list.push({ src, copy, wire: src.userData.wire as string | undefined });
+    });
+    this.xrays = list;
   }
 
   /** Copies follow their meshes' geometry, which chains and loops replace as they flex. */
@@ -400,7 +609,7 @@ export class WiringOverlay implements SceneOverlay {
     for (const x of this.xrays) if (x.copy.geometry !== x.src.geometry) x.copy.geometry = x.src.geometry;
   }
 
-  private buildWire(w: HarnessWire, runs: { a: { end: SegEnd; follow: Follow }; b: { end: SegEnd; follow: Follow }; route?: RoutedWire }[], plugFollows: [Follow, Follow]): WireObj {
+  private buildWire(w: HarnessWire, runs: Todo["runs"], plugFollows: [Follow, Follow], from: string): WireObj {
     const cableMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42, metalness: 0 });
     cableMat.userData.kind = "cable";
     const segs = runs.map((r) => this.buildSeg(w, r.a.end, r.b.end, r.route, [r.a.follow, r.b.follow], cableMat));
@@ -413,8 +622,7 @@ export class WiringOverlay implements SceneOverlay {
       if (!e.splice || e.splice.host === w.id) plugBody(p, m, e.frame, { spec: e.spec, wires: w.wires });
       if (e.splice?.host === w.id) {
         const sp = e.splice;
-        const ws = sp.wires.map((id) => this.byWire.get(id)).filter((x): x is HarnessWire => !!x);
-        const r = Math.max(...ws.map((x) => x.d)) * Math.sqrt(ws.length) * 0.6 + 0.6;
+        const r = sleeveR(sp, this.byWire, w);
         const b: V3 = [sp.dir[1] * sp.across[2] - sp.dir[2] * sp.across[1], sp.dir[2] * sp.across[0] - sp.dir[0] * sp.across[2], sp.dir[0] * sp.across[1] - sp.dir[1] * sp.across[0]];
         p.tube([sp.from, sp.to], [sp.across, sp.across], [b, b], r, SLEEVE_COLOR, 14, [0, 0]);
       }
@@ -454,6 +662,7 @@ export class WiringOverlay implements SceneOverlay {
       seat: [0, 0],
       seating: null,
       key: "",
+      from,
     };
   }
 
@@ -600,7 +809,7 @@ export class WiringOverlay implements SceneOverlay {
       for (const sg of o.segs) add(sg.cable);
       for (const g of o.plugs) g.children.forEach(add);
     }
-    for (const s of this.sockets) s.group.children.forEach(add);
+    for (const s of [...this.sockets, ...this.ties]) s.group.children.forEach(add);
     return out;
   }
 
@@ -630,17 +839,23 @@ export class WiringOverlay implements SceneOverlay {
       for (const sg of o.segs) sg.cable.visible = shown;
       for (const g of o.plugs) g.visible = shown;
     }
-    for (const s of this.sockets) s.group.visible = on;
+    for (const s of [...this.sockets, ...this.ties]) s.group.visible = on;
   }
 
-  /** The wiring is still to be copied together (see settle): the view keeps drawing frames for it. */
+  /** Cables are still to be built (see build), or the wiring to be copied together (see settle): the view keeps drawing frames for it. */
   busy(): boolean {
-    return !this.merged.whole && this.alike();
+    return this.next < this.todo.length || (!this.merged.whole && this.alike());
+  }
+
+  /** A still picture of it: every cable built now. */
+  still() {
+    this.build(Infinity);
   }
 
   /** While nothing moves: the wiring copied together a little each frame, then drawn so. True when that changed what is drawn. */
   private settle(now: number): boolean {
-    if (this.merged.whole || !this.alike() || now - this.stillSince < MERGE_AFTER_MS) return false;
+    // (not before every cable is built)
+    if (this.merged.whole || !this.alike() || this.next < this.todo.length || now - this.stillSince < MERGE_AFTER_MS) return false;
     if (!this.merged.busy) this.merged.start(this.pieces(), this.object);
     if (!this.merged.step(MERGE_STEP_MS)) return false;
     this.showMerged();
@@ -684,13 +899,15 @@ export class WiringOverlay implements SceneOverlay {
 
   /** Where a wire's plug is now on screen space terms: its origin in the world, following its part. */
   plugPoint(wire: string, end: 0 | 1): THREE.Vector3 | null {
-    const o = this.wires.get(wire);
+    const o = this.wireNow(wire);
     if (!o) return null;
     return o.origins[end].clone().applyMatrix4(o.plugFollows[end].delta);
   }
 
   /** Follow the parts: plugs and headers move with them, cables stretch between their ends. */
   tick(now = performance.now()): boolean {
+    // cables waiting their turn: a few more this frame
+    const built = this.build(this.buildFrameMs);
     let moved = false;
     // a plug shown going home moves on every frame until it is seated
     for (const o of this.wires.values()) {
@@ -719,28 +936,21 @@ export class WiringOverlay implements SceneOverlay {
         moved = true;
       }
     }
-    if (!moved) return this.settle(now);
-    this.stillSince = now;
-    this.unmerge();
-    const seatOff = (o: WireObj, k: 0 | 1) => (o.seat[k] ? new THREE.Vector3(...o.w.ends[k].frame.z).transformDirection(o.plugFollows[k].delta).multiplyScalar(o.seat[k]) : null);
-    for (const s of this.sockets) {
+    if (!moved && !this.unplaced) return this.settle(now) || built;
+    if (moved) {
+      this.stillSince = now;
+      this.unmerge();
+    }
+    this.unplaced = false;
+    for (const s of [...this.sockets, ...this.ties]) {
       s.group.matrix.copy(s.follow.delta);
       s.group.matrixWorldNeedsUpdate = true;
     }
-    for (const o of this.wires.values()) {
-      const key = o.plugFollows[0].key + "|" + o.plugFollows[1].key + "|" + o.seat.join();
-      if (key !== o.key) {
-        o.key = key;
-        o.plugs.forEach((g, k) => {
-          g.matrix.copy(o.plugFollows[k].delta);
-          const off = seatOff(o, k as 0 | 1);
-          if (off) g.matrix.premultiply(new THREE.Matrix4().makeTranslation(off.x, off.y, off.z));
-          g.matrixWorldNeedsUpdate = true;
-        });
-      }
-      for (const sg of o.segs) stretch(sg, sg.plugAt.map((k) => (k === null ? null : seatOff(o, k))) as [THREE.Vector3 | null, THREE.Vector3 | null]);
-    }
+    for (const o of this.wires.values()) this.place(o);
     for (const f of this.flexes) {
+      const key = f.parent.key + "|" + f.child.key;
+      if (key === f.key) continue;
+      f.key = key;
       // the moving end where the child is now, in the parent's frame where the design shows it
       const g = new THREE.Vector3(...f.d.link.G0).applyMatrix4(f.child.delta).applyMatrix4(f.parent.delta.clone().invert());
       f.d.group.matrix.copy(f.parent.delta);
@@ -753,21 +963,42 @@ export class WiringOverlay implements SceneOverlay {
     return true;
   }
 
+  /** A cable's plugs where the parts they follow are now (and as far out of their sockets as they are), its runs stretched between them. */
+  private place(o: WireObj) {
+    const key = o.plugFollows[0].key + "|" + o.plugFollows[1].key + "|" + o.seat.join();
+    if (key !== o.key) {
+      o.key = key;
+      o.plugs.forEach((g, k) => {
+        g.matrix.copy(o.plugFollows[k].delta);
+        const off = this.seatOff(o, k as 0 | 1);
+        if (off) g.matrix.premultiply(new THREE.Matrix4().makeTranslation(off.x, off.y, off.z));
+        g.matrixWorldNeedsUpdate = true;
+      });
+    }
+    for (const sg of o.segs) stretch(sg, sg.plugAt.map((k) => (k === null ? null : this.seatOff(o, k))) as [THREE.Vector3 | null, THREE.Vector3 | null]);
+  }
+
+  /** How far a plug is out of its socket, along its way in, in the assembly (null when seated). */
+  private seatOff(o: WireObj, k: 0 | 1): THREE.Vector3 | null {
+    return o.seat[k] ? new THREE.Vector3(...o.w.ends[k].frame.z).transformDirection(o.plugFollows[k].delta).multiplyScalar(o.seat[k]) : null;
+  }
+
   private clear() {
-    this.from = "";
     this.object.remove(this.merged.group);
     this.merged.clear();
-    for (const o of this.wires.values()) {
-      for (const sg of o.segs) sg.cable.geometry.dispose();
-      for (const g of o.plugs) for (const c of g.children) (c as THREE.Mesh).geometry.dispose();
-      for (const m of o.mats) m.dispose();
-    }
+    for (const o of [...this.wires.values(), ...this.spare.values()]) this.dropWire(o);
+    this.spare.clear();
     for (const f of this.flexes) f.d.dispose();
-    this.flexes = [];
-    for (const s of this.sockets) for (const c of s.group.children) (c as THREE.Mesh).geometry.dispose();
+    this.dropFixed(this.sockets);
+    this.dropFixed(this.ties);
     this.object.clear();
     this.wires.clear();
+    this.todo = [];
+    this.next = 0;
+    this.flexes = [];
     this.sockets = [];
+    this.ties = [];
+    this.flexFrom = this.socketFrom = this.tieFrom = "";
     this.follows.clear();
     this.fade.clear();
     this.xrays = [];
@@ -800,13 +1031,23 @@ function near(a: THREE.Matrix4, b: THREE.Matrix4): boolean {
 
 const NO_GHOSTS: ReadonlyMap<string, number> = new Map();
 
-/** All that set() reads of what it is given, as text: the same text builds the same cables. */
-function builtFrom(h: Harness, routes: Map<string, RoutedWire> | null, parts: EvalPart[], boxOf: ((p: EvalPart) => [V3, V3] | undefined) | undefined, plan: TravelPlan | null | undefined, findings: WiringFindings | null | undefined): string {
-  // of a part: where it is, how it is drawn, and its box when a cable's end may be inside it
-  const of = parts.map((p) => [p.id, p.xf, p.removable ? 1 : 0, p.hidden ? 1 : 0, p.kind === "component" ? 1 : 0, p.kind === "component" || p.removable || p.hidden ? null : (boxOf?.(p) ?? null)]);
-  // (how long the planning took is not what was planned)
-  return JSON.stringify([h, routes ? [...routes.values()] : null, of, plan ? { ...plan, ms: 0 } : null, findings?.ties ?? null]);
+/** Each thing a cable is built from, as text, made once for each object (the same harness, routes and plan are set again as the wiring tab opens and closes). */
+const texts = new WeakMap<object, string>();
+function text(o: object, make: () => string = () => JSON.stringify(o)): string {
+  let t = texts.get(o);
+  if (t === undefined) texts.set(o, (t = make()));
+  return t;
 }
+
+/**
+ * A splice's sleeve: as wide as every wire through it takes, as the checks size it (clash.ts spliceBox), whichever of
+ * them are drawn (the model view draws only the routed ones); a wire not drawn now taken as the host's size.
+ */
+function sleeveR(sp: Splice, byWire: ReadonlyMap<string, HarnessWire>, host: HarnessWire): number {
+  return Math.max(...sp.wires.map((id) => byWire.get(id)?.d ?? host.d)) * Math.sqrt(sp.wires.length) * 0.6 + 0.6;
+}
+
+const sameMap = (a: ReadonlyMap<string, number>, b: ReadonlyMap<string, number>) => a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
 
 const sameSet = (a: ReadonlySet<string> | null, b: ReadonlySet<string> | null) => (!a && !b) || (!!a && !!b && a.size === b.size && [...a].every((x) => b.has(x)));
 

@@ -479,8 +479,6 @@ export class SceneController {
   /** photoreal status changed (throttled) */
   onPhotoStatus: (s: PhotoStatus) => void = () => undefined;
   private photoLookOn = false;
-  /** the last frame only traced: its length is the tracer's cost */
-  private traceOnly = false;
   /** the path tracer's code is loading (it is only fetched when first used) */
   private photoLoading = false;
   private photoError = "";
@@ -4318,7 +4316,7 @@ export class SceneController {
     // which is seconds for the parts' shader with Direct3D (see ShaderGate).
     if ((this.changed || this.needComposite || this.shadersHeld !== null) && !cameraOnly && !this.shadersBuilt(now)) return;
     // and a draw the card turns out not to be ready for is left out of the frame: such a frame is not shown
-    let whole = this.drawWatched(now, frameMs, dt, cameraOnly);
+    let whole = this.drawWatched(now, dt, cameraOnly);
     // When the card had the shader for what was left out all along (a new part, drawn with shaders other parts are
     // drawn with), there is nothing to wait for: the frame is drawn again here, whole, instead of the picture
     // missing a turn. While a design is built, a part arrives at most frames.
@@ -4329,7 +4327,7 @@ export class SceneController {
       this.contact.dirty = true;
       this.sky.dirty = true;
       this.shadowStamp++;
-      whole = this.drawWatched(now, frameMs, 0);
+      whole = this.drawWatched(now, 0);
     }
     if (!whole) this.shadersHeld ??= now;
     // Copies to sort again and the scene not drawn (the picture was finished): sorted now. Only a draw of the scene
@@ -4348,11 +4346,11 @@ export class SceneController {
    * Draws a frame of the live view with every draw the card is not ready for left out. False when any was: the frame
    * was not shown. `cameraOnly`: nothing but the camera changed since the last frame (see ShaderGate.begin).
    */
-  private drawWatched(now: number, frameMs: number, dt: number, cameraOnly = false): boolean {
+  private drawWatched(now: number, dt: number, cameraOnly = false): boolean {
     let partial = true;
     this.pipe.frameBegins(cameraOnly);
     try {
-      this.draw(now, frameMs, dt);
+      this.draw(now, dt);
     } finally {
       partial = this.pipe.frameDrawn();
     }
@@ -4360,7 +4358,7 @@ export class SceneController {
   }
 
   /** Draw what is due of the live view: the next sample of the image, the selection's mask, the picture on screen. */
-  private draw(now: number, frameMs: number, dt: number) {
+  private draw(now: number, dt: number) {
     let restarted = false;
     if (this.changed) {
       this.changed = false;
@@ -4406,7 +4404,6 @@ export class SceneController {
 
     // under the photoreal view the interactive image is only a preview
     const rasterMax = photo ? Math.min(this.pipe.maxSamples, PHOTO_PREVIEW) : this.pipe.maxSamples;
-    let rastered = false;
     // Every sample makes the picture finer. With a picture on screen, the next one waits a moment while work done a
     // piece at a time is waiting for the page's turn (the checks after an edit): each sample drawn then holds that
     // work up for as long as a frame takes, which on a large design is most of the time. Never for long: the
@@ -4421,7 +4418,6 @@ export class SceneController {
       });
       this.pipe.lens = null;
       this.needComposite = true;
-      rastered = true;
     }
     // after the sample: a new view's first sample keeps the depth the mask tests against
     if (this.maskDirty) {
@@ -4430,11 +4426,9 @@ export class SceneController {
       this.needComposite = true;
     }
     // anything that moves restarts the photo image, so waiting on the restart covers motion too
-    let traced = false;
     if (photo && !held && (photo.startNow || now - photo.changedAt > PHOTO_DELAY) && this.pipe.samples >= 1) {
-      // the last frame's length sizes the tracer's tiles, when tracing was all that frame did
-      if (photo.render(this.traceOnly ? frameMs : undefined)) this.needComposite = true;
-      traced = true;
+      // (its tiles sized and sent at the card's own pace: see PhotoRenderer.render)
+      if (photo.render()) this.needComposite = true;
       if (photo.failed) {
         console.warn("Photoreal: the path tracing shader did not compile on this GPU");
         this.photoError = "The photoreal view doesn't run on this graphics card";
@@ -4453,8 +4447,6 @@ export class SceneController {
       this.needComposite = true;
     }
     this.reportPhoto(photo, held, now);
-    // (showing each new sample is part of a traced frame's cost, so it counts too)
-    this.traceOnly = traced && !rastered;
     if (!this.needComposite) return;
     // a frame with a draw left out (its shader is not built yet) is not a picture to show: it is drawn again, whole.
     // What showing it draws with is gone through undrawn, so the card builds that too meanwhile.
