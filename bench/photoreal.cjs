@@ -281,6 +281,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     rec.bvh = p?.builder?.last ?? null;
     // frames the tracer sent no tiles in, the card still busy with the last ones (PhotoRenderer.render)
     rec.cardWaits = p?.waits ?? null;
+    // how the tracer's pace set out (TilePace.log)
+    rec.pace = (p?.paceLog ?? []).map((r) => [+(r[0] - t0).toFixed(1), +r[1].toFixed(1), +r[2].toFixed(1), r[3], r[4], +r[5].toFixed(1), r[6], r[7]]);
     // each time the picture started again, and what the tracer saw change
     rec.restarts = (p?.restarts ?? []).filter((r) => r.at >= t0 - 1).map((r) => [+(r.at - t0).toFixed(1), r.why]);
     rec.quality = p?.quality ?? null;
@@ -402,6 +404,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   console.log(`events (ms after switching on): ${JSON.stringify(run.events)}`);
   if (run.restarts) console.log(`the picture started again (ms after switching on, why): ${JSON.stringify(run.restarts.slice(0, 20))}`);
   console.log(`samples (count, ms, tiles across, tiles a frame): ${JSON.stringify(run.samples.slice(0, 24))}${run.samples.length > 24 ? ' ...' : ''}`);
+  if (run.pace?.length) console.log(`the tracer's pace, its first ${run.pace.length} looks at the card (ms after switching on, ms since the frame before, the page's own work before the tracer's turn, watched 1 or held up 0, tiles the card had traced, their ms as seen, then tiles a frame, tiles across): ${JSON.stringify(run.pace)}`);
   if (errs.length) console.log(`errors: ${JSON.stringify(errs.slice(0, 10))}`);
   if (restText) console.log(`CPU profile while it rested before switching on (${out}-rest.cpuprofile):\n${restText}`);
   if (onText) console.log(`CPU profile of the first ${onSecs} s after switching on (${out}-on.cpuprofile):\n${onText}`);

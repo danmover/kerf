@@ -86,7 +86,9 @@ function busyEvents() {
   const read = eventReader((e) => {
     const marks = (e.ph === 'I' || e.ph === 'i' || e.ph === 'X') && e.name === 'TimeStamp';
     if (!(e.ph === 'M' ? e.name === 'thread_name' : e.ph === 'X' || e.ph === 'B' || e.ph === 'E' || marks)) return;
-    const args = e.ph === 'M' ? e.args : marks ? { message: e.args?.data?.message } : e.name === 'EventDispatch' ? { type: e.args?.data?.type } : undefined;
+    // (how many elements a style recalculation went over, and how many of the page's objects a layout laid out)
+    const sized = e.name === 'UpdateLayoutTree' ? { elements: e.args?.elementCount ?? null } : e.name === 'Layout' ? { dirty: e.args?.beginData?.dirtyObjects ?? null, total: e.args?.beginData?.totalObjects ?? null } : undefined;
+    const args = e.ph === 'M' ? e.args : marks ? { message: e.args?.data?.message } : e.name === 'EventDispatch' ? { type: e.args?.data?.type } : sized;
     events.push({ ph: e.ph, name: e.name, ts: e.ts, dur: e.dur, pid: e.pid, tid: e.tid, args });
   });
   return { events, read };
@@ -131,14 +133,14 @@ function busyOf(raw, frames, windows = null) {
     const n = names.get(k);
     if (!want.includes(n)) continue;
     let x = null;
-    if (e.ph === 'X' && e.dur > 0) x = { name: e.name, a: e.ts, b: e.ts + e.dur };
+    if (e.ph === 'X' && e.dur > 0) x = { name: e.name, a: e.ts, b: e.ts + e.dur, args: e.args };
     else if (e.ph === 'B') { if (!open.has(k)) open.set(k, []); open.get(k).push(e); }
-    else if (e.ph === 'E') { const b = open.get(k)?.pop(); if (b && e.ts > b.ts) x = { name: b.name, a: b.ts, b: e.ts }; }
+    else if (e.ph === 'E') { const b = open.get(k)?.pop(); if (b && e.ts > b.ts) x = { name: b.name, a: b.ts, b: e.ts, args: b.args ?? e.args }; }
     if (!x) continue;
     if (windows) {
       const w = windows.find(([a, b]) => x.a < b && x.b > a);
       if (!w) continue;
-      x = { name: x.name, a: Math.max(x.a, w[0]), b: Math.min(x.b, w[1]) };
+      x = { name: x.name, a: Math.max(x.a, w[0]), b: Math.min(x.b, w[1]), args: x.args };
     }
     if (!by.has(k)) by.set(k, { name: n, spans: [], view: [], swap: [], all: [] });
     const t = by.get(k);
@@ -182,6 +184,12 @@ function busyOf(raw, frames, windows = null) {
     // what a frame's time on the thread was spent in, the 14 largest (ms a frame)
     const self = [...selfByName(ts[0].t.all)].sort((x, y) => y[1] - x[1]).slice(0, 14);
     out[n].byName = Object.fromEntries(self.map(([name, us]) => [name, per(us / 1000)]));
+    // with windows: each style recalculation's elements and each layout's objects laid out, of the page's, with ms
+    if (windows && n === 'CrRendererMain') {
+      const ms = (x) => +((x.b - x.a) / 1000).toFixed(2);
+      out[n].styles = ts[0].t.all.filter((x) => x.name === 'UpdateLayoutTree' && x.args).map((x) => [x.args.elements, ms(x)]);
+      out[n].layouts = ts[0].t.all.filter((x) => x.name === 'Layout' && x.args).map((x) => [x.args.dirty, x.args.total, ms(x)]);
+    }
   }
   return out;
 }

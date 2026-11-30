@@ -1619,6 +1619,9 @@ export class PhotoRenderer {
       pt.renderSample();
       tiles++;
       if (this.done) break;
+      // (each of the first samples shown as soon as it is whole: the composite that shows it waits on the card for
+      // any tiles traced after it)
+      if (pt.samples < SHOWN_WHOLE + 0.5 && Math.abs(pt.samples - Math.round(pt.samples)) < 1e-6) break;
     }
     this.renderer.setRenderTarget(null);
     const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -1683,6 +1686,10 @@ export class PhotoRenderer {
   }
   get waits() {
     return this.pace.waits;
+  }
+  /** how the pace set out (TilePace.log) */
+  get paceLog() {
+    return this.pace.log;
   }
 
   private linearTargets() {
@@ -1849,6 +1856,8 @@ function slicing(s: Slicer, kind: "rest" | "on") {
 
 /** for how long after a start a frame's tiles may take the card longer (ms, see TilePace) */
 const BURST_MS = 2000;
+/** the first samples, each shown as soon as it is whole (the traced picture has taken over by the second: PHOTO_TAKEOVER) */
+const SHOWN_WHOLE = 4;
 
 function near(a: THREE.Matrix4, b: THREE.Matrix4) {
   const x = a.elements;

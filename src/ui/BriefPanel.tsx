@@ -4,7 +4,7 @@
 // file, so Claude reads it, the checks use it, and undo covers it.
 
 import { AnimatePresence, motion } from "framer-motion";
-import { Children, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Children, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { useDesign, meshes } from "../core/engine";
 import { useView, revealSpan } from "../app/view";
@@ -66,6 +66,7 @@ export function BriefPanel() {
   const source = useDesign((s) => s.source);
   const data = briefOf(model);
   const broken = briefHasErrors(source, model);
+  const cards = useCardsSoon(!!data && !broken);
 
   if (broken)
     return (
@@ -88,21 +89,53 @@ export function BriefPanel() {
     );
   if (!data) return <Intake hasParts={!!model?.parts.length} />;
   return (
-    <div className="brief">
+    <div className="brief" ref={cards.box}>
       <ChangeBar data={data} />
       <Header data={data} />
       <ToConfirm data={data} />
-      <BriefCols heights={cardHeights(data)}>
-        <UsesCard data={data} />
-        <RefsCard data={data} />
-        <EnvCard data={data} />
-        <MakeCard data={data} />
-        <LimitsCard data={data} />
-        <GivensCard data={data} />
-        <NotesCard data={data} />
-      </BriefCols>
+      {cards.shown ? (
+        <BriefCols heights={cardHeights(data)}>
+          <UsesCard data={data} />
+          <RefsCard data={data} />
+          <EnvCard data={data} />
+          <MakeCard data={data} />
+          <LimitsCard data={data} />
+          <GivensCard data={data} />
+          <NotesCard data={data} />
+        </BriefCols>
+      ) : (
+        <div className="brief-cols" ref={cards.spot} />
+      )}
     </div>
   );
+}
+
+/**
+ * Whether the brief's cards are drawn yet. As it opens, what is above them is drawn first: in the dock they are below
+ * what is in sight (the robot dog's brief starts them 486 px down a dock 263 px tall), and four elements in five of
+ * it, so drawn with the rest they held up its opening (53 ms on dan's PC). They follow a frame later, as a transition
+ * (a click or a key in between goes first). Where they would be in sight (a tall dock, a window of its own) they are
+ * drawn before that first frame is shown all the same.
+ */
+function useCardsSoon(on: boolean) {
+  const box = useRef<HTMLDivElement>(null);
+  const spot = useRef<HTMLDivElement>(null);
+  const [shown, setShown] = useState(false);
+  useLayoutEffect(() => {
+    if (shown || !on || !box.current || !spot.current) return;
+    // (what is above them laid out already for this, but not the cards)
+    if (spot.current.getBoundingClientRect().top < box.current.getBoundingClientRect().bottom) {
+      setShown(true);
+      return;
+    }
+    let t = 0;
+    const r = requestAnimationFrame(() => (t = window.setTimeout(() => startTransition(() => setShown(true)))));
+    return () => {
+      cancelAnimationFrame(r);
+      clearTimeout(t);
+    };
+  }, [shown, on]);
+  return { box, spot, shown };
 }
 
 /** how narrow a column of the brief's cards may be, and the gap between them (px, as brief.css has them) */

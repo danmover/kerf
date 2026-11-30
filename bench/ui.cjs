@@ -108,12 +108,13 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const ctx = kept ? await chromium.launchPersistentContext(kept, { ...launch, ...size }) : await browser.newContext(size);
   await ctx.addInitScript(() => {
     try { if (!localStorage.getItem('kerf.settings.v1')) localStorage.setItem('kerf.settings.v1', JSON.stringify({ onboarded: true, termsAccepted: '2026-10-draft-2' })); } catch {}
-    const u = (window.__ui = { inputs: [], ev: [], loaf: [], t0: 0, inputAt: 0, firstShown: 0, lastShown: 0, lastMut: 0, pending: 0 });
-    u.reset = () => { u.inputs = []; u.ev = []; u.loaf = []; u.inputAt = 0; u.firstShown = 0; u.lastShown = 0; u.lastMut = 0; u.t0 = performance.now(); };
-    // a change shows in the frame after it: the frame after that one starts once it is drawn
-    const shown = () => {
+    const u = (window.__ui = { inputs: [], ev: [], loaf: [], t0: 0, inputAt: 0, shown: [], lastMut: 0, pending: 0 });
+    u.reset = () => { u.inputs = []; u.ev = []; u.loaf = []; u.inputAt = 0; u.shown = []; u.lastMut = 0; u.t0 = performance.now(); };
+    // a change shows in the frame after it: the frame after that one starts once it is drawn (when the change was made,
+    // and when it was shown)
+    const shown = (at) => {
       u.pending++;
-      requestAnimationFrame(() => requestAnimationFrame((ts) => { u.pending--; if (ts >= (u.inputAt || u.t0)) { if (!u.firstShown) u.firstShown = ts; u.lastShown = ts; } }));
+      requestAnimationFrame(() => requestAnimationFrame((ts) => { u.pending--; u.shown.push([at, ts]); }));
     };
     const watch = () => new MutationObserver((recs) => {
       // (style alone: animations that set it)
@@ -122,7 +123,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
         // a change made before the input is not its doing (counted, it made "first" come before the input)
         if (now < (u.inputAt || u.t0)) return;
         u.lastMut = now;
-        shown();
+        shown(now);
         return;
       }
     }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
@@ -241,11 +242,14 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     const ev = u.ev.filter((e) => e[1] >= t - 1 && names.includes(e[0]));
     const loaf = u.loaf.filter((l) => l[0] + l[1] >= t);
     const r = (x) => Math.round(x * 10) / 10;
+    // (changes made since the input: one made before it, the page still busy with the last, is not its doing and made
+    // "first" come before it)
+    const shown = u.shown.filter(([at, ts]) => at >= t && ts >= t).map((s) => s[1]);
     return {
       input: input ? input[0] : null,
       nextPaint: ev.length ? Math.max(...ev.map((e) => e[2])) : null,
-      first: u.firstShown ? r(u.firstShown - t) : null,
-      all: u.lastShown ? r(u.lastShown - t) : null,
+      first: shown.length ? r(Math.min(...shown) - t) : null,
+      all: shown.length ? r(Math.max(...shown) - t) : null,
       stops: loaf.length,
       longestStop: loaf.length ? Math.round(Math.max(...loaf.map((l) => l[1]))) : null,
     };
@@ -361,6 +365,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     const b = m.busy;
     console.log(`    traced, from the input to the commit of its first frame: ${b.toCommitMs} ms`);
     for (const n of ['CrRendererMain', 'CrGpuMain', 'VizCompositorThread']) if (b[n]) console.log(`      ${n} busy ${b[n].busyMsAFrame} ms; by name ${JSON.stringify(b[n].byName)}`);
+    const m0 = b.CrRendererMain;
+    if (m0?.styles) console.log(`      styles worked out (elements, ms): ${JSON.stringify(m0.styles)}; layouts (objects laid out, of the page's, ms): ${JSON.stringify(m0.layouts)}`);
   };
   for (const p of out.panels) {
     console.log(row(p.id, p));

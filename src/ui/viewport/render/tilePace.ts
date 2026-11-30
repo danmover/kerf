@@ -12,6 +12,10 @@ export const CARD_QUEUE = 2;
 export const FENCE_MAX_MS = 1000;
 /** times running the card was seen fast enough for bigger tiles before they are made bigger again */
 const BIGGER_AFTER = 20;
+/** frames further apart than this, and two and a half refreshes of the screen, are taken as late (ms) */
+const LATE_MS = 20;
+/** measurements kept in the log */
+const LOG_FIRST = 64;
 
 /** What the card was sent in a frame, as the page can tell it has traced it (a fence after the frame's tiles). */
 export interface CardFence {
@@ -31,9 +35,10 @@ export interface CardFence {
  * tiles as the card traces within its time: about a frame and a quarter of the screen's refresh, or up to 34 ms for a
  * while after a start, so the first samples come soon. Only when one tile is still too slow are the tiles made
  * smaller, and they are made bigger again, back to the first guess, once a tile one size up would fit in a frame's
- * time by the time these take: smaller ones were for a slow moment (another program on the card), and small tiles
- * trace slower (each draw costs the same on top of its pixels: the robot dog took 417 ms a sample in 12 by 12 tiles,
- * 225 in 3 by 3). Past the first guess they are made bigger only while a whole sample or more is traced each frame.
+ * time, or take well under the time that is too slow, by the time these take: smaller ones were for a slow moment
+ * (another program on the card), and small tiles trace slower (each draw costs the same on top of its pixels: the
+ * robot dog took 417 ms a sample in 12 by 12 tiles, 225 in 3 by 3). Past the first guess they are made bigger only
+ * while a whole sample or more is traced each frame.
  */
 export class TilePace {
   /** tiles each way; 0 before the first guess (start) */
@@ -44,6 +49,12 @@ export class TilePace {
   vsync = 16.7;
   /** frames that sent no tiles, the card still tracing the ones before (diagnostics) */
   waits = 0;
+  /**
+   * The first times the card was seen to have traced tiles, after the first guess (diagnostics): when (ms), since the
+   * frame before, the page's own work before the tracer's turn, whether the frame was watched (1) or held up (0), the
+   * tiles, their ms as seen; then tiles a frame and tiles each way.
+   */
+  readonly log: number[][] = [];
   /** the first guess, from the pixel count */
   private first = 0;
   private slow = 0;
@@ -56,14 +67,17 @@ export class TilePace {
    * when it never was), and its tiles (so many, of so many each way)
    */
   private fences: { fence: CardFence; at: number; busy: number; count: number; tiles: number }[] = [];
-  /** when the card was last seen to have traced all it was sent, and when frame() was last called (ms) */
+  /** when the card was last seen to have traced all it was sent, and the last it was seen still tracing it (ms) */
   private doneAt = 0;
+  private doneFrom = 0;
+  /** when frame() was last called (ms) */
   private calledAt = 0;
 
   /** The first guess, from the pixels traced. */
   start(px: number) {
     this.tiles = this.first = Math.max(1, Math.min(4, Math.round(Math.sqrt(px / 350_000))));
     this.resize(this.tiles, 1);
+    this.log.length = 0;
   }
 
   /**
@@ -75,12 +89,16 @@ export class TilePace {
   frame(now: number, held: number, burst: boolean): boolean {
     const gap = now - this.calledAt;
     this.calledAt = now;
+    // (frames further apart than the screen's refresh: the page's own work between them, or frames the tracer was not
+    // given, the model settling)
+    const late = gap > Math.max(2.5 * this.vsync, LATE_MS);
     // (let drift up slowly, to 30 frames a second at the slowest: not the card's time, which would let each frame's
     // tiles take longer and longer)
     this.vsync = Math.min(Math.max(gap, 4), this.vsync + 0.05, 1000 / 30);
     let seen = 0;
     let count = 0;
     let from = 0;
+    let start = 0;
     let busy = 0;
     let same = true;
     while (this.fences.length) {
@@ -91,11 +109,16 @@ export class TilePace {
       }
       f.fence.drop();
       this.fences.shift();
-      // the card started on these once they were sent and it had traced those before them
-      if (!seen++) from = Math.max(f.at, this.doneAt);
+      if (!seen++) {
+        // the card started on these once they were sent and it had traced those before them: at the latest when those
+        // were seen traced, and likely halfway from when it was last seen tracing them
+        from = Math.max(f.at, this.doneAt);
+        start = f.at >= this.doneAt ? f.at : (Math.max(f.at, this.doneFrom) + this.doneAt) / 2;
+      }
       count += f.count;
       busy = Math.max(busy, f.busy);
       same &&= f.tiles === this.tiles;
+      this.doneFrom = Math.max(f.at, f.busy);
       this.doneAt = now;
     }
     if (this.fences.length >= CARD_QUEUE) {
@@ -104,19 +127,23 @@ export class TilePace {
     }
     // (tiles of another size, sent before the last change, say little of these)
     if (count && same) {
-      // The card took at most until now for those tiles, and at least until it was last seen tracing them. A frame
-      // the page held up itself (its own work before the tracer's turn: the live view's sample of a change, cables
-      // being built) says nothing of the card after that: it may have been done long before. Taken for the card's,
-      // the robot dog's cables being built left its tiles four times smaller for the rest of its picture, which then
-      // took 209 s where it had taken 115.
-      const page = held > gap / 2;
-      const high = (now - from) / count;
-      const low = page ? Math.max(0, busy - from) / count : high;
-      if (!page) {
-        this.spent = this.spent * 0.9 + (now - from);
+      // The card took at most until now for those tiles, and at least until it was last seen tracing them: seen at the
+      // frames' pace, anywhere between, so halfway is taken (taken at the most, tiles done within a frame look as long
+      // as a frame: on a screen of 60 a second, after a slow moment the robot arm's tiles stayed 5 by 5, one a frame,
+      // a quarter of what the card could trace). But a frame the page
+      // held up itself (its own work before the tracer's turn: the live view's sample of a change, cables being built)
+      // or one long after the last (its work between frames, frames the tracer was not given while the model
+      // settled) says nothing of the card after it was last seen tracing: only that least is taken. Taken for the
+      // card's, the robot dog's cables being built left its tiles four times smaller (209 s for its picture where it
+      // had taken 115), and then twice as small (125 s).
+      const watched = !late && held <= gap / 2;
+      const ms = watched ? (Math.max(busy, start) + now) / 2 - start : Math.max(0, busy - from);
+      if (watched) {
+        this.spent = this.spent * 0.9 + ms;
         this.traced = this.traced * 0.9 + count;
       }
-      this.adapt(low, high, burst);
+      this.adapt(ms / count, burst);
+      if (this.log.length < LOG_FIRST) this.log.push([now, gap, held, watched ? 1 : 0, count, ms, this.perFrame, this.tiles]);
     }
     return true;
   }
@@ -133,34 +160,44 @@ export class TilePace {
   }
 
   /**
-   * After the card traced tiles of this size: `low` the least it can have taken for each, `high` the most, ms. A
-   * frame's time at the least decides when it is too slow, at once; a tile's time lately how many fit in a frame, and
-   * when bigger ones would (a frame's time at the most, seen at the frames' pace, can be most of a frame more than
-   * the card's).
+   * After the card traced tiles of this size, `tile` ms each as seen (see frame). A frame's time as seen decides when it
+   * is too slow, at once; a tile's time lately how many fit in a frame, and when bigger ones would.
    */
-  private adapt(low: number, high: number, burst: boolean) {
+  private adapt(tile: number, burst: boolean) {
     const budget = burst ? BURST_FRAME_MS : Math.max(TRACE_FRAME_MS, this.vsync * 1.25);
     const most = this.tiles * this.tiles * 4;
-    const frameMs = low * this.perFrame;
-    const each = this.traced ? this.spent / this.traced : high;
-    if (frameMs > Math.max(40, budget * 1.5)) {
+    const frameMs = tile * this.perFrame;
+    const slowMs = Math.max(40, budget * 1.5);
+    if (frameMs > slowMs) {
       this.fast = 0;
       if (this.perFrame > 1) this.perFrame = Math.max(1, Math.floor(this.perFrame * 0.6));
       else if (++this.slow >= 2 && this.tiles < MAX_TILES) this.resize(Math.min(MAX_TILES, Math.ceil(this.tiles * Math.min(2, Math.sqrt(frameMs / 25)))), 1);
       return;
     }
     this.slow = 0;
-    // (a tile one size up is this many of these, or less: each draw's own cost is not more for more pixels)
+    if (!this.traced) {
+      // Nothing seen yet of a tile's time: just after a start, the page still busy with the live view's own first
+      // samples, half as many again each frame while a frame's are not seen to take half its time (one a frame, the
+      // robot arm's first sample took 0.25 s where it had taken 0.17).
+      if (burst && frameMs <= budget / 2) this.perFrame = Math.min(most, this.perFrame + Math.max(1, this.perFrame >> 1));
+      return;
+    }
+    const each = this.spent / this.traced;
+    // (a tile one size up is this many of these, or less: each draw's own cost is not more for more pixels; and back to
+    // the first guess while one is well short of too slow, though over a frame's time: the robot dog's are 25 ms)
     const up = this.tiles > 1 ? (this.tiles / (this.tiles - 1)) ** 2 : Infinity;
-    if (this.tiles > 1 && (this.perFrame >= most || (this.tiles > this.first && each * up <= budget))) {
+    if (this.tiles > 1 && (this.perFrame >= most || (this.tiles > this.first && each * up <= Math.max(budget, slowMs * 0.75)))) {
       // the same work a frame
       if (++this.fast >= BIGGER_AFTER) this.resize(this.tiles - 1, Math.max(1, Math.round((this.perFrame * (this.tiles - 1) ** 2) / this.tiles ** 2)));
       return;
     }
     this.fast = 0;
-    // as many as fit in a frame's time, half as many again at most each time
+    // as many as fit in a frame's time, more only with a tenth to spare (a tile's time as seen is a little out either
+    // way), half as many again at most each time
     const fits = Math.max(1, Math.min(most, Math.floor(budget / each)));
-    this.perFrame = fits > this.perFrame ? Math.min(fits, this.perFrame + Math.max(1, this.perFrame >> 1)) : fits;
+    const room = Math.max(1, Math.min(most, Math.floor(budget / (each * 1.1))));
+    if (fits < this.perFrame) this.perFrame = fits;
+    else if (room > this.perFrame) this.perFrame = Math.min(room, this.perFrame + Math.max(1, this.perFrame >> 1));
   }
 
   /** Tiles so many each way, so many a frame; what was seen of the size before is let go. */
