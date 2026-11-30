@@ -27,7 +27,7 @@ const { chromium } = pw;
 const fs = require('fs');
 const path = require('path');
 const { whyAwake } = require('./awake.cjs');
-const { busiest, busyEvents, busyOf } = require('./profile.cjs');
+const { busiest, busyEvents, busyOf, keyWindows } = require('./profile.cjs');
 
 const [url, file, outFile, label = ''] = process.argv.slice(2);
 if (!url || !file || !outFile) { console.error('usage: node bench/ui.cjs <url> <design.kerf> <out.json> [label]'); process.exit(1); }
@@ -65,7 +65,10 @@ function framesOf(raw) {
   return frames;
 }
 
-/** Of the frames while animations ran: shown, dropped, and the gaps between two shown (ms) */
+/**
+ * Of the frames while animations ran: shown, dropped, and the gaps between two shown (ms). Frames not held to the
+ * screen (UNCAPPED) are begun far more often than any screen shows them, so "dropped" means nothing there: null.
+ */
 function animation(frames) {
   const anim = frames.filter((f) => f.anim);
   const shown = anim.filter((f) => /PRESENTED/.test(f.state)).sort((a, b) => a.end - b.end);
@@ -74,7 +77,7 @@ function animation(frames) {
     const g = shown[i].end - shown[i - 1].end;
     if (g <= SAME_ANIMATION_MS) gaps.push(g);
   }
-  return { shown: shown.length, dropped: anim.filter((f) => /DROPPED/.test(f.state)).length, longestGap: gaps.length ? +Math.max(...gaps).toFixed(1) : null, overFrame: gaps.filter((g) => g > FRAME + 0.5).length, gaps: gaps.length };
+  return { shown: shown.length, dropped: process.env.UNCAPPED ? null : anim.filter((f) => /DROPPED/.test(f.state)).length, longestGap: gaps.length ? +Math.max(...gaps).toFixed(1) : null, overFrame: gaps.filter((g) => g > FRAME + 0.5).length, gaps: gaps.length };
 }
 
 /**
@@ -102,20 +105,31 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const ctx = kept ? await chromium.launchPersistentContext(kept, { ...launch, ...size }) : await browser.newContext(size);
   await ctx.addInitScript(() => {
     try { if (!localStorage.getItem('kerf.settings.v1')) localStorage.setItem('kerf.settings.v1', JSON.stringify({ onboarded: true, termsAccepted: '2026-10-draft-2' })); } catch {}
-    const u = (window.__ui = { inputs: [], ev: [], loaf: [], t0: 0, firstShown: 0, lastShown: 0, lastMut: 0, pending: 0 });
-    u.reset = () => { u.inputs = []; u.ev = []; u.loaf = []; u.firstShown = 0; u.lastShown = 0; u.lastMut = 0; u.t0 = performance.now(); };
+    const u = (window.__ui = { inputs: [], ev: [], loaf: [], t0: 0, inputAt: 0, firstShown: 0, lastShown: 0, lastMut: 0, pending: 0 });
+    u.reset = () => { u.inputs = []; u.ev = []; u.loaf = []; u.inputAt = 0; u.firstShown = 0; u.lastShown = 0; u.lastMut = 0; u.t0 = performance.now(); };
     // a change shows in the frame after it: the frame after that one starts once it is drawn
     const shown = () => {
       u.pending++;
-      requestAnimationFrame(() => requestAnimationFrame((ts) => { u.pending--; if (ts >= u.t0) { if (!u.firstShown) u.firstShown = ts; u.lastShown = ts; } }));
+      requestAnimationFrame(() => requestAnimationFrame((ts) => { u.pending--; if (ts >= (u.inputAt || u.t0)) { if (!u.firstShown) u.firstShown = ts; u.lastShown = ts; } }));
     };
     const watch = () => new MutationObserver((recs) => {
       // (style alone: animations that set it)
-      for (const r of recs) if (!(r.type === 'attributes' && r.attributeName === 'style')) { u.lastMut = performance.now(); shown(); return; }
+      for (const r of recs) if (!(r.type === 'attributes' && r.attributeName === 'style')) {
+        const now = performance.now();
+        // a change made before the input is not its doing (counted, it made "first" come before the input)
+        if (now < (u.inputAt || u.t0)) return;
+        u.lastMut = now;
+        shown();
+        return;
+      }
     }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
     if (document.documentElement) watch();
     else document.addEventListener('DOMContentLoaded', watch);
-    for (const type of ['pointerdown', 'keydown']) addEventListener(type, (e) => u.inputs.push([type, e.timeStamp, e.key || '']), true);
+    for (const type of ['pointerdown', 'keydown'])
+      addEventListener(type, (e) => {
+        u.inputs.push([type, e.timeStamp, e.key || '']);
+        if (e.timeStamp >= u.t0) u.inputAt = e.timeStamp;
+      }, true);
     try { new PerformanceObserver((l) => { for (const e of l.getEntries()) u.ev.push([e.name, e.startTime, e.duration]); }).observe({ type: 'event', durationThreshold: 16, buffered: true }); } catch {}
     try { new PerformanceObserver((l) => { for (const e of l.getEntries()) u.loaf.push([e.startTime, e.duration]); }).observe({ type: 'long-animation-frame', buffered: true }); } catch {}
   });
@@ -285,6 +299,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     if (keyTrace) await keyTrace.send('Tracing.start', { traceConfig: { includedCategories: ['-*', 'toplevel', 'devtools.timeline', 'disabled-by-default-devtools.timeline', 'gpu', 'viz'], recordMode: 'recordAsMuchAsPossible' }, transferMode: 'ReturnAsStream' });
     for (const word of WORDS) {
       for (const ch of word) {
+        // (marked in the trace: where this key's own work starts)
+        if (keyTrace) await page.evaluate(() => console.timeStamp('kerf-key'));
         const m = await measure(() => page.keyboard.press(ch), { quiet: 120, min: 60, trace: false });
         out.keys.push({ word, key: ch, ...m, rows: await page.evaluate(() => document.querySelectorAll('.find-row').length) });
         await page.waitForTimeout(80);
@@ -307,6 +323,9 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       }
       await keyTrace.send('IO.close', { handle: stream });
       out.keysBusy = busyOf(events, out.keys.length);
+      // each typed key alone, from its keydown to the commit of its first frame
+      const windows = keyWindows(events);
+      out.keysFirstBusy = windows.length ? { keys: windows.length, toCommitMs: windows.map(([a, b]) => +((b - a) / 1000).toFixed(1)), ...busyOf(events, 0, windows) } : null;
     }
     await page.keyboard.press('Escape');
   }
@@ -316,7 +335,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   // a short account to read
   const ms = (x) => (x === null || x === undefined ? '-' : `${x} ms`);
   const paint = (x) => (x === null ? '< 16 ms' : `${x} ms`);
-  const frames = (f) => (!f ? '-' : f.shown || f.dropped ? `${f.shown} shown, ${f.dropped} dropped, longest gap ${ms(f.longestGap)}` : 'no animation');
+  const frames = (f) => (!f ? '-' : f.shown || f.dropped ? `${f.shown} shown${f.dropped === null ? '' : `, ${f.dropped} dropped`}, longest gap ${ms(f.longestGap)}` : 'no animation');
   const row = (name, m) => `  ${name.padEnd(14)} next paint ${paint(m.nextPaint).padStart(8)}   first ${ms(m.first).padStart(9)}   all ${ms(m.all).padStart(9)}   frames: ${frames(m.frames)}${m.stops ? `   stops: ${m.stops}, longest ${m.longestStop} ms` : ''}`;
   console.log(`== ${label} ${out.design} on ${out.gpu} (${out.threads} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}`);
   console.log(`before: ${out.rest.asleep ? `the 3D view asleep ${(out.rest.waitedMs / 1000).toFixed(1)} s after the design was checked` : `the 3D view still awake ${(out.rest.waitedMs / 1000).toFixed(0)} s after the design was checked: ${out.rest.awake?.join('; ') || 'nothing it says'}`}`);
@@ -327,16 +346,24 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   if (out.keys.length) {
     const all = out.keys.map((k) => k.all).filter((x) => x !== null).sort((a, b) => a - b);
     const q = (f) => all[Math.min(all.length - 1, Math.floor(all.length * f))];
-    console.log(`command bar keys (plan: each within one frame; one frame at 120 a second is ${FRAME.toFixed(1)} ms): ${out.keys.length} typed, all in: median ${ms(q(0.5))}, longest ${ms(q(1))}; next paint over 16 ms: ${out.keys.filter((k) => k.nextPaint !== null).length}`);
-    for (const w of WORDS) console.log(`  ${w}: ${out.keys.filter((k) => k.word === w).map((k) => `${k.key} ${k.all ?? '-'}${k.nextPaint !== null ? ` (paint ${k.nextPaint})` : ''}`).join(', ')}  [${out.keys.filter((k) => k.word === w).map((k) => k.rows).join(' ')} rows]`);
+    const first = out.keys.map((k) => k.first).filter((x) => x !== null).sort((a, b) => a - b);
+    const fq = (f) => (first.length ? first[Math.min(first.length - 1, Math.floor(first.length * f))] : null);
+    console.log(`command bar keys (plan: each within one frame; one frame at 120 a second is ${FRAME.toFixed(1)} ms): ${out.keys.length} typed, first shown: median ${ms(fq(0.5))}, longest ${ms(fq(1))}; all in: median ${ms(q(0.5))}, longest ${ms(q(1))}; next paint over 16 ms: ${out.keys.filter((k) => k.nextPaint !== null).length}`);
+    for (const w of WORDS) console.log(`  ${w}: ${out.keys.filter((k) => k.word === w).map((k) => `${k.key} ${k.first ?? '-'}/${k.all ?? '-'}${k.nextPaint !== null ? ` (paint ${k.nextPaint})` : ''}`).join(', ')}  [${out.keys.filter((k) => k.word === w).map((k) => k.rows).join(' ')} rows] (first shown/all in, ms)`);
+    if (out.keysFirstBusy) {
+      const f = out.keysFirstBusy;
+      const t = f.toCommitMs.slice().sort((a, b) => a - b);
+      console.log(`  traced, each key from its keydown to the commit of its first frame (${f.keys} keys): median ${t[Math.floor(t.length / 2)]} ms, longest ${t[t.length - 1]} ms (${f.toCommitMs.join(' ')})`);
+      for (const n of ['CrRendererMain', 'CrGpuMain', 'VizCompositorThread']) if (f[n]) console.log(`    ${n} busy ${f[n].busyMsAFrame} ms a key; by name ${JSON.stringify(f[n].byName)}`);
+    }
     // (each key's share of everything over the keys, the waits between them included)
-    if (out.keysBusy) for (const [thread, b] of Object.entries(out.keysBusy)) console.log(`  traced, a key: ${thread} busy ${b.busyMsAFrame} ms; by name ${JSON.stringify(b.byName)}`);
+    if (out.keysBusy) for (const [thread, b] of Object.entries(out.keysBusy)) console.log(`  traced over all the typing (the clearing between words too), a key: ${thread} busy ${b.busyMsAFrame} ms; by name ${JSON.stringify(b.byName)}`);
   }
   const timed = [...out.panels, ...(out.settings ? [out.settings] : []), out.commandBar];
   const slow = timed.slice().sort((a, b) => (b.all ?? 0) - (a.all ?? 0))[0];
   if (slow) console.log(`slowest to open: ${slow.id ?? (slow === out.settings ? 'settings' : 'command bar')}, all in ${ms(slow.all)}, next paint ${paint(slow.nextPaint)}`);
   const f = timed.map((m) => m.frames).filter(Boolean);
-  if (f.length) console.log(`animations (plan: 120 frames a second, a gap of ${FRAME.toFixed(1)} ms or less): ${f.reduce((a, x) => a + x.shown, 0)} frames shown, ${f.reduce((a, x) => a + x.dropped, 0)} dropped, ${f.reduce((a, x) => a + x.overFrame, 0)} of ${f.reduce((a, x) => a + x.gaps, 0)} gaps longer, the longest ${ms(Math.max(0, ...f.map((x) => x.longestGap ?? 0)))}`);
+  if (f.length) console.log(`animations (plan: 120 frames a second, a gap of ${FRAME.toFixed(1)} ms or less): ${f.reduce((a, x) => a + x.shown, 0)} frames shown, ${process.env.UNCAPPED ? 'dropped not counted (frames not held to the screen)' : `${f.reduce((a, x) => a + x.dropped, 0)} dropped`}, ${f.reduce((a, x) => a + x.overFrame, 0)} of ${f.reduce((a, x) => a + x.gaps, 0)} gaps longer, the longest ${ms(Math.max(0, ...f.map((x) => x.longestGap ?? 0)))}`);
   if (errs.length) console.log(`errors: ${JSON.stringify(errs.slice(0, 10))}`);
   for (const text of profiled) console.log(text);
   await page.evaluate(async () => { const { P } = window.__kerfDbg; try { await P.closeProject(); await P.deleteProject(window.__project); } catch {} }).catch(() => {});

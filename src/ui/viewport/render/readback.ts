@@ -8,16 +8,17 @@
 import type * as THREE from "three";
 
 /**
- * Starts reading the `width` x `height` pixels (RGBA bytes, bottom row first) of the render target the renderer is
- * set to, into `into`. What has been drawn up to this call is what is read: the target can be drawn to again, or
- * disposed of, straight after. Resolves when the pixels are in `into`; rejects when the graphics context is lost.
+ * Starts reading the `width` x `height` pixels (RGBA, bottom row first: bytes, or floats from a float target) of the
+ * render target the renderer is set to, into `into`. What has been drawn up to this call is what is read: the target
+ * can be drawn to again, or disposed of, straight after. Resolves when the pixels are in `into`; rejects when the
+ * graphics context is lost.
  */
-export function readPixelsLater(renderer: THREE.WebGLRenderer, width: number, height: number, into: Uint8Array): Promise<void> {
+export function readPixelsLater(renderer: THREE.WebGLRenderer, width: number, height: number, into: Uint8Array | Float32Array): Promise<void> {
   const gl = renderer.getContext() as WebGL2RenderingContext;
   const buf = gl.createBuffer();
   gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf);
   gl.bufferData(gl.PIXEL_PACK_BUFFER, into.byteLength, gl.STREAM_READ);
-  gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+  gl.readPixels(0, 0, width, height, gl.RGBA, into instanceof Float32Array ? gl.FLOAT : gl.UNSIGNED_BYTE, 0);
   // unbound again at once: while a buffer is bound here, an ordinary read elsewhere (a material swatch) fails
   gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
   const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);

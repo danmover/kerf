@@ -16,7 +16,9 @@
 // QUALITY=draft|balanced|high: the view's quality setting for the run (the person's own otherwise: balanced unless
 // changed, which traces 512 samples). MAX=<n>: count the picture finished at n samples (a quick try on software
 // graphics, where every sample takes seconds). FIRST=1: as someone switching photoreal on for the first time (the
-// model is taken in when it is switched on, not ahead).
+// model is taken in when it is switched on, not ahead). The page's stops while it rested before switching on are
+// given too; CPUPROFILE=rest: a CPU profile of that rest (where the tracer is made and takes the model in), saved
+// beside the results and put after them by function, with its stretches of STRETCH ms or more (50 here).
 // On Windows it drives the installed Microsoft Edge in a window, as measure.cjs does; leave the window alone.
 const find = (name) => { try { return require(name); } catch { try { return require(require.resolve(name, { paths: [process.cwd()] })); } catch { return null; } } };
 const pw = find('playwright-core') ?? find('playwright');
@@ -24,6 +26,7 @@ if (!pw) { console.error('playwright-core is not installed here: run this from a
 const { chromium } = pw;
 const fs = require('fs');
 const { whyAwake } = require('./awake.cjs');
+const { busiest } = require('./profile.cjs');
 const path = require('path');
 const zlib = require('zlib');
 const { pathToFileURL } = require('url');
@@ -173,6 +176,14 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   console.log(`view pinned at ${W} x ${H} at ${at()}`);
   await until(page, () => { const v = window.__kerfViewport; return !(v.bevels?.pending > 0) && !(v.togetherDue?.length > 0); }, null, { timeout: 1_200_000, every: 1000 });
   console.log(`rounded edges and lots in at ${at()}`);
+  // from here to switching on, the page rests: what it stops for meanwhile (making the tracer, taking the model in)
+  const restFrom = await page.evaluate(() => performance.now());
+  const restProfile = (process.env.CPUPROFILE || '').split(',').map((x) => x.trim()).includes('rest') ? await ctx.newCDPSession(page) : null;
+  if (restProfile) {
+    await restProfile.send('Profiler.enable');
+    await restProfile.send('Profiler.setSamplingInterval', { interval: 500 });
+    await restProfile.send('Profiler.start');
+  }
   if (cam) {
     await page.evaluate((cam) => {
       const v = window.__kerfViewport;
@@ -202,13 +213,19 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       if (v.sleeping && (!parallel || (v.photo && !v.photo.busy && (first || v.photo.prepared)))) break;
       await new Promise((ok) => setTimeout(ok, 250));
     }
-    return { asleep: v.sleeping, tracerMadeAhead: !!v.photo, shaderBuilt: !!v.photo && !v.photo.busy, sceneTakenIn: !!v.photo?.prepared, parallelShaderBuilds: parallel, waitedMs: Math.round(performance.now() - t) };
+    return { asleep: v.sleeping, tracerMadeAhead: !!v.photo, shaderBuilt: !!v.photo && !v.photo.busy, sceneTakenIn: !!v.photo?.prepared, build: v.photo?.lastBuild ?? null, parallelShaderBuilds: parallel, waitedMs: Math.round(performance.now() - t) };
   }, process.env.FIRST === '1');
   // still awake: what for
   if (!res.rest.asleep) res.rest.awake = await page.evaluate(whyAwake);
   res.first = process.env.FIRST === '1';
   await page.waitForTimeout(3000);
   console.log(`at rest at ${at()}: ${JSON.stringify(res.rest)}`);
+  let restText = '';
+  if (restProfile) {
+    const { profile } = await restProfile.send('Profiler.stop');
+    fs.writeFileSync(`${out}-rest.cpuprofile`, JSON.stringify(profile));
+    restText = busiest(profile, +(process.env.STRETCH || 50));
+  }
 
   // 1. photoreal on, from rest, timed
   const cap = +(process.env.MAX || 0) || Infinity;
@@ -258,6 +275,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   }, cap);
   const longs = await page.evaluate(() => window.__m.longs);
   run.stops = longs.filter(([t, d]) => t + d >= run.t0 && t <= run.t0 + run.finishedMs).map(([t, d]) => [Math.round(t - run.t0), d]);
+  res.restStops = longs.filter(([t, d]) => t + d >= restFrom && t < run.t0).map(([t, d]) => [Math.round(t - run.t0), d]);
   res.run = run;
   console.log(`run 1 finished at ${at()}: ${run.samples.length ? run.samples[run.samples.length - 1][0] : 0} samples in ${(run.finishedMs / 1000).toFixed(2)} s${run.error ? `; the view said: ${run.error}` : ''}`);
   if (run.error) process.exitCode = 2;
@@ -353,10 +371,14 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const gaps = run.gaps.slice().sort((a, b) => a - b);
   const q = (f) => (gaps.length ? gaps[Math.min(gaps.length - 1, Math.floor(gaps.length * f))] : 0);
   console.log(`frames while it traced: ${gaps.length}, median ${q(0.5)} ms, 95th ${q(0.95)} ms, longest ${q(1)} ms`);
+  console.log(`page stops of 50 ms or more while it rested before (ms before switching on, ms): ${JSON.stringify(res.restStops.map(([t, d]) => [-t, d]))}`);
+  const b = res.rest.build;
+  if (b?.slices) console.log(`the model taken in at rest a slice at a time (${b.meshes} meshes, ${b.materials} materials, ${b.triangles} triangles): ${b.slices} slices over ${(b.ms / 1000).toFixed(2)} s, the longest ${b.longest} ms; those over twice their time (step, ms): ${JSON.stringify(b.long)}`);
   console.log(`page stops of 50 ms or more from switching on to finished (ms after switching on, ms): ${JSON.stringify(run.stops)}`);
   console.log(`events (ms after switching on): ${JSON.stringify(run.events)}`);
   console.log(`samples (count, ms, tiles across, tiles a frame): ${JSON.stringify(run.samples.slice(0, 24))}${run.samples.length > 24 ? ' ...' : ''}`);
   if (errs.length) console.log(`errors: ${JSON.stringify(errs.slice(0, 10))}`);
+  if (restText) console.log(`CPU profile while it rested before switching on (${out}-rest.cpuprofile):\n${restText}`);
   await page.evaluate(async (was) => { const { P, Set } = window.__kerfDbg; try { Set.updateSettings({ photoreal: false, ...(was ? { quality: was } : {}) }); await P.closeProject(); await P.deleteProject(window.__project); } catch {} }, quality).catch(() => {});
   await ctx.close();
   if (browser) await browser.close();

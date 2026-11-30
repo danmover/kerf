@@ -148,7 +148,11 @@ export class ShaderQueue {
         const shaders = [...this.uncompiled].filter(([, of]) => of === p).map(([s]) => s);
         const h: Held = { shaders, drop: shaders.filter((s) => this.dropped.delete(s)), urgent: urgentNow };
         if (holding > 0 && Number.isFinite(this.limit)) {
-          if (this.room(h.urgent)) return this.send(p, h);
+          if (this.room(h.urgent)) {
+            this.send(p, h);
+            this.look();
+            return;
+          }
           this.held.set(p, h);
           this.heldBack++;
           this.most = Math.max(this.most, this.held.size);
@@ -160,6 +164,7 @@ export class ShaderQueue {
         real(p);
         for (const s of h.drop) this.real.drop(s);
         this.flying.set(p, { at: this.now(), urgent: true });
+        this.look();
       };
     });
     wrap("deleteShader", (real) => {
@@ -293,7 +298,9 @@ export class ShaderQueue {
   /** This program is about to be used or asked about: its build cannot wait any longer. */
   private need(p: WebGLProgram) {
     const h = this.held.get(p);
-    if (h) this.send(p, h);
+    if (!h) return;
+    this.send(p, h);
+    this.look();
   }
 
   /**
@@ -345,13 +352,30 @@ export class ShaderQueue {
     this.look();
   }
 
-  /** While builds are held back, the card is asked again and again whether it has room: soon after it had, later and later while it has not. */
+  /**
+   * While builds are held back, the card is asked again and again whether it has room: soon after it had, later and
+   * later while it has not. While it has builds, whether they are done, so each is seen done when it is (onBuilt) even
+   * with no frames drawn to ask (a resting view draws none).
+   */
   private look() {
-    if (this.timer !== null || !this.held.size) return;
+    if (this.timer !== null || (!this.held.size && !this.watched())) return;
     this.timer = this.later(() => {
       this.timer = null;
+      this.sweep();
       this.wait = this.give() ? LOOK_FIRST_MS : Math.min(LOOK_LONGEST_MS, this.wait * 2);
       this.look();
     }, this.wait);
+  }
+
+  /** Builds with the card lately, and not seen done: looked after (a build silent for long is not). */
+  private watched(): boolean {
+    const now = this.now();
+    for (const f of this.flying.values()) if (now - f.at <= SILENT_MS) return true;
+    return false;
+  }
+
+  /** The builds the card has finished, noted as done. */
+  private sweep() {
+    for (const p of [...this.flying.keys()]) if (this.real.param(p, COMPLETION_STATUS_KHR)) this.landed(p);
   }
 }

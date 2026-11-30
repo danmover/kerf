@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import * as THREE from "three";
 import { MeshBVH, SAH, type MeshBVHOptions } from "three-mesh-bvh";
-import { flatten, placeBox, type ShapeTree } from "../src/ui/viewport/render/flatBvh";
+import { flatten, flattenInSlices, placeBox, type ShapeTree } from "../src/ui/viewport/render/flatBvh";
 
 /** three-mesh-bvh's options, with `indirect` (in the library, missing from its types) */
 const INDIRECT = { strategy: SAH, maxLeafTris: 1, indirect: true } as MeshBVHOptions;
@@ -68,6 +68,29 @@ describe("one BVH from a BVH per shape (photoreal)", () => {
     expect(hits).toBeGreaterThan(30);
     // every triangle is in the tree once
     expect([...indirect].sort((x, y) => x - y)).toEqual(Array.from({ length: idx.length / 3 }, (_, i) => i));
+  });
+
+  it("puts the same tree together a slice at a time, a large shape's nodes over several", async () => {
+    // over 32768 nodes: a copy of it is written in runs
+    const big = new THREE.SphereGeometry(3, 160, 120);
+    const small = new THREE.BoxGeometry(1, 2, 3, 2, 2, 2);
+    const trees = [shapeTree(big), shapeTree(small)];
+    const tris = [big.index!.count / 3, small.index!.count / 3];
+    let triStart = 0;
+    const placed = [0, 1, 0, 1, 1].map((k, i) => {
+      const m = new THREE.Matrix4().compose(new THREE.Vector3(i * 9, -i, i * 0.5), new THREE.Quaternion().setFromEuler(new THREE.Euler(i, 2 * i, 0.3)), new THREE.Vector3(1, i === 2 ? -1 : 1, 1));
+      const p = { tree: trees[k], triStart, matrix: m.elements };
+      triStart += tris[k];
+      return p;
+    });
+    const once = flatten(placed);
+    let checks = 0;
+    const slices = await flattenInSlices(placed, async () => {
+      checks++;
+    });
+    expect(checks).toBeGreaterThan(placed.length);
+    expect(Buffer.from(slices.root).equals(Buffer.from(once.root))).toBe(true);
+    expect(Array.from(slices.indirect)).toEqual(Array.from(once.indirect));
   });
 
   it("keeps a turned box round everything the box held", () => {

@@ -490,6 +490,8 @@ export class SceneController {
   private photoWarm = 0;
   /** photoreal was switched on lately here: its scene is kept ready at rest (preparePhoto) */
   private photoUsed = photoUser();
+  /** a scene made ready at rest waits while the view draws: it is built a slice at a time between frames otherwise */
+  private photoHold = () => !this.asleep;
   /** the GPU is emulated in software (SwiftShader, llvmpipe): far too slow to path trace */
   private softwareGL = false;
   private sketching = false;
@@ -1104,6 +1106,7 @@ export class SceneController {
         if (this.disposed || this.photo || this.photoError || this.contextLost) return;
         this.photo = new m.PhotoRenderer(this.renderer, this.camera);
         this.photo.quality = this.photoQuality();
+        this.photo.holdAhead = this.photoHold;
         this.photoOffAt = performance.now();
         // switched on while it loaded
         if (this.render$.photoreal) this.changed = true;
@@ -4594,6 +4597,7 @@ export class SceneController {
           if (this.disposed || !this.render$.photoreal || this.photo || this.photoError) return;
           this.photo = new m.PhotoRenderer(this.renderer, this.camera);
           this.photo.quality = this.photoQuality();
+          this.photo.holdAhead = this.photoHold;
           this.changed = true;
         })
         .catch((e) => {

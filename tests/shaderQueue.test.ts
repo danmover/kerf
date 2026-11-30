@@ -360,6 +360,24 @@ describe("the queue of shader builds", () => {
     expect(built.map((x) => x[0])).toEqual(["a", "b", "d"]);
   });
 
+  it("sees a build done when it is, with no frame drawn to ask (a resting view draws none)", () => {
+    const c = card(1);
+    const built: [string, number][] = [];
+    c.q.onBuilt = (p, _at, ms) => built.push([(p as unknown as P).name, ms]);
+    // met at a draw: built at once, and nothing asks about it after
+    const a = c.make("a");
+    c.pass(300);
+    expect(built).toEqual([]);
+    a.done = true;
+    c.pass(60);
+    expect(built.map((b) => b[0])).toEqual(["a"]);
+    expect(built[0][1]).toBeGreaterThanOrEqual(300);
+    expect(built[0][1]).toBeLessThanOrEqual(348);
+    // and with nothing out, no more looks
+    c.pass(1000);
+    expect(c.timers.length).toBe(0);
+  });
+
   it("forgets everything when the card was reset", () => {
     const c = card(1);
     const [, p2] = holdingBuilds(() => ["a", "b"].map(c.make));

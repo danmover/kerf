@@ -80,16 +80,43 @@ function eventReader(onEvent) {
   };
 }
 
-/** The events busyOf reads, each cut down to what it reads of it. */
+/** The events busyOf and keyWindows read, each cut down to what they read of it. */
 function busyEvents() {
   const events = [];
   const read = eventReader((e) => {
-    if (e.ph === 'M' ? e.name === 'thread_name' : e.ph === 'X' || e.ph === 'B' || e.ph === 'E') events.push({ ph: e.ph, name: e.name, ts: e.ts, dur: e.dur, pid: e.pid, tid: e.tid, args: e.ph === 'M' ? e.args : undefined });
+    const marks = (e.ph === 'I' || e.ph === 'i' || e.ph === 'X') && e.name === 'TimeStamp';
+    if (!(e.ph === 'M' ? e.name === 'thread_name' : e.ph === 'X' || e.ph === 'B' || e.ph === 'E' || marks)) return;
+    const args = e.ph === 'M' ? e.args : marks ? { message: e.args?.data?.message } : e.name === 'EventDispatch' ? { type: e.args?.data?.type } : undefined;
+    events.push({ ph: e.ph, name: e.name, ts: e.ts, dur: e.dur, pid: e.pid, tid: e.tid, args });
   });
   return { events, read };
 }
 
-function busyOf(raw, frames) {
+/**
+ * The stretches of a trace from each input marked by console.timeStamp(`mark`) (the next keydown on the page's main
+ * thread after it) to the end of the first commit after that input: the work that answered it in its first frame.
+ */
+function keyWindows(raw, mark = 'kerf-key') {
+  const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  const events = Array.isArray(parsed) ? parsed : parsed.traceEvents;
+  const names = new Map();
+  for (const e of events) if (e.ph === 'M' && e.name === 'thread_name') names.set(`${e.pid}:${e.tid}`, e.args?.name ?? '');
+  const count = new Map();
+  for (const e of events) { const k = `${e.pid}:${e.tid}`; if (names.get(k) === 'CrRendererMain') count.set(k, (count.get(k) || 0) + 1); }
+  const main = [...count].sort((a, b) => b[1] - a[1])[0]?.[0];
+  const mine = events.filter((e) => `${e.pid}:${e.tid}` === main).sort((a, b) => a.ts - b.ts);
+  const out = [];
+  for (const m of mine.filter((e) => e.name === 'TimeStamp' && (e.args?.message ?? e.args?.data?.message) === mark)) {
+    const key = mine.find((e) => e.ts > m.ts && e.name === 'EventDispatch' && (e.args?.type ?? e.args?.data?.type) === 'keydown');
+    const commit = key && mine.find((e) => e.ts > key.ts && e.name === 'Commit' && e.dur > 0);
+    if (commit) out.push([key.ts, commit.ts + commit.dur]);
+  }
+  return out;
+}
+
+/** Where the page's threads spent their time, a frame (of `frames`); with `windows` ([from, to] in the trace's time),
+ * only within those, a window. */
+function busyOf(raw, frames, windows = null) {
   const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
   const events = Array.isArray(parsed) ? parsed : parsed.traceEvents;
   const names = new Map();
@@ -107,6 +134,11 @@ function busyOf(raw, frames) {
     else if (e.ph === 'B') { if (!open.has(k)) open.set(k, []); open.get(k).push(e); }
     else if (e.ph === 'E') { const b = open.get(k)?.pop(); if (b && e.ts > b.ts) x = { name: b.name, a: b.ts, b: e.ts }; }
     if (!x) continue;
+    if (windows) {
+      const w = windows.find(([a, b]) => x.a < b && x.b > a);
+      if (!w) continue;
+      x = { name: x.name, a: Math.max(x.a, w[0]), b: Math.min(x.b, w[1]) };
+    }
     if (!by.has(k)) by.set(k, { name: n, spans: [], view: [], swap: [], all: [] });
     const t = by.get(k);
     t.spans.push([x.a, x.b]);
@@ -144,7 +176,7 @@ function busyOf(raw, frames) {
     // the busiest thread of that name (a second renderer or a spare thread is idle)
     const ts = [...by.values()].filter((t) => t.name === n).map((t) => ({ t, busy: union(t.spans), view: union(t.view), swap: union(t.swap) })).sort((a, b) => b.busy - a.busy);
     if (!ts.length) continue;
-    const per = (ms) => +(ms / Math.max(1, frames)).toFixed(2);
+    const per = (ms) => +(ms / Math.max(1, windows ? windows.length : frames)).toFixed(2);
     out[n] = { busyMsAFrame: per(ts[0].busy), ...(n === 'CrRendererMain' ? { viewFramesMsAFrame: per(ts[0].view) } : { swapAndPresentMsAFrame: per(ts[0].swap) }) };
     // what a frame's time on the thread was spent in, the 14 largest (ms a frame)
     const self = [...selfByName(ts[0].t.all)].sort((x, y) => y[1] - x[1]).slice(0, 14);
@@ -153,4 +185,4 @@ function busyOf(raw, frames) {
   return out;
 }
 
-module.exports = { busiest, eventReader, busyEvents, busyOf };
+module.exports = { busiest, eventReader, busyEvents, busyOf, keyWindows };

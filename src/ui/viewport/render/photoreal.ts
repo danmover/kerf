@@ -25,11 +25,15 @@
 // The scene's BVH is built in a worker, so a big model doesn't stall the app.
 
 import * as THREE from "three";
-import { MeshBVH, type MeshBVHOptions } from "three-mesh-bvh";
+import { MeshBVH, SAH, type MeshBVHOptions } from "three-mesh-bvh";
 import { PathTracingSceneGenerator, ShapedAreaLight, WebGLPathTracer, type BVHWorker } from "three-gpu-pathtracer";
 import { RenderTarget2DArray } from "three-gpu-pathtracer/src/uniforms/RenderTarget2DArray.js";
+import { CubeToEquirectGenerator } from "three-gpu-pathtracer/src/utils/CubeToEquirectGenerator.js";
 import { Detail, type Appearance } from "./appearance";
-import { flatten, type ShapeTree } from "./flatBvh";
+import { useStoredBlueNoise } from "./blueNoise";
+import { flatten, flattenInSlices, type ShapeTree } from "./flatBvh";
+import { environmentInSlices, environmentToWork, setEnvironment, type EnvReady } from "./photoEnv";
+import { drain, mergeScene, packScene, sliced, Slicer, SlicesStopped, uploadScene, type SceneUniforms, type SlicePriority } from "./photoScene";
 import { detailMaps, releaseDetailMaps, ROUGH_MAP_MEAN } from "./detailTextures";
 import { LOOK_TEXELS, MARKS, NOISE, noiseBlock } from "./partShader";
 
@@ -308,12 +312,24 @@ export function partRows(geometry: THREE.BufferGeometry, copies: { row: Float32A
   if (!col || !index || col.itemSize !== 4) return null;
   const w = col.array;
   const ix = index.array;
+  copies.forEach((c, k) => {
+    const row = partRow(c.row, k);
+    for (let i = c.triStart * 3, end = (c.triStart + c.tris) * 3; i < end; i++) w[ix[i] * 4 + 3] = row;
+  });
+  col.needsUpdate = true;
+  return partTable(copies);
+}
+
+/** The row of the k-th copy's marks in the parts' table (partTable): 0, the empty row, for a copy without a look row. */
+export const partRow = (row: Float32Array | null | undefined, k: number) => (row && row.length >= LOOK_TEXELS * 4 ? k + 1 : 0);
+
+/** The parts' table the tracer draws the marks from: a row for each copy with a look row (partRow), after an empty one. */
+export function partTable(copies: { row: Float32Array | null; matrix: THREE.Matrix4 }[]): Float32Array<ArrayBuffer> {
   const data = new Float32Array((copies.length + 1) * PART_TEXELS * 4);
   const e = new THREE.Matrix3();
   const ax = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
   copies.forEach((c, k) => {
-    const row = c.row && c.row.length >= LOOK_TEXELS * 4 ? k + 1 : 0;
-    for (let i = c.triStart * 3, end = (c.triStart + c.tris) * 3; i < end; i++) w[ix[i] * 4 + 3] = row;
+    const row = partRow(c.row, k);
     if (!row) return;
     e.setFromMatrix4(c.matrix);
     const m = e.elements;
@@ -329,7 +345,6 @@ export function partRows(geometry: THREE.BufferGeometry, copies: { row: Float32A
     data[o + 3] = c.row![15];
     data.set(c.row!.subarray(16, 40), o + 12);
   });
-  col.needsUpdate = true;
   return data;
 }
 
@@ -455,6 +470,9 @@ function readCode(x: number): { hand: number; starts: number; turns: number } | 
   return { hand: Math.sign(x), starts: Math.max(1, starts), turns: ax - form * 65536 - starts * 4096 };
 }
 
+/** faces made between yields, in boxSteps and threadSteps (about a millisecond's work) */
+const FACES_A_RUN = 2048;
+
 /**
  * Copy a mesh into one the path tracer can texture: unindexed, with UVs in
  * tile units projected onto each triangle's dominant plane (top faces run
@@ -463,6 +481,11 @@ function readCode(x: number): { hand: number; starts: number; turns: number } | 
  * when nothing is left.
  */
 export function boxProjected(src: THREE.BufferGeometry, tile: number): THREE.BufferGeometry | null {
+  return drain(boxSteps(src, tile));
+}
+
+/** boxProjected a run of faces at a time, yielding between runs (photoScene.ts sliced). */
+export function* boxSteps(src: THREE.BufferGeometry, tile: number): Generator<void, THREE.BufferGeometry | null, void> {
   const pos = src.getAttribute("position") as THREE.BufferAttribute;
   const nor = src.getAttribute("normal") as THREE.BufferAttribute;
   const index = src.getIndex();
@@ -488,6 +511,7 @@ export function boxProjected(src: THREE.BufferGeometry, tile: number): THREE.Buf
   const s = Math.SQRT1_2;
   const k = 1 / tile;
   for (let q = 0; q < count; q += 3) {
+    if (q && q % (FACES_A_RUN * 3) === 0) yield;
     const f = faces ? faces[q / 3] : q;
     const i0 = index ? index.getX(f) : f;
     const i1 = index ? index.getX(f + 1) : f + 1;
@@ -510,14 +534,15 @@ export function boxProjected(src: THREE.BufferGeometry, tile: number): THREE.Buf
       t.set(1, 0, 0);
       bt.set(0, 0, 1);
     }
-    const vs = [i0, i1, i2];
     // on a rounded edge the smooth vertex normals can lie along the projected
     // u axis; the path tracer builds its bitangent as cross(normal, tangent),
     // so lead with the v axis there instead
-    let lead = t;
-    for (const vi of vs) if (Math.abs(n.fromBufferAttribute(nor, vi).dot(t)) > 0.9) lead = bt;
+    const lead =
+      Math.abs(n.fromBufferAttribute(nor, i0).dot(t)) > 0.9 || Math.abs(n.fromBufferAttribute(nor, i1).dot(t)) > 0.9 || Math.abs(n.fromBufferAttribute(nor, i2).dot(t)) > 0.9
+        ? bt
+        : t;
     for (let j = 0; j < 3; j++) {
-      const vi = vs[j];
+      const vi = j === 0 ? i0 : j === 1 ? i1 : i2;
       const o = q + j;
       const p = j === 0 ? a : j === 1 ? b : c;
       P[o * 3] = p.x;
@@ -555,9 +580,8 @@ export function boxProjected(src: THREE.BufferGeometry, tile: number): THREE.Buf
   g.setAttribute("normal", new THREE.BufferAttribute(Nn, 3));
   g.setAttribute("uv", new THREE.BufferAttribute(UV, 2));
   g.setAttribute("tangent", new THREE.BufferAttribute(T, 4));
+  // (no bounds worked out: the tracer's scene is never drawn by three.js, and its tree has its own)
   g.setAttribute("color", ownPoints(P));
-  g.computeBoundingBox();
-  g.computeBoundingSphere();
   return g;
 }
 
@@ -568,6 +592,11 @@ export function boxProjected(src: THREE.BufferGeometry, tile: number): THREE.Buf
  * wraps falls on a whole pitch. Null when the mesh draws no thread.
  */
 export function threadProjected(src: THREE.BufferGeometry): THREE.BufferGeometry | null {
+  return drain(threadSteps(src));
+}
+
+/** threadProjected a run of faces at a time, yielding between runs. */
+export function* threadSteps(src: THREE.BufferGeometry): Generator<void, THREE.BufferGeometry | null, void> {
   const faces = threadFaces(src);
   if (!faces) return null;
   const pos = src.getAttribute("position") as THREE.BufferAttribute;
@@ -590,17 +619,21 @@ export function threadProjected(src: THREE.BufferGeometry): THREE.BufferGeometry
   const uv = [0, 0, 0, 0, 0, 0];
   let o = 0;
   for (const f of faces) {
-    const vs = [0, 1, 2].map((j) => (index ? index.getX(f + j) : f + j));
-    const code = readCode(thr.getX(vs[0]))!;
+    if (o && o % (FACES_A_RUN * 3) === 0) yield;
+    const v0 = index ? index.getX(f) : f;
+    const v1 = index ? index.getX(f + 1) : f + 1;
+    const v2 = index ? index.getX(f + 2) : f + 2;
+    const code = readCode(thr.getX(v0))!;
     let u0 = 0;
     for (let j = 0; j < 3; j++) {
-      p[j].fromBufferAttribute(pos, vs[j]);
-      let u = Math.atan2(thr.getW(vs[j]), thr.getZ(vs[j])) / (2 * Math.PI);
+      const vj = j === 0 ? v0 : j === 1 ? v1 : v2;
+      p[j].fromBufferAttribute(pos, vj);
+      let u = Math.atan2(thr.getW(vj), thr.getZ(vj)) / (2 * Math.PI);
       // the turn unwrapped across the face, so it doesn't jump at the seam
       if (j === 0) u0 = u;
       else u += Math.round(u0 - u);
       uv[j * 2] = u;
-      uv[j * 2 + 1] = thr.getY(vs[j]) + code.hand * code.starts * u;
+      uv[j * 2 + 1] = thr.getY(vj) + code.hand * code.starts * u;
     }
     // the map's u and v directions on the face, to lay its tangents along
     e1.subVectors(p[1], p[0]);
@@ -616,7 +649,7 @@ export function threadProjected(src: THREE.BufferGeometry): THREE.BufferGeometry
       tv.copy(e2).multiplyScalar(du1).addScaledVector(e1, -du2).divideScalar(det);
     }
     for (let j = 0; j < 3; j++) {
-      const vi = vs[j];
+      const vi = j === 0 ? v0 : j === 1 ? v1 : v2;
       P[o * 3] = p[j].x;
       P[o * 3 + 1] = p[j].y;
       P[o * 3 + 2] = p[j].z;
@@ -648,9 +681,8 @@ export function threadProjected(src: THREE.BufferGeometry): THREE.BufferGeometry
   g.setAttribute("normal", new THREE.BufferAttribute(Nn, 3));
   g.setAttribute("uv", new THREE.BufferAttribute(UV, 2));
   g.setAttribute("tangent", new THREE.BufferAttribute(T, 4));
+  // (no bounds worked out: the tracer's scene is never drawn by three.js, and its tree has its own)
   g.setAttribute("color", ownPoints(P));
-  g.computeBoundingBox();
-  g.computeBoundingSphere();
   return g;
 }
 
@@ -756,6 +788,11 @@ interface Internals {
   _generator: PathTracingSceneGenerator;
   _colorBackground?: THREE.Texture | null;
   _internalBackground?: THREE.Texture | null;
+  /** what setScene leaves (WebGLPathTracer._updateFromResults), set by buildInSlices in its place */
+  _materials: THREE.Material[] | null;
+  _previousScene: THREE.Object3D | null;
+  scene: THREE.Object3D | null;
+  camera: THREE.Camera | null;
 }
 
 /** What a BVH worker sends back (bvh.worker.ts). */
@@ -835,13 +872,14 @@ class BVHBuilder implements BVHWorker {
     });
   }
 
-  async generate(geometry: THREE.BufferGeometry, options: MeshBVHOptions = {}): Promise<MeshBVH> {
+  /** `s`: the scene's tree put together a slice at a time (photoScene.ts) */
+  async generate(geometry: THREE.BufferGeometry, options: MeshBVHOptions = {}, s?: Slicer): Promise<MeshBVH> {
     if (this.closed) throw new Error("the BVH worker is closed");
     const t0 = performance.now();
     const copies = this.copies(geometry);
     // (numbered before the build: the library uploads the colours once it has the tree)
     this.rows = copies ? partRows(geometry, copies) : null;
-    const bvh = copies ? await this.flat(geometry, copies, options) : await this.whole(geometry, options);
+    const bvh = copies ? await this.flat(geometry, copies, options, s) : await this.whole(geometry, options);
     geometry.boundingBox = bvh.getBoundingBox(new THREE.Box3());
     this.last.ms = Math.round(performance.now() - t0);
     this.last.flat = !!copies;
@@ -876,7 +914,7 @@ class BVHBuilder implements BVHWorker {
   }
 
   /** The scene's tree from its shapes' trees: the shapes not built yet are built first, shared out over the workers. */
-  private async flat(geometry: THREE.BufferGeometry, copies: Copy[], options: MeshBVHOptions): Promise<MeshBVH> {
+  private async flat(geometry: THREE.BufferGeometry, copies: Copy[], options: MeshBVHOptions, s?: Slicer): Promise<MeshBVH> {
     const want = new Map<string, Copy>();
     for (const c of copies) if (!this.trees.has(c.key)) want.set(c.key, c);
     const todo = [...want.values()].sort((a, b) => b.tris - a.tris);
@@ -886,26 +924,35 @@ class BVHBuilder implements BVHWorker {
     // biggest first, each to the least busy worker
     const load = new Array(count).fill(0);
     const opts = { strategy: options.strategy, maxLeafTris: options.maxLeafTris, indirect: true };
-    await Promise.all(
-      todo.map((c) => {
-        let w = 0;
-        for (let k = 1; k < count; k++) if (load[k] < load[w]) w = k;
-        load[w] += c.tris;
-        const g = c.geometry;
-        // copies: the live view keeps drawing with these
-        const position = Float32Array.from(g.getAttribute("position").array as ArrayLike<number>);
-        const index = g.index ? Uint32Array.from(g.index.array as ArrayLike<number>) : null;
-        return this.run(this.workers[w], position, index, opts).then((d) => {
-          const s = d.serialized;
-          if (s.roots.length !== 1 || !s.indirectBuffer) throw new Error("a shape's BVH came back in pieces");
-          this.trees.set(c.key, { root: s.roots[0], indirect: s.indirectBuffer });
-        });
-      }),
-    );
+    const jobs: Promise<void>[] = [];
+    for (const c of todo) {
+      // (a slice ends between shapes: each is copied to go)
+      if (s) await s.check();
+      let w = 0;
+      for (let k = 1; k < count; k++) if (load[k] < load[w]) w = k;
+      load[w] += c.tris;
+      const g = c.geometry;
+      // copies: the live view keeps drawing with these
+      const pa = g.getAttribute("position").array;
+      const position = pa instanceof Float32Array ? pa.slice() : Float32Array.from(pa as ArrayLike<number>);
+      const ia = g.index?.array;
+      const index = !ia ? null : ia instanceof Uint32Array ? ia.slice() : new Uint32Array(ia as ArrayLike<number>);
+      const job = this.run(this.workers[w], position, index, opts).then((d) => {
+        const t = d.serialized;
+        if (t.roots.length !== 1 || !t.indirectBuffer) throw new Error("a shape's BVH came back in pieces");
+        this.trees.set(c.key, { root: t.roots[0], indirect: t.indirectBuffer });
+      });
+      // (handled here too, while later shapes are still being sent: Promise.all below has it)
+      job.catch(() => {});
+      jobs.push(job);
+    }
+    const all = Promise.all(jobs);
+    await (s ? s.wait(all) : all);
     // shapes the scene no longer has
     const used = new Set(copies.map((c) => c.key));
     for (const k of [...this.trees.keys()]) if (!used.has(k)) this.trees.delete(k);
-    const { root, indirect } = flatten(copies.map((c) => ({ tree: this.trees.get(c.key)!, triStart: c.triStart, matrix: c.matrix.elements })));
+    const placed = copies.map((c) => ({ tree: this.trees.get(c.key)!, triStart: c.triStart, matrix: c.matrix.elements }));
+    const { root, indirect } = s ? await flattenInSlices(placed, () => s.check()) : flatten(placed);
     this.last.shapes = used.size;
     this.last.built = todo.length;
     this.last.builtTris = tris;
@@ -1019,6 +1066,22 @@ export class PhotoRenderer {
   private lastProj = new THREE.Matrix4();
   private linearOk: boolean;
   private builder: BVHBuilder | null = null;
+  /** what the next build makes the scene from: with the workers, the scene is made as the build's first part, a slice at a time (buildInSlices) */
+  private pending: { parts: PhotoPart[]; st: PhotoStage } | null = null;
+  /** the running build's slices */
+  private slicer: Slicer | null = null;
+  /** the running build was asked for ahead of time, at rest (prepare), not by the view switched on (render) */
+  private ahead = false;
+  /** set by the view: true while it is busy drawing, when a build made ahead of time waits for it */
+  holdAhead: (() => boolean) | null = null;
+  /** dispose was called: a build stops at its next slice */
+  private disposed = false;
+  /** what draws the set's cube out flat for its light to be worked out (photoEnv.ts), its shader kept for the next set */
+  private equirect: CubeToEquirectGenerator | null = null;
+  /** the set's light could not be worked out in slices once: the library's own from then on */
+  private envAtOnce = false;
+  /** how the last build in slices went, for diagnostics: how long it took, its longest slice (ms), how many there were and the long ones */
+  lastBuild: { ms: number; longest: number; slices: number; long: [string, number][]; meshes?: number; materials?: number; triangles?: number } = { ms: 0, longest: 0, slices: 0, long: [] };
   /** the material's texture arrays: render targets, which only free with the target itself */
   private arrays: RenderTarget2DArray[];
   /** the BVH is being built in the worker */
@@ -1047,6 +1110,8 @@ export class PhotoRenderer {
     private renderer: THREE.WebGLRenderer,
     private camera: THREE.PerspectiveCamera,
   ) {
+    // the library's blue noise from a stored table, not generated for each tracer (blueNoise.ts)
+    useStoredBlueNoise();
     this.pt = new WebGLPathTracer(renderer);
     this.pt.renderToCanvas = false;
     this.pt.renderDelay = 0;
@@ -1184,7 +1249,9 @@ export class PhotoRenderer {
     const sig = signature(parts, st);
     if (sig !== this.sig) {
       this.sig = sig;
-      this.rebuild(parts, st);
+      // with the workers, as the build's first part (buildInSlices)
+      if (this.builder) this.pending = { parts, st };
+      else this.rebuild(parts, st);
       this.needScene = true;
       restart = true;
     }
@@ -1217,46 +1284,55 @@ export class PhotoRenderer {
   }
 
   /**
-   * The scene, the set and the materials brought up to date for the next sample (the scene's BVH built on the
-   * workers, which takes a while): false while that build runs.
+   * The scene, the set and the materials brought up to date for the next sample (the scene built a slice at a time, its
+   * BVH on the workers, which takes a while): false while that build runs. `kind`: asked for ahead of time at rest
+   * (prepare), or by the view switched on (render), when someone waits for it.
    */
-  private update(): boolean {
+  private update(kind: "rest" | "on"): boolean {
     const pt = this.pt;
     pt.renderScale = this.quality.scale;
     pt.bounces = this.quality.bounces;
+    this.ahead = kind === "rest";
     // a scene that changes mid-build is built again once this one lands
-    if (this.building) return false;
+    if (this.building) {
+      // (switched on meanwhile: the slices run longer, and sooner)
+      if (this.slicer) slicing(this.slicer, kind);
+      return false;
+    }
     if (this.needScene) {
-      // setScene brings the materials, lights, environment and camera up to date too
-      this.needScene = this.needStage = this.needCamera = this.needMaterials = false;
-      // the library adds a group for each mesh to its merged geometry at every build, and never clears them
-      (this.inner._generator as unknown as { geometry?: THREE.BufferGeometry }).geometry?.clearGroups();
+      this.needScene = false;
       if (this.builder) {
         this.building = true;
-        this.builder.scene = this.scene;
-        pt.setSceneAsync(this.scene, this.camera)
-          .then(
-            () => {
-              this.linearTargets();
-              this.takeRows(this.builder?.rows ?? null);
-            },
-            (e) => {
-              console.warn("Photoreal: the BVH worker failed, building on the main thread", e);
-              this.builder?.dispose();
-              this.builder = null;
-              // the failed build left the generator holding a broken promise and arrays sent to the worker
-              this.inner._generator = new PathTracingSceneGenerator();
-              this.needScene = true;
-            },
-          )
-          .finally(() => {
-            this.building = false;
-          });
+        const s = (this.slicer = new Slicer(REST_SLICE_MS, () => this.disposed, "background", () => this.ahead && !!this.holdAhead?.()));
+        slicing(s, kind);
+        void this.buildInSlices(s).finally(() => {
+          this.building = false;
+          this.slicer = null;
+        });
         return false;
       }
+      // without the workers: all at once, by the library (setScene brings the materials, lights, environment and camera
+      // up to date too)
+      const job = this.pending;
+      this.pending = null;
+      if (job) this.rebuild(job.parts, job.st);
+      this.needStage = this.needCamera = this.needMaterials = false;
+      // the library adds a group for each mesh to its merged geometry at every build, and never clears them
+      (this.inner._generator as unknown as { geometry?: THREE.BufferGeometry }).geometry?.clearGroups();
       pt.setScene(this.scene, this.camera);
       this.linearTargets();
       this.takeRows(null);
+    }
+    if (this.needStage && !this.envAtOnce && environmentToWork(pt)) {
+      // a new set: its light worked out a slice at a time, as a build is (the picture stays as it was meanwhile)
+      this.building = true;
+      const s = (this.slicer = new Slicer(REST_SLICE_MS, () => this.disposed, "background", () => this.ahead && !!this.holdAhead?.()));
+      slicing(s, kind);
+      void this.stageInSlices(s).finally(() => {
+        this.building = false;
+        this.slicer = null;
+      });
+      return false;
     }
     if (this.needStage) {
       pt.updateEnvironment();
@@ -1271,6 +1347,150 @@ export class PhotoRenderer {
   }
 
   /**
+   * The scene built for the tracer a slice at a time, the page going on between the slices (photoScene.ts): the parts'
+   * shapes made for it (rebuild), merged, its BVH put together from each shape's own (built on the workers), all of it
+   * written into the tracer's textures, the camera, materials, set and lights brought up to date as the library's
+   * setScene does, and the textures sent to the graphics card. The library built the same in two runs, each of which
+   * held the page for over a second on a large design. A scene mergeScene can't take is left to the library.
+   */
+  private async buildInSlices(s: Slicer) {
+    const t0 = performance.now();
+    const job = this.pending;
+    this.pending = null;
+    let made = !job;
+    try {
+      if (job) {
+        s.at = "shapes";
+        await sliced(this.rebuildSteps(job.parts, job.st), s);
+        made = true;
+        // the new looks' bumps faded for the camera as it is
+        this.fadeDetail(job.st);
+      }
+      const builder = this.builder;
+      if (!builder) throw new Error("the BVH worker is closed");
+      const scene = this.scene;
+      scene.updateMatrixWorld(true);
+      this.camera.updateMatrixWorld();
+      s.at = "merge";
+      const merged = await mergeScene(scene, s, (m, k) => partRow(m.userData.kerfRow as Float32Array | undefined, k));
+      if (!merged) {
+        await s.next();
+        await this.libraryBuild(builder);
+        return;
+      }
+      builder.scene = scene;
+      s.at = "bvh";
+      // (the library's options: its trees are indirect, the triangles left in place)
+      const bvh = await builder.generate(merged.geometry, { strategy: SAH, maxLeafTris: 1, indirect: true } as MeshBVHOptions, s);
+      await s.next();
+      s.at = "pack";
+      const m = this.inner._pathTracer.material.uniforms;
+      const u: SceneUniforms = { bvh: m.bvh.value, attributesArray: m.attributesArray.value, materialIndexAttribute: m.materialIndexAttribute.value };
+      await packScene(u, merged, bvh, s);
+      // what setScene leaves, then the rest of it (WebGLPathTracer._updateFromResults), a slice each
+      const inner = this.inner;
+      inner._materials = merged.materials;
+      inner._previousScene = inner.scene = scene;
+      inner.camera = this.camera;
+      await s.next();
+      s.at = "camera";
+      this.needCamera = false;
+      this.pt.updateCamera();
+      await s.next();
+      s.at = "materials";
+      this.needMaterials = false;
+      this.pt.updateMaterials();
+      await s.next();
+      await this.takeStage(s);
+      this.linearTargets();
+      this.takeRows(partTable(merged.meshes.map((x) => ({ row: (x.userData.kerfRow as Float32Array | undefined) ?? null, matrix: x.matrixWorld }))));
+      s.at = "upload";
+      await uploadScene(this.renderer, u, s);
+      s.end();
+      this.lastBuild = {
+        ms: Math.round(performance.now() - t0),
+        longest: Math.round(s.longest * 10) / 10,
+        slices: s.slices,
+        long: s.long,
+        meshes: merged.meshes.length,
+        materials: merged.materials.length,
+        triangles: merged.geometry.index!.count / 3,
+      };
+    } catch (e) {
+      if (e instanceof SlicesStopped || this.disposed) return;
+      console.warn("Photoreal: the BVH worker failed, building on the main thread", e);
+      // (a scene not made yet is made by the library's build; a newer one waiting is made instead)
+      if (!made) this.pending ??= job;
+      this.builder?.dispose();
+      this.builder = null;
+      // the failed build may have left the generator holding a broken promise and arrays sent to the worker
+      this.inner._generator = new PathTracingSceneGenerator();
+      this.needScene = true;
+    }
+  }
+
+  /**
+   * The set taken in as WebGLPathTracer.updateEnvironment and updateLights take it, a new set's light from all round
+   * worked out a slice at a time (photoEnv.ts); left for the next update when the set changes meanwhile.
+   */
+  private async takeStage(s: Slicer) {
+    s.at = "set";
+    this.needStage = false;
+    const pt = this.pt;
+    const env = this.scene.environment;
+    let ready: EnvReady | null = null;
+    if (!this.envAtOnce && environmentToWork(pt)) {
+      this.equirect ??= new CubeToEquirectGenerator(this.renderer);
+      try {
+        ready = await environmentInSlices(this.renderer, this.equirect, env as THREE.CubeTexture, s);
+      } catch (e) {
+        if (e instanceof SlicesStopped || this.disposed) throw e;
+        console.warn("Photoreal: the set's light could not be worked out a slice at a time; working it out at once", e);
+        this.envAtOnce = true;
+      }
+      if (ready && this.scene.environment !== env) {
+        // another set meanwhile: that one is taken in next
+        ready.map.dispose();
+        this.needStage = true;
+        return;
+      }
+      if (ready) await s.next();
+    }
+    s.at = "set";
+    setEnvironment(pt, ready);
+    await s.next();
+    s.at = "lights";
+    pt.updateLights();
+  }
+
+  /** A new set taken in a slice at a time, the model as it was (update). */
+  private async stageInSlices(s: Slicer) {
+    try {
+      await this.takeStage(s);
+      s.end();
+    } catch (e) {
+      if (e instanceof SlicesStopped || this.disposed) return;
+      // (what is left goes the library's way at the next update)
+      console.warn("Photoreal: the set could not be taken in a slice at a time", e);
+      this.envAtOnce = true;
+      this.needStage = true;
+    }
+  }
+
+  /** The library's own build, its BVH on the workers: for a scene mergeScene can't take. */
+  private async libraryBuild(builder: BVHBuilder) {
+    this.needStage = this.needCamera = this.needMaterials = false;
+    // a generator that holds nothing of an earlier scene: the textures hold the last one built here, which it never saw
+    const gen = new PathTracingSceneGenerator();
+    gen.setBVHWorker(builder);
+    this.inner._generator = gen;
+    builder.scene = this.scene;
+    await this.pt.setSceneAsync(this.scene, this.camera);
+    this.linearTargets();
+    this.takeRows(builder.rows);
+  }
+
+  /**
    * Everything the first sample needs but the camera, done while the view rests before photoreal is switched on
    * (SceneController.preparePhoto), so that switching it on starts tracing at once. True when nothing is left to do;
    * call again until then (the BVH builds on the workers in the meantime).
@@ -1278,7 +1498,7 @@ export class PhotoRenderer {
   prepare(): boolean {
     // nothing is shown yet: switching on starts the image, and at once (sync)
     this.released = true;
-    return this.update() && !this.busy;
+    return this.update("rest") && !this.busy;
   }
 
   /** The model as it is was taken in and its BVH built (prepare): switching on starts tracing at once. */
@@ -1294,7 +1514,7 @@ export class PhotoRenderer {
    */
   render(frameMs?: number) {
     const pt = this.pt;
-    if (!this.update()) return false;
+    if (!this.update("on")) return false;
     if (this.needCamera) {
       pt.updateCamera();
       this.needCamera = false;
@@ -1418,10 +1638,16 @@ export class PhotoRenderer {
   }
 
   private rebuild(parts: PhotoPart[], st: PhotoStage) {
+    drain(this.rebuildSteps(parts, st));
+  }
+
+  /** The parts as the path tracer takes them, a part (or a run of a large part's faces) at a time. */
+  private *rebuildSteps(parts: PhotoPart[], st: PhotoStage): Generator<void, void, void> {
     this.parts.clear();
     const usedGeos = new Set<string>();
     const usedMats = new Set<string>();
     for (const p of parts) {
+      yield;
       if (p.material) {
         const mesh = new THREE.Mesh(p.geometry, p.material);
         mesh.matrixAutoUpdate = false;
@@ -1440,7 +1666,7 @@ export class PhotoRenderer {
       const gk = `${p.geoKey}|${m.tile.toFixed(5)}`;
       let g = this.geos.get(gk);
       if (g === undefined) {
-        g = boxProjected(p.geometry, m.tile);
+        g = yield* boxSteps(p.geometry, m.tile);
         this.geos.set(gk, g);
       }
       usedGeos.add(gk);
@@ -1450,7 +1676,7 @@ export class PhotoRenderer {
       const tk = `${p.geoKey}|thread`;
       let tg = this.geos.get(tk);
       if (tg === undefined) {
-        tg = threadProjected(p.geometry);
+        tg = yield* threadSteps(p.geometry);
         this.geos.set(tk, tg);
       }
       usedGeos.add(tk);
@@ -1518,6 +1744,9 @@ export class PhotoRenderer {
 
   /** Free everything this view put on the GPU. */
   dispose() {
+    // a build in slices stops at its next
+    this.disposed = true;
+    this.equirect?.dispose();
     // the library's own dispose() trips over a missing quad in this version,
     // and leaves the scene's data textures behind: free it all here
     const inner = this.inner;
@@ -1545,6 +1774,18 @@ export class PhotoRenderer {
     this.catcher.material.dispose();
     releaseDetailMaps();
   }
+}
+
+/**
+ * A slice of the scene's build (buildInSlices), ms: made ahead of time at rest it keeps out of the way of keys and
+ * frames (and waits while the view draws, holdAhead); with photoreal on, someone waits for it.
+ */
+const REST_SLICE_MS = 4;
+const ON_SLICE_MS = 12;
+
+function slicing(s: Slicer, kind: "rest" | "on") {
+  s.budget = kind === "on" ? ON_SLICE_MS : REST_SLICE_MS;
+  s.priority = kind === "on" ? "user-visible" : ("background" as SlicePriority);
 }
 
 /** the frame is split into at most this many tiles each way */

@@ -55,8 +55,59 @@ const area = (b: ArrayLike<number>, o: number) => {
   return x > 0 && y > 0 && z > 0 ? x * y + y * z + z * x : Math.max(0, x * y + y * z + z * x);
 };
 
+/** Where a copy's tree goes in the scene's: its first node, and its first place in the indirect buffer. */
+interface Slot {
+  copy: number;
+  at: number;
+  ind: number;
+}
+
 /** The trees of the copies, as one tree, and its indirect buffer. */
 export function flatten(list: Placed[]): { root: ArrayBuffer; indirect: Uint32Array } {
+  const steps = layOut(list);
+  let r = steps.next();
+  while (!r.done) r = steps.next();
+  const plan = r.value;
+  for (const slot of plan.slots) plan.putCopy(slot, 0, Infinity);
+  return plan.done();
+}
+
+/** The same, a slice at a time: `check` is awaited every so many nodes (photoScene.ts's Slicer). */
+export async function flattenInSlices(list: Placed[], check: () => Promise<void>): Promise<{ root: ArrayBuffer; indirect: Uint32Array }> {
+  const steps = layOut(list);
+  let r = steps.next();
+  while (!r.done) {
+    await check();
+    r = steps.next();
+  }
+  const plan = r.value;
+  const RUN = 32768;
+  for (const slot of plan.slots) {
+    const count = list[slot.copy].tree.root.byteLength / NODE;
+    for (let from = 0; from < count; from += RUN) {
+      plan.putCopy(slot, from, from + RUN);
+      await check();
+    }
+  }
+  return plan.done();
+}
+
+/** What layOut gives: where each copy's tree goes, putting one in (a run of its nodes at a time), and the whole. */
+interface Plan {
+  slots: Slot[];
+  putCopy: (slot: Slot, from: number, to: number) => void;
+  done: () => { root: ArrayBuffer; indirect: Uint32Array };
+}
+
+/** a range of copies at least this many long may stop for a slice after it is split: splitting one sorts it three times */
+const SPLIT_RUN = 64;
+
+/**
+ * The scene's tree laid out: the small tree of the copies written, and where each copy's own tree goes in it (each
+ * put in later by putCopy, a run of its nodes at a time). It yields now and then while the small tree is built
+ * (thousands of copies take tens of milliseconds).
+ */
+function* layOut(list: Placed[]): Generator<void, Plan, void> {
   const n = list.length;
   if (!n) throw new Error("flatten: no shapes");
   const boxes = new Float64Array(n * 6);
@@ -84,13 +135,21 @@ export function flatten(list: Placed[]): { root: ArrayBuffer; indirect: Uint32Ar
   let at = 0;
   let ind = 0;
 
-  const putCopy = (i: number) => {
-    const { tree, triStart, matrix: e } = list[i];
+  // each copy's place, as the small tree is laid out; its nodes are put there later (putCopy)
+  const slots: Slot[] = [];
+  const placeCopy = (i: number) => {
+    slots.push({ copy: i, at, ind });
+    ind += list[i].tree.indirect.length;
+    at += list[i].tree.root.byteLength / NODE;
+  };
+  /** The copy's nodes from `from` to `to` (its own numbering) in place, and with its first run its indirect buffer. */
+  const putCopy = (slot: Slot, from: number, to: number) => {
+    const { tree, triStart, matrix: e } = list[slot.copy];
     const sf = new Float32Array(tree.root);
     const su = new Uint32Array(tree.root);
     const sh = new Uint16Array(tree.root);
     const count = tree.root.byteLength / NODE;
-    const base = at * 8;
+    const base = slot.at * 8;
     // the world axis each of the copy's own axes mostly runs along (the split axis only orders the children)
     const axis = [0, 1, 2].map((a) => {
       const x = Math.abs(e[a * 4]);
@@ -98,12 +157,12 @@ export function flatten(list: Placed[]): { root: ArrayBuffer; indirect: Uint32Ar
       const z = Math.abs(e[a * 4 + 2]);
       return x >= y && x >= z ? 0 : y >= z ? 1 : 2;
     });
-    for (let j = 0; j < count; j++) {
+    for (let j = from, end = Math.min(count, to); j < end; j++) {
       const s = j * 8;
       const d = base + s;
       placeBox(sf.subarray(s, s + 6), e, f32, d);
       if (sh[s * 2 + 15] === LEAF) {
-        u32[d + 6] = su[s + 6] + ind;
+        u32[d + 6] = su[s + 6] + slot.ind;
         u16[d * 2 + 14] = sh[s * 2 + 14];
         u16[d * 2 + 15] = LEAF;
       } else {
@@ -111,11 +170,12 @@ export function flatten(list: Placed[]): { root: ArrayBuffer; indirect: Uint32Ar
         u32[d + 7] = axis[su[s + 7]] ?? 0;
       }
     }
+    if (from) return;
     const loc = tree.indirect;
-    for (let t = 0; t < loc.length; t++) indirect[ind + t] = loc[t] + triStart;
-    ind += loc.length;
-    at += count;
+    for (let t = 0; t < loc.length; t++) indirect[slot.ind + t] = loc[t] + triStart;
+    putDone++;
   };
+  let putDone = 0;
 
   const order = Array.from({ length: n }, (_, i) => i);
   const tmp = new Float64Array(6);
@@ -180,9 +240,9 @@ export function flatten(list: Placed[]): { root: ArrayBuffer; indirect: Uint32Ar
     return [bestAxis, lo + bestAt];
   };
 
-  const put = (lo: number, hi: number) => {
+  function* put(lo: number, hi: number): Generator<void, void, void> {
     if (hi - lo === 1) {
-      putCopy(order[lo]);
+      placeCopy(order[lo]);
       return;
     }
     const me = at * 8;
@@ -191,11 +251,19 @@ export function flatten(list: Placed[]): { root: ArrayBuffer; indirect: Uint32Ar
     for (let k = 0; k < 6; k++) f32[me + k] = tmp[k];
     const [axis, mid] = bestSplit(lo, hi);
     u32[me + 7] = axis;
-    put(lo, mid);
+    if (hi - lo >= SPLIT_RUN) yield;
+    yield* put(lo, mid);
     u32[me + 6] = at * 8;
-    put(mid, hi);
-  };
-  put(0, n);
+    yield* put(mid, hi);
+  }
+  yield* put(0, n);
   if (at !== nodes || ind !== tris) throw new Error("flatten: the tree came out the wrong size");
-  return { root: buf, indirect };
+  return {
+    slots,
+    putCopy,
+    done: () => {
+      if (putDone !== n) throw new Error("flatten: a copy's tree was left out");
+      return { root: buf, indirect };
+    },
+  };
 }
