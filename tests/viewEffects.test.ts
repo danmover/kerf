@@ -30,15 +30,17 @@ describe("part shader", () => {
     const f = shader.fragmentShader;
     const asks = /\b(fwidth|dFdx|dFdy|texture2D|texture|textureCube)\s*\(/;
     for (const name of ["kHash", "kNoise", "kNoiseG", "kThread", "kW", "kViewZ", "kChangedHere", "kSweepAt", "kDetail", "kMake", "kTangentFrame", "kPerturb"]) expect(bodyOf(f, name), name).not.toMatch(asks);
-    // in main: only on a line of its own level (the renderer's own pieces are still to be put in, and are not looked at)
+    // in main: only on a line of its own level (the renderer's own pieces are still to be put in, and are not looked
+    // at, nor are its lines in the pieces Kerf puts in itself with a change, as the lamps' loop: three's own)
     const main = bodyOf(f, "main");
+    const threes = new Set(Object.values(THREE.ShaderChunk).flatMap((c) => (typeof c === "string" ? c.split("\n").map((l) => l.trim()) : [])));
     let depth = 0;
     const inside: string[] = [];
     for (const line of main.split("\n")) {
-      if (!line.trim().startsWith("#") && !line.trim().startsWith("//") && depth > 1 && asks.test(line)) inside.push(line.trim());
+      if (!line.trim().startsWith("#") && !line.trim().startsWith("//") && depth > 1 && asks.test(line) && !threes.has(line.trim())) inside.push(line.trim());
       for (const c of line) depth += c === "{" ? 1 : c === "}" ? -1 : 0;
     }
-    expect(inside).toEqual([]);
+    expect(inside, inside.join(" / ")).toEqual([]);
     // and they are there: the part's own point, the view's, a thread's place and the scan's
     for (const taken of ["kPx = dFdx(vKObj);", "kPy = dFdy(vKObj);", "kVx = dFdx(vViewPosition);", "kVy = dFdy(vViewPosition);", "kThW = fwidth(vThread);", "vec2 kDh = vec2(dFdx(kH), dFdy(kH));"]) expect(main).toContain(taken);
     expect(main.indexOf("kPx = dFdx(vKObj);")).toBeLessThan(main.indexOf("#include <clipping_planes_fragment>"));

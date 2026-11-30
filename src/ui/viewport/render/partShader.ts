@@ -8,6 +8,8 @@
 // just failed. The part's edges get the outline that traces itself in.
 
 import * as THREE from "three";
+import { GROUND_PARS, SKY_PARS, groundUniforms, skyUniforms } from "./skyMap";
+import { IRR_H, IRR_W } from "./studio";
 import { Detail, Make, type Appearance } from "./appearance";
 
 export interface PartUniforms {
@@ -65,9 +67,8 @@ export interface PartUniforms {
   /** the part's box in its own frame: where it sat on the build plate, its lathe axis, its parting line */
   uKBox0: { value: THREE.Vector3 };
   uKBox1: { value: THREE.Vector3 };
-  /** shared by every part: the set's fill light without its shadow-casting panels (StudioEnvironments.fill), and whether to use it */
-  tFillEnv: { value: THREE.Texture | null };
-  uFillOn: { value: number };
+  /** shared by every part: the diffuse light the set gives a surface, by facing (FILL_IRR) */
+  tFillIrr: { value: THREE.Texture };
   /** shared by every part: the block of random values the finishes' noise is read from (noiseValues) */
   tNoise: { value: THREE.Data3DTexture | null };
   /** shared by every part: the looks of the lots of copies drawn together, a row each (LOOK_ROWS) */
@@ -83,6 +84,60 @@ export const BEVEL_PX = { value: new THREE.Vector2(0.002, 0.7) };
  */
 export const FILL_ENV = { value: null as THREE.Texture | null };
 export const FILL_ON = { value: 0 };
+
+/**
+ * One for all parts: the diffuse light the set gives a surface, by facing (studio.ts setIrradianceMap, written in with
+ * setFillIrradiance: the fill light, or the whole set's where it has no shadow-casting panels), summed through the
+ * cosine as the path tracer sums it. Half floats, which every graphics card filters.
+ */
+const FILL_IRR_DATA = new Uint16Array(IRR_W * IRR_H * 4);
+export const FILL_IRR = {
+  value: (() => {
+    const t = new THREE.DataTexture(FILL_IRR_DATA, IRR_W, IRR_H, THREE.RGBAFormat, THREE.HalfFloatType);
+    t.magFilter = THREE.LinearFilter;
+    t.minFilter = THREE.LinearFilter;
+    t.generateMipmaps = false;
+    // round the azimuth it wraps; from pole to pole it stops
+    t.wrapS = THREE.RepeatWrapping;
+    t.wrapT = THREE.ClampToEdgeWrapping;
+    return t;
+  })(),
+};
+
+/** Writes a set's irradiance map (studio.ts setIrradianceMap) into FILL_IRR. */
+export function setFillIrradiance(map: Float32Array) {
+  for (let k = 0; k < FILL_IRR_DATA.length; k++) FILL_IRR_DATA[k] = THREE.DataUtils.toHalfFloat(map[k] ?? 0);
+  FILL_IRR.value.needsUpdate = true;
+}
+
+/**
+ * One for all parts: for each shadow-casting lamp, in the order three.js takes the lights (the shadow-casting ones
+ * first, as the scene has them: the key, then the set's casters), the share of its light at this sample that is the
+ * lamp's own rather than its softbox's: 1 where the sample stands it on its own disc, 0 on its softbox, its own share
+ * at the middle (studio.ts LampShape). The softboxes are in the set the parts' reflections come from: a smooth finish
+ * takes a lamp's highlight only for the lamp's own share (the reflection has the softbox, shape and all), a rough one
+ * all of it, the reflection's blur having next to none of its long tail (see kBoxGloss). The view sets it before each
+ * draw of its scene and puts it back to all 1 after (any other scene's lights are all lamp).
+ */
+export const LAMP_GLOSS = { value: new THREE.Vector4(1, 1, 1, 1) };
+
+/**
+ * The view's ambient occlusion as the last sample of its picture left it (pipeline.ts), which the parts take on their
+ * light from all round and their reflections, not on the lamps' light: the texture, the turn from the world to where
+ * that sample had each point, and how strongly (0: not at all; the pipeline then lays it over the whole picture).
+ */
+export const SCREEN_AO = { tex: { value: null as THREE.Texture | null }, vp: { value: new THREE.Matrix4() }, amount: { value: 0 } };
+/**
+ * What the view shows behind a clear part where no part is behind it: the backdrop the picture is laid over
+ * (pipeline.ts COMPOSITE: its colours at the top and the bottom, its glow and how much of it; `view` x the picture's
+ * width over its height, y one over its exposure, z 1 once a view's sample has set them). three.js clears what a clear
+ * part sees through to white where nothing is drawn, so a clear part came out half white.
+ */
+export const BEHIND = { top: { value: new THREE.Color() }, bottom: { value: new THREE.Color() }, glow: { value: new THREE.Vector4() }, view: { value: new THREE.Vector4(1, 1, 0, 0) } };
+/** What the parts write in the stencil where they are drawn: the view's occlusion is laid over the rest of the picture alone. */
+export const PART_STENCIL = 1;
+/** What the backdrop's floor (the shadow catcher, ground.ts) writes in the stencil: it takes no occlusion overlay either. */
+export const FLOOR_STENCIL = 2;
 
 /**
  * One for all parts: the looks of the lots of copies drawn together (render/batches.ts), a row of LOOK_TEXELS texels
@@ -200,8 +255,7 @@ export function partUniforms(): PartUniforms {
     uMake: { value: new THREE.Vector2() },
     uKBox0: { value: new THREE.Vector3(-1, -1, -1) },
     uKBox1: { value: new THREE.Vector3(1, 1, 1) },
-    tFillEnv: FILL_ENV,
-    uFillOn: FILL_ON,
+    tFillIrr: FILL_IRR,
     tNoise: NOISE_TEX,
     tKRows: LOOK_ROWS,
   };
@@ -274,6 +328,11 @@ export function noiseValues(): Uint8Array<ArrayBuffer> {
 /** One for all parts: the noise's block of values (noiseValues), made when the first part's material is. */
 export const NOISE_TEX = { value: null as THREE.Data3DTexture | null };
 
+/** The noise's block of values (NOISE_TEX), made now if no part has made it yet. */
+export function noiseBlock(): THREE.Data3DTexture {
+  return (NOISE_TEX.value ??= noiseTexture());
+}
+
 function noiseTexture(): THREE.Data3DTexture {
   const t = new THREE.Data3DTexture(noiseValues(), NOISE_N, NOISE_N, NOISE_N);
   t.format = THREE.RGBAFormat;
@@ -291,7 +350,7 @@ function noiseTexture(): THREE.Data3DTexture {
 // here with kHash, eight to a call, and with some 26 calls in a part's shader that was two thirds of what Direct3D's
 // compiler took over it (1.3 s of 1.9 s on an RX 7800 XT). The reads name their cell and level themselves
 // (texelFetch), so they are no trouble inside a branch.
-const NOISE = /* glsl */ `
+export const NOISE = /* glsl */ `
 uniform highp sampler3D tNoise;
 float kHash(vec3 p) {
   p = fract(p * 0.3183099 + vec3(0.71, 0.113, 0.419));
@@ -355,153 +414,12 @@ vec2 kThread() {
 }
 `;
 
-const DETAIL = /* glsl */ `
-// The part's look: its own (its material's uniforms, named ...Own) or, for a copy drawn with its lot, its lot's row
-// of the looks' table (see LOOK_ROWS). kTakeLook puts the one it draws with in these at the top of main.
-uniform vec4 uDetailOwn;
-vec4 uDetail;
-uniform vec3 uTint2Own;
-vec3 uTint2;
-uniform float uTintAmtOwn;
-float uTintAmt;
-uniform float uNoiseScaleOwn;
-float uNoiseScale;
-uniform float uEnvBoostOwn;
-float uEnvBoost;
-uniform vec4 uPlyOwn;
-vec4 uPly;
-uniform float uThreadsOwn;
-float uThreads;
-uniform vec2 uMakeOwn;
-vec2 uMake;
-uniform vec3 uKBox0Own;
-vec3 uKBox0;
-uniform vec3 uKBox1Own;
-vec3 uKBox1;
-uniform highp sampler2D tKRows;
-flat varying float vKRow;
-void kTakeLook() {
-  // every texel read whether it is used or not (no read inside a branch, see kPx); row 0 is nobody's
-  ivec2 r = ivec2(0, int(max(vKRow, 0.0) + 0.5));
-  vec4 t0 = texelFetch(tKRows, r, 0);
-  vec4 t1 = texelFetch(tKRows, r + ivec2(1, 0), 0);
-  vec4 t2 = texelFetch(tKRows, r + ivec2(2, 0), 0);
-  vec4 t3 = texelFetch(tKRows, r + ivec2(3, 0), 0);
-  vec4 t4 = texelFetch(tKRows, r + ivec2(4, 0), 0);
-  vec4 t5 = texelFetch(tKRows, r + ivec2(5, 0), 0);
-  vec4 t6 = texelFetch(tKRows, r + ivec2(6, 0), 0);
-  vec4 t7 = texelFetch(tKRows, r + ivec2(7, 0), 0);
-  vec4 t8 = texelFetch(tKRows, r + ivec2(8, 0), 0);
-  vec4 t9 = texelFetch(tKRows, r + ivec2(9, 0), 0);
-  bool lot = vKRow > 0.5;
-  diffuse = lot ? t0.rgb : diffuseOwn;
-  metalness = lot ? t0.w : metalnessOwn;
-  roughness = lot ? t1.x : roughnessOwn;
-#ifdef USE_CLEARCOAT
-  clearcoat = lot ? t1.y : clearcoatOwn;
-  clearcoatRoughness = lot ? t1.z : clearcoatRoughnessOwn;
-#endif
-#ifdef USE_SHEEN
-  sheenRoughness = lot ? t1.w : sheenRoughnessOwn;
-  sheenColor = lot ? t2.rgb : sheenColorOwn;
-#endif
-#ifdef IOR
-  ior = lot ? t2.w : iorOwn;
-#endif
-#ifdef USE_SPECULAR
-  specularIntensity = lot ? t3.x : specularIntensityOwn;
-#endif
-#ifdef USE_ANISOTROPY
-  anisotropyVector = lot ? t3.yz : anisotropyVectorOwn;
-#endif
-  uEnvBoost = lot ? t3.w : uEnvBoostOwn;
-  uDetail = lot ? t4 : uDetailOwn;
-  uTint2 = lot ? t5.rgb : uTint2Own;
-  uTintAmt = lot ? t5.w : uTintAmtOwn;
-  uPly = lot ? t6 : uPlyOwn;
-  uMake = lot ? t7.xy : uMakeOwn;
-  uNoiseScale = lot ? t7.z : uNoiseScaleOwn;
-  uThreads = lot ? t7.w : uThreadsOwn;
-  uKBox0 = lot ? t8.xyz : uKBox0Own;
-  uKBox1 = lot ? t9.xyz : uKBox1Own;
-}
-uniform float uDissolve;
-uniform vec3 uGlow;
-uniform vec3 uScan;
-uniform vec4 uScanDir;
-uniform float uFlash;
-uniform vec4 uChange;
-uniform sampler2D tChange;
-uniform vec4 uChangeView;
-uniform vec4 uRipple;
-uniform vec2 uRippleAmt;
-uniform vec4 uSweep;
-uniform vec4 uSweepDir;
-uniform vec2 uSweepFront;
-uniform vec4 uPulse;
-varying vec3 vKObj;
-varying vec3 vKObjN;
-// 1 on a rounded-edge band (bevel.ts)
-varying float vKBand;
-varying vec3 vKWorld;
-// the part's own axes as the view sees them, for the grain's direction
-varying vec3 vKX;
-varying vec3 vKY;
-varying vec3 vKZ;
-// which way the surface's marks run (part frame): highlights stretch across them
-vec3 kGrain = vec3(1.0, 0.0, 0.0);
-// how much the marks darken the colour (a cut edge's oxide, a parting line)
-float kShade = 1.0;
-flat varying float vThreadCode;
-varying vec3 vThread;
-// How the part's own point (kPx, kPy), the view's (kVx, kVy) and a thread's place change from this pixel to the next
-// across and down, with kFw and kThW the widths of the first and last (their fwidth). Taken once at the top of main
-// and nowhere else: a width asked for inside a branch is one Direct3D's compiler has to work free of the branch
-// first, which has broken a shader of this app before (the stress results', PR #185), and the parts' shader asked
-// for some twenty. (It did not make this shader quicker to build: that time is the noise's, see kNoise.) Everything
-// below works its widths out from these: kW for a value that changes by g for each mm along the part's axes.
-vec3 kPx;
-vec3 kPy;
-vec3 kFw;
-vec3 kVx;
-vec3 kVy;
-vec3 kThW;
-float kW(vec3 g) {
-  return abs(dot(g, kPx)) + abs(dot(g, kPy));
-}
-${NOISE}
-${THREAD}
-
-float kViewZ(float d) {
-  return (uChangeView.z * uChangeView.w) / ((uChangeView.w - uChangeView.z) * d - uChangeView.w);
-}
-
-// 0 where this fragment lies on the other mesh's surface (as seen through this pixel or one beside it), 1 where it
-// is somewhere the other one isn't. The allowance grows where the surface is seen edge on, and with distance for the
-// depth buffer's steps.
-float kChangedHere(vec3 viewPos) {
-  float z = viewPos.z;
-  vec2 uv = gl_FragCoord.xy * uChangeView.xy;
-  vec2 o = uChangeView.xy;
-  // (read at its one level: a read that picks its level by itself is a width asked for in a branch, see kPx)
-  float g = abs(z - kViewZ(textureLod(tChange, uv, 0.0).x));
-  g = min(g, abs(z - kViewZ(textureLod(tChange, uv + vec2(o.x, 0.0), 0.0).x)));
-  g = min(g, abs(z - kViewZ(textureLod(tChange, uv - vec2(o.x, 0.0), 0.0).x)));
-  g = min(g, abs(z - kViewZ(textureLod(tChange, uv + vec2(0.0, o.y), 0.0).x)));
-  g = min(g, abs(z - kViewZ(textureLod(tChange, uv - vec2(0.0, o.y), 0.0).x)));
-  vec3 fn = normalize(cross(kVx, kVy));
-  float facing = max(0.15, abs(dot(fn, normalize(viewPos))));
-  float tol = uChange.y / facing + z * z / (uChangeView.z * 16777216.0) * 4.0;
-  return smoothstep(tol, tol * 2.0, g);
-}
-
-// how far along the sweep a point is, 0 to 1
-float kSweepAt(vec3 p) {
-  vec3 d = p - uSweep.xyz;
-  return clamp((uSweep.w > 1.5 ? length(d) : dot(d, uSweepDir.xyz)) / max(uSweepDir.w, 1e-3), 0.0, 1.0);
-}
-
-// x: height (mm), y: pull toward the second tint, z: roughness change
+/**
+ * The marks on a part's surface: its finish's (kDetail) and those of how it was made (kMake). Drawn by the parts'
+ * shader and by the photoreal path tracer (photoreal.ts) alike, from the same code. They read uDetail, uMake, uKBox0,
+ * uKBox1, uPly, kFw, kW, kGrain and kShade, and the noise (NOISE), which each shader declares and sets.
+ */
+export const MARKS = /* glsl */ `// x: height (mm), y: pull toward the second tint, z: roughness change
 vec3 kDetail(vec3 p, vec3 n) {
   int kind = int(uDetail.x + 0.5);
   float amp = uDetail.y;
@@ -721,7 +639,157 @@ vec3 kMake(vec3 p, vec3 n) {
   }
   return vec3(0.0);
 }
+`;
 
+const DETAIL = /* glsl */ `
+// The part's look: its own (its material's uniforms, named ...Own) or, for a copy drawn with its lot, its lot's row
+// of the looks' table (see LOOK_ROWS). kTakeLook puts the one it draws with in these at the top of main.
+uniform vec4 uDetailOwn;
+vec4 uDetail;
+uniform vec3 uTint2Own;
+vec3 uTint2;
+uniform float uTintAmtOwn;
+float uTintAmt;
+uniform float uNoiseScaleOwn;
+float uNoiseScale;
+uniform float uEnvBoostOwn;
+float uEnvBoost;
+uniform vec4 uPlyOwn;
+vec4 uPly;
+uniform float uThreadsOwn;
+float uThreads;
+uniform vec2 uMakeOwn;
+vec2 uMake;
+uniform vec3 uKBox0Own;
+vec3 uKBox0;
+uniform vec3 uKBox1Own;
+vec3 uKBox1;
+uniform highp sampler2D tKRows;
+flat varying float vKRow;
+void kTakeLook() {
+  // every texel read whether it is used or not (no read inside a branch, see kPx); row 0 is nobody's
+  ivec2 r = ivec2(0, int(max(vKRow, 0.0) + 0.5));
+  vec4 t0 = texelFetch(tKRows, r, 0);
+  vec4 t1 = texelFetch(tKRows, r + ivec2(1, 0), 0);
+  vec4 t2 = texelFetch(tKRows, r + ivec2(2, 0), 0);
+  vec4 t3 = texelFetch(tKRows, r + ivec2(3, 0), 0);
+  vec4 t4 = texelFetch(tKRows, r + ivec2(4, 0), 0);
+  vec4 t5 = texelFetch(tKRows, r + ivec2(5, 0), 0);
+  vec4 t6 = texelFetch(tKRows, r + ivec2(6, 0), 0);
+  vec4 t7 = texelFetch(tKRows, r + ivec2(7, 0), 0);
+  vec4 t8 = texelFetch(tKRows, r + ivec2(8, 0), 0);
+  vec4 t9 = texelFetch(tKRows, r + ivec2(9, 0), 0);
+  bool lot = vKRow > 0.5;
+  diffuse = lot ? t0.rgb : diffuseOwn;
+  metalness = lot ? t0.w : metalnessOwn;
+  roughness = lot ? t1.x : roughnessOwn;
+#ifdef USE_CLEARCOAT
+  clearcoat = lot ? t1.y : clearcoatOwn;
+  clearcoatRoughness = lot ? t1.z : clearcoatRoughnessOwn;
+#endif
+#ifdef USE_SHEEN
+  sheenRoughness = lot ? t1.w : sheenRoughnessOwn;
+  sheenColor = lot ? t2.rgb : sheenColorOwn;
+#endif
+#ifdef IOR
+  ior = lot ? t2.w : iorOwn;
+#endif
+#ifdef USE_SPECULAR
+  specularIntensity = lot ? t3.x : specularIntensityOwn;
+#endif
+#ifdef USE_ANISOTROPY
+  anisotropyVector = lot ? t3.yz : anisotropyVectorOwn;
+#endif
+  uEnvBoost = lot ? t3.w : uEnvBoostOwn;
+  uDetail = lot ? t4 : uDetailOwn;
+  uTint2 = lot ? t5.rgb : uTint2Own;
+  uTintAmt = lot ? t5.w : uTintAmtOwn;
+  uPly = lot ? t6 : uPlyOwn;
+  uMake = lot ? t7.xy : uMakeOwn;
+  uNoiseScale = lot ? t7.z : uNoiseScaleOwn;
+  uThreads = lot ? t7.w : uThreadsOwn;
+  uKBox0 = lot ? t8.xyz : uKBox0Own;
+  uKBox1 = lot ? t9.xyz : uKBox1Own;
+}
+uniform float uDissolve;
+uniform vec3 uGlow;
+uniform vec3 uScan;
+uniform vec4 uScanDir;
+uniform float uFlash;
+uniform vec4 uChange;
+uniform sampler2D tChange;
+uniform vec4 uChangeView;
+uniform vec4 uRipple;
+uniform vec2 uRippleAmt;
+uniform vec4 uSweep;
+uniform vec4 uSweepDir;
+uniform vec2 uSweepFront;
+uniform vec4 uPulse;
+varying vec3 vKObj;
+varying vec3 vKObjN;
+// 1 on a rounded-edge band (bevel.ts)
+varying float vKBand;
+// the round's own width over the band's as drawn (1 where it is drawn at its own width)
+varying float vKBandK;
+varying vec3 vKWorld;
+// the part's own axes as the view sees them, for the grain's direction
+varying vec3 vKX;
+varying vec3 vKY;
+varying vec3 vKZ;
+// which way the surface's marks run (part frame): highlights stretch across them
+vec3 kGrain = vec3(1.0, 0.0, 0.0);
+// how much the marks darken the colour (a cut edge's oxide, a parting line)
+float kShade = 1.0;
+flat varying float vThreadCode;
+varying vec3 vThread;
+// How the part's own point (kPx, kPy), the view's (kVx, kVy) and a thread's place change from this pixel to the next
+// across and down, with kFw and kThW the widths of the first and last (their fwidth). Taken once at the top of main
+// and nowhere else: a width asked for inside a branch is one Direct3D's compiler has to work free of the branch
+// first, which has broken a shader of this app before (the stress results', PR #185), and the parts' shader asked
+// for some twenty. (It did not make this shader quicker to build: that time is the noise's, see kNoise.) Everything
+// below works its widths out from these: kW for a value that changes by g for each mm along the part's axes.
+vec3 kPx;
+vec3 kPy;
+vec3 kFw;
+vec3 kVx;
+vec3 kVy;
+vec3 kThW;
+float kW(vec3 g) {
+  return abs(dot(g, kPx)) + abs(dot(g, kPy));
+}
+${NOISE}
+${THREAD}
+
+float kViewZ(float d) {
+  return (uChangeView.z * uChangeView.w) / ((uChangeView.w - uChangeView.z) * d - uChangeView.w);
+}
+
+// 0 where this fragment lies on the other mesh's surface (as seen through this pixel or one beside it), 1 where it
+// is somewhere the other one isn't. The allowance grows where the surface is seen edge on, and with distance for the
+// depth buffer's steps.
+float kChangedHere(vec3 viewPos) {
+  float z = viewPos.z;
+  vec2 uv = gl_FragCoord.xy * uChangeView.xy;
+  vec2 o = uChangeView.xy;
+  // (read at its one level: a read that picks its level by itself is a width asked for in a branch, see kPx)
+  float g = abs(z - kViewZ(textureLod(tChange, uv, 0.0).x));
+  g = min(g, abs(z - kViewZ(textureLod(tChange, uv + vec2(o.x, 0.0), 0.0).x)));
+  g = min(g, abs(z - kViewZ(textureLod(tChange, uv - vec2(o.x, 0.0), 0.0).x)));
+  g = min(g, abs(z - kViewZ(textureLod(tChange, uv + vec2(0.0, o.y), 0.0).x)));
+  g = min(g, abs(z - kViewZ(textureLod(tChange, uv - vec2(0.0, o.y), 0.0).x)));
+  vec3 fn = normalize(cross(kVx, kVy));
+  float facing = max(0.15, abs(dot(fn, normalize(viewPos))));
+  float tol = uChange.y / facing + z * z / (uChangeView.z * 16777216.0) * 4.0;
+  return smoothstep(tol, tol * 2.0, g);
+}
+
+// how far along the sweep a point is, 0 to 1
+float kSweepAt(vec3 p) {
+  vec3 d = p - uSweep.xyz;
+  return clamp((uSweep.w > 1.5 ? length(d) : dot(d, uSweepDir.xyz)) / max(uSweepDir.w, 1e-3), 0.0, 1.0);
+}
+
+${MARKS}
 // The tangent frame anisotropic highlights use, from the grain (three.js builds it from UVs, which parts have none of)
 mat3 kTangentFrame(vec3 n) {
   vec3 g = vKX * kGrain.x + vKY * kGrain.y + vKZ * kGrain.z;
@@ -748,25 +816,161 @@ vec3 kPerturb(vec3 n, vec2 dh, float faceDir) {
 /** three's normal_fragment_begin, with the tangent frame for anisotropy taken from the part's grain instead of UVs. */
 const NORMAL_BEGIN = (() => {
   const src = THREE.ShaderChunk.normal_fragment_begin;
-  const out = src.replace(/mat3 tbn = getTangentFrame\( - vViewPosition, normal,[\s\S]*?\);/, "mat3 tbn = kTangentFrame( normal );");
-  if (out === src) throw new Error("three's normal_fragment_begin changed: update partShader's NORMAL_BEGIN");
+  const out = src
+    .replace(/mat3 tbn = getTangentFrame\( - vViewPosition, normal,[\s\S]*?\);/, "mat3 tbn = kTangentFrame( normal );")
+    .replace(
+      "#if defined( USE_NORMALMAP_TANGENTSPACE ) || defined( USE_CLEARCOAT_NORMALMAP ) || defined( USE_ANISOTROPY )",
+      // a band drawn wider than its round takes the round's turn for the round's share of it only (see vKBandK): the
+      // face's own normal is the one the band lies on (from the widths taken at the top of main, see kPx)
+      `if (vKBand > 0.5 && vKBandK < 0.999) {
+\tvec3 kFn = cross(kVx, kVy);
+\tif (dot(kFn, kFn) > 1e-30) {
+\t\tkFn = normalize(kFn);
+\t\tnormal = normalize(mix(kFn * sign(dot(kFn, normal) + 1e-9), normal, vKBandK));
+\t}
+}
+#if defined( USE_NORMALMAP_TANGENTSPACE ) || defined( USE_CLEARCOAT_NORMALMAP ) || defined( USE_ANISOTROPY )`,
+    );
+  if (out === src || !out.includes("kTangentFrame") || !out.includes("vKBandK")) throw new Error("three's normal_fragment_begin changed: update partShader's NORMAL_BEGIN");
   return out;
 })();
 
-/** Diffuse light from the set's fill map (FILL_ENV), the same lookup three.js makes in the full one. */
+/**
+ * Diffuse light from the set (FILL_IRR, by facing, in the set's own frame, where its maps are looked up), and the
+ * light the parts below bounce up (kGroundBounce, in place of the set's own ground there: the light below, summed
+ * through the cosine, the set's ground as a face looking straight down sees it).
+ */
 const FILL_PARS = /* glsl */ `
-uniform sampler2D tFillEnv;
-uniform float uFillOn;
+uniform sampler2D tFillIrr;
+// between the facings of the map (studio.ts setIrradianceMap: column i at azimuth 2 pi i / ${IRR_W}, row j at pi j / ${IRR_H - 1}
+// down from straight up)
+vec3 kSetIrradiance(const in vec3 n) {
+  float az = abs(n.x) + abs(n.y) > 1e-6 ? atan(n.y, n.x) : 0.0;
+  float u = az * (0.5 / PI) * ${IRR_W}.0 + 0.5;
+  float v = acos(clamp(n.z, -1.0, 1.0)) * (1.0 / PI) * ${IRR_H - 1}.0 + 0.5;
+  return texture2D(tFillIrr, vec2(u / ${IRR_W}.0, v / ${IRR_H}.0)).rgb;
+}
 vec3 kFillIrradiance(const in vec3 normal) {
   #if defined( USE_ENVMAP ) && defined( ENVMAP_TYPE_CUBE_UV )
-    if (uFillOn < 0.5) return getIBLIrradiance(normal);
     vec3 worldNormal = inverseTransformDirection(normal, viewMatrix);
-    return PI * textureCubeUV(tFillEnv, envMapRotation * worldNormal, 1.0).rgb * envMapIntensity;
+    vec3 below = kSetIrradiance(envMapRotation * vec3(0.0, 0.0, -1.0)) * (envMapIntensity / PI);
+    return max(kSetIrradiance(envMapRotation * worldNormal) * envMapIntensity + kGroundBounce(worldNormal, below), vec3(0.0));
   #else
     return vec3(0.0);
   #endif
 }
 `;
+
+/** The view's ambient occlusion where the last sample had this point (SCREEN_AO), 1 where it had none. */
+const SCREEN_AO_PARS = /* glsl */ `
+uniform sampler2D tKerfAO;
+uniform mat4 uKerfAOVP;
+uniform float uKerfAO;
+float kScreenAO() {
+  vec4 c = uKerfAOVP * vec4(vKWorld, 1.0);
+  vec2 uv = c.xy / max(c.w, 1e-6) * 0.5 + 0.5;
+  // read wherever it falls and weighed out off the picture: no texture read inside a branch (Direct3D builds those slowly)
+  float ao = textureLod(tKerfAO, clamp(uv, vec2(0.0), vec2(1.0)), 0.0).r;
+  float on = step(1e-6, c.w) * step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0);
+  return mix(1.0, ao, uKerfAO * on);
+}
+${SKY_PARS}
+// How much of the set's light from all round this point keeps where tall parts nearby hide some of the sky (skyMap.ts):
+// what the map has for a surface at this height here (a top, or what lies under a part reaching out over it). Taken in
+// full by a level surface facing up and not at all by one on its side, whose own surroundings are the screen's
+// occlusion's.
+float kSkyKept(vec3 nView) {
+  float on;
+  float v = kSkyPart(vKWorld, on);
+  vec3 nW = inverseTransformDirection(nView, viewMatrix);
+  return mix(1.0, v, on * clamp(nW.z, 0.0, 1.0));
+}
+`;
+
+/**
+ * three's aomap_fragment, then the view's own occlusion taken the way three takes an occlusion map: on the light from
+ * all round and its reflections (fading reflections in crevices: computeSpecularOcclusion), not on the lamps' light,
+ * whose shadows are their own. With it the sky the model hides from itself (skyMap.ts), the darker of the two: the
+ * screen's occlusion has what is close by, the sky map what is far.
+ */
+const SCREEN_AO_FRAGMENT = /* glsl */ `#include <aomap_fragment>
+  {
+    float kAO = min(kScreenAO(), kSkyKept(geometryNormal));
+    reflectedLight.indirectDiffuse *= kAO;
+    #if defined( USE_CLEARCOAT )
+      clearcoatSpecularIndirect *= kAO;
+    #endif
+    #if defined( USE_SHEEN )
+      sheenSpecularIndirect *= kAO;
+    #endif
+    #if defined( USE_ENVMAP ) && defined( STANDARD )
+      reflectedLight.indirectSpecular *= computeSpecularOcclusion( saturate( dot( geometryNormal, geometryViewDir ) ), kAO, material.roughness );
+    #endif
+  }`;
+
+/** The parts below seen in a reflection going down (skyMap.ts kGroundReflect), after the set's own reflection. */
+const GROUND_REFLECT = /* glsl */ `#if defined( USE_ENVMAP ) && defined( RE_IndirectSpecular ) && defined( ENVMAP_TYPE_CUBE_UV )
+  radiance = kGroundReflect(radiance, geometryViewDir, geometryNormal, material.roughness);
+#endif`;
+
+/**
+ * three's lights_fragment_begin with each directional lamp's highlight weighed by its LAMP_GLOSS (the loop is unrolled
+ * before it is built: the lamp's number stands in it), the lamps past the fourth in full.
+ */
+const LIGHTS_BEGIN = (() => {
+  const src = THREE.ShaderChunk.lights_fragment_begin;
+  const each = "directionalLight = directionalLights[ i ];";
+  if (src.split(each).length !== 2) throw new Error("three's lights_fragment_begin changed: update partShader's LIGHTS_BEGIN");
+  return (
+    src.replace(each, `${each}\n\t\t#if ( UNROLLED_LOOP_INDEX < 4 )\n\t\tkLampOwn = uKerfLampGloss[ UNROLLED_LOOP_INDEX ];\n\t\t#else\n\t\tkLampOwn = 1.0;\n\t\t#endif`) +
+    "\nkLampOwn = 1.0;\n"
+  );
+})();
+
+/**
+ * three's transmission_pars_fragment, with what a clear part sees through where no part is behind it the view's
+ * backdrop (BEHIND) as the light that comes out as its colour on screen, in place of three's white.
+ */
+const TRANSMISSION_PARS = (() => {
+  const src = THREE.ShaderChunk.transmission_pars_fragment;
+  const read = "return textureBicubic( transmissionSamplerMap, fragCoord.xy, lod );";
+  const head = "vec4 getTransmissionSample( const in vec2 fragCoord, const in float roughness, const in float ior ) {";
+  if (src.split(read).length !== 2 || src.split(head).length !== 2) throw new Error("three's transmission_pars_fragment changed: update partShader's TRANSMISSION_PARS");
+  const behind = /* glsl */ `uniform vec3 uKerfBgTop;
+	uniform vec3 uKerfBgBottom;
+	uniform vec4 uKerfBgGlow;
+	uniform vec4 uKerfBgView;
+	// the light the view's tone map (pipeline.ts neutral) takes to c
+	vec3 kUnNeutral( vec3 c ) {
+		const float start = 0.8 - 0.04;
+		float peak = max( c.r, max( c.g, c.b ) );
+		if ( peak >= start ) {
+			// the peak's squeeze, and the greying toward it, undone
+			float d = 1.0 - start;
+			float was = d * d / ( 1.0 - min( peak, 0.999 ) ) - d + start;
+			float g = 1.0 - 1.0 / ( 0.15 * ( was - peak ) + 1.0 );
+			c = ( c - peak * g ) / ( 1.0 - g ) * ( was / peak );
+		}
+		// the darkest channel came down by x - 6.25 x^2 below 0.08, by 0.04 above
+		float m = max( min( c.r, min( c.g, c.b ) ), 0.0 );
+		return c + ( m < 0.04 ? sqrt( m / 6.25 ) - m : 0.04 );
+	}
+	// What the transmission pass has at uv, the backdrop where no part is: three clears it to white at half
+	// (premultiplied), and the parts are drawn over that whole.
+	vec4 kBehind( const in vec4 s, const in vec2 uv ) {
+		if ( uKerfBgView.z < 0.5 ) return s;
+		float w = clamp( s.a * 2.0 - 1.0, 0.0, 1.0 );
+		vec2 q = ( uv - vec2( 0.5, 0.58 ) ) * vec2( uKerfBgView.x, 1.0 );
+		vec3 bg = mix( uKerfBgBottom, uKerfBgTop, smoothstep( - 0.1, 1.05, uv.y ) ) + uKerfBgGlow.rgb * exp( - dot( q, q ) * 2.6 ) * uKerfBgGlow.a;
+		// no brighter than 0.8 on screen: the tone map takes ever more light to its top (a white backdrop would take
+		// many times the brightest part's), and light that bright spills into the bloom round the part
+		bg = min( bg, vec3( 0.8 ) );
+		return vec4( max( s.rgb - 0.5 * ( 1.0 - w ), vec3( 0.0 ) ) + kUnNeutral( bg ) * uKerfBgView.y * ( 1.0 - w ), 1.0 );
+	}
+
+	`;
+  return src.replace(head, behind + head).replace(read, "return kBehind( textureBicubic( transmissionSamplerMap, fragCoord.xy, lod ), fragCoord.xy );");
+})();
 
 /** three's lights_fragment_maps with the diffuse part taken from the fill map. */
 const LIGHTS_MAPS = (() => {
@@ -785,14 +989,73 @@ const NO_GRAIN = "1e-5";
  * surface is seen and lit) to 1 at most, which it does not for a plain one: a highlight seen at a low angle would be
  * dimmer for the grain being in the shader.
  */
+/**
+ * How a lamp's light leaves a surface's diffuse part, over plain Lambert: the path tracer's own maths
+ * (three-gpu-pathtracer's diffuseEval, after Disney: a rough surface lit or seen edge on throws some light back the
+ * way it came, a smooth one less), less what the surface's gloss reflects (the full Fresnel of a dielectric at the
+ * half way direction, as it takes it). Without it a lamp lit a matt part 3 to 5% brighter than the traced picture.
+ */
+const DIFFUSE_SHAPE = /* glsl */ `
+float kDielectricF( float cosI, float eta ) {
+  float t2 = eta * eta * ( 1.0 - cosI * cosI );
+  if ( t2 >= 1.0 ) return 1.0;
+  float cosT = sqrt( max( 0.0, 1.0 - t2 ) );
+  float rPar = ( cosI - eta * cosT ) / ( cosI + eta * cosT );
+  float rPerp = ( eta * cosI - cosT ) / ( eta * cosI + cosT );
+  return 0.5 * ( rPar * rPar + rPerp * rPerp );
+}
+float kDiffuseShape( const in vec3 L, const in vec3 V, const in vec3 N, const in float roughness, const in float ior ) {
+  float fl = pow( 1.0 - saturate( dot( N, L ) ), 5.0 );
+  float fv = pow( 1.0 - saturate( dot( N, V ) ), 5.0 );
+  float rr = 0.5 + 2.0 * roughness * fl * fl;
+  float retro = rr * ( fl + fv + fl * fv * ( rr - 1.0 ) );
+  float lambert = ( 1.0 - 0.5 * fl ) * ( 1.0 - 0.5 * fv );
+  vec3 H = normalize( L + V );
+  return ( 1.0 - kDielectricF( abs( dot( V, H ) ), 1.0 / ior ) ) * ( retro + lambert );
+}
+`;
+
+// each lamp's highlight as LAMP_GLOSS has it (LIGHTS_BEGIN sets kLampOwn for each lamp in turn)
+const LAMP_GLOSS_PARS = /* glsl */ `
+uniform vec4 uKerfLampGloss;
+float kLampOwn = 1.0;
+// How much of the shadow-casting lamps' softboxes a finish this rough takes from the lamps' own highlight as well as
+// from the set's reflection (LAMP_GLOSS): none for a smooth finish, whose reflection shows the softbox as it is; all
+// from a third rough on, where the reflection's blur loses the long tail of the finish's highlight (the board and the
+// parts' lids came out too dark against the traced picture without it).
+float kBoxGloss(const in float roughness) {
+  return smoothstep(0.15, 0.35, roughness);
+}
+`;
+
 const LIGHTS_PARS = (() => {
   const src = THREE.ShaderChunk.lights_physical_pars_fragment;
   const visible = /float V = (V_GGX_SmithCorrelated_Anisotropic\([^;]*\));/;
   const spread = /float D = (D_GGX_Anisotropic\([^;]*\));/;
-  if (!visible.test(src) || !spread.test(src)) throw new Error("three's lights_physical_pars_fragment changed: update partShader's LIGHTS_PARS");
+  const diffuse = "reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseColor );";
+  const direct = "void RE_Direct_Physical(";
+  // a lamp's highlight (see LAMP_GLOSS), and a clear coat's, smooth, whose softboxes are all the reflection's (a sheen
+  // takes its light from all round from the fill light, which has no softboxes: it keeps the lamps' whole)
+  const coat = "clearcoatSpecularDirect += ccIrradiance * BRDF_GGX_Clearcoat( directLight.direction, geometryViewDir, geometryClearcoatNormal, material );";
+  const gloss = "reflectedLight.directSpecular += irradiance * BRDF_GGX( directLight.direction, geometryViewDir, geometryNormal, material );";
+  const glosses = [coat, gloss];
+  if (!visible.test(src) || !spread.test(src) || src.split(diffuse).length !== 2 || src.split(direct).length !== 2 || glosses.some((g) => src.split(g).length !== 2))
+    throw new Error("three's lights_physical_pars_fragment changed: update partShader's LIGHTS_PARS");
   return src
+    .replace(coat, coat.replace(/;$/, " * kLampOwn;"))
+    .replace(gloss, gloss.replace(/;$/, " * ( kLampOwn + ( 1.0 - kLampOwn ) * kBoxGloss( material.roughness ) );"))
     .replace(visible, `float V = material.anisotropy > ${NO_GRAIN} ? $1 : V_GGX_SmithCorrelated( alpha, dotNL, dotNV );`)
-    .replace(spread, `float D = material.anisotropy > ${NO_GRAIN} ? $1 : D_GGX( alpha, dotNH );`);
+    .replace(spread, `float D = material.anisotropy > ${NO_GRAIN} ? $1 : D_GGX( alpha, dotNH );`)
+    .replace(direct, LAMP_GLOSS_PARS + DIFFUSE_SHAPE + direct)
+    .replace(
+      diffuse,
+      `#ifdef IOR
+  float kIor = material.ior;
+#else
+  float kIor = 1.5;
+#endif
+  reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseColor ) * kDiffuseShape( directLight.direction, geometryViewDir, geometryNormal, material.roughness, kIor );`,
+    );
 })();
 
 // One shader for a part however it is drawn.
@@ -868,12 +1131,17 @@ function allInOne(mat: THREE.MeshPhysicalMaterial) {
 
 /** Patch a part material once; its uniforms come from `u` so animations can drive them. */
 export function patchPartMaterial(mat: THREE.MeshPhysicalMaterial, u: PartUniforms) {
+  // where a part is drawn it says so in the stencil: it takes the view's occlusion itself (SCREEN_AO)
+  mat.stencilWrite = true;
+  mat.stencilRef = PART_STENCIL;
+  mat.stencilFunc = THREE.AlwaysStencilFunc;
+  mat.stencilZPass = THREE.ReplaceStencilOp;
   mat.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, u);
+    Object.assign(shader.uniforms, u, { tKerfAO: SCREEN_AO.tex, uKerfAOVP: SCREEN_AO.vp, uKerfAO: SCREEN_AO.amount, uKerfLampGloss: LAMP_GLOSS, uKerfBgTop: BEHIND.top, uKerfBgBottom: BEHIND.bottom, uKerfBgGlow: BEHIND.glow, uKerfBgView: BEHIND.view }, skyUniforms(), groundUniforms());
     shader.vertexShader = shader.vertexShader
       .replace(
         "#include <common>",
-        "#include <common>\nvarying vec3 vKObj;\nvarying vec3 vKObjN;\nvarying float vKBand;\nvarying vec3 vKWorld;\nvarying vec3 vKX;\nvarying vec3 vKY;\nvarying vec3 vKZ;\nattribute vec4 aThread;\nflat varying float vThreadCode;\nvarying vec3 vThread;\nattribute vec4 aBevel;\nuniform float uBevelROwn;\nfloat uBevelR;\nuniform vec2 uBevelPx;\nuniform highp sampler2D tKRows;\nflat varying float vKRow;",
+        "#include <common>\nvarying vec3 vKObj;\nvarying vec3 vKObjN;\nvarying float vKBand;\nvarying float vKBandK;\nvarying vec3 vKWorld;\nvarying vec3 vKX;\nvarying vec3 vKY;\nvarying vec3 vKZ;\nattribute vec4 aThread;\nflat varying float vThreadCode;\nvarying vec3 vThread;\nattribute vec4 aBevel;\nuniform float uBevelROwn;\nfloat uBevelR;\nuniform vec2 uBevelPx;\nuniform highp sampler2D tKRows;\nflat varying float vKRow;",
       )
       .replace(
         "#include <color_vertex>",
@@ -905,13 +1173,16 @@ export function patchPartMaterial(mat: THREE.MeshPhysicalMaterial, u: PartUnifor
   mat4 kCopy = mat4(1.0);
 #endif
   // a rounded-edge band (bevel.ts): its inner side moves into the face by the round's width, never under a fraction of
-  // a pixel (so far edges still catch the light) and never past what the face allows
-  if (aBevel.w > 0.5) {
+  // a pixel (so it holds still as the view turns) and never past what the face allows. Drawn wider than the round, it
+  // turns only the round's share of the way (vKBandK, the same at both its sides): a round far under a pixel then
+  // shades its pixel as the real one would, with no dark or bright line drawn a pixel wide.
+  vKBandK = 1.0;
+  if (aBevel.w > 0.5 && uBevelR > 0.0) {
+    float kDist = max(0.0, -(modelViewMatrix * (kCopy * vec4(transformed, 1.0))).z);
+    float kMin = kDist * uBevelPx.x * uBevelPx.y;
+    vKBandK = uBevelR / max(uBevelR, kMin);
     float kL = length(aBevel.xyz);
-    if (kL > 0.0 && uBevelR > 0.0) {
-      float kDist = max(0.0, -(modelViewMatrix * (kCopy * vec4(transformed, 1.0))).z);
-      transformed += aBevel.xyz * (min(kL, max(uBevelR, kDist * uBevelPx.x * uBevelPx.y)) / kL);
-    }
+    if (kL > 0.0) transformed += aBevel.xyz * (min(kL, max(uBevelR, kMin)) / kL);
   }
 vKObj = transformed;
 vKObjN = normal;
@@ -992,9 +1263,12 @@ vThread = aThread.yzw;`,
       .replace("#include <color_fragment>", "#include <color_fragment>\n  diffuseColor.rgb = mix(diffuseColor.rgb, uTint2, clamp(kd.y * uTintAmt, 0.0, 1.0));\n  diffuseColor.rgb *= (1.0 - 0.3 * kThr.y) * kShade;")
       .replace("#include <normal_fragment_begin>", NORMAL_BEGIN)
       .replace("#include <roughnessmap_fragment>", "#include <roughnessmap_fragment>\n  roughnessFactor = clamp(roughnessFactor + kd.z, 0.03, 1.0);")
-      .replace("#include <envmap_physical_pars_fragment>", "#include <envmap_physical_pars_fragment>\n" + FILL_PARS)
+      .replace("#include <envmap_physical_pars_fragment>", "#include <envmap_physical_pars_fragment>\n" + SCREEN_AO_PARS + GROUND_PARS + FILL_PARS)
+      .replace("#include <aomap_fragment>", SCREEN_AO_FRAGMENT)
       .replace("#include <lights_physical_pars_fragment>", LIGHTS_PARS)
-      .replace("#include <lights_fragment_maps>", LIGHTS_MAPS + "\n  radiance *= uEnvBoost;")
+      .replace("#include <transmission_pars_fragment>", TRANSMISSION_PARS)
+      .replace("#include <lights_fragment_begin>", LIGHTS_BEGIN)
+      .replace("#include <lights_fragment_maps>", LIGHTS_MAPS + "\n  radiance *= uEnvBoost;\n" + GROUND_REFLECT)
       .replace(
         "#include <normal_fragment_maps>",
         `#include <normal_fragment_maps>
@@ -1031,7 +1305,7 @@ vThread = aThread.yzw;`,
   };
   // a mesh without threads has no aThread: its default, zero, draws none (whatever another program left at its slot)
   (mat as unknown as { defaultAttributeValues: Record<string, number[]> }).defaultAttributeValues = { aThread: [0, 0, 0, 0], aBevel: [0, 0, 0, 0] };
-  mat.customProgramCacheKey = () => "kerf-part-16";
+  mat.customProgramCacheKey = () => "kerf-part-22";
 }
 
 /**

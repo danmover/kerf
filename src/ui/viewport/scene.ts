@@ -26,7 +26,7 @@ import type { ViewPreset } from "../../app/view";
 import type { FilmLayout, FilmShot, FilmView } from "../../app/viewportApi";
 import { buildShare } from "../../film/timeline";
 import { appearanceFor, Detail, makeFor, processFinish, type Appearance } from "./render/appearance";
-import { applyAppearance, applyMake, capMaterial, cutsOf, FILL_ENV, FILL_ON, partUniforms, patchEdgeMaterial, patchPartMaterial, plyLayout, setBevelPixel, setSeeThrough, type PartUniforms } from "./render/partShader";
+import { applyAppearance, applyMake, capMaterial, cutsOf, FILL_ENV, FILL_ON, LAMP_GLOSS, LOOK_TEXELS, partUniforms, patchEdgeMaterial, patchPartMaterial, plyLayout, SCREEN_AO, setBevelPixel, setFillIrradiance, setSeeThrough, writeLook, type PartUniforms } from "./render/partShader";
 import { BevelBuilder, bevelGeometry, type BevelBands } from "./render/bevel";
 import { byShader, CopyBatch, lookRows, MergedDecor, MergedOutlines, setGeometry, soloMesh, walkWhenMoved, withBevel } from "./render/batches";
 import { ARRIVE_MS, DROP_LAND, arrivalKind, dropHeight, fillAt, fillAxis, screwLeft, screwTravel, traceAt, traceOrder } from "./arrival";
@@ -35,9 +35,10 @@ import { RenderPipeline, SAMPLES, type Quality } from "./render/pipeline";
 import { ChangeDepth } from "./render/changeDepth";
 import { readPixelsLater } from "./render/readback";
 import { ContactShadow } from "./render/contactShadow";
+import { SkyMap } from "./render/skyMap";
 import { FloorMirror, Ground, mirrorPlane, shadowCatcher } from "./render/ground";
-import { StudioEnvironments, concentricDisc, dirFrom, fitShadowMap, halton, lightSteps, lightingPreset, lookPreset, type LightingPreset } from "./render/studio";
-import { LOOK_DEFAULTS, type LookPrefs } from "../../app/lighting";
+import { StudioEnvironments, concentricDisc, dirFrom, fitShadowMap, halton, lampShapes, lampsPastBoxes, lightSteps, lightingPreset, lookPreset, panelDirection, setIrradianceMap, type LampShape, type LightingPreset } from "./render/studio";
+import { LOOK_DEFAULTS, luminance, type LookPrefs } from "../../app/lighting";
 import type { PhotoRenderer, PhotoPart, PhotoQuality, PhotoStage } from "./render/photoreal";
 import { MOUSE_SCHEMES, sketchButtons, type MouseAction, type MouseScheme } from "../../app/mouse";
 import { HOLD_MS as RADIAL_HOLD_MS, STILL as RADIAL_STILL } from "../../app/radial";
@@ -437,6 +438,8 @@ export class SceneController {
   private photo: PhotoRenderer | null = null;
   /** how much of the frame is the path traced image (fades in) */
   private photoMix = 0;
+  /** each part's look row for the photoreal view (photoParts), kept to be written over */
+  private photoRows = new Map<string, Float32Array>();
   /** samples by which the path traced image has taken over (see PHOTO_TAKEOVER; open for comparing) */
   photoTakeover = PHOTO_TAKEOVER;
   private photoStatusKey = "";
@@ -539,6 +542,8 @@ export class SceneController {
   private ground: THREE.Mesh;
   /** soft darkening of the floor under the model, drawn again only when the model changes */
   private contact: ContactShadow;
+  /** the sky the model hides from itself and the floor (skyMap.ts) */
+  private sky: SkyMap;
   /**
    * Bumped whenever anything but the camera changes: each shadow-casting light redraws its map when the model changed
    * since it last drew it, or the light moved. While only the camera moves, the maps are reused.
@@ -547,6 +552,10 @@ export class SceneController {
   private groundMat: THREE.ShadowMaterial;
   /** each light's share of the light, for the shadow catcher (key first, then the casters) */
   private shadowWeights: { value: number[] };
+  /** For each shadow-casting lamp (the key, then the casters), the share of its light at this sample that is its own, not its softbox's: partShader's LAMP_GLOSS. */
+  private lampGloss = new THREE.Vector4(1, 1, 1, 1);
+  /** Where each shadow-casting lamp's light comes from in the traced picture, the key's first (placeLight). */
+  private lampShapes: LampShape[] = [];
   private key: THREE.DirectionalLight;
   private keyDir = new THREE.Vector3();
   /** the set's other shadow-casting lights (big softboxes, a window), and where each points from */
@@ -798,6 +807,7 @@ export class SceneController {
     this.scene.add(this.groundLit.mesh, this.mirrorPlane.mesh);
     this.contact = new ContactShadow(this.renderer);
     this.scene.add(this.contact.mesh);
+    this.sky = new SkyMap(this.renderer);
 
     this.scene.add(this.root);
     this.batchGroup.name = "copies drawn together";
@@ -812,8 +822,14 @@ export class SceneController {
     this.overlay.matrixAutoUpdate = false;
     // before every draw of the scene (the view, its mirror image, shadows, pictures between frames, films): which
     // parts are drawn with their copies, hidden from that draw; after it, shown again
-    this.scene.onBeforeRender = () => this.syncBatches();
-    this.scene.onAfterRender = () => this.showHidden();
+    this.scene.onBeforeRender = () => {
+      this.syncBatches();
+      LAMP_GLOSS.value.copy(this.lampGloss);
+    };
+    this.scene.onAfterRender = () => {
+      this.showHidden();
+      LAMP_GLOSS.value.set(1, 1, 1, 1);
+    };
     const walk = this.scene.updateMatrixWorld.bind(this.scene);
     this.scene.updateMatrixWorld = (force?: boolean) => {
       const fresh = this.walkFresh && !force;
@@ -1142,6 +1158,7 @@ export class SceneController {
     (this.mirrorPlane.mesh.material as THREE.Material).dispose();
     this.pipe.dispose();
     this.contact.dispose();
+    this.sky.dispose();
     this.swatchPipe?.dispose();
     for (const t of [...this.shots]) t.done(null);
     this.shotPipe?.dispose();
@@ -1245,15 +1262,30 @@ export class SceneController {
     });
     // how dark every light's shadow falls, on the parts and the floor alike
     for (const l of [this.key, ...this.casters]) l.shadow.intensity = p.shadowStrength ?? 1;
-    const total = p.key.i + casters.reduce((a, c) => a + c.i, 0);
-    this.shadowWeights.value = [p.key.i, ...casters.map((c) => c.i), 0, 0, 0].slice(0, 4).map((i) => i / total);
+    // the floor weighs each lamp's shadow by the light it gives the floor past its softbox in the set, as the traced
+    // floor does (photoreal.ts SHADOW_CATCHER); the softboxes' own shade is the sky map's (skyMap.ts)
+    const past = lampsPastBoxes(p);
+    const down = (el: number) => Math.max(0, Math.sin(THREE.MathUtils.degToRad(el)));
+    const floorLight = [past.key * luminance(p.key.color) * down(p.key.el), ...casters.map((c, k) => past.casters[k] * luminance(c.color) * down(c.el))];
+    const total = floorLight.reduce((a, b) => a + b, 0) || 1;
+    this.shadowWeights.value = [...floorLight, 0, 0, 0].slice(0, 4).map((i) => i / total);
+    // each lamp stands for its own light and its softbox's in turn (placeLight)
+    this.lampShapes = lampShapes(p);
     FILL_ENV.value = this.envs.fill(p);
     FILL_ON.value = p.panels.some((pn) => pn.cast) ? 1 : 0;
+    // the parts' diffuse light from it, summed through the cosine (the map's blur gets it a few % out, a third in some sets)
+    setFillIrradiance(setIrradianceMap(p, FILL_ON.value === 1));
+    this.sky.setSet(p, FILL_ON.value === 1, rot);
+    // the floor round the parts as the traced picture has it in the light it gives them: the backdrop's floor colour
+    this.sky.setFloor(new THREE.Color(p.backdrop.bottom), FILL_ON.value === 1 ? FILL_ENV.value : null, p.envIntensity, this.scene.environmentRotation);
     // a set with a real ground stands the model on it; the others catch its shadows over their backdrop
     this.groundLit.set(p.ground ?? null);
     this.ground.visible = !p.ground;
     this.groundMat.opacity = p.shadow;
-    this.contact.setStrength(p.contact?.near ?? 0.85, p.contact?.pool ?? 0.5, p.ground ? undefined : p.floorLight);
+    // on the backdrop's floor the sky map's shade stands in for the contact shadow's (the traced floor has only that);
+    // a real ground keeps it
+    if (p.ground) this.contact.setStrength(p.contact?.near ?? 0.85, p.contact?.pool ?? 0.5);
+    else this.contact.setStrength(0, 0, p.floorLight);
     this.shadowStamp++;
     const look = this.pipe.look;
     look.exposure = p.exposure;
@@ -1279,6 +1311,8 @@ export class SceneController {
   /** Before each accumulated sample: the key light where that sample has it, and the floor's contact shadow on the first sample when the model changed (or always, for a capture or film frame that posed the model its own way). */
   private beforeSample(i: number, fresh = false, cam: THREE.PerspectiveCamera = this.camera, heightPx = this.pipe.height) {
     this.walkFresh = false;
+    // the parts and the floor read this view's sky map (a second view side by side, or a material's ball, had theirs)
+    this.sky.bind();
     // a capture or film frame poses the model its own way: every shadow is drawn again for it
     if (i === 0 && fresh) this.shadowStamp++;
     // The bevels' width and the floor's mirror are of one camera: set at a picture's first sample, and again when a
@@ -1289,12 +1323,20 @@ export class SceneController {
     this.placeKey(i);
     this.prepareShadows();
     if (i === 0 && (fresh || this.contact.dirty)) this.contact.render(this.scene, L_OPAQUE, this.sectionAnim.on ? [this.sectionPlane] : []);
+    // the sky map, and the parts' light seen from above: drawn again once the lamps' shadows are of the model as it is
+    if ((i === 0 && (fresh || this.sky.stale)) || this.sky.groundOld) {
+      const shadowsOld = [this.key, ...this.casters].some((l) => l.visible && (!l.shadow.map || l.userData.shadowStamp !== this.shadowStamp));
+      this.sky.render(this.scene, L_OPAQUE, this.sectionAnim.on ? [this.sectionPlane] : [], SCREEN_AO.amount, !shadowsOld);
+    }
     // The mirror image is lit as the parts are, shadows and all, and is drawn before the sample that draws the
     // shadows. After the model changed those are still of the model before: the image is then drawn once more at
-    // the next sample, with the shadows this one leaves.
-    if (anew || this.mirrorOld) {
+    // the next sample, with the shadows this one leaves. It is drawn at half the view's size while the view moves;
+    // once it stands still (from the picture's second sample on) once more at full size, on a set without a ground
+    // (see drawMirror).
+    const still = i > 0 && !this.preset.ground;
+    if (anew || this.mirrorOld || (still && this.mirror.ready && !this.mirror.full)) {
       this.mirrorOld = [this.key, ...this.casters].some((l) => l.visible && (!l.shadow.map || l.userData.shadowStamp !== this.shadowStamp));
-      this.drawMirror(cam, heightPx);
+      this.drawMirror(cam, heightPx, still);
     }
   }
 
@@ -1332,23 +1374,33 @@ export class SceneController {
     }
   }
 
-  /** The model mirrored in a glossy floor, for this view (none when the floor is matte, glossy floors are off, or the camera is under the floor). */
-  private drawMirror(cam: THREE.PerspectiveCamera, heightPx: number) {
+  /**
+   * The model mirrored in a glossy floor, for this view (none when the floor is matte, glossy floors are off, or the
+   * camera is under the floor). `still`: the view stands still, and the set has no ground: the image is drawn at the
+   * view's full size and as sharp as the traced floor shows it (its taps half a pixel and a pixel apart), where a
+   * moving view's is drawn at half size and softened.
+   */
+  private drawMirror(cam: THREE.PerspectiveCamera, heightPx: number, still = false) {
     const p = this.preset;
     const gloss = this.render$.floorGloss === false ? 0 : (p.gloss ?? 0);
     const above = cam.position.z > this.floorZ;
     this.groundLit.mesh.visible = !!p.ground && above;
     this.mirrorPlane.mesh.visible = gloss > 0 && !p.ground && above;
     const on = gloss > 0 && above && (!!p.ground || this.mirrorPlane.mesh.visible);
-    this.mirror.uniforms.uMirror.value.set(on ? gloss : 0, 0.004);
+    const full = still && !p.ground;
+    const width = Math.round(heightPx * (cam.aspect || 1));
+    this.mirror.uniforms.uMirror.value.set(on ? gloss : 0, full ? 1 / Math.max(1, width) : 0.004);
+    this.pipe.mirror.tex = null;
     if (!on) {
       if (this.mirror.ready) this.mirror.release();
       return;
     }
-    const aspect = cam.aspect || 1;
     this.mirroring = true;
     try {
-      this.mirror.render(this.scene, cam, this.floorZ, L_OPAQUE, Math.round(heightPx * aspect), heightPx);
+      this.mirror.render(this.scene, cam, this.floorZ, L_OPAQUE, width, heightPx, full);
+      // a turning view's frame takes no picture from before where the mirror shows a part (see the pipeline's TAA)
+      this.pipe.mirror.tex = this.mirror.uniforms.tMirror.value;
+      this.pipe.mirror.vp.copy(this.mirror.uniforms.uMirrorVP.value);
       // its walk of the matrices serves the sample's own draw, which comes next with nothing moved between
       this.walkFresh = true;
     } finally {
@@ -1365,18 +1417,32 @@ export class SceneController {
    */
   private placeKey(i: number) {
     const at = lightSteps(i, this.casters.length);
-    this.placeLight(this.key, this.keyDir, this.preset.key.size, at[0]);
+    const gloss = [1, 1, 1, 1];
+    gloss[0] = this.placeLight(this.key, this.keyDir, this.preset.key.size, at[0], this.lampShapes[0]);
     const sizes = this.preset.casters ?? [];
-    this.casters.forEach((l, k) => this.placeLight(l, this.casterDirs[k], sizes[k]?.size ?? 10, at[k + 1]));
+    this.casters.forEach((l, k) => {
+      const g = this.placeLight(l, this.casterDirs[k], sizes[k]?.size ?? 10, at[k + 1], this.lampShapes[k + 1]);
+      if (k < 3) gloss[k + 1] = g;
+    });
+    this.lampGloss.fromArray(gloss);
   }
 
-  /** Put a light at sample `i` of its disc of angular radius `sizeDeg` (0: its centre). */
-  private placeLight(l: THREE.DirectionalLight, dir: THREE.Vector3 | undefined, sizeDeg: number, i: number) {
-    if (!dir) return;
+  /**
+   * Put a light at sample `i` of where its light comes from (0: the middle of its disc of angular radius `sizeDeg`):
+   * as often as `shape` has it, a point of the lamp's own disc, or else of its softbox. Returns the share of its light
+   * there that is the lamp's own, not its softbox's (partShader's LAMP_GLOSS): all on its own disc, none on the
+   * softbox; at the middle, which stands for the whole lamp, its own share.
+   */
+  private placeLight(l: THREE.DirectionalLight, dir: THREE.Vector3 | undefined, sizeDeg: number, i: number, shape?: LampShape): number {
+    if (!dir) return 1;
     const size = Math.max(this.bounds.getSize(new THREE.Vector3()).length(), 20);
     const c = this.bounds.getCenter(new THREE.Vector3());
     const d = dir.clone();
-    if (i > 0) {
+    let gloss = shape?.own ?? 1;
+    if (i > 0 && shape?.box && halton(i, 3) >= shape.own) {
+      panelDirection(shape.box, halton(i, 5), halton(i, 7), d).applyAxisAngle(new THREE.Vector3(0, 0, 1), THREE.MathUtils.degToRad(this.render$.lightAngle));
+      gloss = 0;
+    } else if (i > 0) {
       const [x, y] = concentricDisc(halton(i, 5), halton(i, 7));
       const t1 = new THREE.Vector3().crossVectors(d, new THREE.Vector3(0, 0, 1));
       if (t1.lengthSq() < 1e-6) t1.set(1, 0, 0);
@@ -1384,11 +1450,13 @@ export class SceneController {
       const t2 = new THREE.Vector3().crossVectors(d, t1).normalize();
       const k = Math.tan(THREE.MathUtils.degToRad(sizeDeg));
       d.addScaledVector(t1, x * k).addScaledVector(t2, y * k).normalize();
+      gloss = 1;
     }
     l.position.copy(c).addScaledVector(d, size * 2);
     l.target.position.copy(c);
     l.updateMatrixWorld();
     l.target.updateMatrixWorld();
+    return gloss;
   }
 
   /** Accumulated samples so far and the target (for tests and diagnostics). */
@@ -3315,6 +3383,8 @@ export class SceneController {
     // contact shadow: surfaces up to a third of the model's size above the floor darken it, the closest the most
     const reach = r * 0.3;
     this.contact.layout(center, zFloor, Math.max(size.x, size.y) * 0.5 + reach * 1.2, reach, new THREE.Vector2(size.x * 0.5, size.y * 0.5));
+    // the sky map reaches further out: a tall model shades the floor about as far out as it is high
+    this.sky.layout(center, zFloor, Math.max(size.x, size.y) * 0.5 + Math.max(size.z, reach) * 1.5, this.bounds.max.z);
     this.shadowStamp++;
     this.camera.near = Math.max(0.1, r / 400);
     this.camera.far = r * 60;
@@ -4057,6 +4127,7 @@ export class SceneController {
     // (a camera moving alone, a turn, a wheel's zoom or a fly to a part, changes neither)
     if (this.changed || this.sceneMoved) {
       this.contact.dirty = true;
+      this.sky.dirty = true;
       this.shadowStamp++;
     }
     // Rounded edges found since the last frame: the view's picture starts again with them. They cast no shadow, so
@@ -4116,6 +4187,7 @@ export class SceneController {
       // (what was left out is not to linger in a picture carried on)
       this.viewOnly = false;
       this.contact.dirty = true;
+      this.sky.dirty = true;
       this.shadowStamp++;
       whole = this.drawWatched(now, frameMs, 0);
     }
@@ -4258,6 +4330,7 @@ export class SceneController {
         // (shadows without all that casts them) is drawn again
         this.changed = true;
         this.contact.dirty = true;
+        this.sky.dirty = true;
         this.shadowStamp++;
         if (this.shadersTold) this.onShaders((this.shadersTold = false));
       }
@@ -4388,9 +4461,14 @@ export class SceneController {
   private photoParts(): PhotoPart[] {
     this.root.updateMatrixWorld(true);
     const out: PhotoPart[] = [];
+    for (const id of this.photoRows.keys()) if (!this.parts.has(id)) this.photoRows.delete(id);
     for (const o of this.parts.values()) {
       if (o.removing || !o.group.visible || o.opacityTarget < 1) continue;
-      out.push({ id: o.id, geoKey: o.geoKey, geometry: o.mesh.geometry, matrix: o.mesh.matrixWorld, look: o.look });
+      // its look as this view draws it: the path tracer draws its surface's marks from the same numbers
+      let row = this.photoRows.get(o.id);
+      if (!row) this.photoRows.set(o.id, (row = new Float32Array(LOOK_TEXELS * 4)));
+      writeLook(row, 0, o.mat, o.u);
+      out.push({ id: o.id, geoKey: o.geoKey, geometry: o.mesh.geometry, matrix: o.mesh.matrixWorld, look: o.look, row });
       o.decor?.meshes.forEach((m, i) => {
         if (!m.visible) return;
         const mat = Array.isArray(m.material) ? m.material[0] : m.material;
@@ -4411,6 +4489,12 @@ export class SceneController {
       box.copy(q.geometry.boundingBox!).applyMatrix4(q.matrix);
       floorZ = Math.min(floorZ, box.min.z - 0.01);
     }
+    // the floor as the interactive view lays it: its spot of light and, on a set without a ground, its gloss
+    const spot = this.contact.lightSpot;
+    const fade = this.mirrorPlane.fade.value;
+    const gloss = p.ground || this.render$.floorGloss === false ? 0 : (p.gloss ?? 0);
+    // the lamps, past the light their softboxes in the set already give the traced picture
+    const lamps = lampsPastBoxes(p);
     return {
       floorZ,
       center: this.bounds.getCenter(new THREE.Vector3()),
@@ -4420,8 +4504,11 @@ export class SceneController {
       env: this.envs.cube(p),
       envIntensity: p.envIntensity,
       envRotation: THREE.MathUtils.degToRad(this.render$.lightAngle),
-      key: { dir: this.keyDir.clone(), color: this.key.color.clone(), intensity: p.key.i, size: p.key.size },
+      key: { dir: this.keyDir.clone(), color: this.key.color.clone(), intensity: lamps.key, size: p.key.size },
+      casters: (p.casters ?? []).map((c, k) => ({ dir: (this.casterDirs[k] ?? this.keyDir).clone(), color: new THREE.Color(c.color), intensity: lamps.casters[k], size: c.size })),
       below: this.camera.position.z < floorZ,
+      pool: { center: spot.center.clone(), half: spot.half.clone(), color: spot.color.clone(), amount: spot.amount },
+      gloss: { amount: gloss, near: fade.z, far: fade.w },
     };
   }
 
@@ -5346,12 +5433,15 @@ export class SceneController {
       pipe.look.bloom = 0;
       pipe.reset();
       const out = new THREE.WebGLRenderTarget(size, size, { type: THREE.UnsignedByteType, depthBuffer: false });
+      // the ball stands on a stage of its own: none of the model's shade (the sky map) or its light from below is on it
+      this.sky.off();
       try {
         for (let i = 0; i < 12; i++) pipe.renderSample(scene, cam);
         pipe.composite(out, { transparent: !look.transmission });
         r.setRenderTarget(out);
         return readPixelsLater(r, size, size, px);
       } finally {
+        this.sky.bind();
         out.dispose();
         r.setRenderTarget(null);
         this.needComposite = true;

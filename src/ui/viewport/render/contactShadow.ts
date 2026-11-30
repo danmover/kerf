@@ -160,6 +160,12 @@ export class ContactShadow {
     this.mesh.visible = contact > 0.001 || pool > 0.001 || u.uLightAmt.value > 0.001;
   }
 
+  /** The spot of light on the floor, for the photoreal view's floor: centre and half size (mm), linear colour, amount. */
+  get lightSpot(): { center: THREE.Vector2; half: THREE.Vector2; color: THREE.Color; amount: number } {
+    const u = this.floorMat.uniforms;
+    return { center: u.uCenter.value, half: u.uHalf.value, color: u.uLight.value, amount: u.uLightAmt.value };
+  }
+
   /** Place the shadow: centre of the model on the floor, half the width of the patch, and how high above the floor a surface still darkens it. */
   layout(center: THREE.Vector3, floorZ: number, ext: number, reach: number, footprint: THREE.Vector2 = new THREE.Vector2(ext, ext)) {
     this.floorMat.uniforms.uCenter.value.set(center.x, center.y);

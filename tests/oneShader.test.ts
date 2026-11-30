@@ -212,3 +212,33 @@ describe("what this rests on in the renderer (three.js r169)", () => {
     expect(programs).toContain("const HAS_SHEEN = material.sheen > 0;");
   });
 });
+
+describe("a lamp's light off a part's matt (diffuse) side", () => {
+  const fragment = () => {
+    const mat = new THREE.MeshPhysicalMaterial();
+    patchPartMaterial(mat, partUniforms());
+    const shader = { uniforms: {} as Record<string, THREE.IUniform>, vertexShader: THREE.ShaderLib.physical.vertexShader, fragmentShader: THREE.ShaderLib.physical.fragmentShader };
+    mat.onBeforeCompile(shader as unknown as THREE.WebGLProgramParametersWithUniforms, undefined as unknown as THREE.WebGLRenderer);
+    return shader.fragmentShader;
+  };
+
+  it("is shaped as the path tracer shapes it, less what the gloss reflects, not as plain Lambert", () => {
+    const f = fragment();
+    expect(f).toContain("float kDiffuseShape(");
+    expect(f.indexOf("float kDiffuseShape(")).toBeLessThan(f.indexOf("void RE_Direct_Physical("));
+    expect(f).toContain("reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseColor ) * kDiffuseShape( directLight.direction, geometryViewDir, geometryNormal, material.roughness, kIor );");
+    expect(f).not.toContain("reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseColor );");
+    // the set's light keeps three.js's own share between gloss and diffuse
+    expect(f).toContain("reflectedLight.indirectDiffuse += diffuse * cosineWeightedIrradiance;");
+  });
+
+  it("for the reason that the path tracer's diffuse is this (three-gpu-pathtracer bsdf_functions)", () => {
+    const bsdf = readFileSync(new URL("../node_modules/three-gpu-pathtracer/src/shader/bsdf/bsdf_functions.glsl.js", import.meta.url), "utf8").replace(/\s+/g, " ");
+    expect(bsdf).toContain("float fl = schlickFresnel( wi.z, 0.0 ); float fv = schlickFresnel( wo.z, 0.0 );");
+    expect(bsdf).toContain("float rr = 0.5 + 2.0 * surf.roughness * fl * fl; float retro = rr * ( fl + fv + fl * fv * ( rr - 1.0f ) ); float lambert = ( 1.0f - 0.5f * fl ) * ( 1.0f - 0.5f * fv );");
+    expect(bsdf).toContain("float F = disneyFresnel( wo, wi, wh, surf.f0, surf.eta, surf.metalness ); color = ( 1.0 - F ) * transFactor * metalFactor * wi.z * surf.color * ( retro + lambert ) / PI;");
+    const fresnel = readFileSync(new URL("../node_modules/three-gpu-pathtracer/src/shader/common/fresnel_functions.glsl.js", import.meta.url), "utf8").replace(/\s+/g, " ");
+    expect(fresnel).toContain("float dielectricFresnel = dielectricFresnel( abs( dotHV ), eta );");
+    expect(fresnel).toContain("float rParallel = ( ( nt * cosThetaI ) - ( ni * cosThetaT ) ) / ( ( nt * cosThetaI ) + ( ni * cosThetaT ) );");
+  });
+});

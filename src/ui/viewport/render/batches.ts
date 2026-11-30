@@ -874,11 +874,16 @@ interface Item {
  * The order opaque draws are made in: three.js's own (render order, then material), but draws with one shader kept
  * together. Every change of shader has three.js send the lights and the rest of the shader's uniforms again, and
  * with materials made one after another for each part and its decorations, its own order changed shader at most
- * draws. Opaque draws cover each other by depth, so the order changes nothing in the picture.
+ * draws. Opaque draws cover each other by depth, so the order changes nothing in the picture, but for the stencil
+ * the parts write where they are drawn (partShader's PART_STENCIL): they come after the rest at their render order,
+ * so that it says where a part is the nearest thing drawn, not where one was before something drawn later hid it.
  */
 export function byShader(a: Item, b: Item): number {
   if (a.groupOrder !== b.groupOrder) return a.groupOrder - b.groupOrder;
   if (a.renderOrder !== b.renderOrder) return a.renderOrder - b.renderOrder;
+  const sa = a.material.stencilWrite ? 1 : 0;
+  const sb = b.material.stencilWrite ? 1 : 0;
+  if (sa !== sb) return sa - sb;
   const ra = shaderRank(a.material as Ranked) * 2 + (a.object.isInstancedMesh ? 1 : 0);
   const rb = shaderRank(b.material as Ranked) * 2 + (b.object.isInstancedMesh ? 1 : 0);
   if (ra !== rb) return ra - rb;

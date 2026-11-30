@@ -3,7 +3,8 @@
 
 import { beforeEach, describe, expect, it } from "vitest";
 import { LOOK_DEFAULTS, cleanLook, isPlainLook, kelvinColor, luminance, sunAtHeight, sunLight, sunPosition, sunTimes, clockWords, monthOf, midMonth } from "../src/app/lighting";
-import { LIGHTING, lightingPreset, lookPreset } from "../src/ui/viewport/render/studio";
+import * as THREE from "three";
+import { IRR_H, IRR_W, LIGHTING, dirFrom, halton, irradianceAt, lampShapes, lampsPastBoxes, lightingPreset, lookPreset, panelDirection, setIrradianceMap, type LightingPreset, type Panel } from "../src/ui/viewport/render/studio";
 import { LIGHTING_IDS, updateSettings, useSettings } from "../src/app/settings";
 import { runViewTool } from "../src/ai/viewTools";
 
@@ -239,6 +240,213 @@ describe("a set with the person's look", () => {
     expect(lookPreset(bench, { ...LOOK_DEFAULTS, bloom: 1.2 }).light).toBe(bench.light);
     // no floor: the backdrop says
     expect(lookPreset(day, { ...LOOK_DEFAULTS, ground: "none" }).light).toBe(true);
+  });
+});
+
+describe("the lamps the path traced picture adds to its set", () => {
+  const studio = lightingPreset("studio");
+
+  it("adds to each lamp's softbox only the light it does not give, so the model gets each lamp once", () => {
+    for (const p of LIGHTING) {
+      const l = lampsPastBoxes(p);
+      expect(l.key).toBeGreaterThanOrEqual(0);
+      expect(l.key).toBeLessThan(p.key.i);
+      expect(l.casters.length).toBe((p.casters ?? []).length);
+      (p.casters ?? []).forEach((c, k) => {
+        expect(l.casters[k]).toBeGreaterThanOrEqual(0);
+        expect(l.casters[k]).toBeLessThan(c.i);
+      });
+    }
+    // Studio: the key's softbox gives about a fifth of the key's light, the softbox overhead most of its lamp's
+    const s = lampsPastBoxes(studio);
+    expect(s.key).toBeGreaterThan(1.8);
+    expect(s.key).toBeLessThan(2.2);
+    expect(s.casters[0]).toBeGreaterThan(0.15);
+    expect(s.casters[0]).toBeLessThan(0.35);
+  });
+
+  it("leaves a lamp without a softbox whole", () => {
+    const bare = { ...studio, panels: studio.panels.filter((pn) => !pn.cast) };
+    const l = lampsPastBoxes(bare);
+    expect(l.key).toBe(studio.key.i);
+    expect(l.casters).toEqual((studio.casters ?? []).map((c) => c.i));
+  });
+
+  it("follows the key's softbox as the look changes it", () => {
+    // a softer key: a bigger box, as much light from it
+    expect(lampsPastBoxes(lookPreset(studio, { ...LOOK_DEFAULTS, keySoftness: 2 })).key).toBeCloseTo(lampsPastBoxes(studio).key, 1);
+    // a stronger one: the lamp and its box together
+    expect(lampsPastBoxes(lookPreset(studio, { ...LOOK_DEFAULTS, keyStrength: 2 })).key).toBeCloseTo(2 * lampsPastBoxes(studio).key, 5);
+  });
+
+  it("stands each lamp on its own disc as often as it gives its own light, and on its softbox for the rest", () => {
+    const shapes = lampShapes(studio);
+    const past = lampsPastBoxes(studio);
+    expect(shapes).toHaveLength(1 + (studio.casters ?? []).length);
+    expect(shapes[0].own).toBeCloseTo(past.key / studio.key.i, 6);
+    expect(shapes[0].box).toMatchObject({ az: studio.key.az, el: studio.key.el, cast: true });
+    (studio.casters ?? []).forEach((c, k) => expect(shapes[k + 1].own).toBeCloseTo(past.casters[k] / c.i, 6));
+    // a lamp without a softbox is all lamp
+    const bare = { ...studio, panels: studio.panels.filter((pn) => !pn.cast) };
+    expect(lampShapes(bare).every((s) => s.own === 1 && s.box === null)).toBe(true);
+  });
+
+  it("draws points of a softbox as it gives its light: on it, about its middle, more of them where it is brighter", () => {
+    for (const box of lampShapes(studio).map((s) => s.box!)) {
+      const mid = dirFrom(box.az, box.el);
+      // the box's corners, seen from the middle of the set
+      const corner = Math.atan(Math.hypot(box.w, box.h) / 2 / 12);
+      const sum = new THREE.Vector3();
+      let inner = 0;
+      const n = 512;
+      for (let i = 1; i <= n; i++) {
+        const d = panelDirection(box, halton(i, 5), halton(i, 7));
+        expect(d.length()).toBeCloseTo(1, 6);
+        expect(d.angleTo(mid)).toBeLessThanOrEqual(corner + 1e-6);
+        sum.add(d);
+        if (d.angleTo(mid) < corner / 2) inner++;
+      }
+      expect(sum.normalize().angleTo(mid)).toBeLessThan(0.006);
+      // within half the corners' angle lies about 39% of the box: more of its light, for its soft edges and falloff
+      expect(inner / n).toBeGreaterThan(0.45);
+    }
+  });
+
+  it("adds little for a light of one's own, whose softbox is made about as bright as the light", () => {
+    for (const size of [5, 10, 30, 60]) {
+      const p = lookPreset(studio, { ...LOOK_DEFAULTS, lights: [{ around: 90, up: 30, kelvin: 5600, strength: 1, size, shadows: true }] });
+      const k = (p.casters ?? []).length - 1;
+      expect(lampsPastBoxes(p).casters[k]).toBeLessThan(0.35 * p.casters![k].i);
+    }
+  });
+});
+
+describe("the set's diffuse light", () => {
+  // the set as studioScene draws it, from the middle, worked out another way: the sky by height, and each softbox where
+  // a direction meets it (a plane 12 out, turned toward the middle as Object3D.lookAt turns it), added over the sky
+  const smooth = (a: number, b: number, x: number) => {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  };
+  function radiance(p: LightingPreset, fill: boolean): (d: THREE.Vector3) => THREE.Color {
+    const lin = (hex: string, k: number) => new THREE.Color(hex).multiplyScalar(k);
+    const zen = lin(p.sky.zenith, p.sky.i);
+    const hor = lin(p.sky.horizon, p.sky.i);
+    const gnd = lin(p.sky.ground, p.sky.i);
+    const panels = p.panels.filter((pn: Panel) => !(fill && pn.cast)).map((pn: Panel) => {
+      expect(pn.roll ?? 0).toBe(0);
+      const c = dirFrom(pn.az, pn.el).multiplyScalar(12);
+      const z = c.clone().negate().normalize();
+      const up = Math.abs(pn.el) > 89 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 0, 1);
+      const x = new THREE.Vector3().crossVectors(up, z).normalize();
+      const y = new THREE.Vector3().crossVectors(z, x);
+      return { pn, c, x, y, z, col: lin(pn.color, pn.i) };
+    });
+    const hit = new THREE.Vector3();
+    return (d) => {
+      const t = d.z > 0 ? Math.pow(d.z, 0.55) : Math.pow(-d.z, 0.35);
+      const out = hor.clone().lerp(d.z > 0 ? zen : gnd, t);
+      for (const { pn, c, x, y, z, col } of panels) {
+        const dz = d.dot(z);
+        if (dz >= 0) continue;
+        hit.copy(d).multiplyScalar(-12 / dz).sub(c);
+        const qx = Math.abs(hit.dot(x)) / (pn.w / 2);
+        const qy = Math.abs(hit.dot(y)) / (pn.h / 2);
+        if (qx > 1 || qy > 1) continue;
+        const soft = pn.soft ?? 0.3;
+        const q = Math.hypot(qx, qy);
+        const m = pn.disc ? (q > 1 ? 0 : 1 - smooth(1 - soft, 1, q)) : (1 - smooth(1 - soft, 1, qx)) * (1 - smooth(1 - soft, 1, qy));
+        out.r += col.r * m * (1 - 0.3 * q * q);
+        out.g += col.g * m * (1 - 0.3 * q * q);
+        out.b += col.b * m * (1 - 0.3 * q * q);
+      }
+      return out;
+    };
+  }
+  // the light on surfaces facing each of `ns`, summed through the cosine over a grid of directions (even steps of z
+  // and of the azimuth), each cell near a softbox split 8 x 8 (a thin strip is only a few cells across)
+  function summed(p: LightingPreset, fill: boolean, ns: THREE.Vector3[], steps: number): THREE.Color[] {
+    const L = radiance(p, fill);
+    const near = p.panels.filter((pn: Panel) => !(fill && pn.cast)).map((pn: Panel) => ({ c: dirFrom(pn.az, pn.el), cos: Math.cos(Math.atan(Math.hypot(pn.w, pn.h) / 2 / 12) + (3 * Math.PI) / steps) }));
+    const out = ns.map(() => new THREE.Color(0, 0, 0));
+    const d = new THREE.Vector3();
+    const add = (z: number, a: number, dw: number) => {
+      const r = Math.sqrt(Math.max(0, 1 - z * z));
+      d.set(r * Math.cos(a), r * Math.sin(a), z);
+      const c = L(d);
+      ns.forEach((n, k) => {
+        const cos = d.dot(n);
+        if (cos <= 0) return;
+        out[k].r += c.r * cos * dw;
+        out[k].g += c.g * cos * dw;
+        out[k].b += c.b * cos * dw;
+      });
+    };
+    const dz = 2 / steps;
+    const da = (2 * Math.PI) / (2 * steps);
+    for (let i = 0; i < steps; i++) {
+      const z = 1 - (i + 0.5) * dz;
+      const r = Math.sqrt(1 - z * z);
+      for (let j = 0; j < 2 * steps; j++) {
+        const a = (j + 0.5) * da;
+        d.set(r * Math.cos(a), r * Math.sin(a), z);
+        if (!near.some((q) => d.dot(q.c) > q.cos)) add(z, a, dz * da);
+        else for (let u = 0; u < 8; u++) for (let v = 0; v < 8; v++) add(1 - (i + (u + 0.5) / 8) * dz, (j + (v + 0.5) / 8) * da, (dz * da) / 64);
+      }
+    }
+    return out;
+  }
+  // facings on the map's grid (column, row), and between them
+  const facing = (i: number, j: number) => {
+    const th = (Math.PI * j) / (IRR_H - 1);
+    const ph = (2 * Math.PI * i) / IRR_W;
+    return new THREE.Vector3(Math.sin(th) * Math.cos(ph), Math.sin(th) * Math.sin(ph), Math.cos(th));
+  };
+  const onGrid: [number, number][] = [[0, 0], [24, 8], [0, 8], [16, 8], [8, 8], [28, 4], [5, 11], [0, IRR_H - 1]];
+  const between = [new THREE.Vector3(0.494, -0.722, 0.485), new THREE.Vector3(0.3, 0.2, 0.93), new THREE.Vector3(-0.6, 0.45, -0.2), new THREE.Vector3(0.05, -0.99, 0.1)].map((v) => v.normalize());
+
+  it("is the same from every side under an even sky", () => {
+    const even = { ...lightingPreset("studio"), sky: { zenith: "#808080", horizon: "#808080", ground: "#808080", i: 1.5 }, panels: [] };
+    const map = setIrradianceMap(even, true);
+    const L = new THREE.Color("#808080").multiplyScalar(1.5).r;
+    for (let k = 0; k < IRR_W * IRR_H; k++) expect(map[4 * k] / (Math.PI * L)).toBeCloseTo(1, 3);
+    for (const n of between) expect(irradianceAt(map, n).r / (Math.PI * L)).toBeCloseTo(1, 3);
+  });
+
+  it("gives every set's fill light on a face as summed through the cosine: within 1% on its grid, 2% of the brightest between", () => {
+    for (const p of LIGHTING) {
+      const map = setIrradianceMap(p, true);
+      const grid = onGrid.map(([i, j]) => facing(i, j));
+      const want = summed(p, true, [...grid, ...between], 360);
+      let top = 0;
+      for (let k = 0; k < IRR_W * IRR_H; k++) top = Math.max(top, map[4 * k], map[4 * k + 1], map[4 * k + 2]);
+      onGrid.forEach(([i, j], k) => {
+        const at = (j * IRR_W + i) * 4;
+        const w = want[k];
+        for (const [c, x] of [[map[at], w.r], [map[at + 1], w.g], [map[at + 2], w.b]]) expect(Math.abs(c - x)).toBeLessThan(0.01 * x + 0.002 * top);
+      });
+      between.forEach((n, k) => {
+        const got = irradianceAt(map, n);
+        const w = want[grid.length + k];
+        for (const [c, x] of [[got.r, w.r], [got.g, w.g], [got.b, w.b]]) expect(Math.abs(c - x)).toBeLessThan(0.02 * top);
+      });
+    }
+  });
+
+  it("leaves the shadow-casting softboxes out of the fill light, and only those", () => {
+    const p = lightingPreset("studio");
+    const fill = setIrradianceMap(p, true);
+    const all = setIrradianceMap(p, false);
+    // the whole set's light less the fill light is what the shadow-casting softboxes alone give, under a black sky
+    const lamps = setIrradianceMap({ ...p, sky: { zenith: "#000000", horizon: "#000000", ground: "#000000", i: 1 }, panels: p.panels.filter((pn) => pn.cast) }, false);
+    let most = 0;
+    for (let k = 0; k < all.length; k++) {
+      expect(all[k] - fill[k]).toBeCloseTo(k % 4 === 3 ? 0 : lamps[k], 4);
+      most = Math.max(most, lamps[k]);
+    }
+    // and they are a lot of the light: the key's softbox stands front left and high
+    expect(irradianceAt(lamps, new THREE.Vector3(-0.13, -0.73, 0.67).normalize()).r).toBeGreaterThan(0.5 * irradianceAt(fill, new THREE.Vector3(-0.13, -0.73, 0.67).normalize()).r);
+    expect(most).toBeGreaterThan(0);
   });
 });
 

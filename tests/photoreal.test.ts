@@ -2,7 +2,10 @@ import * as THREE from "three";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { appearanceFor, Detail } from "../src/ui/viewport/render/appearance";
 import { detailMaps, releaseDetailMaps, ROUGH_MAP_MEAN } from "../src/ui/viewport/render/detailTextures";
-import { boxProjected, photoMaterial, threadMap, threadProjected } from "../src/ui/viewport/render/photoreal";
+import { boxProjected, PART_TEXELS, partRows, patchBlend, patchTracer, photoMaterial, threadMap, threadProjected } from "../src/ui/viewport/render/photoreal";
+import { LOOK_TEXELS } from "../src/ui/viewport/render/partShader";
+import { PhysicalPathTracingMaterial } from "three-gpu-pathtracer/src/materials/pathtracing/PhysicalPathTracingMaterial.js";
+import { BlendMaterial } from "three-gpu-pathtracer/src/materials/fullscreen/BlendMaterial.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { threadCode } from "../src/kernel/threadMarks";
 
@@ -173,5 +176,127 @@ describe("photoreal recovery", () => {
     expect(freed).toBe(2);
     expect(detailMaps(Detail.Grain)).toBe(m);
     expect(m.normal.image.data.length).toBe(256 * 256 * 4);
+  });
+});
+
+describe("photoreal floor and image", () => {
+  const count = (s: string, part: string) => s.split(part).length - 1;
+
+  it("hooks the floor into the library's path tracer once, and keeps the image premultiplied", () => {
+    const src = new PhysicalPathTracingMaterial().fragmentShader;
+    const { frag, catcher } = patchTracer(src, true);
+    expect(catcher).toBe(true);
+    expect(count(frag, "kerfMirrorK = kerfGloss.x")).toBe(1);
+    expect(count(frag, "! state.transmissiveRay && ! kerfFloorRay")).toBe(1);
+    expect(count(frag, "if ( kerfFloorRay ) break;")).toBe(1);
+    expect(count(frag, "gl_FragColor.rgb *= kerfPremult ? opacity : gl_FragColor.a;")).toBe(1);
+    expect(count(frag, "bool kerfFloorRay = false;")).toBe(1);
+    // the floor's shadow, worked out so it does not lean dark: each lamp once, and the surroundings drawn as their
+    // light falls on the floor (more draws than a sample's row holds come from a hash)
+    expect(count(frag, "for ( uint l = 0u; l < lights.count; l ++ ) {")).toBe(1);
+    expect(count(frag, "float kEnvOcc = kEnvN > 0.0 ? kEnvLost / kEnvN : 0.0;")).toBe(1);
+    expect(frag).not.toContain("kKeyLit");
+    expect(frag.indexOf("vec4 kerfHash( inout uvec4 v ) {")).toBeLessThan(frag.indexOf("void main() {"));
+    expect(frag.indexOf("void main() {")).toBeLessThan(frag.indexOf("kR = kerfHash( kSeed );"));
+    // declared before main, used inside it
+    expect(frag.indexOf("uniform vec4 kerfGloss;")).toBeLessThan(frag.indexOf("void main() {"));
+    expect(frag.indexOf("void main() {")).toBeLessThan(frag.indexOf("kerfMirrorK = kerfGloss.x"));
+  });
+
+  it("blends samples as a plain running average", () => {
+    const out = patchBlend(new BlendMaterial().fragmentShader);
+    expect(out).not.toBeNull();
+    expect(out).toContain("gl_FragColor = color1 * invOpacity + color2 * opacity;");
+    expect(out).not.toContain("totalAlpha");
+  });
+
+  it("leaves a shader it does not know without a floor, still dropping bad samples", () => {
+    const { frag, catcher, above } = patchTracer("void main() {\n  gl_FragColor.a *= opacity;\n}", true);
+    expect(catcher).toBe(false);
+    expect(above).toBe(false);
+    expect(frag).toContain("if ( kerfBad( gl_FragColor ) ) discard;");
+  });
+
+  it("looks for the lights from the side of each surface they light, whichever way the bounce goes", () => {
+    const { frag, above } = patchTracer(new PhysicalPathTracingMaterial().fragmentShader, true);
+    expect(above).toBe(true);
+    expect(count(frag, "directLightContribution( - ray.direction, surf, state, hitPoint );")).toBe(0);
+    expect(count(frag, "directLightContribution( - ray.direction, surf, state, isBelowSurface ? stepRayOrigin( ray.origin, ray.direction, surf.faceNormal, surfaceHit.dist ) : hitPoint );")).toBe(1);
+    // after the side it goes is known
+    expect(frag.indexOf("bool isBelowSurface =")).toBeLessThan(frag.indexOf("directLightContribution( - ray.direction"));
+    // the bounce itself still leaves from the side it goes to
+    expect(count(frag, "ray.origin = hitPoint;")).toBe(1);
+  });
+});
+
+describe("photoreal marks: each part's finish drawn by the view's own code", () => {
+  const count = (s: string, part: string) => s.split(part).length - 1;
+
+  it("hooks the marks in once, after the surface is known and before it scatters light", () => {
+    const { frag, marks } = patchTracer(new PhysicalPathTracingMaterial().fragmentShader, true);
+    expect(marks).toBe(true);
+    expect(count(frag, "vec3 kDetail(vec3 p, vec3 n) {")).toBe(1);
+    expect(count(frag, "vec3 kMake(vec3 p, vec3 n) {")).toBe(1);
+    expect(count(frag, "kerfSurface( surfaceHit, ray.direction, kerfPathLen, state.accumulatedRoughness, state.depth, surf );")).toBe(1);
+    expect(frag.indexOf("kerfSurface( surfaceHit")).toBeLessThan(frag.indexOf("scatterRec = bsdfSample( - ray.direction, surf );"));
+    expect(frag.indexOf("void kerfSurface(")).toBeLessThan(frag.indexOf("void main() {"));
+    // its looks counted by a uniform: no compiler can copy the marks' code out once for each
+    expect(count(frag, "for (int k = 0; k < kerfLooks; k++) {")).toBe(1);
+    // the path's length counts every surface met, the floor's too
+    expect(frag.indexOf("kerfPathLen += surfaceHit.dist;")).toBeLessThan(frag.indexOf("if ( material.matte && state.firstRay ) {"));
+  });
+
+  it("makes the set's light off each part as strong as its look has it, both ways that light is found", () => {
+    const { frag, boost } = patchTracer(new PhysicalPathTracingMaterial().fragmentShader, true);
+    expect(boost).toBe(true);
+    expect(count(frag, "float kerfBoost = 1.0;")).toBe(1);
+    // declared before the first function that uses it
+    expect(frag.indexOf("float kerfBoost = 1.0;")).toBeLessThan(frag.indexOf("vec3 directLightContribution("));
+    expect(count(frag, "result = attenuatedColor * environmentIntensity * kerfBoost * envColor *")).toBe(1);
+    expect(count(frag, "gl_FragColor.rgb += environmentIntensity * kerfBoost * envColor * state.throughputColor * misWeight;")).toBe(1);
+    expect(count(frag, "kerfBoost = row > 0 ? texelFetch(kerfRows, r, 0).w : 1.0;")).toBe(1);
+  });
+
+  it("keeps each vertex's point in its part's own frame in the colour", () => {
+    const box = new THREE.BoxGeometry(10, 20, 30);
+    const g = boxProjected(box, 2)!;
+    const pos = g.getAttribute("position");
+    const col = g.getAttribute("color");
+    expect(col.itemSize).toBe(4);
+    for (let i = 0; i < pos.count; i++) {
+      expect([col.getX(i), col.getY(i), col.getZ(i), col.getW(i)]).toEqual([pos.getX(i), pos.getY(i), pos.getZ(i), 0]);
+    }
+  });
+
+  it("numbers each copy's vertices with its row, and lays the row out as the tracer reads it", () => {
+    // two copies of a triangle, merged: the first with a look row, the second without
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(18), 3));
+    g.setAttribute("color", new THREE.BufferAttribute(new Float32Array(24).fill(1), 4));
+    g.setIndex([0, 1, 2, 3, 4, 5]);
+    const row = new Float32Array(LOOK_TEXELS * 4).map((_, i) => i);
+    // turned a quarter about Z and moved: its X axis points along the world's Y
+    const matrix = new THREE.Matrix4().makeRotationZ(Math.PI / 2).setPosition(5, 6, 7);
+    const data = partRows(g, [
+      { row, matrix, triStart: 0, tris: 1 },
+      { row: null, matrix: new THREE.Matrix4(), triStart: 1, tris: 1 },
+    ])!;
+    const col = g.getAttribute("color");
+    expect([0, 1, 2].map((i) => col.getW(i))).toEqual([1, 1, 1]);
+    expect([3, 4, 5].map((i) => col.getW(i))).toEqual([0, 0, 0]);
+    expect(data.length).toBe(3 * PART_TEXELS * 4);
+    const o = PART_TEXELS * 4;
+    // the turn into the part's frame, by columns: a world direction along Y is the part's X
+    const toPart = new THREE.Matrix3().set(data[o], data[o + 4], data[o + 8], data[o + 1], data[o + 5], data[o + 9], data[o + 2], data[o + 6], data[o + 10]);
+    const v = new THREE.Vector3(0, 1, 0).applyMatrix3(toPart);
+    expect(v.x).toBeCloseTo(1, 6);
+    expect(v.y).toBeCloseTo(0, 6);
+    expect(v.z).toBeCloseTo(0, 6);
+    // how strongly it reflects the set, its look's envBoost
+    expect(data[o + 3]).toBe(row[15]);
+    // then the look's marks: its texels 4 to 9 (detail, tints, plies, make, box)
+    expect(Array.from(data.subarray(o + 12, o + 36))).toEqual(Array.from(row.subarray(16, 40)));
+    // row 2, the copy without a look, is left empty
+    expect(Array.from(data.subarray(2 * o)).every((x) => x === 0)).toBe(true);
   });
 });

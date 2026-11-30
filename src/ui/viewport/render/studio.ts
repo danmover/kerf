@@ -10,7 +10,7 @@ import { LOOK_DEFAULTS, aroundToAz, bearingToAz, isPlainLook, kelvinColor, lookH
 
 export type LightingId = "studio" | "showroom" | "threepoint" | "inspection" | "lowkey" | "neon" | "blueprint" | "workshop" | "workbench" | "daylight" | "golden" | "overcast";
 
-interface Panel {
+export interface Panel {
   az: number;
   el: number;
   w: number;
@@ -655,6 +655,365 @@ export const dirFrom = (azDeg: number, elDeg: number) => {
 };
 
 const lin = (hex: string, k = 1) => new THREE.Color(hex).multiplyScalar(k);
+
+const smooth = (a: number, b: number, x: number) => {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
+
+/**
+ * The light a softbox gives a surface in the middle of the set that faces it, as a lamp's strength is given (its
+ * irradiance, by its own colour): the box as panelMesh draws it, soft edges, falloff and all, at the set's distance.
+ */
+function boxLight(pn: Panel): number {
+  const n = 24;
+  const soft = pn.soft ?? 0.3;
+  const d2 = PANEL_DIST * PANEL_DIST;
+  let e = 0;
+  // a quarter of the box: the other three are the same
+  for (let i = 0; i < n; i++)
+    for (let j = 0; j < n; j++) {
+      const qx = (i + 0.5) / n;
+      const qy = (j + 0.5) / n;
+      const m = pn.disc ? 1 - smooth(1 - soft, 1, Math.hypot(qx, qy)) : (1 - smooth(1 - soft, 1, qx)) * (1 - smooth(1 - soft, 1, qy));
+      const x = (qx * pn.w) / 2;
+      const y = (qy * pn.h) / 2;
+      const r2 = d2 + x * x + y * y;
+      e += (m * (1 - 0.3 * (qx * qx + qy * qy)) * d2) / (r2 * r2);
+    }
+  return (pn.i * e * pn.w * pn.h) / (n * n);
+}
+
+/**
+ * How strong each shadow-casting lamp (the key, then each of `casters`) is past the light its own softbox in the set
+ * gives the model, as lamp strengths are given. The path tracer sees the set as it is, softboxes and all, so it adds
+ * only that much as lamps: the model gets as much light from each as in the interactive view, which lights it with the
+ * lamps and leaves their softboxes out of its fill light (fill()). A lamp without a softbox is all lamp.
+ */
+export function lampsPastBoxes(p: LightingPreset): { key: number; casters: number[] } {
+  const rest = (i: number, color: string, pn: Panel | undefined) => {
+    const own = luminance(color);
+    if (!pn || !(own > 0)) return i;
+    return Math.max(0, i - (boxLight(pn) * luminance(pn.color) * (p.envIntensity || 1)) / own);
+  };
+  const boxes = lampBoxes(p);
+  return { key: rest(p.key.i, p.key.color, boxes[0]), casters: (p.casters ?? []).map((c, k) => rest(c.i, c.color, boxes[k + 1])) };
+}
+
+/** Each shadow-casting lamp's softbox in the set, the key's first (as lookPreset finds it), then each caster's. */
+function lampBoxes(p: LightingPreset): (Panel | undefined)[] {
+  const box = (az: number, el: number) => p.panels.find((pn) => pn.cast && pn.az === az && pn.el === el);
+  return [box(p.key.az, p.key.el) ?? p.panels.find((pn) => pn.cast && pn.az === p.key.az), ...(p.casters ?? []).map((c) => box(c.az, c.el))];
+}
+
+/**
+ * Where a shadow-casting lamp's light comes from in the path traced picture: `own` of it (0 to 1) from the lamp itself,
+ * a disc of its size, and the rest from `box`, its softbox in the set (null: it has none, it is all lamp). The view
+ * stands the lamp on one or the other for each sample of a still picture, as often as each gives light, so that the
+ * shadows it averages are as soft as the traced ones; and it takes the lamp's own highlight only where it stands for
+ * the lamp itself, the softbox being in the parts' reflections already.
+ */
+export interface LampShape {
+  own: number;
+  box: Panel | null;
+}
+
+/** The key's LampShape, then each caster's. */
+export function lampShapes(p: LightingPreset): LampShape[] {
+  const past = lampsPastBoxes(p);
+  const boxes = lampBoxes(p);
+  return [p.key.i, ...(p.casters ?? []).map((c) => c.i)].map((i, k) => {
+    const own = i > 0 ? Math.min(1, Math.max(0, (k === 0 ? past.key : past.casters[k - 1]) / i)) : 1;
+    return { own, box: own < 1 ? (boxes[k] ?? null) : null };
+  });
+}
+
+/** A panel's middle as panelMesh stands it in the set, and its own axes as Object3D.lookAt turns it toward the middle (z toward the middle), then rolled. */
+function panelFrame(pn: Panel): { c: THREE.Vector3; x: THREE.Vector3; y: THREE.Vector3; z: THREE.Vector3 } {
+  const c = dirFrom(pn.az, pn.el).multiplyScalar(PANEL_DIST);
+  const z = c.clone().negate().normalize();
+  const up = Math.abs(pn.el) > 89 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 0, 1);
+  let x = new THREE.Vector3().crossVectors(up, z).normalize();
+  let y = new THREE.Vector3().crossVectors(z, x);
+  if (pn.roll) {
+    const r = THREE.MathUtils.degToRad(pn.roll);
+    const x2 = x.clone().multiplyScalar(Math.cos(r)).addScaledVector(y, Math.sin(r));
+    y = y.clone().multiplyScalar(Math.cos(r)).addScaledVector(x, -Math.sin(r));
+    x = x2;
+  }
+  return { c, x, y, z };
+}
+
+/**
+ * Picks from 0..1 to 0..1 by a profile: `pick(u)` is where the share u of the area under `f` over 0..1 is reached.
+ * Made once for each profile from a table.
+ */
+function inverseCdf(f: (t: number) => number, n = 256): (u: number) => number {
+  const cdf = new Float64Array(n + 1);
+  for (let k = 1; k <= n; k++) cdf[k] = cdf[k - 1] + (f((k - 1) / n) + f(k / n)) / 2;
+  const total = cdf[n] || 1;
+  return (u) => {
+    const want = Math.min(1, Math.max(0, u)) * total;
+    let lo = 0;
+    let hi = n;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (cdf[mid] < want) lo = mid;
+      else hi = mid;
+    }
+    const span = cdf[hi] - cdf[lo];
+    return (lo + (span > 0 ? (want - cdf[lo]) / span : 0)) / n;
+  };
+}
+
+const PANEL_PICKS = new Map<string, (u: number) => number>();
+
+/**
+ * The direction from the middle of the set to a point of softbox `pn` (into `out`), drawn from `u`, `v` (each 0..1) as
+ * the panel gives its light: more often where panelMesh draws it brighter (its soft edges and its falloff from the
+ * middle; the falloff taken across and along apart, which it nearly is). Points from even `u`, `v` come out as even
+ * over its light.
+ */
+export function panelDirection(pn: Panel, u: number, v: number, out = new THREE.Vector3()): THREE.Vector3 {
+  const soft = pn.soft ?? 0.3;
+  const key = `${pn.disc ? "d" : "r"}${soft}`;
+  let pick = PANEL_PICKS.get(key);
+  if (!pick) {
+    // across the middle out to the edge (a disc: out from the middle, by the ring's length)
+    const edge = (t: number) => (1 - smooth(1 - soft, 1, t)) * (1 - 0.3 * t * t);
+    pick = inverseCdf(pn.disc ? (t) => edge(t) * t : edge);
+    PANEL_PICKS.set(key, pick);
+  }
+  let qx: number;
+  let qy: number;
+  if (pn.disc) {
+    const r = pick(u);
+    const a = 2 * Math.PI * v;
+    qx = r * Math.cos(a);
+    qy = r * Math.sin(a);
+  } else {
+    // each way out from the middle as often
+    qx = Math.sign(u - 0.5) * pick(Math.abs(2 * u - 1));
+    qy = Math.sign(v - 0.5) * pick(Math.abs(2 * v - 1));
+  }
+  const f = panelFrame(pn);
+  return out.copy(f.c).addScaledVector(f.x, (qx * pn.w) / 2).addScaledVector(f.y, (qy * pn.h) / 2).normalize();
+}
+
+/**
+ * A softbox as panelMesh draws it, seen from the middle of the set: how bright it is (luminance) along a direction.
+ */
+function panelLight(pn: Panel): (d: THREE.Vector3) => number {
+  const { c, x, y, z } = panelFrame(pn);
+  const col = lin(pn.color, pn.i);
+  const L = 0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b;
+  const soft = pn.soft ?? 0.3;
+  const hw = pn.w / 2;
+  const hh = pn.h / 2;
+  const p = new THREE.Vector3();
+  return (d) => {
+    const dz = d.dot(z);
+    if (dz >= 0) return 0;
+    p.copy(d).multiplyScalar(-PANEL_DIST / dz).sub(c);
+    const qx = Math.abs(p.dot(x)) / hw;
+    const qy = Math.abs(p.dot(y)) / hh;
+    let m: number;
+    if (pn.disc) {
+      const q = Math.hypot(qx, qy);
+      if (q > 1) return 0;
+      m = 1 - smooth(1 - soft, 1, q);
+    } else {
+      if (qx > 1 || qy > 1) return 0;
+      m = (1 - smooth(1 - soft, 1, qx)) * (1 - smooth(1 - soft, 1, qy));
+    }
+    return L * m * (1 - 0.3 * (qx * qx + qy * qy));
+  };
+}
+
+/** The set's diffuse light map (setIrradianceMap): IRR_W facings round the azimuth by IRR_H from straight up to straight down. */
+export const IRR_W = 32;
+export const IRR_H = 17;
+
+/**
+ * The diffuse light (irradiance) the set gives a surface, for facings on a grid in the set's own frame: column i faces
+ * azimuth 2πi / IRR_W, row j is πj / IRR_H−1 down from straight up (the first and last rows are the poles), RGBA by
+ * row, for the view to look up between them (partShader kSetIrradiance, irradianceAt). The sky and the softboxes as
+ * studioScene draws them, `fill`: without those standing in for the shadow-casting lamps (as fill() has it), each
+ * summed through the cosine, as the path tracer sums them. (The fill map's roughest level, a Gaussian blur, counts the
+ * light from straight out too much against that from the side: a face toward the zenith came out 3% dark in the
+ * Studio set, and faces were out by up to a third in Neon.)
+ */
+export function setIrradianceMap(p: LightingPreset, fill: boolean): Float32Array {
+  const out = new Float32Array(IRR_W * IRR_H * 4);
+  const n = IRR_W * IRR_H;
+  const nx = new Float64Array(n);
+  const ny = new Float64Array(n);
+  const nz = new Float64Array(n);
+  const sum = new Float64Array(n * 3);
+  for (let j = 0; j < IRR_H; j++) {
+    const th = (Math.PI * j) / (IRR_H - 1);
+    for (let i = 0; i < IRR_W; i++) {
+      const ph = (2 * Math.PI * i) / IRR_W;
+      const k = j * IRR_W + i;
+      nx[k] = Math.sin(th) * Math.cos(ph);
+      ny[k] = Math.sin(th) * Math.sin(ph);
+      nz[k] = Math.cos(th);
+    }
+  }
+  // the sky (skyMaterial) by height alone: round a band at height z the cosine with a facing is a + b cos(azimuth), and
+  // its positive part sums round the band in closed form
+  const zen = lin(p.sky.zenith, p.sky.i);
+  const hor = lin(p.sky.horizon, p.sky.i);
+  const gnd = lin(p.sky.ground, p.sky.i);
+  const bands = 1024;
+  for (let j = 0; j < IRR_H; j++) {
+    const th = (Math.PI * j) / (IRR_H - 1);
+    const fz = Math.cos(th);
+    const fr = Math.sin(th);
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    for (let s = 0; s < bands; s++) {
+      const z = 1 - (2 * (s + 0.5)) / bands;
+      const a = fz * z;
+      const c = fr * Math.sqrt(Math.max(0, 1 - z * z));
+      const round = a >= c ? 2 * Math.PI * a : a <= -c ? 0 : 2 * (a * Math.acos(-a / c) + Math.sqrt(c * c - a * a));
+      if (round <= 0) continue;
+      const to = z > 0 ? zen : gnd;
+      const t = z > 0 ? Math.pow(z, 0.55) : Math.pow(-z, 0.35);
+      const w = round * (2 / bands);
+      r += (hor.r + (to.r - hor.r) * t) * w;
+      g += (hor.g + (to.g - hor.g) * t) * w;
+      b += (hor.b + (to.b - hor.b) * t) * w;
+    }
+    for (let i = 0; i < IRR_W; i++) {
+      const k = (j * IRR_W + i) * 3;
+      sum[k] = r;
+      sum[k + 1] = g;
+      sum[k + 2] = b;
+    }
+  }
+  // each softbox (panelMesh, added over the sky) over its own face: a patch dA at P is dA * PANEL_DIST / |P|^3 of the
+  // sky seen from the middle, its light on each facing through the cosine
+  const m = 24;
+  for (const pn of p.panels) {
+    if (fill && pn.cast) continue;
+    const { c, x, y } = panelFrame(pn);
+    const col = lin(pn.color, pn.i);
+    const soft = pn.soft ?? 0.3;
+    const dA = (pn.w * pn.h) / (m * m);
+    for (let i = 0; i < m; i++) {
+      const qs = -1 + (2 * (i + 0.5)) / m;
+      for (let j = 0; j < m; j++) {
+        const qt = -1 + (2 * (j + 0.5)) / m;
+        const ax = Math.abs(qs);
+        const ay = Math.abs(qt);
+        let shape: number;
+        if (pn.disc) {
+          const q = Math.hypot(ax, ay);
+          if (q > 1) continue;
+          shape = 1 - smooth(1 - soft, 1, q);
+        } else shape = (1 - smooth(1 - soft, 1, ax)) * (1 - smooth(1 - soft, 1, ay));
+        const k = shape * (1 - 0.3 * (ax * ax + ay * ay));
+        if (!(k > 0)) continue;
+        const px = c.x + (x.x * qs * pn.w) / 2 + (y.x * qt * pn.h) / 2;
+        const py = c.y + (x.y * qs * pn.w) / 2 + (y.y * qt * pn.h) / 2;
+        const pz = c.z + (x.z * qs * pn.w) / 2 + (y.z * qt * pn.h) / 2;
+        const len = Math.hypot(px, py, pz);
+        const w = (k * dA * PANEL_DIST) / (len * len * len);
+        const dx = px / len;
+        const dy = py / len;
+        const dz = pz / len;
+        const r = col.r * w;
+        const g = col.g * w;
+        const b = col.b * w;
+        for (let f = 0; f < n; f++) {
+          const cos = nx[f] * dx + ny[f] * dy + nz[f] * dz;
+          if (cos <= 0) continue;
+          sum[3 * f] += r * cos;
+          sum[3 * f + 1] += g * cos;
+          sum[3 * f + 2] += b * cos;
+        }
+      }
+    }
+  }
+  for (let f = 0; f < n; f++) {
+    out[4 * f] = sum[3 * f];
+    out[4 * f + 1] = sum[3 * f + 1];
+    out[4 * f + 2] = sum[3 * f + 2];
+    out[4 * f + 3] = 1;
+  }
+  return out;
+}
+
+/**
+ * The diffuse light the set gives a surface facing unit direction `d` (the set's own frame) from its setIrradianceMap,
+ * between the facings on its grid as the graphics card looks it up (kSetIrradiance: bilinear, round the azimuth).
+ */
+export function irradianceAt(map: ArrayLike<number>, d: THREE.Vector3): THREE.Color {
+  const az = Math.abs(d.x) + Math.abs(d.y) > 1e-9 ? Math.atan2(d.y, d.x) : 0;
+  const u = ((((az / (2 * Math.PI)) * IRR_W) % IRR_W) + IRR_W) % IRR_W;
+  const v = Math.min(IRR_H - 1, Math.max(0, (Math.acos(Math.min(1, Math.max(-1, d.z))) / Math.PI) * (IRR_H - 1)));
+  const i0 = Math.floor(u);
+  const j0 = Math.min(IRR_H - 2, Math.floor(v));
+  const fu = u - i0;
+  const fv = v - j0;
+  const at = (i: number, j: number, ch: number) => map[(j * IRR_W + (i % IRR_W)) * 4 + ch];
+  const c = new THREE.Color();
+  const ch = (k: number) => (at(i0, j0, k) * (1 - fu) + at(i0 + 1, j0, k) * fu) * (1 - fv) + (at(i0, j0 + 1, k) * (1 - fu) + at(i0 + 1, j0 + 1, k) * fu) * fv;
+  return c.setRGB(ch(0), ch(1), ch(2), THREE.LinearSRGBColorSpace);
+}
+
+/**
+ * How the set's light falls on a level surface from each direction above it, for the parts and the floor to lose what
+ * tall parts nearby keep off them (skyMap.ts): for `nAz` sectors of the set's azimuth (sector a from a / nAz of a turn)
+ * and `nEl` elevations (row j at j / (nEl - 1) of the way from the horizon to straight up), the share of all the light
+ * on the surface (cosine weighted, by luminance) that comes from that sector above that elevation, per radian of
+ * azimuth. The sky and the softboxes as studioScene draws them; `fill`: without the softboxes that stand in for the
+ * shadow-casting lamps, as the view's fill light has it (fill()).
+ */
+export function skyLight(p: LightingPreset, fill: boolean, nAz = 64, nEl = 32): Float32Array {
+  const panels = p.panels.filter((pn) => !(fill && pn.cast)).map(panelLight);
+  const zen = lin(p.sky.zenith, p.sky.i);
+  const hor = lin(p.sky.horizon, p.sky.i);
+  const zenL = 0.2126 * zen.r + 0.7152 * zen.g + 0.0722 * zen.b;
+  const horL = 0.2126 * hor.r + 0.7152 * hor.g + 0.0722 * hor.b;
+  const perSector = 4;
+  const stepsAz = nAz * perSector;
+  const stepsEl = 180;
+  const band = new Float64Array(nAz * stepsEl);
+  const d = new THREE.Vector3();
+  let total = 0;
+  for (let a = 0; a < stepsAz; a++) {
+    const az = ((a + 0.5) / stepsAz) * Math.PI * 2;
+    const sector = Math.floor(a / perSector);
+    for (let e = 0; e < stepsEl; e++) {
+      const el = ((e + 0.5) / stepsEl) * (Math.PI / 2);
+      d.set(Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el));
+      // skyMaterial's sky above the horizon
+      let L = horL + (zenL - horL) * Math.pow(d.z, 0.55);
+      for (const f of panels) L += f(d);
+      const w = L * Math.sin(el) * Math.cos(el);
+      band[sector * stepsEl + e] += w;
+      total += w;
+    }
+  }
+  const out = new Float32Array(nAz * nEl);
+  if (!(total > 0)) return out;
+  const sectorRad = (Math.PI * 2) / nAz;
+  const above = new Float64Array(stepsEl + 1);
+  for (let s = 0; s < nAz; s++) {
+    above[stepsEl] = 0;
+    for (let e = stepsEl - 1; e >= 0; e--) above[e] = above[e + 1] + band[s * stepsEl + e];
+    for (let j = 0; j < nEl; j++) {
+      const at = (j / (nEl - 1)) * stepsEl;
+      const i0 = Math.min(stepsEl - 1, Math.floor(at));
+      const t = Math.min(1, at - i0);
+      out[j * nAz + s] = (above[i0] * (1 - t) + above[i0 + 1] * t) / total / sectorRad;
+    }
+  }
+  return out;
+}
 
 function skyMaterial(p: LightingPreset) {
   return new THREE.ShaderMaterial({

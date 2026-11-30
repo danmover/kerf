@@ -5,3 +5,12 @@ declare module "three-gpu-pathtracer/src/uniforms/RenderTarget2DArray.js" {
     constructor(width?: number, height?: number, options?: RenderTargetOptions);
   }
 }
+// its shaders, for the tests of photoreal.ts's changes to them
+declare module "three-gpu-pathtracer/src/materials/pathtracing/PhysicalPathTracingMaterial.js" {
+  import type { ShaderMaterial } from "three";
+  export class PhysicalPathTracingMaterial extends ShaderMaterial {}
+}
+declare module "three-gpu-pathtracer/src/materials/fullscreen/BlendMaterial.js" {
+  import type { ShaderMaterial } from "three";
+  export class BlendMaterial extends ShaderMaterial {}
+}

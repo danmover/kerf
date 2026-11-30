@@ -2,7 +2,9 @@
 // the frame is built:
 //
 //   1. Render one sample of the scene into an HDR target (MSAA, linear light).
-//   2. Ambient occlusion from that sample's depth.
+//   2. Ambient occlusion from that sample's depth. The parts take it on their
+//      light from all round and their reflections themselves, at the next
+//      sample (partShader's SCREEN_AO); it is laid over the rest here.
 //   3. Average the sample into an accumulation buffer. While the view is
 //      still, each new sample moves the camera by a sub-pixel amount and the
 //      key light across its area, so the image converges to clean edges,
@@ -16,6 +18,7 @@ import * as THREE from "three";
 import { FullScreenQuad } from "three/examples/jsm/postprocessing/Pass.js";
 import { concentricDisc, halton } from "./studio";
 import { ShaderGate, askedBy, handing, listOf } from "./shaderGate";
+import { BEHIND, SCREEN_AO } from "./partShader";
 
 export type Quality = "draft" | "balanced" | "high";
 
@@ -138,6 +141,18 @@ void main() {
   gl_FragColor = vec4(ao, ao, ao, 1.0);
 }`;
 
+// The view's occlusion laid over what is neither a part nor the backdrop's floor (the stencil says where those are:
+// parts take it themselves, and the floor's contact shadow is its own), as the accumulation takes it: the colour
+// darkened, and the backdrop seen through it too. The blend does it: colour × ao, and coverage 1 - (1 - coverage) × ao.
+const AO_OVER_FRAG = /* glsl */ `
+uniform sampler2D tAO;
+uniform float uAO;
+varying vec2 vUv;
+void main() {
+  float ao = mix(1.0, texture2D(tAO, vUv).r, uAO);
+  gl_FragColor = vec4(vec3(ao), 1.0 - ao);
+}`;
+
 const ACCUM_FRAG = /* glsl */ `
 uniform sampler2D tPrev;
 uniform sampler2D tCur;
@@ -174,6 +189,9 @@ uniform vec2 uRes;
 uniform float uFloor;
 uniform float uAO;
 uniform float uWeight;
+uniform sampler2D tMirror;
+uniform mat4 uMirrorVP;
+uniform float uMirrorOn;
 varying vec2 vUv;
 
 vec4 cur(ivec2 p) {
@@ -275,6 +293,13 @@ void main() {
   vec2 f = fract(puv * uRes - 0.5);
   vec2 b = 4.0 * f * (1.0 - f);
   float w = mix(uWeight, max(uWeight, ${TAA_SUB_WEIGHT.toFixed(3)}), 0.5 * (b.x + b.y));
+  // the floor's mirror image moves as the mirrored parts do, not as the floor: where it shows one, this frame alone
+  vec4 near4 = uCurInv * vec4(ndc, -1.0, 1.0);
+  // (on the floor to within the depth's precision there: about a millimetre a metre away)
+  if (uMirrorOn > 0.5 && abs(world.z - uFloor) < 0.25 + 1e-3 * distance(world, near4.xyz / near4.w)) {
+    vec4 mc = uMirrorVP * vec4(world, 1.0);
+    if (mc.w > 0.0) w = mix(w, 1.0, clamp(texture2D(tMirror, mc.xy / mc.w).a * 4.0, 0.0, 1.0));
+  }
   gl_FragColor = max(rgba(mix(h, ycocg(c), w)), 0.0);
 }`;
 
@@ -732,6 +757,27 @@ export class RenderPipeline {
   private quad = new FullScreenQuad();
   private aoMat = mat(AO_FRAG, { tDepth: { value: null }, uProj: { value: new THREE.Matrix4() }, uProjInv: { value: new THREE.Matrix4() }, uRes: { value: new THREE.Vector2() }, uRadius: { value: 10 }, uSeed: { value: 0 } });
   private blurMat = mat(BLUR_FRAG, { tAO: { value: null }, tDepth: { value: null }, uRes: { value: new THREE.Vector2() }, uNear: { value: 1 }, uFar: { value: 1000 } });
+  private aoOverMat = mat(
+    AO_OVER_FRAG,
+    { tAO: { value: null }, uAO: { value: 0.8 } },
+    {
+      transparent: true,
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.ZeroFactor,
+      blendDst: THREE.SrcColorFactor,
+      blendSrcAlpha: THREE.OneFactor,
+      blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+      // where neither a part (PART_STENCIL) nor the floor (FLOOR_STENCIL) is: the stencil read, not written
+      stencilWrite: true,
+      stencilWriteMask: 0,
+      stencilRef: 0,
+      stencilFunc: THREE.EqualStencilFunc,
+    },
+  );
+  /** whose sample's occlusion aoBlurRT holds (the camera, at what size), and the turn from the world to its pixels */
+  private aoFor: { camera: THREE.Camera; w: number; h: number } | null = null;
+  private aoVP = new THREE.Matrix4();
   private accumMat = mat(ACCUM_FRAG, { tPrev: { value: null }, tCur: { value: null }, tAO: { value: null }, uWeight: { value: 1 }, uAO: { value: 0.8 } });
   private taaMat = mat(TAA_FRAG, {
     tPrev: { value: null },
@@ -746,7 +792,12 @@ export class RenderPipeline {
     uFloor: { value: 0 },
     uAO: { value: 0.8 },
     uWeight: { value: 1 },
+    tMirror: { value: null },
+    uMirrorVP: { value: new THREE.Matrix4() },
+    uMirrorOn: { value: 0 },
   });
+  /** the floor's mirror image as the sample about to be drawn shows it (none: tex null), for a turning view's frames */
+  readonly mirror: { tex: THREE.Texture | null; vp: THREE.Matrix4 } = { tex: null, vp: new THREE.Matrix4() };
   private preMat = mat(BLOOM_PRE, { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() }, uThreshold: { value: 1.2 } });
   private downMat = mat(DOWN_FRAG, { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() } });
   private upMat = mat(UP_FRAG, { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() } }, { blending: THREE.AdditiveBlending, transparent: true });
@@ -821,8 +872,11 @@ export class RenderPipeline {
   ) {
     const floatOk = r.extensions.has("EXT_color_buffer_float");
     const msaa = opts.msaa ?? 4;
-    const depth = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
-    this.sampleRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: msaa, depthTexture: depth, depthBuffer: true });
+    // (with a stencil: where the parts are, PART_STENCIL, and the backdrop's floor, FLOOR_STENCIL)
+    const depth = new THREE.DepthTexture(1, 1, THREE.UnsignedInt248Type);
+    depth.format = THREE.DepthStencilFormat;
+    // (the stencil is only read while drawing into it: not resolved, which Direct3D does slowly)
+    this.sampleRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: msaa, depthTexture: depth, depthBuffer: true, stencilBuffer: true, resolveStencilBuffer: false });
     this.sampleRT.texture.name = "kerf.sample";
     const lin = { type: THREE.UnsignedByteType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter } as const;
     this.aoRT = new THREE.WebGLRenderTarget(1, 1, lin);
@@ -904,6 +958,12 @@ export class RenderPipeline {
   renderSample(scene: THREE.Scene, camera: THREE.PerspectiveCamera, before?: (i: number) => void) {
     const r = this.r;
     const i = this.samples;
+    // what a clear part sees through where no part is behind it: the backdrop this picture is laid over (partShader BEHIND)
+    const look = this.look;
+    BEHIND.top.value.copy(look.bgTop);
+    BEHIND.bottom.value.copy(look.bgBottom);
+    BEHIND.glow.value.set(look.bgGlow.r, look.bgGlow.g, look.bgGlow.b, look.glowAmt);
+    BEHIND.view.value.set(this.width / Math.max(this.height, 1), 1 / Math.max(look.exposure, 1e-6), 1, 0);
     before?.(i);
     // a turning view's frame: the first sample of its view, lit as one, but a little to one side of the frame before
     const carried = i === 0 && this.carry > 0 && this.viewDepthReady;
@@ -927,12 +987,25 @@ export class RenderPipeline {
     r.setRenderTarget(this.sampleRT);
     r.setClearColor(0x000000, 0);
     r.clear(true, true, true);
-    r.render(scene, camera);
+    const useAO = this.look.ao > 0.01;
+    // the parts take the occlusion the last sample of this view left on their light from all round themselves (it is
+    // laid over the rest below); with none of this view yet, it is laid over the whole picture as it was
+    const f = this.aoFor;
+    const aoIn = useAO && !!f && f.camera === camera && f.w === this.width && f.h === this.height;
+    SCREEN_AO.tex.value = aoIn ? this.aoBlurRT.texture : null;
+    SCREEN_AO.vp.value.copy(this.aoVP);
+    SCREEN_AO.amount.value = aoIn ? this.look.ao : 0;
+    try {
+      r.render(scene, camera);
+    } finally {
+      // (only this view's samples: the floor's mirror image, captures' first samples and the rest draw the parts without)
+      SCREEN_AO.amount.value = 0;
+      SCREEN_AO.tex.value = null;
+    }
     // where this frame's pixels are (to be found in the view before): their centres, not where the jittered sample
     // fell, or the picture would shift by the jitter at every frame, and smear
     if (carried) this.tmpInv.multiplyMatrices(this.savedProj, camera.matrixWorldInverse).invert();
 
-    const useAO = this.look.ao > 0.01;
     if (useAO) {
       const u = this.aoMat.uniforms;
       u.tDepth.value = this.sampleRT.depthTexture;
@@ -949,7 +1022,18 @@ export class RenderPipeline {
       b.uNear.value = camera.near;
       b.uFar.value = camera.far;
       this.pass(this.blurMat, this.aoBlurRT);
-    }
+      // for the next sample's parts: where this sample (jittered as it was) had each point
+      this.aoFor = { camera, w: this.width, h: this.height };
+      this.aoVP.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      if (aoIn) {
+        const o = this.aoOverMat.uniforms;
+        o.tAO.value = this.aoBlurRT.texture;
+        o.uAO.value = this.look.ao;
+        this.pass(this.aoOverMat, this.sampleRT);
+      }
+    } else this.aoFor = null;
+    // the occlusion still to take on the whole sample (none when the parts took theirs and the rest has it laid over)
+    const postAO = useAO && !aoIn;
     if (jitter) {
       camera.projectionMatrix.copy(this.savedProj);
       camera.projectionMatrixInverse.copy(this.savedProjInv);
@@ -965,7 +1049,7 @@ export class RenderPipeline {
       const t = this.taaMat.uniforms;
       t.tPrev.value = prev.texture;
       t.tCur.value = this.sampleRT.texture;
-      t.tAO.value = useAO ? this.aoBlurRT.texture : this.black;
+      t.tAO.value = postAO ? this.aoBlurRT.texture : this.black;
       t.tDepth.value = this.sampleRT.depthTexture;
       t.tPrevDepth.value = this.viewDepthRT.texture;
       t.uCurInv.value.copy(this.tmpInv);
@@ -973,16 +1057,19 @@ export class RenderPipeline {
       t.uPrevZ.value.copy(this.viewDepthZ);
       t.uRes.value.set(this.width, this.height);
       t.uFloor.value = this.floorZ;
-      t.uAO.value = useAO ? this.look.ao : 0;
+      t.uAO.value = postAO ? this.look.ao : 0;
       t.uWeight.value = RenderPipeline.carryWeight(this.carry);
+      t.tMirror.value = this.mirror.tex;
+      t.uMirrorVP.value.copy(this.mirror.vp);
+      t.uMirrorOn.value = this.mirror.tex ? 1 : 0;
       this.pass(this.taaMat, next);
       this.carry = Math.min(this.carry + 1, SAMPLES.balanced);
     } else {
       const a = this.accumMat.uniforms;
       a.tPrev.value = prev.texture;
       a.tCur.value = this.sampleRT.texture;
-      a.tAO.value = useAO ? this.aoBlurRT.texture : this.black;
-      a.uAO.value = useAO ? this.look.ao : 0;
+      a.tAO.value = postAO ? this.aoBlurRT.texture : this.black;
+      a.uAO.value = postAO ? this.look.ao : 0;
       a.uWeight.value = 1 / (i + 1);
       this.pass(this.accumMat, next);
     }
@@ -1070,7 +1157,7 @@ export class RenderPipeline {
     const quad = (this.quad as unknown as { _mesh: THREE.Mesh })._mesh.geometry;
     const of = (mats: THREE.Material[]) => new THREE.Group().add(...mats.map((m) => Object.assign(new THREE.Mesh(quad, m), { frustumCulled: false })));
     return [
-      of([this.aoMat, this.blurMat, this.accumMat, this.taaMat, this.preMat, this.downMat, this.upMat, this.copyMat, this.depthPackMat, this.depthWriteMat, this.compMat, this.denoiseMat, this.guideMat, this.noiseMat, this.atrousMat, this.photoMixMat]),
+      of([this.aoMat, this.blurMat, this.aoOverMat, this.accumMat, this.taaMat, this.preMat, this.downMat, this.upMat, this.copyMat, this.depthPackMat, this.depthWriteMat, this.compMat, this.denoiseMat, this.guideMat, this.noiseMat, this.atrousMat, this.photoMixMat]),
       of([this.compMat, this.depthWriteMat]),
     ];
   }
@@ -1308,7 +1395,7 @@ export class RenderPipeline {
   dispose() {
     this.sampleRT.depthTexture?.dispose();
     for (const rt of [this.sampleRT, this.aoRT, this.aoBlurRT, ...this.accum, this.maskRT, this.viewDepthRT, ...this.bloomRTs, ...this.photoRTs]) rt.dispose();
-    for (const m of [this.aoMat, this.blurMat, this.accumMat, this.taaMat, this.preMat, this.downMat, this.upMat, this.copyMat, this.depthPackMat, this.depthWriteMat, this.compMat, this.denoiseMat, this.guideMat, this.noiseMat, this.atrousMat, this.photoMixMat]) m.dispose();
+    for (const m of [this.aoMat, this.blurMat, this.aoOverMat, this.accumMat, this.taaMat, this.preMat, this.downMat, this.upMat, this.copyMat, this.depthPackMat, this.depthWriteMat, this.compMat, this.denoiseMat, this.guideMat, this.noiseMat, this.atrousMat, this.photoMixMat]) m.dispose();
     this.quad.dispose();
     this.scratchRT?.dispose();
     this.gate?.dispose();

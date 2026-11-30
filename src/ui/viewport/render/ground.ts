@@ -8,21 +8,37 @@
 // the view has: with the same shaders, so the card builds none for it.
 
 import * as THREE from "three";
+import { FLOOR_STENCIL } from "./partShader";
+import { SKY_PARS, skyUniforms } from "./skyMap";
 import type { GroundLook } from "./studio";
 
 /**
  * A shadow catcher that weighs each light's shadow by that light's share of the light: the key's shadow full and a
- * big softbox's faint, where three's ShadowMaterial darkens as much for each.
+ * big softbox's faint, where three's ShadowMaterial darkens as much for each. With the sky map (skyMap.ts) it darkens
+ * the floor as the traced floor does (photoreal.ts SHADOW_CATCHER): the lamps' shadows, weighed by the light each
+ * gives the floor past its softbox, and six tenths of the set's light the model keeps off the floor.
  */
 export function shadowCatcher(): { mat: THREE.ShadowMaterial; weights: { value: number[] } } {
   const weights = { value: [1, 0, 0, 0] };
   const mat = new THREE.ShadowMaterial({ opacity: 0.5, transparent: true });
+  // where it shows, it says so in the stencil: the view's occlusion is not laid over it (pipeline.ts), since the
+  // contact shadow (contactShadow.ts) already darkens it near what stands on it
+  mat.stencilWrite = true;
+  mat.stencilRef = FLOOR_STENCIL;
+  mat.stencilFunc = THREE.AlwaysStencilFunc;
+  mat.stencilZPass = THREE.ReplaceStencilOp;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uShadowW = weights;
+    Object.assign(shader.uniforms, skyUniforms());
+    shader.vertexShader = shader.vertexShader
+      .replace("#include <common>", "#include <common>\nvarying vec3 vKWorld;")
+      .replace("#include <worldpos_vertex>", "#include <worldpos_vertex>\n  vKWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;");
     shader.fragmentShader = shader.fragmentShader.replace(
       "#include <shadowmask_pars_fragment>",
       /* glsl */ `
 uniform float uShadowW[4];
+varying vec3 vKWorld;
+${SKY_PARS}
 float getShadowMask() {
   float dark = 0.0;
   #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
@@ -34,11 +50,15 @@ float getShadowMask() {
   }
   #pragma unroll_loop_end
   #endif
-  return 1.0 - clamp(dark, 0.0, 1.0);
+  // the set's light the model keeps off the floor here
+  float on;
+  float kept = kSkyFloor(vKWorld, on);
+  float envOcc = on * (1.0 - kept);
+  return (1.0 - clamp(dark, 0.0, 1.0)) * (1.0 - 0.6 * envOcc);
 }`,
     );
   };
-  mat.customProgramCacheKey = () => "kerf-catcher-1";
+  mat.customProgramCacheKey = () => "kerf-catcher-3";
   return { mat, weights };
 }
 
@@ -73,21 +93,30 @@ vec4 kMirror(vec3 world, float blur) {
 export class FloorMirror {
   readonly uniforms: MirrorUniforms = { tMirror: { value: null }, uMirrorVP: { value: new THREE.Matrix4() }, uMirror: { value: new THREE.Vector2() } };
   private rt: THREE.WebGLRenderTarget | null = null;
+  /** the same at the view's full size, for a view standing still: drawn once, so without multisampling (the floor's
+   * taps smooth its edges) */
+  private rtFull: THREE.WebGLRenderTarget | null = null;
   private cam = new THREE.PerspectiveCamera();
   private bias = new THREE.Matrix4().set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
   /** the floor showed the mirror image when last drawn */
   ready = false;
+  /** the image the floors show is the full-size one */
+  full = false;
 
   constructor(private r: THREE.WebGLRenderer) {}
 
-  /** Draw the parts on `layer` as the floor at height `z` mirrors them for `camera`, at half the view's size. */
-  render(scene: THREE.Scene, camera: THREE.PerspectiveCamera, z: number, layer: number, width: number, height: number) {
-    const w = Math.max(1, Math.round(width / 2));
-    const h = Math.max(1, Math.round(height / 2));
-    if (!this.rt) {
-      this.rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: 2, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
-      this.uniforms.tMirror.value = this.rt.texture;
-    } else if (this.rt.width !== w || this.rt.height !== h) this.rt.setSize(w, h);
+  /** Draw the parts on `layer` as the floor at height `z` mirrors them for `camera`, at half the view's size (`full`: at its full size). */
+  render(scene: THREE.Scene, camera: THREE.PerspectiveCamera, z: number, layer: number, width: number, height: number, full = false) {
+    const w = Math.max(1, Math.round(full ? width : width / 2));
+    const h = Math.max(1, Math.round(full ? height : height / 2));
+    let rt = full ? this.rtFull : this.rt;
+    if (!rt) {
+      rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: full ? 0 : 2, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+      if (full) this.rtFull = rt;
+      else this.rt = rt;
+    } else if (rt.width !== w || rt.height !== h) rt.setSize(w, h);
+    this.uniforms.tMirror.value = rt.texture;
+    this.full = full;
     const cam = this.cam;
     // the camera's mirror image below the floor, looking up at the parts
     const e = camera.matrixWorld.elements;
@@ -113,7 +142,7 @@ export class FloorMirror {
     r.shadowMap.autoUpdate = false;
     r.autoClear = false;
     scene.background = null;
-    r.setRenderTarget(this.rt);
+    r.setRenderTarget(rt);
     r.setClearColor(0x000000, 0);
     r.clear(true, true, false);
     r.render(scene, cam);
@@ -129,8 +158,11 @@ export class FloorMirror {
   release() {
     this.rt?.dispose();
     this.rt = null;
+    this.rtFull?.dispose();
+    this.rtFull = null;
     this.uniforms.tMirror.value = null;
     this.ready = false;
+    this.full = false;
   }
 
   dispose() {
