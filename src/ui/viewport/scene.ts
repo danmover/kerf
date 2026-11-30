@@ -403,6 +403,28 @@ const PHOTO_SETTLE_MAX = 60_000;
 const PHOTO_KEEP = 60_000;
 /** how long the view rests before the path tracer is made ahead of time (see warmPhoto), ms */
 const PHOTO_WARM_MS = 2_000;
+/** how long after someone last switched photoreal on the view still makes its scene ready at rest (preparePhoto), ms */
+const PHOTO_USER_MS = 30 * 86_400_000;
+/** while the scene is made ready at rest, how often the view looks whether its BVH has come back from the workers, ms */
+const PHOTO_PREPARE_POLL = 250;
+
+/** Someone switched photoreal on lately on this computer: the view keeps it ready to start at once (preparePhoto). */
+function photoUser(): boolean {
+  try {
+    const t = Number(localStorage.getItem("kerf.photoreal.used"));
+    return t > 0 && Date.now() - t < PHOTO_USER_MS;
+  } catch {
+    return false;
+  }
+}
+
+function notePhotoUse() {
+  try {
+    localStorage.setItem("kerf.photoreal.used", String(Date.now()));
+  } catch {
+    /* storage blocked */
+  }
+}
 
 /** The GPU is emulated on the CPU: fine for the interactive view, far too slow to path trace. */
 function softwareRenderer(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
@@ -458,8 +480,10 @@ export class SceneController {
   private photoError = "";
   /** when photoreal was last turned off (ms): the path tracer is freed a while later */
   private photoOffAt = 0;
-  /** the timer that makes the path tracer ahead of time at rest */
+  /** the timer that makes the path tracer ahead of time at rest (warmPhoto), and then its scene (preparePhoto) */
   private photoWarm = 0;
+  /** photoreal was switched on lately here: its scene is kept ready at rest (preparePhoto) */
+  private photoUsed = photoUser();
   /** the GPU is emulated in software (SwiftShader, llvmpipe): far too slow to path trace */
   private softwareGL = false;
   private sketching = false;
@@ -1050,14 +1074,17 @@ export class SceneController {
     cancelAnimationFrame(this.raf);
     this.asleep = true;
     this.nap = window.setTimeout(() => this.wake(true), IDLE_CHECK_MS);
-    if (!this.photo && !this.photoLoading && !this.photoWarm) this.photoWarm = window.setTimeout(() => this.warmPhoto(), PHOTO_WARM_MS);
+    if (this.photoWarm || this.photoLoading || this.render$.photoreal) return;
+    if (!this.photo) this.photoWarm = window.setTimeout(() => this.warmPhoto(), PHOTO_WARM_MS);
+    else if (this.photoUsed) this.photoWarm = window.setTimeout(() => this.preparePhoto(), PHOTO_WARM_MS);
   }
 
   /**
    * At rest, with a model open, the path tracer is made ahead of time, so that switching photoreal on starts tracing
    * at once: its shader is very large (with Direct3D one compile takes many seconds). Only on a card that compiles
    * shaders alongside the page (KHR_parallel_shader_compile), where the compile costs the page nothing. Only the
-   * shader: the scene is copied in when photoreal is switched on.
+   * shader: the scene is copied in when photoreal is switched on, or, for someone who uses photoreal, at rest next
+   * (preparePhoto).
    */
   private warmPhoto() {
     this.photoWarm = 0;
@@ -1072,12 +1099,34 @@ export class SceneController {
         this.photoOffAt = performance.now();
         // switched on while it loaded
         if (this.render$.photoreal) this.changed = true;
+        else if (this.photoUsed && this.asleep && !this.photoWarm) this.photoWarm = window.setTimeout(() => this.preparePhoto(), PHOTO_PREPARE_POLL);
       })
       // switching photoreal on tries again, and says what went wrong
       .catch(() => {})
       .finally(() => {
         this.photoLoading = false;
       });
+  }
+
+  /**
+   * For someone who uses photoreal, the path tracer made ahead of time (warmPhoto) takes in the model as it stands
+   * while the view rests, and its BVH is built on the workers: switching photoreal on then starts tracing at once,
+   * where taking the model in then held the first sample up by over a second on a large design. Again at each rest,
+   * which costs next to nothing while the model is unchanged. Not while the model is still building: its final
+   * meshes come later. The tracer so made stays (see draw's PHOTO_KEEP).
+   */
+  private preparePhoto(poll = false) {
+    this.photoWarm = 0;
+    const p = this.photo;
+    if (!p || this.disposed || !this.asleep || this.render$.photoreal || this.contextLost || !this.photoUsed) return;
+    if (this.photoBlocked() || this.settlingSince !== null) return;
+    // the model as it stands (once a rest: looking again while the BVH builds only waits for it)
+    if (!poll) {
+      const parts = this.photoParts();
+      p.sync(parts, this.photoStage(parts), performance.now());
+    }
+    // the BVH comes back from the workers a while later: look again
+    if (!p.prepare()) this.photoWarm = window.setTimeout(() => this.preparePhoto(true), PHOTO_PREPARE_POLL);
   }
 
   /** Frames again after a sleep. `look`: one frame to look for anything to do, and asleep again if there is none. */
@@ -1187,10 +1236,17 @@ export class SceneController {
     this.render$ = { ...s };
     if (prev.lighting !== s.lighting || prev.lightAngle !== s.lightAngle || prev.theme !== s.theme || prev.floorGloss !== s.floorGloss || JSON.stringify(prev.look) !== JSON.stringify(s.look)) this.applyLighting();
     if (prev.photoreal !== s.photoreal) {
-      if (!s.photoreal) {
-        // the image buffers go now; the compiled shader and scene copy are freed a minute later,
-        // so a quick off and on doesn't compile and build it all again (on Windows a compile
-        // takes many seconds), and nothing is freed while the GPU or the worker still uses it
+      if (s.photoreal) {
+        // from now on its scene is kept ready while the view rests (preparePhoto)
+        notePhotoUse();
+        this.photoUsed = true;
+        clearTimeout(this.photoWarm);
+        this.photoWarm = 0;
+      } else {
+        // the image buffers go now; the compiled shader and scene copy are freed a minute later
+        // (or kept, for someone who uses photoreal: see preparePhoto), so a quick off and on doesn't
+        // compile and build it all again (on Windows a compile takes many seconds), and nothing is
+        // freed while the GPU or the worker still uses it
         this.parkPhoto();
         this.photoError = "";
       }
@@ -4227,8 +4283,9 @@ export class SceneController {
         this.pipe.reset();
       }
     }
-    // (one made ahead of time and never used holds only its shader: it stays)
-    if (this.photo && !this.render$.photoreal && this.photo.holdsScene && now - this.photoOffAt > PHOTO_KEEP && !this.photo.busy) this.dropPhoto();
+    // (one made ahead of time and never used holds only its shader: it stays; so does one kept ready for someone who
+    // uses photoreal, see preparePhoto)
+    if (this.photo && !this.render$.photoreal && this.photo.holdsScene && now - this.photoOffAt > PHOTO_KEEP && !this.photo.busy && !this.photoUsed) this.dropPhoto();
     let photo = this.photoActive();
     // while the model builds, the trace waits for its final meshes instead of restarting on each
     const held = !!photo && this.settlingSince !== null && now - this.settlingSince < PHOTO_SETTLE_MAX;

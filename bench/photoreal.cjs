@@ -1,6 +1,7 @@
 // Times the photoreal view on this computer's graphics card, and how soon its picture is clean. It opens a design in a
 // production build of the app (hooked first: hook.cjs), pins the 3D view at a size (2560 x 1440 by default) and a
-// camera, and lets it rest until the path tracer has been made ahead of time, as it is in the app. Then:
+// camera, and lets it rest until the path tracer has been made ahead of time and, as for anyone who has used photoreal
+// in the last 30 days, has taken in the model (its BVH built), as it is in the app. Then:
 //  1. it switches photoreal on with the view's own button and writes down when each sample came in, what the view
 //     did on the way (the scene copied in, its BVH built, the first sample) and every stop of the page, until the
 //     picture is finished (512 samples at the app's own quality);
@@ -14,7 +15,8 @@
 // design, if there is one, else the view's own). PROFILE=<folder> as in measure.cjs. PICTURES=0 leaves out 2 and 3.
 // QUALITY=draft|balanced|high: the view's quality setting for the run (the person's own otherwise: balanced unless
 // changed, which traces 512 samples). MAX=<n>: count the picture finished at n samples (a quick try on software
-// graphics, where every sample takes seconds).
+// graphics, where every sample takes seconds). FIRST=1: as someone switching photoreal on for the first time (the
+// model is taken in when it is switched on, not ahead).
 // On Windows it drives the installed Microsoft Edge in a window, as measure.cjs does; leave the window alone.
 const find = (name) => { try { return require(name); } catch { try { return require(require.resolve(name, { paths: [process.cwd()] })); } catch { return null; } } };
 const pw = find('playwright-core') ?? find('playwright');
@@ -78,6 +80,19 @@ function readPng(buf) {
   return { w, h, rgb };
 }
 
+/**
+ * Until `fn`, run in the page, comes back true, asked every `every` ms. (Playwright's waitForFunction tests by eval
+ * inside the page whenever the first answer is no, and the app's Content Security Policy forbids eval.)
+ */
+async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
+  const t0 = Date.now();
+  for (;;) {
+    if (await page.evaluate(fn, arg).catch((e) => { if (/context was destroyed|navigat/i.test(String(e))) return false; throw e; })) return;
+    if (Date.now() - t0 > timeout) throw new Error(`still not so after ${timeout} ms: ${String(fn).slice(0, 160)}`);
+    await new Promise((ok) => setTimeout(ok, every));
+  }
+}
+
 (async () => {
   const src = fs.readFileSync(file, 'utf8');
   const camFile = process.env.CAMERA || file.replace(/\.kerf$/, '.camera.json');
@@ -90,18 +105,21 @@ function readPng(buf) {
   const kept = process.env.PROFILE;
   const browser = kept ? null : await chromium.launch(launch);
   const ctx = kept ? await chromium.launchPersistentContext(kept, { ...launch, ...size }) : await browser.newContext(size);
-  await ctx.addInitScript((soft) => {
+  await ctx.addInitScript(([soft, first]) => {
     try {
       if (!localStorage.getItem('kerf.settings.v1')) localStorage.setItem('kerf.settings.v1', JSON.stringify({ onboarded: true, termsAccepted: '2026-10-draft-2' }));
       // software graphics (a test in the cloud): the view path traces only when told it may
       if (soft) localStorage.setItem('kerf.photoreal.software', 'allow');
+      // someone who has used photoreal lately: the view keeps its scene ready at rest (or not: FIRST=1)
+      if (first) localStorage.removeItem('kerf.photoreal.used');
+      else localStorage.setItem('kerf.photoreal.used', String(Date.now()));
     } catch {}
     // every stop of the page of 50 ms or more: [ms since the page opened, ms]
     const M = (window.__m = { longs: [] });
     try {
       new PerformanceObserver((l) => { for (const e of l.getEntries()) M.longs.push([Math.round(e.startTime), Math.round(e.duration)]); }).observe({ type: 'longtask', buffered: true });
     } catch {}
-  }, !WIN);
+  }, [!WIN, process.env.FIRST === '1']);
   const page = kept ? (ctx.pages()[0] ?? (await ctx.newPage())) : await ctx.newPage();
   const errs = [];
   page.on('pageerror', (e) => errs.push('PAGEERROR ' + String(e).slice(0, 300)));
@@ -111,7 +129,7 @@ function readPng(buf) {
   const started = Date.now();
   const at = () => `${Math.round((Date.now() - started) / 1000)} s`;
   await page.goto(url);
-  await page.waitForFunction(() => document.querySelector('#root')?.children.length > 0 && window.__kerfDbg, null, { timeout: 180000 });
+  await until(page, () => document.querySelector('#root')?.children.length > 0 && !!window.__kerfDbg, null, { timeout: 180000 });
   const res = { label, url, design: path.basename(file), when: new Date().toISOString(), size: [W, H], cpu: require('os').cpus()[0].model, threads: require('os').cpus().length, keptProfile: !!kept };
   res.gpu = await page.evaluate(() => { const gl = document.createElement('canvas').getContext('webgl2'); const ext = gl && gl.getExtension('WEBGL_debug_renderer_info'); return ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : 'no webgl2'; });
   res.browser = (browser ?? ctx.browser())?.version() || (await page.evaluate(() => (/Edg\/[\d.]+|Chrome\/[\d.]+/.exec(navigator.userAgent) ?? [''])[0]));
@@ -138,7 +156,7 @@ function readPng(buf) {
     console.error('The build has no window.__kerfViewport: hook it with this bench/hook.cjs (it puts the 3D view there) and build again.');
     process.exit(1);
   }
-  await page.waitForFunction(() => window.__kerfViewport.parts.size > 0, null, { timeout: 600000, polling: 500 });
+  await until(page, () => window.__kerfViewport.parts.size > 0, null, { timeout: 600000, every: 500 });
   console.log(`opened and checked at ${at()}`);
   // the view's box pinned at the size wanted, at the top left, with everything else in it hidden
   await page.evaluate(([w, h]) => {
@@ -150,9 +168,9 @@ function readPng(buf) {
     st.textContent = '[data-bench-host] > *:not([data-bench-main]) { visibility: hidden !important; }';
     document.head.appendChild(st);
   }, [W, H]);
-  await page.waitForFunction(([w, h]) => { const c = window.__kerfViewport.renderer.domElement; return c.width === w && c.height === h; }, [W, H], { timeout: 60000, polling: 200 });
+  await until(page, ([w, h]) => { const c = window.__kerfViewport.renderer.domElement; return c.width === w && c.height === h; }, [W, H], { timeout: 60000, every: 200 });
   console.log(`view pinned at ${W} x ${H} at ${at()}`);
-  await page.waitForFunction(() => { const v = window.__kerfViewport; return !(v.bevels?.pending > 0) && !(v.togetherDue?.length > 0); }, null, { timeout: 1_200_000, polling: 1000 });
+  await until(page, () => { const v = window.__kerfViewport; return !(v.bevels?.pending > 0) && !(v.togetherDue?.length > 0); }, null, { timeout: 1_200_000, every: 1000 });
   console.log(`rounded edges and lots in at ${at()}`);
   if (cam) {
     await page.evaluate((cam) => {
@@ -173,18 +191,19 @@ function readPng(buf) {
   res.camera = cam ? path.basename(camFile) : "the view's own";
 
   // at rest: the live picture finished, the view asleep, and the path tracer made ahead (its shader built) where the
-  // card builds shaders alongside the page
-  res.rest = await page.evaluate(async () => {
+  // card builds shaders alongside the page, and (but FIRST=1) the model taken in, its BVH built
+  res.rest = await page.evaluate(async (first) => {
     const v = window.__kerfViewport;
     const t = performance.now();
     const parallel = v.renderer.extensions.has('KHR_parallel_shader_compile');
     await new Promise((ok) => setTimeout(ok, 1500));
-    while (performance.now() - t < 120_000) {
-      if (v.sleeping && (!parallel || (v.photo && !v.photo.busy))) break;
+    while (performance.now() - t < 180_000) {
+      if (v.sleeping && (!parallel || (v.photo && !v.photo.busy && (first || v.photo.prepared)))) break;
       await new Promise((ok) => setTimeout(ok, 250));
     }
-    return { asleep: v.sleeping, tracerMadeAhead: !!v.photo, shaderBuilt: !!v.photo && !v.photo.busy, parallelShaderBuilds: parallel, waitedMs: Math.round(performance.now() - t) };
-  });
+    return { asleep: v.sleeping, tracerMadeAhead: !!v.photo, shaderBuilt: !!v.photo && !v.photo.busy, sceneTakenIn: !!v.photo?.prepared, parallelShaderBuilds: parallel, waitedMs: Math.round(performance.now() - t) };
+  }, process.env.FIRST === '1');
+  res.first = process.env.FIRST === '1';
   await page.waitForTimeout(3000);
   console.log(`at rest at ${at()}: ${JSON.stringify(res.rest)}`);
 
@@ -315,7 +334,7 @@ function readPng(buf) {
   // a short account to read
   const s = (t) => (t === null || t === undefined ? '-' : `${(t / 1000).toFixed(2)} s`);
   console.log(`== ${label} ${res.design} at ${W} x ${H} (traced at ${run.trace ? run.trace.join(' x ') : '?'}, ${run.quality?.maxSamples ?? '?'} samples, ${run.quality?.bounces ?? '?'} bounces) on ${res.gpu} (${res.threads} threads, ${res.cpu}), ${res.browser}${kept ? ', kept profile' : ', fresh profile'}; camera ${res.camera}`);
-  console.log(`at rest before: ${res.rest.tracerMadeAhead ? `the tracer was made ahead${res.rest.shaderBuilt ? ', its shader built' : ', its shader still building'}` : 'no tracer made ahead'}${res.rest.parallelShaderBuilds ? '' : ' (this card builds no shaders alongside the page)'}`);
+  console.log(`at rest before: ${res.rest.tracerMadeAhead ? `the tracer was made ahead${res.rest.shaderBuilt ? ', its shader built' : ', its shader still building'}${res.rest.sceneTakenIn ? ', the model taken in' : ', the model not taken in'}` : 'no tracer made ahead'}${res.rest.parallelShaderBuilds ? '' : ' (this card builds no shaders alongside the page)'}; ${res.first ? 'as a first switch-on (FIRST=1)' : 'as someone who uses photoreal'}`);
   console.log(`from switching on: scene and BVH built ${s(ev('scene and BVH built'))} (BVH ${run.bvh ? `${run.bvh.ms} ms, ${run.bvh.built} of ${run.bvh.shapes} shapes built, ${run.bvh.tris} triangles` : '-'}), first sample ${s(sampleIn(1))}, the traced picture wholly shown ${s(ev('traced picture wholly shown'))} (${run.takeover} samples), finished ${s(run.finishedMs)}`);
   if (pics.length) {
     console.log("picture by picture (samples, on the screen at, FLIP against the finished picture):");

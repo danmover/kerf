@@ -109,6 +109,19 @@ const salted = (src, to) => {
   return src.slice(0, first + 1) + `uniform float ${name};\n` + src.slice(first + 1, end) + `  ${to} += ${name};\n` + src.slice(end);
 };
 
+/**
+ * Until `fn`, run in the page, comes back true, asked every `every` ms. (Playwright's waitForFunction tests by eval
+ * inside the page whenever the first answer is no, and the app's Content Security Policy forbids eval.)
+ */
+async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
+  const t0 = Date.now();
+  for (;;) {
+    if (await page.evaluate(fn, arg).catch((e) => { if (/context was destroyed|navigat/i.test(String(e))) return false; throw e; })) return;
+    if (Date.now() - t0 > timeout) throw new Error(`still not so after ${timeout} ms: ${String(fn).slice(0, 160)}`);
+    await new Promise((ok) => setTimeout(ok, every));
+  }
+}
+
 (async () => {
   const design = fs.readFileSync(file, 'utf8');
   const launch = WIN
@@ -136,7 +149,7 @@ const salted = (src, to) => {
   const page = await ctx.newPage();
   page.setDefaultTimeout(1_800_000);
   await page.goto(url);
-  await page.waitForFunction(() => document.querySelector('#root')?.children.length > 0 && window.__kerfDbg, null, { timeout: 180000 });
+  await until(page, () => document.querySelector('#root')?.children.length > 0 && !!window.__kerfDbg, null, { timeout: 180000 });
   await page.evaluate(async ([src]) => { const { P } = window.__kerfDbg; const p = await P.createProject('blank', 'shadercost', src); window.__project = p.id; await P.openProject(p.id); }, [design]);
   // until the design is built and no new shader has been asked for in 6 s
   await page.evaluate(() => window.__kerfDbg.E.whenChecked(1_800_000));

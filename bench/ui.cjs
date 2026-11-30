@@ -1,0 +1,296 @@
+// Kerf's interface on this computer's own graphics card, against stage 3's targets: any panel open in 50 ms or less,
+// the command bar answering each keystroke within one frame, and every animation at 120 frames a second.
+//   node bench/ui.cjs <url> <design.kerf> <out.json> [label]
+// The url is a production build with bench/hook.cjs in it (as for measure.cjs). It opens the design and waits until
+// it rests, then opens each of the dock's panels by its tab (from another one already open, so each is its first
+// opening), opens the settings, then the command bar, and types into it letter by letter. For each input:
+//   next paint  the browser's own time from the input to the first frame shown after it (Event Timing; it counts in
+//               8 ms steps and says nothing under 16 ms, shown as "< 16")
+//   first, all  from the input to the end of the frame that showed the page's first and its last change for it
+//               (rows put in bit by bit included)
+//   frames      the browser's own account of each frame (its pipeline reporter, from a trace) while an animation
+//               ran: how many were shown and dropped, and the longest gap between two shown
+//   stops       frames of 50 ms or more on the page's main thread (long animation frames)
+// UNCAPPED=1: frames not held to the screen (as measure.cjs), so how long a frame really takes shows; held to the
+// screen, a dropped frame is one the screen missed. PROFILE=<folder>: a kept browser profile, as measure.cjs.
+// TABS=<id,...>: which panels (the dock's own ids, its data-tab; all it shows by default). WORDS=<word,...>: what is
+// typed into the command bar. TRACE=0: no traces (no frame counts). NOGL=1 (not on Windows): no graphics card at all,
+// to try the script out where there is none (the 3D view stays empty).
+const find = (name) => { try { return require(name); } catch { try { return require(require.resolve(name, { paths: [process.cwd()] })); } catch { return null; } } };
+const pw = find('playwright-core') ?? find('playwright');
+if (!pw) { console.error('playwright-core is not installed here: run this from a folder that has it (npm i playwright-core)'); process.exit(1); }
+const { chromium } = pw;
+const fs = require('fs');
+const path = require('path');
+
+const [url, file, outFile, label = ''] = process.argv.slice(2);
+if (!url || !file || !outFile) { console.error('usage: node bench/ui.cjs <url> <design.kerf> <out.json> [label]'); process.exit(1); }
+const WIN = process.platform === 'win32';
+/** one frame at 120 a second, ms */
+const FRAME = 1000 / 120;
+/** a longer gap between two animated frames than this is two animations, not a stall (a stall shows as a stop) */
+const SAME_ANIMATION_MS = 250;
+const WORDS = (process.env.WORDS || 'motor,battery,checks').split(',').map((w) => w.trim()).filter(Boolean);
+const TRACING = process.env.TRACE !== '0';
+
+/** The page's frames in a trace: each one the compositor began, whether it was shown or dropped, whether an
+ * animation ran in it, and when it reached the screen (ms, the trace's clock). Only the busiest renderer's. */
+function framesOf(raw) {
+  const parsed = JSON.parse(raw);
+  const events = Array.isArray(parsed) ? parsed : parsed.traceEvents;
+  const renderers = new Set(events.filter((e) => e.ph === 'M' && e.name === 'process_name' && /renderer/i.test(e.args?.name ?? '')).map((e) => e.pid));
+  const reports = events.filter((e) => e.name === 'PipelineReporter' && (e.ph === 'b' || e.ph === 'e') && (!renderers.size || renderers.has(e.pid)));
+  const count = new Map();
+  for (const e of reports) count.set(e.pid, (count.get(e.pid) || 0) + 1);
+  const pid = [...count].sort((a, b) => b[1] - a[1])[0]?.[0];
+  const open = new Map();
+  const frames = [];
+  for (const e of reports.filter((e) => e.pid === pid).sort((a, b) => a.ts - b.ts)) {
+    const id = String(e.id2?.local ?? e.id2?.global ?? e.id);
+    if (e.ph === 'b') open.set(id, e);
+    else if (open.has(id)) {
+      const b = open.get(id);
+      open.delete(id);
+      const r = b.args?.frame_reporter;
+      if (r) frames.push({ end: e.ts / 1000, state: r.state, anim: !!(r.has_compositor_animation || r.has_main_animation) });
+    }
+  }
+  return frames;
+}
+
+/** Of the frames while animations ran: shown, dropped, and the gaps between two shown (ms) */
+function animation(frames) {
+  const anim = frames.filter((f) => f.anim);
+  const shown = anim.filter((f) => /PRESENTED/.test(f.state)).sort((a, b) => a.end - b.end);
+  const gaps = [];
+  for (let i = 1; i < shown.length; i++) {
+    const g = shown[i].end - shown[i - 1].end;
+    if (g <= SAME_ANIMATION_MS) gaps.push(g);
+  }
+  return { shown: shown.length, dropped: anim.filter((f) => /DROPPED/.test(f.state)).length, longestGap: gaps.length ? +Math.max(...gaps).toFixed(1) : null, overFrame: gaps.filter((g) => g > FRAME + 0.5).length, gaps: gaps.length };
+}
+
+/**
+ * Until `fn`, run in the page, comes back true, asked every `every` ms. (Playwright's waitForFunction tests by eval
+ * inside the page whenever the first answer is no, and the app's Content Security Policy forbids eval.)
+ */
+async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
+  const t0 = Date.now();
+  for (;;) {
+    if (await page.evaluate(fn, arg).catch((e) => { if (/context was destroyed|navigat/i.test(String(e))) return false; throw e; })) return;
+    if (Date.now() - t0 > timeout) throw new Error(`still not so after ${timeout} ms: ${String(fn).slice(0, 160)}`);
+    await new Promise((ok) => setTimeout(ok, every));
+  }
+}
+
+(async () => {
+  const src = fs.readFileSync(file, 'utf8');
+  const launch = WIN
+    ? { channel: 'msedge', headless: false, args: ['--ignore-gpu-blocklist', '--force_high_performance_gpu', '--window-size=1650,1040'] }
+    : { args: process.env.NOGL ? ['--disable-gpu', '--disable-webgl', '--disable-webgl2', '--disable-3d-apis'] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--enable-webgl'] };
+  if (process.env.UNCAPPED) launch.args.push('--disable-gpu-vsync', '--disable-frame-rate-limit');
+  const size = { viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 };
+  const kept = process.env.PROFILE;
+  const browser = kept ? null : await chromium.launch(launch);
+  const ctx = kept ? await chromium.launchPersistentContext(kept, { ...launch, ...size }) : await browser.newContext(size);
+  await ctx.addInitScript(() => {
+    try { if (!localStorage.getItem('kerf.settings.v1')) localStorage.setItem('kerf.settings.v1', JSON.stringify({ onboarded: true, termsAccepted: '2026-10-draft-2' })); } catch {}
+    const u = (window.__ui = { inputs: [], ev: [], loaf: [], t0: 0, firstShown: 0, lastShown: 0, lastMut: 0, pending: 0 });
+    u.reset = () => { u.inputs = []; u.ev = []; u.loaf = []; u.firstShown = 0; u.lastShown = 0; u.lastMut = 0; u.t0 = performance.now(); };
+    // a change shows in the frame after it: the frame after that one starts once it is drawn
+    const shown = () => {
+      u.pending++;
+      requestAnimationFrame(() => requestAnimationFrame((ts) => { u.pending--; if (ts >= u.t0) { if (!u.firstShown) u.firstShown = ts; u.lastShown = ts; } }));
+    };
+    const watch = () => new MutationObserver((recs) => {
+      // (style alone: animations that set it)
+      for (const r of recs) if (!(r.type === 'attributes' && r.attributeName === 'style')) { u.lastMut = performance.now(); shown(); return; }
+    }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+    if (document.documentElement) watch();
+    else document.addEventListener('DOMContentLoaded', watch);
+    for (const type of ['pointerdown', 'keydown']) addEventListener(type, (e) => u.inputs.push([type, e.timeStamp, e.key || '']), true);
+    try { new PerformanceObserver((l) => { for (const e of l.getEntries()) u.ev.push([e.name, e.startTime, e.duration]); }).observe({ type: 'event', durationThreshold: 16, buffered: true }); } catch {}
+    try { new PerformanceObserver((l) => { for (const e of l.getEntries()) u.loaf.push([e.startTime, e.duration]); }).observe({ type: 'long-animation-frame', buffered: true }); } catch {}
+  });
+  const page = kept ? (ctx.pages()[0] ?? (await ctx.newPage())) : await ctx.newPage();
+  const errs = [];
+  page.on('pageerror', (e) => errs.push('PAGEERROR ' + String(e).slice(0, 300)));
+  page.on('crash', () => errs.push('PAGE CRASHED'));
+  page.on('console', (m) => { if (m.type() === 'error') errs.push(`error: ${m.text().slice(0, 300)}`); });
+  page.setDefaultTimeout(600_000);
+  const started = Date.now();
+  const at = () => `${Math.round((Date.now() - started) / 1000)} s`;
+  await page.goto(url);
+  await until(page, () => document.querySelector('#root')?.children.length > 0 && !!window.__kerfDbg, null, { timeout: 180000 });
+  const out = { label, url, design: path.basename(file), when: new Date().toISOString(), cpu: require('os').cpus()[0].model, threads: require('os').cpus().length, keptProfile: !!kept, uncapped: !!process.env.UNCAPPED };
+  out.gpu = await page.evaluate(() => { const gl = document.createElement('canvas').getContext('webgl2'); const ext = gl && gl.getExtension('WEBGL_debug_renderer_info'); return ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : 'no webgl2'; });
+  out.browser = (browser ?? ctx.browser())?.version() || (await page.evaluate(() => (/Edg\/[\d.]+|Chrome\/[\d.]+/.exec(navigator.userAgent) ?? [''])[0]));
+  // a kept profile opens the design it had open last: not that one
+  await page.evaluate(async () => { const { P, Set } = window.__kerfDbg; if (P.useProject.getState().current) await P.closeProject(); Set.updateSettings({ photoreal: false }); });
+  await page.evaluate(async (src) => {
+    const { P, E } = window.__kerfDbg;
+    const p = await P.createProject('blank', 'interface timing', src);
+    window.__project = p.id;
+    await P.openProject(p.id);
+    await E.whenChecked(1_800_000);
+    if (E.whenRefined) await E.whenRefined(1_800_000);
+  }, src);
+  console.log(`opened and checked at ${at()}`);
+  // at rest: nothing changed on the page for 3 s and the 3D view asleep (or 2 minutes)
+  const rest = await page.evaluate(async () => {
+    const u = window.__ui;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 120_000) {
+      const v = window.__kerfViewport;
+      if (performance.now() - u.lastMut > 3000 && (!v || v.sleeping)) break;
+      await new Promise((ok) => setTimeout(ok, 250));
+    }
+    return { waitedMs: Math.round(performance.now() - t0), asleep: !!window.__kerfViewport?.sleeping };
+  });
+  console.log(`at rest at ${at()}: ${JSON.stringify(rest)}`);
+
+  const cdp = TRACING ? await ctx.newCDPSession(page) : null;
+  const traceStart = async () => {
+    if (!cdp) return;
+    await cdp.send('Tracing.start', { traceConfig: { includedCategories: ['-*', 'disabled-by-default-devtools.timeline.frame'], recordMode: 'recordAsMuchAsPossible' }, transferMode: 'ReturnAsStream' });
+  };
+  const traceEnd = async () => {
+    if (!cdp) return null;
+    const done = new Promise((ok) => cdp.once('Tracing.tracingComplete', ok));
+    await cdp.send('Tracing.end');
+    const { stream } = await done;
+    const parts = [];
+    for (;;) {
+      const c = await cdp.send('IO.read', { handle: stream, size: 1 << 22 });
+      parts.push(c.base64Encoded ? Buffer.from(c.data, 'base64').toString() : c.data);
+      if (c.eof) break;
+    }
+    await cdp.send('IO.close', { handle: stream });
+    return framesOf(parts.join(''));
+  };
+  /** until nothing on the page has changed for `quiet` ms, at least `min` ms after the input (or 8 s) */
+  const settle = (quiet, min) => page.evaluate(async ({ quiet, min }) => {
+    const u = window.__ui;
+    for (;;) {
+      const now = performance.now();
+      if ((now - u.t0 >= min && now - Math.max(u.lastMut, u.t0) >= quiet && !u.pending) || now - u.t0 > 8000) break;
+      await new Promise((ok) => setTimeout(ok, 20));
+    }
+  }, { quiet, min });
+  const read = () => page.evaluate(() => {
+    const u = window.__ui;
+    // the key itself (Control+k: the k), or the press of the button
+    const keys = u.inputs.filter((i) => i[0] === 'keydown');
+    const input = keys.length ? keys[keys.length - 1] : u.inputs[0] ?? null;
+    const t = input ? input[1] : u.t0;
+    const names = ['pointerdown', 'pointerup', 'click', 'keydown', 'keyup', 'keypress'];
+    const ev = u.ev.filter((e) => e[1] >= t - 1 && names.includes(e[0]));
+    const loaf = u.loaf.filter((l) => l[0] + l[1] >= t);
+    const r = (x) => Math.round(x * 10) / 10;
+    return {
+      input: input ? input[0] : null,
+      nextPaint: ev.length ? Math.max(...ev.map((e) => e[2])) : null,
+      first: u.firstShown ? r(u.firstShown - t) : null,
+      all: u.lastShown ? r(u.lastShown - t) : null,
+      stops: loaf.length,
+      longestStop: loaf.length ? Math.round(Math.max(...loaf.map((l) => l[1]))) : null,
+    };
+  });
+  /** one input, timed: `act` does it */
+  const measure = async (act, { quiet = 500, min = 1200, trace = true } = {}) => {
+    if (trace) await traceStart();
+    await page.evaluate(() => window.__ui.reset());
+    await act();
+    await settle(quiet, min);
+    const m = await read();
+    const frames = trace ? await traceEnd() : null;
+    if (frames) m.frames = animation(frames);
+    return m;
+  };
+
+  // the dock's panels
+  const tabs = await page.evaluate(() => [...document.querySelectorAll('.dock [data-tab]')].map((b) => b.getAttribute('data-tab')));
+  const want = process.env.TABS ? process.env.TABS.split(',').map((s) => s.trim()) : tabs;
+  out.panels = [];
+  for (const id of want) {
+    if (!tabs.includes(id)) { console.log(`no ${id} tab on this design`); continue; }
+    // from another open panel
+    const from = await page.evaluate((id) => {
+      const act = document.querySelector('.dock .tab.active')?.getAttribute('data-tab');
+      const all = [...document.querySelectorAll('.dock [data-tab]')].map((b) => b.getAttribute('data-tab'));
+      return ['overview', 'bom', ...all].find((t) => t !== id && t !== act && all.includes(t));
+    }, id);
+    if (from) {
+      await page.click(`.dock [data-tab="${from}"]`);
+      await page.evaluate(() => window.__ui.reset());
+      await settle(800, 1000);
+    }
+    const m = await measure(() => page.click(`.dock [data-tab="${id}"]`));
+    out.panels.push({ id, from, ...m });
+    console.log(`panel ${id} at ${at()}`);
+  }
+
+  // the settings
+  const settingsBtn = await page.$('[aria-label="Settings"]');
+  if (settingsBtn) {
+    out.settings = await measure(() => page.click('[aria-label="Settings"]'));
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => window.__ui.reset());
+    await settle(800, 1000);
+  }
+
+  // the command bar: opened, then typed into a letter at a time
+  out.commandBar = await measure(() => page.keyboard.press('Control+k'));
+  if (!(await page.$('.find input'))) {
+    await page.evaluate(() => window.__kerfDbg.Ui.openFind?.());
+    await page.waitForSelector('.find input', { timeout: 5000 }).catch(() => {});
+    out.commandBar.openedBy = 'code (Ctrl+K did not open it)';
+  }
+  out.keys = [];
+  if (await page.$('.find input')) {
+    await page.focus('.find input');
+    for (const word of WORDS) {
+      for (const ch of word) {
+        const m = await measure(() => page.keyboard.press(ch), { quiet: 120, min: 60, trace: false });
+        out.keys.push({ word, key: ch, ...m, rows: await page.evaluate(() => document.querySelectorAll('.find-row').length) });
+        await page.waitForTimeout(80);
+      }
+      await page.keyboard.press('Control+a');
+      await page.keyboard.press('Backspace');
+      await page.evaluate(() => window.__ui.reset());
+      await settle(300, 300);
+    }
+    await page.keyboard.press('Escape');
+  }
+  out.errors = errs.slice(0, 20);
+  fs.writeFileSync(outFile, JSON.stringify(out, null, 1));
+
+  // a short account to read
+  const ms = (x) => (x === null || x === undefined ? '-' : `${x} ms`);
+  const paint = (x) => (x === null ? '< 16 ms' : `${x} ms`);
+  const frames = (f) => (!f ? '-' : f.shown || f.dropped ? `${f.shown} shown, ${f.dropped} dropped, longest gap ${ms(f.longestGap)}` : 'no animation');
+  const row = (name, m) => `  ${name.padEnd(14)} next paint ${paint(m.nextPaint).padStart(8)}   first ${ms(m.first).padStart(9)}   all ${ms(m.all).padStart(9)}   frames: ${frames(m.frames)}${m.stops ? `   stops: ${m.stops}, longest ${m.longestStop} ms` : ''}`;
+  console.log(`== ${label} ${out.design} on ${out.gpu} (${out.threads} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}`);
+  console.log('panels, clicked open from another (plan: open in 50 ms or less):');
+  for (const p of out.panels) console.log(row(p.id, p));
+  if (out.settings) console.log(row('settings', out.settings));
+  console.log(row('command bar', out.commandBar) + (out.commandBar.openedBy ? ` (opened by ${out.commandBar.openedBy})` : ''));
+  if (out.keys.length) {
+    const all = out.keys.map((k) => k.all).filter((x) => x !== null).sort((a, b) => a - b);
+    const q = (f) => all[Math.min(all.length - 1, Math.floor(all.length * f))];
+    console.log(`command bar keys (plan: each within one frame; one frame at 120 a second is ${FRAME.toFixed(1)} ms): ${out.keys.length} typed, all in: median ${ms(q(0.5))}, longest ${ms(q(1))}; next paint over 16 ms: ${out.keys.filter((k) => k.nextPaint !== null).length}`);
+    for (const w of WORDS) console.log(`  ${w}: ${out.keys.filter((k) => k.word === w).map((k) => `${k.key} ${k.all ?? '-'}${k.nextPaint !== null ? ` (paint ${k.nextPaint})` : ''}`).join(', ')}  [${out.keys.filter((k) => k.word === w).map((k) => k.rows).join(' ')} rows]`);
+  }
+  const timed = [...out.panels, ...(out.settings ? [out.settings] : []), out.commandBar];
+  const slow = timed.slice().sort((a, b) => (b.all ?? 0) - (a.all ?? 0))[0];
+  if (slow) console.log(`slowest to open: ${slow.id ?? (slow === out.settings ? 'settings' : 'command bar')}, all in ${ms(slow.all)}, next paint ${paint(slow.nextPaint)}`);
+  const f = timed.map((m) => m.frames).filter(Boolean);
+  if (f.length) console.log(`animations (plan: 120 frames a second, a gap of ${FRAME.toFixed(1)} ms or less): ${f.reduce((a, x) => a + x.shown, 0)} frames shown, ${f.reduce((a, x) => a + x.dropped, 0)} dropped, ${f.reduce((a, x) => a + x.overFrame, 0)} of ${f.reduce((a, x) => a + x.gaps, 0)} gaps longer, the longest ${ms(Math.max(0, ...f.map((x) => x.longestGap ?? 0)))}`);
+  if (errs.length) console.log(`errors: ${JSON.stringify(errs.slice(0, 10))}`);
+  await page.evaluate(async () => { const { P } = window.__kerfDbg; try { await P.closeProject(); await P.deleteProject(window.__project); } catch {} }).catch(() => {});
+  await ctx.close();
+  if (browser) await browser.close();
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

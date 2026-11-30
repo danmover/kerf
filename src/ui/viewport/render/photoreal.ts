@@ -184,6 +184,16 @@ if ( kerfFloorRay ) {
   kerfFloorRay = false;
 }`;
 
+/**
+ * The most textures a shader may read on every WebGL 2 card: the least the standard allows (MAX_TEXTURE_IMAGE_UNITS),
+ * and all that Direct3D gives on Windows, where a shader over it does not link. The path tracer's comes close (16).
+ */
+export const TEXTURE_UNITS = 16;
+
+/** The path tracer's defines as Kerf sets them: the values its first sample would set (no depth of field, fog or
+ * background map), so it doesn't recompile, and the rays a sample sends to the lamps and the set for the floor's shadow */
+export const TRACER_DEFINES = { FEATURE_DOF: 0, FEATURE_FOG: 0, FEATURE_BACKGROUND_MAP: 0, KERF_SHADOW_RAYS: 4 };
+
 /** texels in a row of the parts' table the path tracer reads (partRows): the turn into the part's frame, then its look's marks */
 export const PART_TEXELS = 9;
 
@@ -329,7 +339,7 @@ export function partRows(geometry: THREE.BufferGeometry, copies: { row: Float32A
  * when the shader no longer has what the floor hooks onto: the floor then shows the backdrop alone; `marks` when the
  * parts' marks could be hooked in (KERF_SURFACE), `boost` when the light from the set off each part could be made
  * as strong as its look has it (kerfBoost), and `above` when the lights are looked for from the side of each surface
- * they light.
+ * they light. It reads no more textures than every WebGL 2 card has (TEXTURE_UNITS).
  */
 export function patchTracer(src: string, premult: boolean): { frag: string; catcher: boolean; marks: boolean; boost: boolean; above: boolean } {
   const matte = /if \( material\.matte && state\.firstRay \) \{\s*gl_FragColor = vec4\( 0\.0 \);\s*break;\s*\}/;
@@ -353,7 +363,10 @@ export function patchTracer(src: string, premult: boolean): { frag: string; catc
   const catcher = [matte, lightHit, miss, end, main].every((r) => r.test(src));
   const marks = catcher && scatter.test(src);
   const boost = marks && [nee, neeSet, missSet].every((r) => r.test(src));
-  let frag = src;
+  // Kerf has no IES lights: the array of their profiles goes, which leaves room for Kerf's own two textures (kerfRows
+  // and tNoise) under TEXTURE_UNITS. The materials' array stands in where the library hands the profiles on; no light
+  // reads it, as a light without a profile has -1 for it
+  let frag = src.replace(/uniform sampler2DArray iesProfiles;/, "#define iesProfiles textures");
   if (catcher)
     frag = frag
       .replace(matte, SHADOW_CATCHER)
@@ -1012,7 +1025,7 @@ export class PhotoRenderer {
   private building = false;
   /** path tracing shaders compiling in the background */
   private compiling = 0;
-  /** the image buffers were freed while the view was off: the next sync starts the image again */
+  /** the view was off (its image buffers freed, or the scene made ready ahead of time): the next sync starts the image again, at once */
   private released = false;
   /** a sample has been traced, so the shader is compiled */
   private warm = false;
@@ -1072,8 +1085,7 @@ export class PhotoRenderer {
 
     // patch the shadow catcher into the path tracing shader
     const m = inner.material;
-    // the values the first sample would set (no depth of field, fog or background map), so it doesn't recompile
-    Object.assign(m.defines, { FEATURE_DOF: 0, FEATURE_FOG: 0, FEATURE_BACKGROUND_MAP: 0 });
+    Object.assign(m.defines, TRACER_DEFINES);
     // the image premultiplied by coverage, as the pipeline takes it: the library's own blend of each sample into the
     // image weighs colours by their alpha, which left the edges of parts against the set too bright
     const blend = this.inner._pathTracer._blendQuad.material;
@@ -1093,7 +1105,6 @@ export class PhotoRenderer {
     this.arrays = [new RenderTarget2DArray(), new RenderTarget2DArray(360, 180, { type: THREE.HalfFloatType, wrapS: THREE.ClampToEdgeWrapping, wrapT: THREE.ClampToEdgeWrapping })];
     m.uniforms.textures.value = this.arrays[0].texture;
     m.uniforms.iesProfiles.value = this.arrays[1].texture;
-    m.defines.KERF_SHADOW_RAYS = 4;
     m.needsUpdate = true;
 
     this.catcher = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshStandardMaterial({ roughness: 0.92 }));
@@ -1206,12 +1217,10 @@ export class PhotoRenderer {
   }
 
   /**
-   * Trace one more tile; true when that finished a whole sample. Call only
-   * while the camera is not jittered. `frameMs` is how long the last
-   * animation frame took when it only traced: the frame is split into more
-   * tiles while frames run long, so the app stays responsive.
+   * The scene, the set and the materials brought up to date for the next sample (the scene's BVH built on the
+   * workers, which takes a while): false while that build runs.
    */
-  render(frameMs?: number) {
+  private update(): boolean {
     const pt = this.pt;
     pt.renderScale = this.quality.scale;
     pt.bounces = this.quality.bounces;
@@ -1254,6 +1263,38 @@ export class PhotoRenderer {
       pt.updateLights();
       this.needStage = false;
     }
+    if (this.needMaterials) {
+      pt.updateMaterials();
+      this.needMaterials = false;
+    }
+    return true;
+  }
+
+  /**
+   * Everything the first sample needs but the camera, done while the view rests before photoreal is switched on
+   * (SceneController.preparePhoto), so that switching it on starts tracing at once. True when nothing is left to do;
+   * call again until then (the BVH builds on the workers in the meantime).
+   */
+  prepare(): boolean {
+    // nothing is shown yet: switching on starts the image, and at once (sync)
+    this.released = true;
+    return this.update() && !this.busy;
+  }
+
+  /** The model as it is was taken in and its BVH built (prepare): switching on starts tracing at once. */
+  get prepared(): boolean {
+    return this.sig !== "" && !this.building && !this.needScene && !this.needStage && !this.needMaterials;
+  }
+
+  /**
+   * Trace one more tile; true when that finished a whole sample. Call only
+   * while the camera is not jittered. `frameMs` is how long the last
+   * animation frame took when it only traced: the frame is split into more
+   * tiles while frames run long, so the app stays responsive.
+   */
+  render(frameMs?: number) {
+    const pt = this.pt;
+    if (!this.update()) return false;
     if (this.needCamera) {
       pt.updateCamera();
       this.needCamera = false;
@@ -1261,10 +1302,6 @@ export class PhotoRenderer {
     // a pixel's angle at the trace's size, for the widths the marks fade by
     const traceH = Math.max(1, this.renderer.domElement.height * this.quality.scale);
     this.rowsU.kerfPx.value = (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2)) / (traceH * this.camera.zoom);
-    if (this.needMaterials) {
-      pt.updateMaterials();
-      this.needMaterials = false;
-    }
     if (this.done) return false;
     this.adaptTiles(frameMs, performance.now());
     // report only whole samples: a part-traced frame isn't worth a composite

@@ -49,6 +49,64 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
     long.map((r) => ` == at ${(r.a / 1e6).toFixed(2)} s, ${Math.round((r.b - r.a) / 1000)} ms\n${account(r.ss, top)}`).join('\n');
 }
 
+/**
+ * Until `fn`, run in the page, comes back true, asked every `every` ms. (Playwright's waitForFunction tests by eval
+ * inside the page whenever the first answer is no, and the app's Content Security Policy forbids eval.)
+ */
+async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
+  const t0 = Date.now();
+  for (;;) {
+    if (await page.evaluate(fn, arg).catch((e) => { if (/context was destroyed|navigat/i.test(String(e))) return false; throw e; })) return;
+    if (Date.now() - t0 > timeout) throw new Error(`still not so after ${timeout} ms: ${String(fn).slice(0, 160)}`);
+    await new Promise((ok) => setTimeout(ok, every));
+  }
+}
+
+/**
+ * Where a turning frame's time went, from a trace of the turn (ORBITTRACE=1): how busy, a frame, the page's main thread
+ * was (and the view's own frames within it), and Chrome's threads that drive the graphics card (its main one, with the
+ * part of it in swapping and presenting pictures, where it waits for the card when the card is behind). A frame over
+ * its target is so the page's work, Chrome's work for the card, or the card's own.
+ */
+function busyOf(raw, frames) {
+  const parsed = JSON.parse(raw);
+  const events = Array.isArray(parsed) ? parsed : parsed.traceEvents;
+  const names = new Map();
+  for (const e of events) if (e.ph === 'M' && e.name === 'thread_name') names.set(`${e.pid}:${e.tid}`, e.args?.name ?? '');
+  const want = ['CrRendererMain', 'CrGpuMain', 'VizCompositorThread'];
+  const by = new Map();
+  for (const e of events) {
+    if (e.ph !== 'X' || !(e.dur > 0)) continue;
+    const k = `${e.pid}:${e.tid}`;
+    const n = names.get(k);
+    if (!want.includes(n)) continue;
+    if (!by.has(k)) by.set(k, { name: n, spans: [], view: [], swap: [] });
+    const t = by.get(k);
+    t.spans.push([e.ts, e.ts + e.dur]);
+    if (e.name === 'FireAnimationFrame') t.view.push([e.ts, e.ts + e.dur]);
+    if (n !== 'CrRendererMain' && /swap|present/i.test(e.name)) t.swap.push([e.ts, e.ts + e.dur]);
+  }
+  // overlapping (nested) spans counted once
+  const union = (spans) => {
+    spans.sort((a, b) => a[0] - b[0]);
+    let total = 0, end = -Infinity, start = 0;
+    for (const [a, b] of spans) {
+      if (a > end) { if (end > start) total += end - start; start = a; end = b; } else if (b > end) end = b;
+    }
+    if (end > start) total += end - start;
+    return total / 1000;
+  };
+  const out = {};
+  for (const n of want) {
+    // the busiest thread of that name (a second renderer or a spare thread is idle)
+    const ts = [...by.values()].filter((t) => t.name === n).map((t) => ({ busy: union(t.spans), view: union(t.view), swap: union(t.swap) })).sort((a, b) => b.busy - a.busy);
+    if (!ts.length) continue;
+    const per = (ms) => +(ms / Math.max(1, frames)).toFixed(2);
+    out[n] = { busyMsAFrame: per(ts[0].busy), ...(n === 'CrRendererMain' ? { viewFramesMsAFrame: per(ts[0].view) } : { swapAndPresentMsAFrame: per(ts[0].swap) }) };
+  }
+  return out;
+}
+
 (async () => {
   const src = fs.readFileSync(file, 'utf8');
   const launch = WIN
@@ -103,7 +161,7 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
   page.on('crash', () => errs.push('PAGE CRASHED'));
   page.setDefaultTimeout(1_800_000);
   await page.goto(url);
-  await page.waitForFunction(() => document.querySelector('#root')?.children.length > 0 && window.__kerfDbg, null, { timeout: 180000 });
+  await until(page, () => document.querySelector('#root')?.children.length > 0 && !!window.__kerfDbg, null, { timeout: 180000 });
   // CPUPROFILE=<phase>[,<phase>...]: a CPU profile of the page over those phases, saved beside the results, and for
   // the longest stretches the page was busy without a break, where the time went (graphics calls show by name).
   const toProfile = new Set((process.env.CPUPROFILE || '').split(',').map((s) => s.trim()).filter(Boolean));
@@ -135,6 +193,10 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
   out.uncapped = !!process.env.UNCAPPED;
   // a kept profile opens the design it had open last: nothing may be running when the timing starts
   await page.evaluate(async () => { const { P } = window.__kerfDbg; if (P.useProject.getState().current) await P.closeProject(); });
+  // GLOSS=0: the floor mirrors nothing (the Look menu's glossy floor off), to time what its mirror image costs; the
+  // floor as the set has it otherwise (a kept profile keeps the setting: it is put back each run)
+  out.floorGloss = process.env.GLOSS !== '0';
+  await page.evaluate((on) => { const { Set } = window.__kerfDbg; Set?.updateSettings?.({ floorGloss: on }); }, out.floorGloss);
   await page.waitForTimeout(1500);
 
   // waits for the checks, then for everything after them; says how long each took from `t0`
@@ -194,12 +256,28 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
 
   // 3. turning the view with the mouse
   box = await page.evaluate(() => { const c = [...document.querySelectorAll('canvas')].sort((a, b) => b.width * b.height - a.width * a.height)[0] ?? document.querySelector('.viewport') ?? document.body; const r = c.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }; });
+  // ORBITTRACE=1: a trace of the turn, for where each frame's time went (busyOf)
+  const tracing = process.env.ORBITTRACE === '1' ? (cdp ??= await ctx.newCDPSession(page)) : null;
+  if (tracing) await tracing.send('Tracing.start', { traceConfig: { includedCategories: ['-*', 'toplevel', 'devtools.timeline', 'disabled-by-default-devtools.timeline', 'gpu', 'viz'], recordMode: 'recordAsMuchAsPossible' }, transferMode: 'ReturnAsStream' });
   await frames('orbit', async () => {
     await page.mouse.move(box.x, box.y);
     await page.mouse.down();
     for (let i = 0; i < 240; i++) { await page.mouse.move(box.x + Math.sin(i / 20) * box.w * 0.25, box.y + Math.cos(i / 27) * box.h * 0.2); await page.waitForTimeout(12); }
     await page.mouse.up();
   });
+  if (tracing) {
+    const done = new Promise((ok) => tracing.once('Tracing.tracingComplete', ok));
+    await tracing.send('Tracing.end');
+    const { stream } = await done;
+    const parts = [];
+    for (;;) {
+      const c = await tracing.send('IO.read', { handle: stream, size: 1 << 22 });
+      parts.push(c.base64Encoded ? Buffer.from(c.data, 'base64').toString() : c.data);
+      if (c.eof) break;
+    }
+    await tracing.send('IO.close', { handle: stream });
+    out.phases.orbit.busy = busyOf(parts.join(''), out.phases.orbit.frames);
+  }
   await page.waitForTimeout(2500);
   }
   if (more && past) {
@@ -278,7 +356,7 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
   const atOnce = (n) => (Number.isFinite(n) ? n : 'all');
   const p = out.phases;
   const line = (k) => p[k] && p[k].timings ? `${k}: checks ${Math.round(p[k].timings.checksMs)} ms, build ${Math.round(p[k].timings.buildMs)} ms, read ${Math.round(p[k].timings.evalMs)} ms; checked ${p[k].checkedAfterMs} ms after, all settled ${p[k].refinedAfterMs} ms after; counts ${JSON.stringify(p[k].counts)}${p[k].timings.checkSteps ? `; the checks' time by step (kernel, of it the kernel's own work, making checks, fits, holds, report): ${['kernel', 'kernelOwn', 'process', 'fits', 'holds', 'report'].map((x) => Math.round(p[k].timings.checkSteps[x] ?? 0)).join(', ')} ms` : ''}` : `${k}: ${JSON.stringify(p[k])}`;
-  console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}`);
+  console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}${out.floorGloss ? '' : ', no floor mirror (GLOSS=0)'}`);
   for (const k of ['open', 'edit one part', 'edit it back', 'edit 14 parts']) if (p[k]) console.log(line(k));
   for (const k of ['orbit', 'section orbit', 'orbit during checks']) if (p[k]) console.log(`${k}: ${JSON.stringify(p[k])}`);
   console.log('stops of 100 ms or more, by phase: ' + JSON.stringify(stops));

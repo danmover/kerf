@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { appearanceFor, Detail } from "../src/ui/viewport/render/appearance";
 import { detailMaps, releaseDetailMaps, ROUGH_MAP_MEAN } from "../src/ui/viewport/render/detailTextures";
-import { boxProjected, PART_TEXELS, partRows, patchBlend, patchTracer, photoMaterial, threadMap, threadProjected } from "../src/ui/viewport/render/photoreal";
+import { boxProjected, PART_TEXELS, partRows, patchBlend, patchTracer, photoMaterial, TEXTURE_UNITS, threadMap, threadProjected, TRACER_DEFINES } from "../src/ui/viewport/render/photoreal";
 import { LOOK_TEXELS } from "../src/ui/viewport/render/partShader";
 import { PhysicalPathTracingMaterial } from "three-gpu-pathtracer/src/materials/pathtracing/PhysicalPathTracingMaterial.js";
 import { BlendMaterial } from "three-gpu-pathtracer/src/materials/fullscreen/BlendMaterial.js";
@@ -226,6 +226,83 @@ describe("photoreal floor and image", () => {
     expect(frag.indexOf("bool isBelowSurface =")).toBeLessThan(frag.indexOf("directLightContribution( - ray.direction"));
     // the bounce itself still leaves from the side it goes to
     expect(count(frag, "ray.origin = hitPoint;")).toBe(1);
+  });
+});
+
+/**
+ * The textures a fragment shader reads, as its compiler counts them against MAX_TEXTURE_IMAGE_UNITS: each sampler still
+ * named after the preprocessor (#if and #define with the given defines) somewhere past its declaration, a struct
+ * uniform's samplers each (all of them where the struct is handed on whole), an array's elements each.
+ */
+function textureUnits(src: string, defines: Record<string, unknown>): string[] {
+  const defs = new Map<string, string>(Object.entries(defines).map(([k, v]) => [k, String(v === true ? 1 : v === false ? 0 : v)]));
+  const test = (expr: string) => {
+    const e = expr
+      .replace(/defined\s*\(\s*(\w+)\s*\)|defined\s+(\w+)/g, (_, a, b) => (defs.has(a ?? b) ? "1" : "0"))
+      .replace(/\b[A-Za-z_]\w*\b/g, (w) => (defs.has(w) && /^[\d.\s()+\-*/<>=!&|]+$/.test(defs.get(w)!) ? defs.get(w)! : "0"));
+    return !!new Function(`return (${e});`)();
+  };
+  const stack: { on: boolean; taken: boolean }[] = [];
+  const code: string[] = [];
+  // (comments out first)
+  for (const raw of src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "").split("\n")) {
+    const t = raw.trim();
+    let m: RegExpExecArray | null;
+    const live = stack.every((s) => s.on);
+    if ((m = /^#\s*if(n?)def\s+(\w+)/.exec(t))) { const c = live && defs.has(m[2]) !== (m[1] === "n"); stack.push({ on: c, taken: c || !live }); continue; }
+    if ((m = /^#\s*if\s+(.*)$/.exec(t))) { const c = live && test(m[1]); stack.push({ on: c, taken: c || !live }); continue; }
+    if ((m = /^#\s*elif\s+(.*)$/.exec(t))) { const s = stack[stack.length - 1]; s.on = !s.taken && test(m[1]); s.taken ||= s.on; continue; }
+    if (/^#\s*else\b/.test(t)) { const s = stack[stack.length - 1]; s.on = !s.taken; s.taken = true; continue; }
+    if (/^#\s*endif\b/.test(t)) { stack.pop(); continue; }
+    if (!live) continue;
+    if ((m = /^#\s*define\s+(\w+)(?:\s+(.*))?$/.exec(t))) { defs.set(m[1], (m[2] ?? "").trim()); continue; }
+    if ((m = /^#\s*undef\s+(\w+)/.exec(t))) { defs.delete(m[1]); continue; }
+    if (t.startsWith("#")) continue;
+    // a name defined as another name stands for it from here on
+    code.push(raw.replace(/\b[A-Za-z_]\w*\b/g, (w) => (defs.has(w) && /^[A-Za-z_]\w*$/.test(defs.get(w)!) ? defs.get(w)! : w)));
+  }
+  const text = code.join("\n");
+  const SAMPLER = /^[iu]?sampler(?:2D|3D|Cube|2DArray|2DShadow|2DArrayShadow|CubeShadow)$/;
+  const structs = new Map<string, string[]>();
+  for (const m of text.matchAll(/struct\s+(\w+)\s*\{([^}]*)\}/g)) {
+    const members: string[] = [];
+    for (const d of m[2].split(";")) {
+      const w = d.trim().split(/\s+/).filter((x) => !/^(highp|mediump|lowp)$/.test(x));
+      if (w.length >= 2 && SAMPLER.test(w[0])) members.push(w[1]);
+    }
+    structs.set(m[1], members);
+  }
+  const used: string[] = [];
+  for (const m of text.matchAll(/uniform\s+(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+(\w+)\s*(?:\[\s*(\d+)\s*\])?\s*;/g)) {
+    const [decl, type, name, size] = m;
+    const rest = text.slice(0, m.index) + text.slice(m.index + decl.length);
+    const n = size ? Number(size) : 1;
+    if (SAMPLER.test(type)) {
+      if (new RegExp(`\\b${name}\\b`).test(rest)) for (let i = 0; i < n; i++) used.push(name);
+    } else if (structs.get(type)?.length) {
+      const whole = new RegExp(`\\b${name}\\b(?!\\s*\\.)`).test(rest);
+      for (const f of structs.get(type)!) if (whole || new RegExp(`\\b${name}\\s*\\.\\s*${f}\\b`).test(rest)) for (let i = 0; i < n; i++) used.push(`${name}.${f}`);
+    }
+  }
+  return used;
+}
+
+describe("photoreal on every graphics card", () => {
+  it("reads no more textures than every WebGL 2 card has (Direct3D's 16 on Windows)", () => {
+    const m = new PhysicalPathTracingMaterial();
+    const defines = { ...m.defines, ...TRACER_DEFINES };
+    // the count sees the library's own textures (15 of them, with the IES profiles)
+    const own = textureUnits(m.fragmentShader, defines);
+    expect(own).toContain("iesProfiles");
+    expect(own).toContain("bvh.bvhContents");
+    expect(own).toContain("envMapInfo.conditionalWeights");
+    // with Kerf's changes: its two (the parts' table and the finishes' noise) in, the IES profiles out
+    const units = textureUnits(patchTracer(m.fragmentShader, true).frag, defines);
+    expect(units).toContain("kerfRows");
+    expect(units).toContain("tNoise");
+    expect(units).not.toContain("iesProfiles");
+    expect(units.length, units.join(", ")).toBeLessThanOrEqual(TEXTURE_UNITS);
+    expect(TEXTURE_UNITS).toBe(16);
   });
 });
 

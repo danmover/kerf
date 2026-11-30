@@ -65,14 +65,20 @@ edits, to time them with the design's text on show.
 Frame times are held to the screen's refresh: on a 60 Hz screen no frame is shorter than 16.7 ms however little it
 takes. `UNCAPPED=1` draws frames as fast as they can be drawn, so a frame of 8.3 ms or less (the orbit target, 120
 frames a second) shows as it is; time the checks without it, since frames drawn flat out take processor time from
-them. `ONLY=orbit` stops after the design is open and the view has been turned.
+them. `ONLY=orbit` stops after the design is open and the view has been turned. `ORBITTRACE=1` traces the turn and
+says how busy, a frame, the page's main thread was (and the view's own frames within it) and Chrome's threads that
+drive the graphics card (with the part of that in swapping and presenting pictures, where they wait on the card when
+it is behind): a frame over its target is so the page's work, Chrome's work for the card, or the card's own. The trace
+costs a little, so time the frames themselves without it.
 
 ## Photoreal: how soon the picture is clean
 
 `photoreal.cjs` times the photoreal view on the same hooked build. It pins the 3D view at 2560 x 1440 (`SIZE=<w>x<h>`
 for another) with the design's camera (`designs/robot-arm.camera.json` beside `designs/robot-arm.kerf`, the design
 the plan's photoreal target is set on: a clean 1440p picture in 3 s or less), and lets the view rest until the path
-tracer has been made ahead of time, as it is in the app. Then it switches photoreal on with the view's button and
+tracer has been made ahead of time and has taken in the model, as it is in the app for anyone who has switched
+photoreal on in the last 30 days (`FIRST=1` times a first switch-on instead, where the model is taken in when it is
+switched on). Then it switches photoreal on with the view's button and
 writes down when each sample came in, what the view did on the way and every stop of the page, until the picture is
 finished. Then it does it again holding the tracer at 0, 1, 2, 4, ... samples, takes a picture of what is on the
 screen at each, and scores each picture against the finished one by FLIP (`tests/looks/flip.mjs`). A picture within
@@ -85,6 +91,20 @@ node bench/photoreal.cjs http://localhost:5302/ bench/designs/robot-arm.kerf pho
 It writes `photo-arm.json` and the pictures (`photo-arm-n0000.png` is the live preview, before the first sample).
 
 To compare two versions, build each in its own worktree on its own port and run them turn about.
+
+## The interface: panels, settings and the command bar
+
+`ui.cjs` times what the interface does when it is asked for something, on the same hooked build with a design
+open: each tab of the side panels opened from another one, the settings window, the command bar (Ctrl+K) and each
+key typed into it. For each it writes how long from the click or key to the next picture on the screen, to the
+first and to the last change it made shown, the frames drawn and dropped on the way, and every stop of the page.
+
+```
+node bench/ui.cjs http://localhost:5302/ bench/designs/robot-dog.kerf ui.json new
+```
+
+`UNCAPPED=1` as for `measure.cjs`; `WORDS=<a,b,...>` the words typed into the command bar (motor,battery,checks);
+`TABS=<a,b,...>` only those tabs.
 
 ## What a shader costs to build
 
