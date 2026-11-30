@@ -21,7 +21,7 @@ import { closeEnough, pickMesh, threadPitch } from "./threadLod";
 import { prepareRay } from "./fastPick";
 import type { MeshData } from "../../kernel/build";
 import type { Interference } from "../../kernel/protocol";
-import { xformMatrix } from "../../kernel/recipe";
+import { hasDetail, xformMatrix } from "../../kernel/recipe";
 import type { ViewPreset } from "../../app/view";
 import type { FilmLayout, FilmShot, FilmView } from "../../app/viewportApi";
 import { buildShare } from "../../film/timeline";
@@ -168,6 +168,18 @@ const INPUT_QUIET_MS = 300;
  * sky map is drawn again at most this often (ms), and once more when it has stood still as long (see beforeSample).
  */
 const SKY_EVERY_MS = 300;
+/**
+ * Finer meshes come in place of a part's quick coarse first one a few at a time (for half a minute while the robot
+ * dog opens): the stage, the shadows, the contact shadow and the sky map stay as drawn with the coarse ones until the
+ * finer ones have stopped coming this long (ms), or have kept coming for FINER_MAX_MS (see frame).
+ */
+const FINER_QUIET_MS = 1500;
+const FINER_MAX_MS = 6000;
+/**
+ * How far a part's quick first mesh may stand off its true shape (mm): the kernel's tolerance for it (meshShape). The
+ * shadows drawn with it serve the finer mesh only where they are pushed off the surface (their normal bias) as far.
+ */
+const PREVIEW_OFF_MM = 0.25;
 /** what the freeze record calls drawing a material ball */
 const SWATCH_WORK = "3D view: a material swatch";
 
@@ -731,6 +743,11 @@ export class SceneController {
   private skyOwed = false;
   /** rounded edges arrived since the last frame (bevelReady) */
   private edgesCame = false;
+  /** finer meshes came in place of coarser ones since the last frame, and nothing else changed (setParts) */
+  private finerCame = false;
+  /** since when the stage, the shadows, the contact shadow and the sky map were left as drawn with coarser meshes than the parts now have (null: they were not), and when finer ones last came */
+  private coarseSince: number | null = null;
+  private finerAt = 0;
   /** the camera the bevels' width and the floor's mirror were last set for (see beforeSample) */
   private viewOf: THREE.Camera | null = null;
   /** the floor's mirror image was drawn with shadows of the model as it was before: drawn again at the next sample */
@@ -1098,7 +1115,7 @@ export class SceneController {
    * light set waiting for the card) and no overlay is busy.
    */
   private idle(): boolean {
-    if (this.changed || this.needComposite || this.frameMoving || this.filming || !this.lit || this.shadersHeld !== null || this.lightingDue || this.skyOwed) return false;
+    if (this.changed || this.needComposite || this.frameMoving || this.filming || !this.lit || this.shadersHeld !== null || this.lightingDue || this.skyOwed || this.coarseSince !== null) return false;
     if (this.controls.autoRotate || this.camAnim || this.zoomGlide || this.keyGlide || this.driving || this.growTo || this.visit) return false;
     if (this.explodeTween || this.assembly || this.playing || this.shots.length || this.maskDirty) return false;
     if (this.outlinesAt || this.batchSweepAt || this.sortSoonAt || this.lodDue || this.togetherDue.length || this.outlines.busy || this.decorTogether.busy || this.batchesDirty) return false;
@@ -1840,6 +1857,9 @@ export class SceneController {
     const fresh = { make: 0, drop: 0, screw: 0 };
     let edgeSweeps = 0;
     const seen = new THREE.Box3();
+    // nothing but finer meshes in place of coarser ones, for parts already shown (see frame)
+    let finer = 0;
+    let other = false;
     for (const part of parts) {
       const pick = pickMesh(meshes.get(part.hash), this.realThreads(part.id));
       if (!pick) {
@@ -1857,6 +1877,7 @@ export class SceneController {
         obj = undefined;
       }
       if (!obj) {
+        other = true;
         obj = this.createPart(part, geoKey, data);
         this.parts.set(part.id, obj);
         obj.placement.fromArray(xformMatrix(part.xf));
@@ -1872,6 +1893,10 @@ export class SceneController {
           if (this.followChanges) seen.union(this.worldBox(obj));
         }
       } else if (obj.geoKey !== geoKey) {
+        // the same shape, only finer: a part's quick first mesh in place of its finished one (a detailed one, with real
+        // threads or knurls, is another shape; the drawn threads' stand-in is not)
+        if (!isNewGeometry && obj.geoKey.endsWith(":preview") && (quality === "display" || !hasDetail(part.recipe))) finer++;
+        else other = true;
         const oldKey = obj.geoKey;
         const ghost = transitions && isNewGeometry ? this.spawnGhost(obj, now) : null;
         const oldEdges = ghost ? this.geos.get(oldKey)?.edges.getAttribute("position")?.array : undefined;
@@ -1888,6 +1913,7 @@ export class SceneController {
           if (this.followChanges) seen.union(this.worldBox(obj));
         } else if (transitions && isNewGeometry) this.startDissolveIn(obj, now);
       }
+      if (obj.part !== part) other = true;
       obj.part = part;
       obj.hash = part.hash;
       obj.placement.fromArray(xformMatrix(part.xf));
@@ -1901,6 +1927,7 @@ export class SceneController {
       if (want.has(id) || obj.removing) continue;
       // gone quietly (a part the waiting change adds): if the change is kept, it arrives as a new part does
       if (opts.quiet) this.seenHashByPart.delete(id);
+      other = true;
       if (!motion) this.disposePart(obj);
       else {
         obj.removing = true;
@@ -1913,14 +1940,20 @@ export class SceneController {
         if (obj.decor) obj.decor.d.object.visible = false;
       }
     }
-    this.computeBounds();
+    // Nothing but finer meshes in place of coarser ones, on a model large enough that its shadows cover the difference:
+    // the picture starts again with them, and the stage stays laid out as it is until they stop coming (see frame).
+    const finerOnly = finer > 0 && !other && this.key.shadow.normalBias >= PREVIEW_OFF_MM;
+    if (!finerOnly) this.computeBounds();
     if (!this.hasFitted && this.parts.size) {
       this.hasFitted = true;
       this.fit("iso", false);
       this.onFirstFrame();
     } else if (this.autoFit && this.parts.size) this.growView();
     else if (!seen.isEmpty()) this.visitChange(seen);
-    this.changed = true;
+    if (finerOnly) {
+      this.finerCame = true;
+      this.wake();
+    } else this.changed = true;
   }
 
   /** A part's mesh box in its own frame. */
@@ -4322,9 +4355,26 @@ export class SceneController {
     const animating = this.animate(now, dt);
     const moving = animating || controlsMoved;
     this.frameMoving = moving;
+    // Finer meshes came in place of coarser ones since the last frame (setParts): the picture starts again with them
+    // (below), and the stage, the shadows, the contact shadow and the sky map stay as drawn with the coarse ones until
+    // the finer ones have stopped coming for a moment (FINER_QUIET_MS). Drawing those is most of a new picture's first
+    // sample on a large design (the sky map alone about half of the robot dog's 70 to 80 ms on dan's PC), and its finer
+    // meshes come a few at a time for half a minute after it opens. The shapes differ by less than the shadows' bias.
+    const finer = this.finerCame;
+    if (finer) {
+      this.finerCame = false;
+      this.finerAt = now;
+      this.coarseSince ??= now;
+    }
+    if (this.coarseSince !== null && (now - this.finerAt >= FINER_QUIET_MS || now - this.coarseSince >= FINER_MAX_MS)) this.changed = true;
     // anything but the camera changed the scene: the contact shadow and the key light's shadow map are drawn again
     // (a camera moving alone, a turn, a wheel's zoom or a fly to a part, changes neither)
     if (this.changed || this.sceneMoved) {
+      // (and the stage laid out again for the finer meshes, if it was left as it was for them)
+      if (this.coarseSince !== null) {
+        this.coarseSince = null;
+        this.computeBounds();
+      }
       this.contact.dirty = true;
       this.sky.dirty = true;
       this.shadowStamp++;
@@ -4335,7 +4385,7 @@ export class SceneController {
     // Rounded edges found since the last frame: the view's picture starts again with them. They cast no shadow, so
     // the shadows stay as drawn, and so does a picture being drawn between frames (the edges of a large assembly
     // arrive a mesh at a time for seconds, and it would start again at each).
-    if (this.edgesCame) {
+    if (this.edgesCame || finer) {
       this.edgesCame = false;
       this.changed = true;
     }
