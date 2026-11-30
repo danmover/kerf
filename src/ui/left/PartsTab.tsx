@@ -192,7 +192,7 @@ export function PartsTab({ filter }: { filter: string }) {
             </div>
             <AnimatePresence initial={false}>
               {!isCollapsed && (
-                <motion.div className="lp-group-body" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.2, ease: [0.2, 0.8, 0.2, 1] }}>
+                <motion.div className="lp-group-body" style={{ "--rows": rows.length } as CSSProperties} initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.2, ease: [0.2, 0.8, 0.2, 1] }}>
                   {rows.map((r, idx) => (
                     <PartRow key={r.name} r={r} filter={filter} delay={Math.min((gi * 3 + idx) * 0.018, 0.3)} selected={r.ids.some((id) => selected.includes(id))} hidden={r.ids.every((id) => hiddenIds.includes(id)) || r.part.hidden} fails={rowFails.get(r.name) ?? NO_FAILS} />
                   ))}

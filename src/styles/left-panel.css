@@ -433,6 +433,13 @@
   position: relative;
   overflow: hidden;
 }
+/* A group of the parts list out of sight is neither laid out nor painted (its rows' height, 30 px each, stands in
+   for it): on a long design every repaint of the page, a key in the command bar or a panel opening, otherwise works
+   through hundreds of rows' clips and fades it does not show. */
+.lp-parts .lp-group-body {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--rows, 1) * 30px);
+}
 /* tree guide under the group chevron */
 .lp-group-body::before {
   content: "";
