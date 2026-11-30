@@ -18,11 +18,12 @@ import { useAnalysis } from "../analysis/runtime";
 import { useAirflow } from "../analysis/aeroRuntime";
 import { GraphView } from "./GraphView";
 import { BomTable } from "./BomTable";
-import { BriefPanel } from "./BriefPanel";
+import { BriefPanel, briefOf } from "./BriefPanel";
 import { Overview, OverviewGlyph } from "./Overview";
 import { BIcon } from "./briefIcons";
-import { briefData, openAssumptions } from "../core/brief";
+import { openAssumptions } from "../core/brief";
 import { MachinePanel, MachinePrep } from "./MachinePanel";
+import { PanelPrep } from "./PanelPrep";
 import { WiringTab } from "./wiring/WiringTab";
 import { useHarness } from "../machine/harness/runtime";
 import { SimPanel } from "./sim/SimPanel";
@@ -57,7 +58,7 @@ function useBriefBadge() {
   const report = useDesign((s) => s.report);
   const model = useDesign((s) => s.model);
   const briefFails = report?.items.filter((i) => i.category === "brief" && i.status === "fail").length ?? 0;
-  const toConfirm = openAssumptions(briefData(model?.brief)).length;
+  const toConfirm = openAssumptions(briefOf(model)).length;
   if (briefFails) return { count: briefFails, tone: "fail" as const };
   return toConfirm ? { count: toConfirm, tone: "warn" as const } : null;
 }
@@ -233,6 +234,7 @@ export function Dock({ projectKey, homeOnly = false }: { projectKey: string; hom
   return (
     <div className="dock" data-area={homeOnly ? undefined : "bottom"}>
       {!homeOnly && <MachinePrep />}
+      {!homeOnly && <PanelPrep />}
       <div className="dock-head">
         <div className="tabs" role="tablist">
           {main.map((id) => (

@@ -61,6 +61,14 @@ const L_HOVER = 3;
 const L_MARKS = 4;
 /** the layers of a part at rest: drawn, and solid (neither selected nor hovered) */
 const PLAIN_LAYERS = (1 << 0) | (1 << L_OPAQUE);
+/** the layers a part faded back is drawn on: only as itself, on no solid's pass (see applyMaterial) */
+const SEE_LAYERS = 1 << 0;
+/**
+ * What marks a lot of faded parts' key, before the strength they are faded to (plainKey). They are drawn at their
+ * first copy's strength as it is now: parts fading to the same strength fade in step, as they all start together (a
+ * look switched on, a selection isolated), and a lot of them is one draw while they fade as well as after.
+ */
+const SEE_KEY = "see";
 
 /** How long copies drawn together are kept ready once none of them is at rest, ms (a hover ends, an effect plays out) */
 const BATCH_KEEP_MS = 5000;
@@ -90,6 +98,13 @@ function outlineMaterial(): THREE.LineBasicMaterial {
 function lotFamily(m: THREE.MeshPhysicalMaterial): string | null {
   if (m.transmission > 0 || m.iridescence > 0 || m.dispersion > 0) return null;
   return `${m.vertexColors ? 1 : 0}${m.clearcoat > 0 ? 1 : 0}${m.sheen > 0 ? 1 : 0}${m.anisotropy > 0 ? 1 : 0}`;
+}
+
+/** A lot's material for parts faded back: see-through as each part's own is then (applyOpacity), as far as they are. */
+function seeThroughLot(mat: THREE.MeshPhysicalMaterial, opacity: number) {
+  mat.opacity = opacity;
+  setSeeThrough(mat, true);
+  mat.depthWrite = false;
 }
 
 /** A part placed as a mirror image of its mesh (a mirror in its placement): drawn the other way out (CopyBatch.flip). */
@@ -213,7 +228,7 @@ interface PartObj {
   /** a rope's line, drawn in place of its solid while what it runs on is away from where it is drawn */
   line?: RopeLine | null;
   /** what it shares with its copies while it is at rest (see plainKey), and what that was worked out from */
-  bk?: { geoKey: string; look: Appearance; mx: number; my: number; vc: boolean; an: number; ed: boolean; bv: boolean; fl: boolean; key: string };
+  bk?: { geoKey: string; look: Appearance; mx: number; my: number; vc: boolean; an: number; ed: boolean; bv: boolean; fl: boolean; see: number; lm: number; key: string };
   /** drawn together with its copies (render/batches.ts): its own draws are hidden meanwhile */
   batched?: boolean;
   /** placed at this count of the scene's (quietStamp) and settled there: passed over by animate until it changes */
@@ -508,7 +523,7 @@ export class SceneController {
    * Lots of copies drawn together, by what they share (plainKey). `row` is the lot's row of the looks' table when it
    * draws with a material it shares with other lots (`own` false, see lotMaterials).
    */
-  private batches = new Map<string, { b: CopyBatch; mat: THREE.MeshPhysicalMaterial; edgeMat: THREE.LineBasicMaterial; edgePlanes: THREE.Plane[]; idle: number; row: number; own: boolean }>();
+  private batches = new Map<string, { b: CopyBatch; mat: THREE.MeshPhysicalMaterial; edgeMat: THREE.LineBasicMaterial; edgePlanes: THREE.Plane[]; idle: number; row: number; own: boolean; see: number }>();
   /**
    * The materials lots share, one for each shader they are drawn with (lotFamily): a lot's look is its row of the
    * looks' table (LOOK_ROWS), and three.js sends a material's uniforms once for all the lots drawn with it.
@@ -2388,23 +2403,32 @@ export class SceneController {
 
   /**
    * What a part shares with its copies while it is at rest: they are drawn together (render/batches.ts). Null for a
-   * part that is not at rest: hidden or replaced, see-through or fading, selected, with any effect playing on it
-   * (arriving, changing, a check's pulse, a ripple), drawn as chain links or a rope's line, or glass. Those are drawn
-   * on their own, as is a part with no copy at rest. A hovered part stays with its copies (the hover's mask draws it
-   * alone, see syncBatches): a hover coming and going sorts nothing anew.
+   * part that is not at rest: hidden or replaced, selected, with any effect playing on it (arriving, changing, a
+   * check's pulse, a ripple), drawn as chain links or a rope's line, or glass. Those are drawn on their own, as is a
+   * part with no copy at rest. A hovered part stays with its copies (the hover's mask draws it alone, see
+   * syncBatches): a hover coming and going sorts nothing anew.
+   *
+   * A part faded back (ghosted, x-rayed, the wiring view's looks) is drawn with its copies faded as far, and while
+   * it fades, with those fading to the same strength (they fade in step: SEE_KEY). Each on its own, the wiring view
+   * drew 511 of the robot dog's parts alone, 1,200 to 1,800 draws a frame (380 to 1,040 now), and its first faded
+   * frame spent 155 ms in the view's draw in the cloud (41 now).
    */
   private plainKey(o: PartObj): string | null {
-    if (o.removing || !o.group.visible || !o.mesh.visible || (o.mesh.layers.mask & ~(1 << L_HOVER)) !== PLAIN_LAYERS || !o.mesh.castShadow) return null;
+    if (o.removing || !o.group.visible || !o.mesh.visible) return null;
     if (o.reveal || o.arrive || o.dissolve || o.flash || o.change || o.pulse || o.ripple) return null;
-    if (o.opacity < 0.999 || o.opacityTarget < 0.999 || o.mat.transparent || o.look.transmission > 0) return null;
+    if (o.look.transmission > 0) return null;
+    const see = o.opacity < 0.999 || o.opacityTarget < 0.999 ? o.opacityTarget : 0;
+    const lm = o.mesh.layers.mask & ~(1 << L_HOVER);
+    // (a solid one is on the solids' layers and casts its shadow; a faded one draws only as itself, see applyMaterial)
+    if (see ? !o.mat.transparent || (lm !== PLAIN_LAYERS && lm !== SEE_LAYERS) : lm !== PLAIN_LAYERS || !o.mesh.castShadow || o.mat.transparent) return null;
     if (o.u.uTrace.value.y !== 0 || o.links?.object.visible || o.line?.mesh.visible) return null;
     const mk = o.u.uMake.value;
     const bv = !!o.bevel?.visible;
     const fl = mirrored(o);
     const k = o.bk;
-    if (k && k.geoKey === o.geoKey && k.look === o.look && k.mx === mk.x && k.my === mk.y && k.vc === o.mat.vertexColors && k.an === o.mat.anisotropy && k.ed === o.edges.visible && k.bv === bv && k.fl === fl) return k.key;
-    const key = `${o.geoKey}|${o.look.key}|${mk.x}|${mk.y}|${o.mat.vertexColors ? 1 : 0}|${o.mat.anisotropy}|${o.edges.visible ? 1 : 0}|${bv ? 1 : 0}|${fl ? 1 : 0}`;
-    o.bk = { geoKey: o.geoKey, look: o.look, mx: mk.x, my: mk.y, vc: o.mat.vertexColors, an: o.mat.anisotropy, ed: o.edges.visible, bv, fl, key };
+    if (k && k.geoKey === o.geoKey && k.look === o.look && k.mx === mk.x && k.my === mk.y && k.vc === o.mat.vertexColors && k.an === o.mat.anisotropy && k.ed === o.edges.visible && k.bv === bv && k.fl === fl && k.see === see && k.lm === lm) return k.key;
+    const key = `${o.geoKey}|${o.look.key}|${mk.x}|${mk.y}|${o.mat.vertexColors ? 1 : 0}|${o.mat.anisotropy}|${o.edges.visible ? 1 : 0}|${bv ? 1 : 0}|${fl ? 1 : 0}${see ? `|${SEE_KEY}${see}|${lm}` : ""}`;
+    o.bk = { geoKey: o.geoKey, look: o.look, mx: mk.x, my: mk.y, vc: o.mat.vertexColors, an: o.mat.anisotropy, ed: o.edges.visible, bv, fl, see, lm, key };
     return key;
   }
 
@@ -2512,14 +2536,18 @@ export class SceneController {
       }
       const first = l[0];
       if (!e) {
-        const look = this.batchLook(first);
+        // (as plainKey sorted it: faded to `see`, or solid)
+        const see = first.bk?.see ?? 0;
+        const look = this.batchLook(first, see);
         // (on the layers of a part at rest: a hovered part is drawn with its copies, and the hover's mask draws it alone)
-        e = { ...look, b: new CopyBatch(key, this.batchGroup, look.mat, look.edgeMat, first, l.length, mirrored(first), look.row, PLAIN_LAYERS), edgePlanes: [this.sectionPlane], idle: 0 };
+        e = { ...look, b: new CopyBatch(key, this.batchGroup, look.mat, look.edgeMat, first, l.length, mirrored(first), look.row, see ? (first.bk?.lm ?? SEE_LAYERS) : PLAIN_LAYERS), edgePlanes: [this.sectionPlane], idle: 0, see };
         this.batches.set(key, e);
         changed = true;
       }
       // its look as its first part's is now (a colour shown by, a finish changed): the lot's row says it
       if (!e.own) lookRows.write(e.row, first.mat, first.u);
+      // faded back: as far as its first part is now (fading, they fade in step)
+      if (e.see) e.mat.opacity = first.opacity;
       e.idle = 0;
       // what all its parts have, as it may be now (a section, the set's outline colour)
       e.mat.clippingPlanes = cutsOf(section, null, e.mat.clippingPlanes);
@@ -2658,10 +2686,12 @@ export class SceneController {
    * What a lot is drawn with: the material shared by the lots drawn with its shader (lotMaterials), its look in a row
    * of the looks' table; or, for a look with a shader of its own, a material of its own with its first part's look.
    */
-  private batchLook(first: PartObj): { mat: THREE.MeshPhysicalMaterial; edgeMat: THREE.LineBasicMaterial; row: number; own: boolean } {
+  private batchLook(first: PartObj, see = 0): { mat: THREE.MeshPhysicalMaterial; edgeMat: THREE.LineBasicMaterial; row: number; own: boolean } {
     const family = lotFamily(first.mat);
     if (family !== null) {
-      let shared = this.lotMaterials.get(family);
+      // (the lots faded to one strength share one: they are as far faded as each other, see SEE_KEY)
+      const fk = see ? `${family}|${SEE_KEY}${see}` : family;
+      let shared = this.lotMaterials.get(fk);
       if (!shared) {
         shared = this.newPartMaterial(first.look);
         // drawn with the shader the family is drawn with (its look is the lots' rows)
@@ -2670,7 +2700,8 @@ export class SceneController {
         m.clearcoat = first.mat.clearcoat;
         m.sheen = first.mat.sheen;
         m.anisotropy = first.mat.anisotropy;
-        this.lotMaterials.set(family, shared);
+        if (see) seeThroughLot(m, first.opacity);
+        this.lotMaterials.set(fk, shared);
       }
       const edgeMat = new THREE.LineBasicMaterial({ color: first.edgeMat.color, transparent: true, opacity: first.edgeMat.opacity, depthWrite: false });
       patchEdgeMaterial(edgeMat, shared.u);
@@ -2694,6 +2725,7 @@ export class SceneController {
     mat.anisotropy = first.mat.anisotropy;
     mat.vertexColors = first.mat.vertexColors;
     mat.color.copy(first.mat.color);
+    if (see) seeThroughLot(mat, first.opacity);
     const edgeMat = new THREE.LineBasicMaterial({ color: first.edgeMat.color, transparent: true, opacity: first.edgeMat.opacity, depthWrite: false });
     patchEdgeMaterial(edgeMat, u);
     return { mat, edgeMat, row: 0, own: true };

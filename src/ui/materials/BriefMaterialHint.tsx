@@ -1,14 +1,19 @@
 // Under the brief's material: how the chosen material fits where the design
 // lives and how it is made, and the materials that fit better, one click away.
 
-import { useMemo } from "react";
 import type { BriefData } from "../../core/brief";
 import { adviseMaterials } from "../../materials/advise";
 import { briefFacts } from "../../materials/context";
 import { editBrief } from "../briefEdit";
+import { keep } from "../kept";
+
+/** The materials' fit for a brief, kept with it: worked out again at each opening of the brief, it was 5 ms of it on the robot dog. */
+export function adviceOf(data: BriefData) {
+  return keep("advice", data, [], () => adviseMaterials({ brief: briefFacts(data) }));
+}
 
 export function BriefMaterialHint({ data }: { data: BriefData }) {
-  const advice = useMemo(() => adviseMaterials({ brief: briefFacts(data) }), [data]);
+  const advice = adviceOf(data);
   const chosen = data.material ? advice.options.find((o) => o.name === data.material) : undefined;
   const picks = advice.options.filter((o) => o.verdict !== "unsuitable" && !o.otherWay && o.name !== data.material).slice(0, 3);
   const better = picks.filter((o) => !chosen || o.score > chosen.score + 0.03);

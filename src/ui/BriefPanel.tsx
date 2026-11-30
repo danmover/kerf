@@ -32,6 +32,8 @@ import { assemblyStats } from "../core/briefChecks";
 import type { CheckItem, CheckStatus } from "../core/checks";
 import { MATERIALS } from "../library/standards";
 import { BriefMaterialHint } from "./materials/BriefMaterialHint";
+import { keep } from "./kept";
+import type { Model } from "../core/model";
 import { AccessEditor, accessSummary, useAccess } from "./make/AccessEditor";
 import { fmtNum } from "../lang/values";
 import type { V3 } from "../kernel/recipe";
@@ -61,7 +63,7 @@ const dirKey = (d?: V3) => DIRS.find((x) => d && x.d.every((c, i) => Math.abs(c 
 export function BriefPanel() {
   const model = useDesign((s) => s.model);
   const source = useDesign((s) => s.source);
-  const data = useMemo(() => briefData(model?.brief), [model]);
+  const data = briefOf(model);
   const broken = briefHasErrors(source, model);
 
   if (broken)
@@ -273,12 +275,32 @@ const DOT: Record<CheckStatus, string> = {
 };
 
 function useReportItems(prefix: string) {
-  const report = useDesign((s) => s.report);
-  return useMemo(() => {
+  return reportItems(useDesign((s) => s.report), prefix);
+}
+
+const NO_ITEMS: ReadonlyMap<string, CheckItem> = new Map();
+
+/**
+ * The report's items whose ids start with `prefix`, by the rest of their id. Kept with the report: each of a brief's
+ * uses asked for them, and every opening of the panel worked them out again from the whole report.
+ */
+export function reportItems(report: { items: CheckItem[] } | null | undefined, prefix: string): ReadonlyMap<string, CheckItem> {
+  if (!report) return NO_ITEMS;
+  return keep(`items:${prefix}`, report, [], () => {
     const m = new Map<string, CheckItem>();
-    for (const i of report?.items ?? []) if (i.id.startsWith(prefix)) m.set(i.id.slice(prefix.length), i);
+    for (const i of report.items) if (i.id.startsWith(prefix)) m.set(i.id.slice(prefix.length), i);
     return m;
-  }, [report, prefix]);
+  });
+}
+
+/** The brief as the panel shows it, kept with its design (the dock makes the panel afresh at each opening). */
+export function briefOf(model: Model | null | undefined): BriefData | null {
+  return model ? keep("brief", model, [], () => briefData(model.brief)) : null;
+}
+
+/** The size and mass the limits card shows, kept with the design (worked out ahead too: PanelPrep). */
+export function limitsOf(model: Model, reportRev: number) {
+  return keep("limits", model, [reportRev], () => assemblyStats(model, (h) => meshes.get(h)));
 }
 
 const focusCheck = (id: string) => {
@@ -715,7 +737,7 @@ function UseRow({ u }: { u: BriefUseData }) {
       if (x) fn(x);
     }, msg);
   return (
-    <motion.div className="use-row" layout="position">
+    <div className="use-row">
       <span className={`dot ${DOT[status]}`} style={{ marginTop: 6 }} title={item?.detail} />
       <div className="grow" style={{ minWidth: 0 }}>
         <div className="row" style={{ gap: 6, alignItems: "flex-start" }}>
@@ -787,7 +809,7 @@ function UseRow({ u }: { u: BriefUseData }) {
         <AnimatePresence>{loadOpen && <LoadEditor u={u} onDone={() => setLoadOpen(false)} />}</AnimatePresence>
         {item && item.status !== "pass" && item.status !== "pending" && <div className="use-detail">{item.detail}</div>}
       </div>
-    </motion.div>
+    </div>
   );
 }
 
@@ -1032,7 +1054,7 @@ function LimitsCard({ data }: { data: BriefData }) {
   const model = useDesign((s) => s.model);
   const reportRev = useDesign((s) => s.reportRev);
   const items = useReportItems("brief-");
-  const stats = useMemo(() => (model ? assemblyStats(model, (h) => meshes.get(h)) : null), [model, reportRev]);
+  const stats = model ? limitsOf(model, reportRev) : null;
   const size = items.get("size");
   const mass = items.get("mass");
   return (

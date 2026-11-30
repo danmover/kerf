@@ -19,7 +19,9 @@
 // while each of these opens (a panel's id, settings, commandbar), or over all the command bar's keys (keys): saved
 // beside the results, and put after them by function, with its longest stretches of STRETCH ms or more (30 here).
 // KEYTRACE=1: a trace over all the command bar's keys, and where the page's threads spent their time in it, by name,
-// a key (script, the browser laying out, painting and layering the page, the graphics card's threads).
+// a key (script, the browser laying out, painting and layering the page, the graphics card's threads). PANELTRACE=1:
+// the same for each panel, the settings and the command bar opening, from the click (or key) to the commit of the
+// first frame after it.
 const find = (name) => { try { return require(name); } catch { try { return require(require.resolve(name, { paths: [process.cwd()] })); } catch { return null; } } };
 const pw = find('playwright-core') ?? find('playwright');
 if (!pw) { console.error('playwright-core is not installed here: run this from a folder that has it (npm i playwright-core)'); process.exit(1); }
@@ -38,6 +40,7 @@ const FRAME = 1000 / 120;
 const SAME_ANIMATION_MS = 250;
 const WORDS = (process.env.WORDS || 'motor,battery,checks').split(',').map((w) => w.trim()).filter(Boolean);
 const TRACING = process.env.TRACE !== '0';
+const PANELTRACE = process.env.PANELTRACE === '1';
 const TO_PROFILE = new Set((process.env.CPUPROFILE || '').split(',').map((s) => s.trim()).filter(Boolean));
 
 /** The page's frames in a trace: each one the compositor began, whether it was shown or dropped, whether an
@@ -173,12 +176,15 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   out.rest = rest;
   console.log(`at rest at ${at()}: ${JSON.stringify(rest)}`);
 
-  const cdp = TRACING ? await ctx.newCDPSession(page) : null;
+  const cdp = TRACING || PANELTRACE ? await ctx.newCDPSession(page) : null;
+  // (PANELTRACE: with where the page's threads spent their time)
   const traceStart = async () => {
     if (!cdp) return;
-    await cdp.send('Tracing.start', { traceConfig: { includedCategories: ['-*', 'disabled-by-default-devtools.timeline.frame'], recordMode: 'recordAsMuchAsPossible' }, transferMode: 'ReturnAsStream' });
+    const busy = PANELTRACE ? ['toplevel', 'devtools.timeline', 'disabled-by-default-devtools.timeline', 'gpu', 'viz'] : [];
+    await cdp.send('Tracing.start', { traceConfig: { includedCategories: ['-*', 'disabled-by-default-devtools.timeline.frame', ...busy], recordMode: 'recordAsMuchAsPossible' }, transferMode: 'ReturnAsStream' });
   };
-  const traceEnd = async () => {
+  /** the frames shown, and with PANELTRACE where the threads' time went from the input of `type` to its first commit */
+  const traceEnd = async (type) => {
     if (!cdp) return null;
     const done = new Promise((ok) => cdp.once('Tracing.tracingComplete', ok));
     await cdp.send('Tracing.end');
@@ -190,7 +196,13 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       if (c.eof) break;
     }
     await cdp.send('IO.close', { handle: stream });
-    return framesOf(parts.join(''));
+    const text = parts.join('');
+    const frames = TRACING ? framesOf(text) : null;
+    if (!PANELTRACE) return { frames };
+    const { events, read } = busyEvents();
+    read(text);
+    const windows = keyWindows(events, 'kerf-panel', type);
+    return { frames, busy: windows.length ? { toCommitMs: +((windows[0][1] - windows[0][0]) / 1000).toFixed(1), ...busyOf(events, 0, windows.slice(0, 1)) } : null };
   };
   // CPUPROFILE: a profile of the page over one input (or all the keys), as text after the account
   const profiled = [];
@@ -238,17 +250,20 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       longestStop: loaf.length ? Math.round(Math.max(...loaf.map((l) => l[1]))) : null,
     };
   });
-  /** one input, timed: `act` does it (`profile`: what to call it for CPUPROFILE) */
-  const measure = async (act, { quiet = 500, min = 1200, trace = true, profile = '' } = {}) => {
+  /** one input, timed: `act` does it (`profile`: what to call it for CPUPROFILE; `type`: the input's event, for PANELTRACE) */
+  const measure = async (act, { quiet = 500, min = 1200, trace = true, profile = '', type = 'click' } = {}) => {
     if (trace) await traceStart();
     const profiling = profile ? await profileStart(profile) : null;
     await page.evaluate(() => window.__ui.reset());
+    // (marked in the trace: where this input's own work starts)
+    if (trace && PANELTRACE) await page.evaluate(() => console.timeStamp('kerf-panel'));
     await act();
     await settle(quiet, min);
     const m = await read();
     await profileEnd(profiling);
-    const frames = trace ? await traceEnd() : null;
-    if (frames) m.frames = animation(frames);
+    const traced = trace ? await traceEnd(type) : null;
+    if (traced?.frames) m.frames = animation(traced.frames);
+    if (traced?.busy) m.busy = traced.busy;
     return m;
   };
 
@@ -284,7 +299,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   }
 
   // the command bar: opened, then typed into a letter at a time
-  out.commandBar = await measure(() => page.keyboard.press('Control+k'), { profile: 'commandbar' });
+  out.commandBar = await measure(() => page.keyboard.press('Control+k'), { profile: 'commandbar', type: 'keydown' });
   if (!(await page.$('.find input'))) {
     await page.evaluate(() => window.__kerfDbg.Ui.openFind?.());
     await page.waitForSelector('.find input', { timeout: 5000 }).catch(() => {});
@@ -340,9 +355,23 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   console.log(`== ${label} ${out.design} on ${out.gpu} (${out.threads} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}`);
   console.log(`before: ${out.rest.asleep ? `the 3D view asleep ${(out.rest.waitedMs / 1000).toFixed(1)} s after the design was checked` : `the 3D view still awake ${(out.rest.waitedMs / 1000).toFixed(0)} s after the design was checked: ${out.rest.awake?.join('; ') || 'nothing it says'}`}`);
   console.log('panels, clicked open from another (plan: open in 50 ms or less):');
-  for (const p of out.panels) console.log(row(p.id, p));
-  if (out.settings) console.log(row('settings', out.settings));
+  // PANELTRACE: where the time from the input to its first frame went
+  const busyRow = (m) => {
+    if (!m.busy) return;
+    const b = m.busy;
+    console.log(`    traced, from the input to the commit of its first frame: ${b.toCommitMs} ms`);
+    for (const n of ['CrRendererMain', 'CrGpuMain', 'VizCompositorThread']) if (b[n]) console.log(`      ${n} busy ${b[n].busyMsAFrame} ms; by name ${JSON.stringify(b[n].byName)}`);
+  };
+  for (const p of out.panels) {
+    console.log(row(p.id, p));
+    busyRow(p);
+  }
+  if (out.settings) {
+    console.log(row('settings', out.settings));
+    busyRow(out.settings);
+  }
   console.log(row('command bar', out.commandBar) + (out.commandBar.openedBy ? ` (opened by ${out.commandBar.openedBy})` : ''));
+  busyRow(out.commandBar);
   if (out.keys.length) {
     const all = out.keys.map((k) => k.all).filter((x) => x !== null).sort((a, b) => a - b);
     const q = (f) => all[Math.min(all.length - 1, Math.floor(all.length * f))];

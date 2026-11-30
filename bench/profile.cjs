@@ -93,10 +93,11 @@ function busyEvents() {
 }
 
 /**
- * The stretches of a trace from each input marked by console.timeStamp(`mark`) (the next keydown on the page's main
- * thread after it) to the end of the first commit after that input: the work that answered it in its first frame.
+ * The stretches of a trace from each input marked by console.timeStamp(`mark`) (the next event of `type` on the page's
+ * main thread after it: a keydown, a click) to the end of the first commit after that input: the work that answered it
+ * in its first frame.
  */
-function keyWindows(raw, mark = 'kerf-key') {
+function keyWindows(raw, mark = 'kerf-key', type = 'keydown') {
   const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
   const events = Array.isArray(parsed) ? parsed : parsed.traceEvents;
   const names = new Map();
@@ -107,7 +108,7 @@ function keyWindows(raw, mark = 'kerf-key') {
   const mine = events.filter((e) => `${e.pid}:${e.tid}` === main).sort((a, b) => a.ts - b.ts);
   const out = [];
   for (const m of mine.filter((e) => e.name === 'TimeStamp' && (e.args?.message ?? e.args?.data?.message) === mark)) {
-    const key = mine.find((e) => e.ts > m.ts && e.name === 'EventDispatch' && (e.args?.type ?? e.args?.data?.type) === 'keydown');
+    const key = mine.find((e) => e.ts > m.ts && e.name === 'EventDispatch' && (e.args?.type ?? e.args?.data?.type) === type);
     const commit = key && mine.find((e) => e.ts > key.ts && e.name === 'Commit' && e.dur > 0);
     if (commit) out.push([key.ts, commit.ts + commit.dur]);
   }

@@ -4,6 +4,8 @@
   position: fixed;
   inset: 0;
   z-index: 110;
+  /* its size is the window's, whatever is in it: what each key changes in it is laid out and painted there alone */
+  contain: strict;
   background: var(--scrim);
   backdrop-filter: blur(4px);
   display: flex;

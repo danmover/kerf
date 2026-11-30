@@ -34,6 +34,9 @@ import { useSim } from "../sim/runtime";
 import { useOwnCode, withOwnCode } from "../app/firmwareCode";
 import { cableLoads } from "../machine/harness/details";
 import { whenIdle } from "./useProgressive";
+// what the panel works out (the test plan, the firmware, the wire list...) is kept with the design: going back to the
+// build tab on the same design works none of it out again (on the robot dog it was about 20 ms of each opening)
+import { keep } from "./kept";
 import { Firmware, showFirmwareFile } from "./firmware/FirmwareView";
 
 type Section = "overview" | "sound" | "board" | "belts" | "wiring" | "calcs" | "firmware" | "tests" | "service";
@@ -64,19 +67,6 @@ export function openSchematic() {
 const money = (n: number) => `$${n.toFixed(2)}`;
 const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 
-/** What the panel works out (the test plan, the firmware, the wire list...), kept with the design it was worked out
- * for rather than with the mounted panel: going back to the build tab on the same design works none of it out again
- * (on the robot dog it was about 20 ms of each opening). Like useMemo: the same `deps`, the same answer. */
-const kept = new WeakMap<object, Map<string, { deps: unknown[]; v: unknown }>>();
-function keep<T>(name: string, key: object, deps: unknown[], work: () => T): T {
-  let byName = kept.get(key);
-  if (!byName) kept.set(key, (byName = new Map()));
-  const hit = byName.get(name);
-  if (hit && hit.deps.length === deps.length && hit.deps.every((d, i) => Object.is(d, deps[i]))) return hit.v as T;
-  const v = work();
-  byName.set(name, { deps, v });
-  return v;
-}
 
 /**
  * Works out what the build and wiring tabs show while the page is idle after a change to a machine design, a piece

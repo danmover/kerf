@@ -1,6 +1,6 @@
-// Picture tests: opens tests/looks/index.html (a scene under every lighting set, a ball of every material and finish)
-// in Chromium with software graphics, and fails when a picture looks different from its reference in ./ref by more
-// than LIMIT (mean FLIP). Pictures go to ./out, with a report.
+// Picture tests: opens tests/looks/index.html (a scene under every lighting set, a ball of every material and finish,
+// copies faded back) in Chromium with software graphics, and fails when a picture looks different from its reference
+// in ./ref by more than LIMIT (mean FLIP). Pictures go to ./out, with a report.
 //   node tests/looks/run.cjs [--update] [--only <name part>]
 // --update writes the pictures as the new references (after a change that is meant to change the look).
 // Needs playwright (CI: npm i --no-save playwright && npx playwright install --with-deps chromium).
@@ -47,7 +47,7 @@ const only = args.includes('--only') ? args[args.indexOf('--only') + 1] : '';
       const bad = !update && (r.score === null || r.score > LIMIT);
       if (bad) failed = true;
       rows.push({ name: r.name, score: r.score, ms: r.ms, bad });
-      console.log(`${bad ? 'FAIL' : 'ok  '} ${r.name.padEnd(34)} ${r.score === null ? 'no reference' : r.score.toFixed(4)}  ${r.ms} ms`);
+      console.log(`${bad ? 'FAIL' : 'ok  '} ${r.name.padEnd(34)} ${r.score === null ? 'no reference' : r.score.toFixed(4)}  ${r.ms} ms${r.note ? `  (${r.note})` : ''}`);
     }
     fs.writeFileSync(path.join(outDir, 'report.json'), JSON.stringify({ limit: LIMIT, rows }, null, 1));
     if (!res.results.length) failed = true;

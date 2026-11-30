@@ -64,17 +64,34 @@ export function WiringLayer({ scene }: { scene: SceneController }) {
   const modelView = !on && inModel;
   const active = on || (modelView && !!routes?.size && status !== "error");
   const mode: WiringMode = on ? look : "model";
+  // (the cables are made in it: see the overlay below)
+  const modeNow = useRef(mode);
+  modeNow.current = mode;
 
-  // the wiring tab turns the wiring view on while it is open, and off when it closes if it turned it on
+  // The wiring tab turns the wiring view on while it is open, and off when it closes if it turned it on. On once the
+  // tab has been drawn: the wiring look fades the whole design back, a heavy frame on a large one, and the tab's own
+  // first frame waited for it (260 ms on the robot dog on dan's PC, where the tab alone is drawn in 30).
   useEffect(() => {
     const st = useWiringView.getState();
-    if (tabOpen && !st.on) useWiringView.setState({ on: true, byTab: true });
-    else if (!tabOpen && st.byTab) toggleWiring(false);
+    if (tabOpen && !st.on) {
+      let t = 0;
+      const f = requestAnimationFrame(() => {
+        // (after the frame this is drawn in)
+        t = window.setTimeout(() => {
+          if (!useWiringView.getState().on) useWiringView.setState({ on: true, byTab: true });
+        }, 0);
+      });
+      return () => {
+        cancelAnimationFrame(f);
+        clearTimeout(t);
+      };
+    }
+    if (!tabOpen && st.byTab) toggleWiring(false);
   }, [tabOpen]);
 
   useEffect(() => {
     if (!active) return;
-    const o = new WiringOverlay(scene);
+    const o = new WiringOverlay(scene, modeNow.current);
     o.onPick = (hit: WireHit | null) => {
       if (hit) select([]);
       if (hit?.link) useWiringView.setState({ picked: null, end: null, link: hit.link, trace: null });

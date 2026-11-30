@@ -272,6 +272,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     const finished = () => v.photo && (v.photo.done || Math.floor(v.photo.samples + 1e-6) >= cap) && v.photoMix >= 0.999;
     while (!finished() && !v.photoError && performance.now() - t0 < 1_800_000) await new Promise((ok) => setTimeout(ok, 50));
     stop = true;
+    // the last sample and state as well, when this wait saw them before a frame's watch did
+    watch();
     rec.finishedMs = ms();
     rec.error = v.photoError || null;
     rec.status = v.photoStatus ?? null;

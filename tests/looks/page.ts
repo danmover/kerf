@@ -1,8 +1,8 @@
 // The picture tests' page (run.cjs opens it): a small scene of plain shapes in several materials, pictured under every
-// lighting set, and a ball of every material and finish, each scored by FLIP against its reference picture in ./ref.
-// Results go on window.__looks for the runner.
+// lighting set, a ball of every material and finish, and copies faded back (x-ray, a focus's ghosts), each scored by
+// FLIP against its reference picture in ./ref. Results go on window.__looks for the runner.
 import * as THREE from "three";
-import { SceneController } from "../../src/ui/viewport/scene";
+import { SceneController, type DisplayState, type RenderSettings } from "../../src/ui/viewport/scene";
 import { LIGHTING } from "../../src/ui/viewport/render/studio";
 import { MATERIAL_LIST, FINISHES } from "../../src/library/materials";
 import type { EvalPart } from "../../src/core/model";
@@ -16,6 +16,8 @@ interface Result {
   score: number | null;
   png: string;
   ms: number;
+  /** what else the runner prints beside it */
+  note?: string;
 }
 
 const out: { done: boolean; error?: string; results: Result[] } = { done: false, results: [] };
@@ -83,6 +85,62 @@ async function score(name: string, png: string): Promise<number | null> {
   return flip(ref.rgb, now.rgb, now.w, now.h).mean;
 }
 
+/** Rows of copies, spaced apart: four blocks, four posts, each row one shape. */
+function copies(): { parts: EvalPart[]; meshes: Map<string, MeshEntry> } {
+  const parts: EvalPart[] = [];
+  const meshes = new Map<string, MeshEntry>();
+  [SHAPES[1], SHAPES[2]].forEach((s, r) => {
+    const hash = `copies-${s.id}`;
+    const m = new THREE.Matrix4().compose(new THREE.Vector3(0, 0, s.at[2]), new THREE.Quaternion().setFromEuler(new THREE.Euler(...(s.turn ?? [0, 0, 0]))), new THREE.Vector3(1, 1, 1));
+    const data = meshData(s.geo(), m);
+    const box = new THREE.Box3().setFromArray(data.positions);
+    meshes.set(hash, { preview: data, display: data, volume: 1, bbox: [box.min.toArray(), box.max.toArray()], rev: 1 });
+    for (let i = 0; i < 4; i++) {
+      const id = `${s.id}${i}`;
+      const xf = [{ op: "translate", v: [-60 + i * 40, r * 45 - 20, 0] }];
+      parts.push({ id, name: id, label: id, kind: "part", group: "", color: s.color, material: s.material, finish: s.finish, recipe: { ops: [] }, hash, xf, locked: false, hidden: false, removable: false, span: { start: 0, end: 0 }, deps: [] } as unknown as EvalPart);
+    }
+  });
+  return { parts, meshes };
+}
+
+/**
+ * Copies faded back (x-ray; a focus, whose other parts are ghosts; the wiring view fades parts so too): drawn with
+ * each other, a lot to a draw, they look as they did when each was drawn on its own, as their references were.
+ */
+async function faded(view: HTMLElement, base: RenderSettings, add: (name: string, make: () => Promise<string>, note?: () => string) => Promise<void>) {
+  const looks: [string, Partial<DisplayState>][] = [
+    ["xray", { xray: true, selected: new Set(["block0"]) }],
+    ["ghosts", { focus: new Set(["block0", "post3"]) }],
+  ];
+  const c = new SceneController(view);
+  c.setRenderSettings(base);
+  const plain: DisplayState = { hidden: new Set(), selected: new Set(), hovered: null, focus: new Set(), isolate: false, xray: false, edges: true, grid: true, reduceMotion: true };
+  c.setDisplay(plain);
+  const { parts, meshes } = copies();
+  c.setParts(parts, meshes, { quiet: true });
+  // the lots drawn, by how many parts each draws
+  const lots = () => {
+    const b = (c as unknown as { batches: Map<string, { b: { count: number } }> }).batches;
+    const n = [...b.values()].map((e) => e.b.count).filter((x) => x > 0);
+    return `drawn in lots of ${n.sort((x, y) => y - x).join(", ") || "none"}`;
+  };
+  try {
+    for (const [name, d] of looks) {
+      await add(
+        `faded-${name}`,
+        () => {
+          c.setDisplay({ ...plain, ...d });
+          return c.capture({ view: "iso", width: 320, height: 240, samples: 24 });
+        },
+        lots,
+      );
+    }
+  } finally {
+    c.dispose();
+  }
+}
+
 async function run() {
   const view = document.getElementById("view")!;
   const c = new SceneController(view);
@@ -92,11 +150,11 @@ async function run() {
   c.setParts(parts, meshes, { quiet: true });
   const only = new URLSearchParams(location.search).get("only");
   const want = (name: string) => !only || name.includes(only);
-  const add = async (name: string, make: () => Promise<string>) => {
+  const add = async (name: string, make: () => Promise<string>, note?: () => string) => {
     if (!want(name)) return;
     const t0 = performance.now();
     const png = await make();
-    out.results.push({ name, png, score: await score(name, png), ms: Math.round(performance.now() - t0) });
+    out.results.push({ name, png, score: await score(name, png), ms: Math.round(performance.now() - t0), note: note?.() });
   };
   // every lighting set, the scene from the usual corner
   for (const l of LIGHTING) {
@@ -117,6 +175,7 @@ async function run() {
     if (m) await add(`finish-${f}`, () => c.swatch(m.name, f, m.color, 96));
   }
   c.dispose();
+  if (want("faded-")) await faded(view, base, add);
 }
 
 run()

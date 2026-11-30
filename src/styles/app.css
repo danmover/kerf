@@ -5760,6 +5760,12 @@ button.mp-stat:hover {
 .mp-list .check-item:last-child {
   border-bottom: 0;
 }
+/* the build tab's long lists: a row out of sight is laid out and painted once it is scrolled to (taken as about 46 px
+   high until then); on the robot dog that was a quarter of the tab's opening */
+.mp-list > .check-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 46px;
+}
 .mp-list .bom td {
   padding: 6px 10px;
 }

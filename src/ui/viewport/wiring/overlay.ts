@@ -190,7 +190,16 @@ export class WiringOverlay implements SceneOverlay {
   onPick?: (hit: WireHit | null, additive: boolean) => void;
   onHover?: (hit: WireHit | null) => void;
 
-  constructor(private host: Host) {
+  /**
+   * `mode`: how the wiring sits with the parts from the start. A model view's cables made in the see-through look and
+   * set to the model's a moment later faded every cover for that moment: the photoreal picture, which leaves faded
+   * parts out, started again twice (the robot dog's 184 screws, as its cables first came in).
+   */
+  constructor(
+    private host: Host,
+    mode: WiringMode = "see",
+  ) {
+    this.mode = mode;
     this.object.name = "wiring";
     // Never moved itself: its pieces' places are worked out again only when they move (tick flags them), not for
     // every piece at every draw.

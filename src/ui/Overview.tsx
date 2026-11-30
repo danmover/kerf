@@ -24,7 +24,8 @@ import { askClaude, REVIEW_ASK } from "./chatDraft";
 import { useApiKey } from "./ChatPanel";
 import { useRealModel } from "./useRealModel";
 import type { CheckItem } from "../core/checks";
-import type { EvalPart } from "../core/model";
+import type { EvalPart, Model } from "../core/model";
+import { keep } from "./kept";
 import "../styles/overview.css";
 
 /** The overview's tab glyph: a gauge. */
@@ -379,9 +380,18 @@ function Fact({ k, children }: { k: string; children: ReactNode }) {
 
 function useStats(only?: (p: EvalPart) => boolean) {
   const model = useDesign((s) => s.model);
+  // volumes and boxes arrive with the meshes
   const meshVersion = useDesign((s) => s.meshVersion);
-  // meshVersion: volumes and boxes arrive with the meshes
-  return useMemo(() => designStats(model, (h) => meshes.get(h), only), [model, meshVersion, only]); // eslint-disable-line react-hooks/exhaustive-deps
+  return useMemo(() => statsOf(model, meshVersion, only), [model, meshVersion, only]);
+}
+
+/**
+ * The design's size, mass and counts, of all of it kept with it: the dock makes the overview afresh at each opening,
+ * and it is worked out ahead too (PanelPrep). Of some of its parts (`only`), worked out each time.
+ */
+export function statsOf(model: Model | null, meshVersion: number, only?: (p: EvalPart) => boolean) {
+  const work = () => designStats(model, (h) => meshes.get(h), only);
+  return model && !only ? keep("stats", model, [meshVersion], work) : work();
 }
 
 const n3 = (v: number[], d = 1) => v.map((x) => (Math.abs(x) < 5e-4 ? 0 : +x.toFixed(d))).join(", ");
