@@ -163,6 +163,11 @@ const SAMPLE_WAIT_MS = 250;
  */
 const SAMPLE_SLOW_MS = 12;
 const INPUT_QUIET_MS = 300;
+/**
+ * While the model changes frame after frame (a design coming in, meshes arriving a few at a time, a part dragged), the
+ * sky map is drawn again at most this often (ms), and once more when it has stood still as long (see beforeSample).
+ */
+const SKY_EVERY_MS = 300;
 /** what the freeze record calls drawing a material ball */
 const SWATCH_WORK = "3D view: a material swatch";
 
@@ -718,6 +723,12 @@ export class SceneController {
   private shotMs = 0;
   /** how long the last sample that made the view's still picture finer took to draw (ms) */
   private finerMs = 0;
+  /** when the model last changed (anything but the camera), whether that came hard on the heels of the change before */
+  private modelChangedAt = -Infinity;
+  private modelBurst = false;
+  /** when the sky map's heights were last drawn, and whether they were left as they were for a model changing still */
+  private skyAt = -Infinity;
+  private skyOwed = false;
   /** rounded edges arrived since the last frame (bevelReady) */
   private edgesCame = false;
   /** the camera the bevels' width and the floor's mirror were last set for (see beforeSample) */
@@ -1087,7 +1098,7 @@ export class SceneController {
    * light set waiting for the card) and no overlay is busy.
    */
   private idle(): boolean {
-    if (this.changed || this.needComposite || this.frameMoving || this.filming || !this.lit || this.shadersHeld !== null || this.lightingDue) return false;
+    if (this.changed || this.needComposite || this.frameMoving || this.filming || !this.lit || this.shadersHeld !== null || this.lightingDue || this.skyOwed) return false;
     if (this.controls.autoRotate || this.camAnim || this.zoomGlide || this.keyGlide || this.driving || this.growTo || this.visit) return false;
     if (this.explodeTween || this.assembly || this.playing || this.shots.length || this.maskDirty) return false;
     if (this.outlinesAt || this.batchSweepAt || this.sortSoonAt || this.lodDue || this.togetherDue.length || this.outlines.busy || this.decorTogether.busy || this.batchesDirty) return false;
@@ -1412,10 +1423,21 @@ export class SceneController {
     this.placeKey(i);
     this.prepareShadows();
     if (i === 0 && (fresh || this.contact.dirty)) this.contact.render(this.scene, L_OPAQUE, this.sectionAnim.on ? [this.sectionPlane] : []);
-    // the sky map, and the parts' light seen from above: drawn again once the lamps' shadows are of the model as it is
-    if ((i === 0 && (fresh || this.sky.stale)) || this.sky.groundOld) {
+    // The sky map, and the parts' light seen from above: drawn again once the lamps' shadows are of the model as it is.
+    // While the model changes frame after frame, at most every SKY_EVERY_MS: it is four draws of every part and a fifth
+    // with their own materials (the robot dog's about 25 ms on dan's PC), and drawn at each frame of a design coming
+    // in a few meshes at a time, or of a part dragged, it held most of those frames up. Its soft shade on the floor
+    // lags a moment meanwhile; once the model has stood still as long, it is drawn and the picture starts again (draw).
+    const skyLater = !fresh && this.sky.dirty && this.modelBurst && performance.now() - this.skyAt < SKY_EVERY_MS;
+    if (skyLater) this.skyOwed = true;
+    else if ((i === 0 && (fresh || this.sky.stale)) || this.sky.groundOld) {
       const shadowsOld = [this.key, ...this.casters].some((l) => l.visible && (!l.shadow.map || l.userData.shadowStamp !== this.shadowStamp));
+      const heights = this.sky.dirty;
       this.sky.render(this.scene, L_OPAQUE, this.sectionAnim.on ? [this.sectionPlane] : [], SCREEN_AO.amount, !shadowsOld);
+      if (heights) {
+        this.skyAt = performance.now();
+        if (cam === this.camera) this.skyOwed = false;
+      }
     }
     // The mirror image is lit as the parts are, shadows and all, and is drawn before the sample that draws the
     // shadows. After the model changed those are still of the model before: the image is then drawn once more at
@@ -3454,9 +3476,16 @@ export class SceneController {
     return obj ? { planes: obj.cuts, opacity: obj.mat.opacity } : undefined;
   }
 
-  /** Redraw on the next frame (after an overlay changes). */
+  /**
+   * Redraw on the next frame (after an overlay changes): the picture laid on the canvas again, the overlays over it.
+   * They are drawn over the view's picture, not into it, so the picture goes on as it is (a change in which parts an
+   * overlay hides or fades is overlaysChanged). Started again, it drew its shadows, the floor's shades and its mirror
+   * image anew: the robot dog's cables, built a few a frame for seconds, held each such frame up for about 0.1 s on
+   * dan's PC, photoreal or not.
+   */
   requestRender() {
-    this.changed = true;
+    this.needComposite = true;
+    this.wake();
   }
 
   setInterferences(list: Interference[], focus: string[] | null) {
@@ -4299,6 +4328,9 @@ export class SceneController {
       this.contact.dirty = true;
       this.sky.dirty = true;
       this.shadowStamp++;
+      // (a change hard on the heels of another leaves the sky map for a moment: see beforeSample)
+      this.modelBurst = now - this.modelChangedAt < SKY_EVERY_MS;
+      this.modelChangedAt = now;
     }
     // Rounded edges found since the last frame: the view's picture starts again with them. They cast no shadow, so
     // the shadows stay as drawn, and so does a picture being drawn between frames (the edges of a large assembly
@@ -4418,6 +4450,11 @@ export class SceneController {
       else this.pipe.reset();
       this.maskDirty = true;
       restarted = true;
+    } else if (this.skyOwed && now - this.modelChangedAt >= SKY_EVERY_MS) {
+      // the sky map left as it was while the model kept changing (beforeSample): drawn now it has stood still a
+      // moment, and the picture started again with it
+      this.skyOwed = false;
+      this.pipe.reset();
     }
     // the selection in focus: worked out for each new view and each new selection; a change starts the image again
     if (restarted || this.display.selected !== this.lensSel) {
@@ -4462,7 +4499,8 @@ export class SceneController {
     // while the person is clicking or typing: drawn, it holds up what they asked for until it is done, and the frame
     // that would show it too (the robot dog's samples after a change: about 0.1 s each on dan's PC, for seconds).
     const finer = this.pipe.samples >= 1;
-    const later = finer && ((workWaiting() && now - this.sampledAt < SAMPLE_WAIT_MS) || (this.finerMs > SAMPLE_SLOW_MS && inputLately(INPUT_QUIET_MS)));
+    // (and none while the sky map waits for the model to stand still: the picture starts again with it)
+    const later = finer && (this.skyOwed || (workWaiting() && now - this.sampledAt < SAMPLE_WAIT_MS) || (this.finerMs > SAMPLE_SLOW_MS && inputLately(INPUT_QUIET_MS)));
     if (this.pipe.samples < rasterMax && !later) {
       this.sampledAt = now;
       const t = performance.now();

@@ -154,6 +154,13 @@ const kept = new Map<string, { display?: KeptMesh; final?: KeptMesh }>();
 /** geometry hashes whose detailed build failed: not retried until the design is reloaded */
 const detailFailed = new Set<string>();
 let bumpScheduled = false;
+/**
+ * How often (ms) the page is told of finer meshes coming in over the ones shown (bumpRefined). A large design's come
+ * in for a minute after it is built, a few each frame, and each time the 3D view took them in it drew its picture
+ * again from the start, shadows and all: the robot dog's frames of about 0.1 s on dan's PC, 33 of them.
+ */
+const REFINED_EVERY_MS = 250;
+let refinedTimer: ReturnType<typeof setTimeout> | null = null;
 
 function bumpMeshes() {
   if (bumpScheduled) return;
@@ -163,6 +170,19 @@ function bumpMeshes() {
     bumpScheduled = false;
     set((s) => ({ meshVersion: s.meshVersion + 1 }));
   });
+}
+
+/** A part's finer mesh came in over the one shown: told to the page with any others that come in REFINED_EVERY_MS. */
+function bumpRefined() {
+  refinedTimer ??= setTimeout(flushRefined, REFINED_EVERY_MS);
+}
+
+/** The finer meshes waiting their turn, told to the page now (the last of them is in). */
+function flushRefined() {
+  if (refinedTimer === null) return;
+  clearTimeout(refinedTimer);
+  refinedTimer = null;
+  bumpMeshes();
 }
 
 let started = false;
@@ -534,7 +554,7 @@ async function refine(rev: number, byHash: Map<string, EvalPart>, restoring: Pro
     if (prev) {
       if (r.quality === "display") prev.display = r.mesh;
       else prev.final = r.mesh;
-      bumpMeshes();
+      bumpRefined();
     }
     if (r.quality === "display" || r.quality === "final") keepMesh(r.hash, r.quality, { mesh: r.mesh, volume: r.volume, bbox: r.bbox, warnings: r.warnings });
     if (r.quality === "display") return;
@@ -875,6 +895,7 @@ async function runPipeline(rev: number, src: string, model: Model, parsed: Retur
     set({ detailIssues: refined.issues(byHash) });
     refreshReport();
   }
+  flushRefined();
   set({ stage: "done" });
 }
 

@@ -519,13 +519,14 @@
 .lp-row.selected .lp-kind {
   color: var(--accent-2);
 }
+/* (not clipped itself: the name and the description clip their own text, and each clip on a row is one more piece of
+   the page that every repaint works through again, a key typed in the command bar among them) */
 .lp-row-text {
   flex: 1;
   min-width: 0;
   display: flex;
   align-items: baseline;
   gap: 8px;
-  overflow: hidden;
   white-space: nowrap;
 }
 /* the name keeps its width; the description takes what is left */
@@ -607,6 +608,10 @@
 .lp-row.is-hidden .lp-swatch {
   background: transparent !important;
   box-shadow: inset 0 0 0 1.5px var(--line-3);
+}
+/* a row's icons are drawn whole, without the clip an svg otherwise has to its own box (see .lp-row-text) */
+.lp-row svg {
+  overflow: visible;
 }
 .lp-row .mat-ball {
   flex: none;
