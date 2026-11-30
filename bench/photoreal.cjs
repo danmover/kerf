@@ -119,10 +119,23 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       if (first) localStorage.removeItem('kerf.photoreal.used');
       else localStorage.setItem('kerf.photoreal.used', String(Date.now()));
     } catch {}
-    // every stop of the page of 50 ms or more: [ms since the page opened, ms]
-    const M = (window.__m = { longs: [] });
+    // every stop of the page of 50 ms or more: [ms since the page opened, ms]; and each frame of 50 ms or more with what
+    // ran in it: [ms since the page opened, ms, of it from the start of drawing, its longest scripts]
+    const M = (window.__m = { longs: [], frames: [] });
     try {
       new PerformanceObserver((l) => { for (const e of l.getEntries()) M.longs.push([Math.round(e.startTime), Math.round(e.duration)]); }).observe({ type: 'longtask', buffered: true });
+    } catch {}
+    try {
+      new PerformanceObserver((l) => {
+        for (const e of l.getEntries()) {
+          if (e.duration < 50 || M.frames.length >= 400) continue;
+          const ran = [...(e.scripts || [])].sort((a, b) => b.duration - a.duration).slice(0, 3);
+          const what = ran.map((x) => `${x.invoker || x.invokerType} ${x.sourceFunctionName || '?'}@${(x.sourceURL || '').split('/').pop()}:${x.sourceCharPosition} ${Math.round(x.duration)} ms`).join('; ');
+          // and Kerf's own named work in it (app/stalls: during, noteWork), the names readable in a build as shipped too
+          const named = (window.__kerfDbg?.St?.workIn?.(e.startTime, e.startTime + e.duration) ?? []).slice(0, 4).map((w) => `${w.name} ${w.ms} ms`).join('; ');
+          M.frames.push([Math.round(e.startTime), Math.round(e.duration), e.renderStart ? Math.round(e.startTime + e.duration - e.renderStart) : 0, what, named]);
+        }
+      }).observe({ type: 'long-animation-frame', buffered: true });
     } catch {}
   }, [!WIN, process.env.FIRST === '1']);
   const page = kept ? (ctx.pages()[0] ?? (await ctx.newPage())) : await ctx.newPage();
@@ -282,7 +295,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     // frames the tracer sent no tiles in, the card still busy with the last ones (PhotoRenderer.render)
     rec.cardWaits = p?.waits ?? null;
     // how the tracer's pace set out (TilePace.log)
-    rec.pace = (p?.paceLog ?? []).map((r) => [+(r[0] - t0).toFixed(1), +r[1].toFixed(1), +r[2].toFixed(1), r[3], r[4], +r[5].toFixed(1), r[6], r[7]]);
+    rec.pace = (p?.paceLog ?? []).map((r) => [+(r[0] - t0).toFixed(1), +r[1].toFixed(1), +r[2].toFixed(1), r[3], r[4], +r[5].toFixed(1), +r[6].toFixed(1), r[7], r[8]]);
     // each time the picture started again, and what the tracer saw change
     rec.restarts = (p?.restarts ?? []).filter((r) => r.at >= t0 - 1).map((r) => [+(r.at - t0).toFixed(1), r.why]);
     rec.quality = p?.quality ?? null;
@@ -302,6 +315,10 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const longs = await page.evaluate(() => window.__m.longs);
   run.stops = longs.filter(([t, d]) => t + d >= run.t0 && t <= run.t0 + run.finishedMs).map(([t, d]) => [Math.round(t - run.t0), d]);
   res.restStops = longs.filter(([t, d]) => t + d >= restFrom && t < run.t0).map(([t, d]) => [Math.round(t - run.t0), d]);
+  // what ran in the long frames: at rest before switching on, and in the first 20 after
+  const frames = await page.evaluate(() => window.__m.frames);
+  res.restFrames = frames.filter(([t, d]) => t + d >= restFrom && t < run.t0).map(([t, d, r, w, n]) => [Math.round(run.t0 - t), d, r, w, n]);
+  run.longFrames = frames.filter(([t, d]) => t + d >= run.t0 && t <= run.t0 + run.finishedMs).slice(0, 20).map(([t, d, r, w, n]) => [Math.round(t - run.t0), d, r, w, n]);
   res.run = run;
   console.log(`run 1 finished at ${at()}: ${run.samples.length ? run.samples[run.samples.length - 1][0] : 0} samples in ${(run.finishedMs / 1000).toFixed(2)} s${run.error ? `; the view said: ${run.error}` : ''}`);
   if (run.error) process.exitCode = 2;
@@ -398,13 +415,15 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const q = (f) => (gaps.length ? gaps[Math.min(gaps.length - 1, Math.floor(gaps.length * f))] : 0);
   console.log(`frames while it traced: ${gaps.length}, median ${q(0.5)} ms, 95th ${q(0.95)} ms, longest ${q(1)} ms${run.cardWaits !== null && run.cardWaits !== undefined ? `; frames it sent no tiles in, the card still busy with the last ones: ${run.cardWaits}` : ''}`);
   console.log(`page stops of 50 ms or more while it rested before (ms before switching on, ms): ${JSON.stringify(res.restStops.map(([t, d]) => [-t, d]))}`);
+  if (res.restFrames?.length) console.log(`  frames of 50 ms or more then, and what ran (ms before switching on, ms, of it from the start of drawing, the longest scripts, Kerf's own work in it): ${JSON.stringify(res.restFrames)}`);
   const b = res.rest.build;
   if (b?.slices) console.log(`the model taken in at rest a slice at a time (${b.meshes} meshes, ${b.materials} materials, ${b.triangles} triangles): ${b.slices} slices over ${(b.ms / 1000).toFixed(2)} s, the longest ${b.longest} ms; those over twice their time (step, ms): ${JSON.stringify(b.long)}`);
   console.log(`page stops of 50 ms or more from switching on to finished (ms after switching on, ms): ${JSON.stringify(run.stops)}`);
+  if (run.longFrames?.length) console.log(`  the first frames of 50 ms or more, and what ran (ms after switching on, ms, of it from the start of drawing, the longest scripts, Kerf's own work in it): ${JSON.stringify(run.longFrames)}`);
   console.log(`events (ms after switching on): ${JSON.stringify(run.events)}`);
   if (run.restarts) console.log(`the picture started again (ms after switching on, why): ${JSON.stringify(run.restarts.slice(0, 20))}`);
   console.log(`samples (count, ms, tiles across, tiles a frame): ${JSON.stringify(run.samples.slice(0, 24))}${run.samples.length > 24 ? ' ...' : ''}`);
-  if (run.pace?.length) console.log(`the tracer's pace, its first ${run.pace.length} looks at the card (ms after switching on, ms since the frame before, the page's own work before the tracer's turn, watched 1 or held up 0, tiles the card had traced, their ms as seen, then tiles a frame, tiles across): ${JSON.stringify(run.pace)}`);
+  if (run.pace?.length) console.log(`the tracer's pace, ${run.pace.length} of its looks at the card, the first and those around each change of the tiles' size (ms after switching on, ms since the frame before, the page's own work before the tracer's turn, watched 1 or not 0, tiles the card had traced, their ms as seen, the page's own work taken off that, then tiles a frame, tiles across): ${JSON.stringify(run.pace)}`);
   if (errs.length) console.log(`errors: ${JSON.stringify(errs.slice(0, 10))}`);
   if (restText) console.log(`CPU profile while it rested before switching on (${out}-rest.cpuprofile):\n${restText}`);
   if (onText) console.log(`CPU profile of the first ${onSecs} s after switching on (${out}-on.cpuprofile):\n${onText}`);

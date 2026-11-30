@@ -21,7 +21,8 @@
 // KEYTRACE=1: a trace over all the command bar's keys, and where the page's threads spent their time in it, by name,
 // a key (script, the browser laying out, painting and layering the page, the graphics card's threads). PANELTRACE=1:
 // the same for each panel, the settings and the command bar opening, from the click (or key) to the commit of the
-// first frame after it.
+// first frame after it. REFINING=1 (a hooked build): each panel clicked open and each word typed while the 3D view
+// makes its picture finer, as after a change: its picture is started again 0.4 s before.
 const find = (name) => { try { return require(name); } catch { try { return require(require.resolve(name, { paths: [process.cwd()] })); } catch { return null; } } };
 const pw = find('playwright-core') ?? find('playwright');
 if (!pw) { console.error('playwright-core is not installed here: run this from a folder that has it (npm i playwright-core)'); process.exit(1); }
@@ -42,6 +43,9 @@ const WORDS = (process.env.WORDS || 'motor,battery,checks').split(',').map((w) =
 const TRACING = process.env.TRACE !== '0';
 const PANELTRACE = process.env.PANELTRACE === '1';
 const TO_PROFILE = new Set((process.env.CPUPROFILE || '').split(',').map((s) => s.trim()).filter(Boolean));
+const REFINING = process.env.REFINING === '1';
+/** REFINING: how long before each panel's click and each word the 3D view's picture is started again, ms */
+const REFINE_LEAD_MS = 400;
 
 /** The page's frames in a trace: each one the compositor began, whether it was shown or dropped, whether an
  * animation ran in it, and when it reached the screen (ms, the trace's clock). Only the busiest renderer's. */
@@ -254,6 +258,17 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       longestStop: loaf.length ? Math.round(Math.max(...loaf.map((l) => l[1]))) : null,
     };
   });
+  /** REFINING: the 3D view's picture started again, as after a change, a moment before an input */
+  const refine = async () => {
+    if (!REFINING) return;
+    await page.evaluate(async (lead) => {
+      const v = window.__kerfViewport;
+      if (!v) return;
+      v.changed = true;
+      v.wake();
+      await new Promise((ok) => setTimeout(ok, lead));
+    }, REFINE_LEAD_MS);
+  };
   /** one input, timed: `act` does it (`profile`: what to call it for CPUPROFILE; `type`: the input's event, for PANELTRACE) */
   const measure = async (act, { quiet = 500, min = 1200, trace = true, profile = '', type = 'click' } = {}) => {
     if (trace) await traceStart();
@@ -288,6 +303,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       await page.evaluate(() => window.__ui.reset());
       await settle(800, 1000);
     }
+    await refine();
     const m = await measure(() => page.click(`.dock [data-tab="${id}"]`), { profile: id });
     out.panels.push({ id, from, ...m });
     console.log(`panel ${id} at ${at()}`);
@@ -317,6 +333,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     const keyTrace = process.env.KEYTRACE === '1' ? await ctx.newCDPSession(page) : null;
     if (keyTrace) await keyTrace.send('Tracing.start', { traceConfig: { includedCategories: ['-*', 'toplevel', 'devtools.timeline', 'disabled-by-default-devtools.timeline', 'gpu', 'viz'], recordMode: 'recordAsMuchAsPossible' }, transferMode: 'ReturnAsStream' });
     for (const word of WORDS) {
+      await refine();
       for (const ch of word) {
         // (marked in the trace: where this key's own work starts)
         if (keyTrace) await page.evaluate(() => console.timeStamp('kerf-key'));
@@ -358,6 +375,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const row = (name, m) => `  ${name.padEnd(14)} next paint ${paint(m.nextPaint).padStart(8)}   first ${ms(m.first).padStart(9)}   all ${ms(m.all).padStart(9)}   frames: ${frames(m.frames)}${m.stops ? `   stops: ${m.stops}, longest ${m.longestStop} ms` : ''}`;
   console.log(`== ${label} ${out.design} on ${out.gpu} (${out.threads} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}`);
   console.log(`before: ${out.rest.asleep ? `the 3D view asleep ${(out.rest.waitedMs / 1000).toFixed(1)} s after the design was checked` : `the 3D view still awake ${(out.rest.waitedMs / 1000).toFixed(0)} s after the design was checked: ${out.rest.awake?.join('; ') || 'nothing it says'}`}`);
+  if (REFINING) console.log(`each panel clicked open and each word typed while the 3D view makes its picture finer: started again ${REFINE_LEAD_MS} ms before, as after a change`);
   console.log('panels, clicked open from another (plan: open in 50 ms or less):');
   // PANELTRACE: where the time from the input to its first frame went
   const busyRow = (m) => {

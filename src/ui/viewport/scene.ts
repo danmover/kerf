@@ -5,7 +5,7 @@
 // while the view is still, the image refines and then the GPU rests.
 
 import * as THREE from "three";
-import { during, watchGl } from "../../app/stalls";
+import { during, noteWork, watchGl } from "../../app/stalls";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { turns, type EvalPart, type Motion } from "../../core/model";
 import { driveAngle, motionPose } from "../../core/kinematics";
@@ -15,7 +15,7 @@ import { RopeLine } from "./ropeLine";
 import { ropeLineAt } from "../../machine/ropes";
 import type { RopeNode } from "../../machine/types";
 import type { MeshEntry } from "../../core/engine";
-import { workWaiting } from "../../core/slices";
+import { inputLately, workWaiting } from "../../core/slices";
 import { shotTurn, type ShotWaiting } from "./shotTurn";
 import { closeEnough, pickMesh, threadPitch } from "./threadLod";
 import { prepareRay } from "./fastPick";
@@ -157,6 +157,12 @@ const SHADERS_TOLD_AFTER = 400;
 const SHOT_PATIENCE_MS = 500;
 /** The longest the view's picture goes without a sample while work done a piece at a time is waiting for the page's turn, ms. */
 const SAMPLE_WAIT_MS = 250;
+/**
+ * A sample that makes a still picture finer and takes longer than this to draw (ms) waits until the person has not
+ * pressed, clicked or typed for INPUT_QUIET_MS (see draw), as does one of a picture drawn between frames (stepShots).
+ */
+const SAMPLE_SLOW_MS = 12;
+const INPUT_QUIET_MS = 300;
 /** what the freeze record calls drawing a material ball */
 const SWATCH_WORK = "3D view: a material swatch";
 
@@ -708,6 +714,10 @@ export class SceneController {
   /** when the view's picture last got a sample, and a picture drawn between frames last got one */
   private sampledAt = 0;
   private shotAt = 0;
+  /** how long the last sample of a picture drawn between frames took (ms): a slow one waits while the person clicks or types, as the view's own do */
+  private shotMs = 0;
+  /** how long the last sample that made the view's still picture finer took to draw (ms) */
+  private finerMs = 0;
   /** rounded edges arrived since the last frame (bevelReady) */
   private edgesCame = false;
   /** the camera the bevels' width and the floor's mirror were last set for (see beforeSample) */
@@ -1087,8 +1097,7 @@ export class SceneController {
       const p = this.photo;
       if (this.photoLoading || !p || p.busy || !(p.done || p.failed)) return false;
     }
-    const max = this.photo && this.render$.photoreal ? Math.min(this.pipe.maxSamples, PHOTO_PREVIEW) : this.pipe.maxSamples;
-    if (this.pipe.samples < max) return false;
+    if (this.pipe.samples < this.rasterMax(!!this.photo && this.render$.photoreal)) return false;
     return !this.effectsRunning();
   }
 
@@ -4371,7 +4380,7 @@ export class SceneController {
       if (this.sortCopies()) this.pipe.ready(this.scene, this.camera, this.overlay);
     }
     // the view has had its turn: a picture waiting to be drawn between frames gets a sample
-    if (this.shots.length) this.stepShots(now);
+    if (this.shots.length) during("3D view: a picture drawn between frames (the thumbnail, a change's before and after)", () => this.stepShots(now));
   }
 
   /**
@@ -4387,6 +4396,17 @@ export class SceneController {
       partial = this.pipe.frameDrawn();
     }
     return !partial;
+  }
+
+  /**
+   * How many samples the live view draws. Under the photoreal view it is only a preview; and once the traced picture
+   * has wholly taken over, only its first sample is drawn, for the depth the traced picture is denoised by and the
+   * selection is masked against. (Each sample of a large design holds the page up: the robot dog's about 0.1 s on
+   * dan's PC, and its cables coming in started them again under a picture that hid them, 17 stops in 1.8 s.)
+   */
+  private rasterMax(photo: boolean) {
+    if (!photo) return this.pipe.maxSamples;
+    return Math.min(this.pipe.maxSamples, this.photoMix >= 0.999 ? 1 : PHOTO_PREVIEW);
   }
 
   /** Draw what is due of the live view: the next sample of the image, the selection's mask, the picture on screen. */
@@ -4434,15 +4454,18 @@ export class SceneController {
     // overlays animate on top of the accumulated image without restarting it
     for (const o of this.overlays) if (o.tick?.(now, dt)) this.needComposite = true;
 
-    // under the photoreal view the interactive image is only a preview
-    const rasterMax = photo ? Math.min(this.pipe.maxSamples, PHOTO_PREVIEW) : this.pipe.maxSamples;
+    const rasterMax = this.rasterMax(!!photo);
     // Every sample makes the picture finer. With a picture on screen, the next one waits a moment while work done a
     // piece at a time is waiting for the page's turn (the checks after an edit): each sample drawn then holds that
     // work up for as long as a frame takes, which on a large design is most of the time. Never for long: the
-    // picture gets a sample a few times a second whatever is waiting.
-    const later = this.pipe.samples >= 1 && workWaiting() && now - this.sampledAt < SAMPLE_WAIT_MS;
+    // picture gets a sample a few times a second whatever is waiting. And where a sample is slow to draw, it waits
+    // while the person is clicking or typing: drawn, it holds up what they asked for until it is done, and the frame
+    // that would show it too (the robot dog's samples after a change: about 0.1 s each on dan's PC, for seconds).
+    const finer = this.pipe.samples >= 1;
+    const later = finer && ((workWaiting() && now - this.sampledAt < SAMPLE_WAIT_MS) || (this.finerMs > SAMPLE_SLOW_MS && inputLately(INPUT_QUIET_MS)));
     if (this.pipe.samples < rasterMax && !later) {
       this.sampledAt = now;
+      const t = performance.now();
       this.pipe.lens = this.lens;
       this.pipe.renderSample(this.scene, this.camera, (i) => {
         this.beforeSample(i);
@@ -4450,6 +4473,9 @@ export class SceneController {
       });
       this.pipe.lens = null;
       this.needComposite = true;
+      const end = performance.now();
+      noteWork(finer ? "3D view: a sample making its picture finer" : "3D view: a new picture's first sample", t, end);
+      if (finer) this.finerMs = end - t;
     }
     // after the sample: a new view's first sample keeps the depth the mask tests against
     if (this.maskDirty) {
@@ -4461,7 +4487,8 @@ export class SceneController {
     if (photo && !held && (photo.startNow || now - photo.changedAt > PHOTO_DELAY) && this.pipe.samples >= 1) {
       // (its tiles sized and sent at the card's own pace, this frame's own work before it left out: see
       // PhotoRenderer.render)
-      if (photo.render(performance.now() - now)) this.needComposite = true;
+      const tracer = photo;
+      if (during("photoreal: tracing", () => tracer.render(performance.now() - now))) this.needComposite = true;
       if (photo.failed) {
         console.warn("Photoreal: the path tracing shader did not compile on this GPU");
         this.photoError = "The photoreal view doesn't run on this graphics card";
@@ -5013,8 +5040,10 @@ export class SceneController {
       this.changed = true;
       return;
     }
-    // and work waiting for the page's turn goes first too, as it does before the view's own samples
+    // and work waiting for the page's turn goes first too, as it does before the view's own samples, and so does
+    // the person clicking or typing where a sample is slow to draw
     if (workWaiting() && now - this.shotAt < SAMPLE_WAIT_MS) return;
+    if (this.shotMs > SAMPLE_SLOW_MS && inputLately(INPUT_QUIET_MS)) return;
     this.shotAt = now;
     const r = this.renderer;
     const pipe = (this.shotPipe ??= new RenderPipeline(r));
@@ -5036,7 +5065,9 @@ export class SceneController {
     }
     const cam = t.cam;
     try {
+      const t0 = performance.now();
       pipe.renderSample(this.scene, cam, (k) => this.beforeSample(k, false, cam, pipe.height));
+      this.shotMs = performance.now() - t0;
       if (pipe.samples < t.samples) return;
       const px = new Uint8Array(t.width * t.height * 4);
       const out = new THREE.WebGLRenderTarget(t.width, t.height, { type: THREE.UnsignedByteType, depthBuffer: false });
@@ -5055,7 +5086,7 @@ export class SceneController {
         // read back in the card's own time; the next in line is drawn meanwhile
         this.shots.splice(this.shots.indexOf(t), 1);
         readPixelsLater(r, t.width, t.height, px).then(
-          () => t.done(toDataUrl(px, t.width, t.height, t.mime, t.quality)),
+          () => t.done(during("3D view: a picture drawn between frames, encoded", () => toDataUrl(px, t.width, t.height, t.mime, t.quality))),
           () => t.done(null),
         );
       } finally {

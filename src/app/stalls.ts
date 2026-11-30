@@ -69,7 +69,7 @@ export function noteWork(name: string, start: number, end = performance.now()) {
 }
 
 /** The named work that ran inside a stretch of time, merged by name, longest first. */
-function workIn(start: number, end: number): StallPiece[] {
+export function workIn(start: number, end: number): StallPiece[] {
   const by = new Map<string, number>();
   for (const s of spans) {
     const ms = Math.min(end, s.end) - Math.max(start, s.start);

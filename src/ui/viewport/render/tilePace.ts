@@ -14,8 +14,10 @@ export const FENCE_MAX_MS = 1000;
 const BIGGER_AFTER = 20;
 /** frames further apart than this, and two and a half refreshes of the screen, are taken as late (ms) */
 const LATE_MS = 20;
-/** measurements kept in the log */
+/** log entries kept: the first ones, so many before and after each change of the tiles' size, and at most */
 const LOG_FIRST = 64;
+const LOG_AROUND = 12;
+const LOG_MOST = 160;
 
 /** What the card was sent in a frame, as the page can tell it has traced it (a fence after the frame's tiles). */
 export interface CardFence {
@@ -50,11 +52,14 @@ export class TilePace {
   /** frames that sent no tiles, the card still tracing the ones before (diagnostics) */
   waits = 0;
   /**
-   * The first times the card was seen to have traced tiles, after the first guess (diagnostics): when (ms), since the
-   * frame before, the page's own work before the tracer's turn, whether the frame was watched (1) or held up (0), the
-   * tiles, their ms as seen; then tiles a frame and tiles each way.
+   * The first times the card was seen to have traced tiles, after the first guess, and those around each change of
+   * their size (diagnostics): when (ms), since the frame before, the page's own work before the tracer's turn, whether
+   * the frame was watched (1) or not (0), the tiles, their ms as seen, the page's own work taken off it; then tiles a
+   * frame and tiles each way.
    */
   readonly log: number[][] = [];
+  private recent: number[][] = [];
+  private logAfter = 0;
   /** the first guess, from the pixel count */
   private first = 0;
   private slow = 0;
@@ -64,20 +69,24 @@ export class TilePace {
   private traced = 0;
   /**
    * what was sent and is not yet traced, oldest first: when each was sent, when it was last seen still tracing it (0
-   * when it never was), and its tiles (so many, of so many each way)
+   * when it never was), its tiles (so many, of so many each way), and the page's own work before the tracer's turn in
+   * a frame it held up (ms; 0 in one it didn't): its own drawing went to the card before them
    */
-  private fences: { fence: CardFence; at: number; busy: number; count: number; tiles: number }[] = [];
+  private fences: { fence: CardFence; at: number; busy: number; count: number; tiles: number; own: number }[] = [];
   /** when the card was last seen to have traced all it was sent, and the last it was seen still tracing it (ms) */
   private doneAt = 0;
   private doneFrom = 0;
-  /** when frame() was last called (ms) */
+  /** when frame() was last called (ms), and the page's own work before the tracer's turn if it held that frame up */
   private calledAt = 0;
+  private own = 0;
 
   /** The first guess, from the pixels traced. */
   start(px: number) {
     this.tiles = this.first = Math.max(1, Math.min(4, Math.round(Math.sqrt(px / 350_000))));
     this.resize(this.tiles, 1);
     this.log.length = 0;
+    this.recent = [];
+    this.logAfter = 0;
   }
 
   /**
@@ -89,6 +98,7 @@ export class TilePace {
   frame(now: number, held: number, burst: boolean): boolean {
     const gap = now - this.calledAt;
     this.calledAt = now;
+    this.own = held > gap / 2 ? held : 0;
     // (frames further apart than the screen's refresh: the page's own work between them, or frames the tracer was not
     // given, the model settling)
     const late = gap > Math.max(2.5 * this.vsync, LATE_MS);
@@ -101,6 +111,7 @@ export class TilePace {
     let start = 0;
     let busy = 0;
     let same = true;
+    let own = 0;
     while (this.fences.length) {
       const f = this.fences[0];
       if (!f.fence.traced() && now - f.at < FENCE_MAX_MS) {
@@ -118,6 +129,7 @@ export class TilePace {
       count += f.count;
       busy = Math.max(busy, f.busy);
       same &&= f.tiles === this.tiles;
+      own += f.own;
       this.doneFrom = Math.max(f.at, f.busy);
       this.doneAt = now;
     }
@@ -130,27 +142,38 @@ export class TilePace {
       // The card took at most until now for those tiles, and at least until it was last seen tracing them: seen at the
       // frames' pace, anywhere between, so halfway is taken (taken at the most, tiles done within a frame look as long
       // as a frame: on a screen of 60 a second, after a slow moment the robot arm's tiles stayed 5 by 5, one a frame,
-      // a quarter of what the card could trace). But a frame the page
-      // held up itself (its own work before the tracer's turn: the live view's sample of a change, cables being built)
-      // or one long after the last (its work between frames, frames the tracer was not given while the model
-      // settled) says nothing of the card after it was last seen tracing: only that least is taken. Taken for the
-      // card's, the robot dog's cables being built left its tiles four times smaller (209 s for its picture where it
-      // had taken 115), and then twice as small (125 s).
-      const watched = !late && held <= gap / 2;
-      const ms = watched ? (Math.max(busy, start) + now) / 2 - start : Math.max(0, busy - from);
+      // a quarter of what the card could trace). But a frame the page held up itself (its own work before the tracer's
+      // turn: the live view's sample of a change, cables being built) or one long after the last (its work between
+      // frames, frames the tracer was not given while the model settled) says nothing of the card after it was last
+      // seen tracing: only that least is taken. Taken for the card's, the robot dog's cables being built left its tiles
+      // four times smaller (209 s for its picture where it had taken 115), and then twice as small (125 s). And tiles
+      // sent in a frame the page held up came after its own drawing on the card: of what they seem to take, as long as
+      // its work before the tracer's turn is taken as the page's (round 9: the live view drawing its samples again
+      // under the photoreal picture as the robot dog's cables came in, 0.1 s a frame and as long on the card, left the
+      // tiles twice as small for a while).
+      const watched = !late && !this.own && !own;
+      const ms = watched ? (Math.max(busy, start) + now) / 2 - start : Math.max(0, busy - from - own);
       if (watched) {
         this.spent = this.spent * 0.9 + ms;
         this.traced = this.traced * 0.9 + count;
       }
+      const tiles = this.tiles;
       this.adapt(ms / count, burst);
-      if (this.log.length < LOG_FIRST) this.log.push([now, gap, held, watched ? 1 : 0, count, ms, this.perFrame, this.tiles]);
+      const row = [now, gap, held, watched ? 1 : 0, count, ms, own, this.perFrame, this.tiles];
+      if (this.tiles !== tiles && this.log.length < LOG_MOST) {
+        this.log.push(...this.recent);
+        this.recent = [];
+        this.logAfter = LOG_AROUND;
+      }
+      if ((this.log.length < LOG_FIRST || this.logAfter-- > 0) && this.log.length < LOG_MOST) this.log.push(row);
+      else if (this.recent.push(row) > LOG_AROUND) this.recent.shift();
     }
     return true;
   }
 
   /** The tiles a frame sent (perFrame, or fewer when the picture was done first), and what tells they are traced. */
   sent(now: number, fence: CardFence, count = this.perFrame) {
-    this.fences.push({ fence, at: now, busy: 0, count, tiles: this.tiles });
+    this.fences.push({ fence, at: now, busy: 0, count, tiles: this.tiles, own: this.own });
   }
 
   /** Let go of everything sent. */

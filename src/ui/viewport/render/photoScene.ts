@@ -10,6 +10,7 @@ import * as THREE from "three";
 import type { MeshBVH } from "three-mesh-bvh";
 import { convertToStaticGeometry } from "three-gpu-pathtracer/src/core/utils/convertToStaticGeometry.js";
 import { setCommonAttributes } from "three-gpu-pathtracer/src/core/utils/GeometryPreparationUtils.js";
+import { noteWork } from "../../../app/stalls";
 
 /** The slices stopped: what they were making is no longer wanted. */
 export class SlicesStopped extends Error {
@@ -89,7 +90,9 @@ export class Slicer {
   }
 
   private note() {
-    const ms = performance.now() - this.from;
+    const now = performance.now();
+    const ms = now - this.from;
+    noteWork(`photoreal: its scene made a slice at a time (${this.at || "start"})`, this.from, now);
     this.longest = Math.max(this.longest, ms);
     if (ms > 2 * this.budget && this.long.length < 40) this.long.push([this.at, Math.round(ms * 10) / 10]);
   }

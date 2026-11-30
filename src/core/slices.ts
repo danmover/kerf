@@ -64,6 +64,24 @@ export function workWaiting(): boolean {
   return false;
 }
 
+/** when the person last pressed a key or a button, or turned the wheel, on the page (performance.now()) */
+let inputAt = -Infinity;
+let listening = false;
+
+/**
+ * True for `ms` after the person last pressed a key or a button, or turned the wheel, on the page: work that can as
+ * well be done a moment later (making a still picture finer) waits, so that what they did shows first and what it
+ * starts (a panel sliding open) moves smoothly. Inputs are heard from the first time this is asked.
+ */
+export function inputLately(ms: number): boolean {
+  if (!listening && typeof window !== "undefined") {
+    listening = true;
+    const mark = () => (inputAt = performance.now());
+    for (const type of ["pointerdown", "pointerup", "keydown", "wheel"]) window.addEventListener(type, mark, { capture: true, passive: true });
+  }
+  return performance.now() - inputAt < ms;
+}
+
 /** How long the page took over its last turn, if that was in the last couple of seconds (else 0: not known to be slow). */
 function pageTurn(): number {
   return performance.now() - pageAt < 2000 ? pageMs : 0;

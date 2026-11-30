@@ -53,8 +53,9 @@ function simulate(o: { ms: number; sampleMs: (t: number) => number; tileMs?: num
   return { pace, samples, most, longest, tiles, whole };
 }
 
-/** frames of 100 ms from 6.1 s to 7.7 s after switching on, as the robot dog's cables were built (round 7) */
-const stall = (held: number) => (t: number): Frame => (t >= 6100 && t < 7700 ? { gap: 100, held, card: 20 } : { gap: 5.5, held: 0.5 });
+/** frames of 100 ms from 6.1 s to 7.7 s after switching on, as the robot dog's cables were built (round 7), the page's own
+ * drawing taking so long of the card's time before the tracer's turn */
+const stall = (held: number, card = 20) => (t: number): Frame => (t >= 6100 && t < 7700 ? { gap: 100, held, card } : { gap: 5.5, held: 0.5 });
 
 describe("the photoreal view's pace", () => {
   it("keeps its tiles when the page holds frames up itself, works between them or skips the tracer", () => {
@@ -67,6 +68,9 @@ describe("the photoreal view's pace", () => {
     const ways: ((t: number) => Frame)[] = [
       // its own work before the tracer's turn
       stall(90),
+      // and as long on the card (round 9: the live view drawing its samples again under the photoreal picture as the
+      // cables came in, 0.1 s a frame; the tiles went 3, 5, 6 and 4 across)
+      stall(90, 95),
       // work between frames (round 8: frames of 100 ms from 4.3 s to 5.9 s, cables being built)
       stall(0),
       (t) => (t >= 4300 && t < 5900 ? { gap: 100, held: 0.5 } : { gap: 5.5, held: 0.5 }),
@@ -129,6 +133,10 @@ describe("the photoreal view's pace", () => {
     expect(r.pace.tiles).toBeGreaterThanOrEqual(9);
     // and frames no longer than 40 ms of the card's
     expect(3000 / (r.pace.tiles * r.pace.tiles)).toBeLessThan(40);
+    // the same while the page holds every frame up with work of its own (taken off what the tiles seem to take)
+    const held = simulate({ ms: 60_000, sampleMs: () => 3000, tileMs: 0, frame: () => ({ gap: 16.7, held: 10, card: 2 }) });
+    expect(held.pace.tiles).toBeGreaterThanOrEqual(9);
+    expect(3000 / (held.pace.tiles * held.pace.tiles)).toBeLessThan(40);
   });
 
   it("traces a small design in one tile, several samples a frame", () => {

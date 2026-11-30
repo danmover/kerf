@@ -7,6 +7,8 @@
 // in, so a box's edges stay sharp while a round face stays smooth. Packing runs a slice at a time between frames
 // (runSliced), so a large design never holds the page up.
 
+import { noteWork } from "./stalls";
+
 export interface PackPart {
   /** xyz, in the part's own frame */
   positions: ArrayLike<number>;
@@ -397,6 +399,8 @@ export function runSliced<T>(job: Generator<void, T>, sliceMs = 5): Promise<T> {
         }
       } catch (e) {
         return reject(e);
+      } finally {
+        noteWork("the home screen's live preview of the design, packed a slice at a time", t0);
       }
       later(step);
     };
