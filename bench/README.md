@@ -68,8 +68,14 @@ frames a second) shows as it is; time the checks without it, since frames drawn 
 them. `ONLY=orbit` stops after the design is open and the view has been turned. `ORBITTRACE=1` traces the turn and
 says how busy, a frame, the page's main thread was (and the view's own frames within it) and Chrome's threads that
 drive the graphics card (with the part of that in swapping and presenting pictures, where they wait on the card when
-it is behind): a frame over its target is so the page's work, Chrome's work for the card, or the card's own. The trace
+it is behind): a frame over its target is so the page's work, Chrome's work for the card, or the card's own. For each
+of those threads it also says what the time went in (`byName`: each kind of span less what ran within it, so
+`FunctionCall` is the page's script and most of the rest is Chrome's own style, layout, paint and commit). The trace
 costs a little, so time the frames themselves without it.
+
+Every run also says, before the turn, whether the 3D view had gone to sleep (and else what kept it awake, as
+`awake.cjs` reads it off the view), whether the lots' outlines and the decorations were drawn together; and for the
+turn, how often the copies were sorted again and how many draws a frame took.
 
 ## Photoreal: how soon the picture is clean
 
@@ -104,7 +110,11 @@ node bench/ui.cjs http://localhost:5302/ bench/designs/robot-dog.kerf ui.json ne
 ```
 
 `UNCAPPED=1` as for `measure.cjs`; `WORDS=<a,b,...>` the words typed into the command bar (motor,battery,checks);
-`TABS=<a,b,...>` only those tabs.
+`TABS=<a,b,...>` only those tabs. Before it starts it waits for the 3D view to go to sleep (2 minutes at most), and says
+what kept it awake when it did not; `photoreal.cjs` does the same. `CPUPROFILE=<a,b,...>` profiles the page while each
+of those opens (a tab's id, `settings`, `commandbar`) or over all the keys typed (`keys`): each profile is saved beside
+the results (open it in the browser's DevTools, Performance) and put after the account by function, with its longest
+busy stretches (`STRETCH=<ms>`, 30). Profiling slows the page: time without it.
 
 ## What a shader costs to build
 

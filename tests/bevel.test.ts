@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bevelBands, type BevelInput } from "../src/ui/viewport/render/bevel";
+import { BevelBuilder, bevelBands, type BevelInput } from "../src/ui/viewport/render/bevel";
 
 // A box meshed the way the kernel meshes a solid: each face on its own, with its own copies of its corners.
 function box(w: number, d: number, h: number): BevelInput {
@@ -83,5 +83,62 @@ describe("rounded edges", () => {
       faceGroups: new Int32Array([0, 6, 0, 6, 6, 1]),
     };
     expect(bevelBands(m)).toBeNull();
+  });
+});
+
+describe("finding rounded edges on several workers", () => {
+  /** a worker that answers when told to, as the bevel worker does */
+  class FakeWorker {
+    static all: FakeWorker[] = [];
+    onmessage: ((e: { data: unknown }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    jobs: string[] = [];
+    ended = false;
+    constructor() {
+      FakeWorker.all.push(this);
+    }
+    postMessage(m: { key: string }) {
+      this.jobs.push(m.key);
+    }
+    answer() {
+      const key = this.jobs.shift()!;
+      this.onmessage?.({ data: { key, bands: null } });
+    }
+    terminate() {
+      this.ended = true;
+    }
+  }
+  const mesh = { positions: new Float32Array(9), normals: new Float32Array(9), indices: new Uint32Array([0, 1, 2]), faceGroups: [0, 3], edges: new Float32Array(0) } as unknown as Parameters<BevelBuilder["request"]>[1];
+
+  it("finds as many at once as it has workers, each mesh once, and lets the extra workers go when done", () => {
+    const was = (globalThis as { Worker?: unknown }).Worker;
+    (globalThis as { Worker?: unknown }).Worker = FakeWorker;
+    FakeWorker.all = [];
+    try {
+      const done: string[] = [];
+      const b = new BevelBuilder((key) => done.push(key), 2);
+      for (const k of ["a", "b", "c", "a", "b"]) b.request(k, mesh);
+      expect(FakeWorker.all).toHaveLength(2);
+      expect(FakeWorker.all.map((w) => w.jobs)).toEqual([["a"], ["b"]]);
+      expect(b.pending).toBe(3);
+      // one no longer shown while it is found: its answer is not passed on; asked for again, it is
+      b.drop("b");
+      FakeWorker.all[0].answer();
+      expect(done).toEqual(["a"]);
+      expect(FakeWorker.all[0].jobs).toEqual(["c"]);
+      b.request("b", mesh);
+      FakeWorker.all[1].answer();
+      expect(done).toEqual(["a", "b"]);
+      // nothing left for the second: it goes, the first stays for what comes next
+      expect(FakeWorker.all[1].ended).toBe(true);
+      FakeWorker.all[0].answer();
+      expect(done).toEqual(["a", "b", "c"]);
+      expect(FakeWorker.all[0].ended).toBe(false);
+      expect(b.pending).toBe(0);
+      b.dispose();
+      expect(FakeWorker.all[0].ended).toBe(true);
+    } finally {
+      (globalThis as { Worker?: unknown }).Worker = was;
+    }
   });
 });

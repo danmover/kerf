@@ -9,46 +9,11 @@ const pw = find('playwright-core') ?? find('playwright');
 if (!pw) { console.error('playwright-core is not installed here: run this from a folder that has it (npm i playwright-core)'); process.exit(1); }
 const { chromium } = pw;
 const fs = require('fs');
+const { whyAwake } = require('./awake.cjs');
+const { busiest } = require('./profile.cjs');
 const [url, file, outFile, label = ''] = process.argv.slice(2);
 const WIN = process.platform === 'win32';
 const ONE = ['cut box(42, 36, 5, at: (63, -66, -1), r: 6) as lighten_1', 'cut box(44, 36, 5, at: (63, -66, -1), r: 6) as lighten_1'];
-/**
- * A CPU profile as text: the time by function over all of it, and its longest stretches without a break, each with
- * the functions it spent longest in (everything under them counted) and the ones the time was spent in themselves.
- */
-function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) {
-  const nodes = new Map(p.nodes.map((n) => [n.id, n]));
-  const parent = new Map();
-  for (const n of p.nodes) for (const c of n.children || []) parent.set(c, n.id);
-  const name = (i) => { const c = nodes.get(i).callFrame; const u = c.url.split('/').pop().split('?')[0]; return (c.functionName || '(anon)') + (u ? ` ${u}:${c.lineNumber + 1}:${c.columnNumber + 1}` : ''); };
-  const stacks = new Map();
-  const stack = (i) => { let s = stacks.get(i); if (!s) { s = []; for (let j = i; j !== undefined; j = parent.get(j)) s.push(name(j)); stacks.set(i, s); } return s; };
-  let t = 0;
-  let cur = null;
-  const runs = [];
-  p.samples.forEach((s, k) => {
-    const d = p.timeDeltas[k];
-    t += d;
-    if (nodes.get(s).callFrame.functionName === '(idle)') { if (cur) runs.push(cur); cur = null; return; }
-    cur ??= { a: t - d, b: t, ss: [] };
-    cur.b = t;
-    cur.ss.push([s, d]);
-  });
-  if (cur) runs.push(cur);
-  const account = (ss, n) => {
-    const incl = new Map();
-    const self = new Map();
-    for (const [s, d] of ss) { const st = stack(s); self.set(st[0], (self.get(st[0]) || 0) + d); for (const f of new Set(st)) incl.set(f, (incl.get(f) || 0) + d); }
-    const ms = (us) => String(Math.round(us / 1000)).padStart(7);
-    const by = (m) => [...m].filter(([f]) => f !== '(root)').sort((x, y) => y[1] - x[1]);
-    return by(incl).slice(0, n).map(([f, us]) => `   ${ms(us)} ms  ${f}`).join('\n') + '\n   in itself: ' + by(self).slice(0, 8).map(([f, us]) => `${f.split(' ')[0]} ${Math.round(us / 1000)}`).join(', ');
-  };
-  const busy = runs.reduce((a, r) => a + r.b - r.a, 0);
-  const long = runs.filter((r) => r.b - r.a >= minMs * 1000).sort((x, y) => y.b - y.a - (x.b - x.a)).slice(0, keep).sort((x, y) => x.a - y.a);
-  return ` ${(t / 1e6).toFixed(1)} s, busy ${(busy / 1e6).toFixed(1)} s of it. All of it by function:\n${account(runs.flatMap((r) => r.ss), 40)}\n the ${long.length} longest stretches of ${minMs} ms or more:\n` +
-    long.map((r) => ` == at ${(r.a / 1e6).toFixed(2)} s, ${Math.round((r.b - r.a) / 1000)} ms\n${account(r.ss, top)}`).join('\n');
-}
-
 /**
  * Until `fn`, run in the page, comes back true, asked every `every` ms. (Playwright's waitForFunction tests by eval
  * inside the page whenever the first answer is no, and the app's Content Security Policy forbids eval.)
@@ -66,7 +31,10 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
  * Where a turning frame's time went, from a trace of the turn (ORBITTRACE=1): how busy, a frame, the page's main thread
  * was (and the view's own frames within it), and Chrome's threads that drive the graphics card (its main one, with the
  * part of it in swapping and presenting pictures, where it waits for the card when the card is behind). A frame over
- * its target is so the page's work, Chrome's work for the card, or the card's own.
+ * its target is so the page's work, Chrome's work for the card, or the card's own. For each thread, what its time
+ * went in (byName): each kind of span's time less the spans within it, so a task's own name holds what nothing in
+ * it accounts for (on the page's thread FunctionCall is the page's script, most of the rest Chrome's own: style,
+ * layout, paint, commit, input).
  */
 function busyOf(raw, frames) {
   const parsed = JSON.parse(raw);
@@ -75,16 +43,23 @@ function busyOf(raw, frames) {
   for (const e of events) if (e.ph === 'M' && e.name === 'thread_name') names.set(`${e.pid}:${e.tid}`, e.args?.name ?? '');
   const want = ['CrRendererMain', 'CrGpuMain', 'VizCompositorThread'];
   const by = new Map();
+  // a begun span ('B') ends at the next 'E' of its thread
+  const open = new Map();
   for (const e of events) {
-    if (e.ph !== 'X' || !(e.dur > 0)) continue;
     const k = `${e.pid}:${e.tid}`;
     const n = names.get(k);
     if (!want.includes(n)) continue;
-    if (!by.has(k)) by.set(k, { name: n, spans: [], view: [], swap: [] });
+    let x = null;
+    if (e.ph === 'X' && e.dur > 0) x = { name: e.name, a: e.ts, b: e.ts + e.dur };
+    else if (e.ph === 'B') { if (!open.has(k)) open.set(k, []); open.get(k).push(e); }
+    else if (e.ph === 'E') { const b = open.get(k)?.pop(); if (b && e.ts > b.ts) x = { name: b.name, a: b.ts, b: e.ts }; }
+    if (!x) continue;
+    if (!by.has(k)) by.set(k, { name: n, spans: [], view: [], swap: [], all: [] });
     const t = by.get(k);
-    t.spans.push([e.ts, e.ts + e.dur]);
-    if (e.name === 'FireAnimationFrame') t.view.push([e.ts, e.ts + e.dur]);
-    if (n !== 'CrRendererMain' && /swap|present/i.test(e.name)) t.swap.push([e.ts, e.ts + e.dur]);
+    t.spans.push([x.a, x.b]);
+    t.all.push(x);
+    if (x.name === 'FireAnimationFrame') t.view.push([x.a, x.b]);
+    if (n !== 'CrRendererMain' && /swap|present/i.test(x.name)) t.swap.push([x.a, x.b]);
   }
   // overlapping (nested) spans counted once
   const union = (spans) => {
@@ -96,13 +71,31 @@ function busyOf(raw, frames) {
     if (end > start) total += end - start;
     return total / 1000;
   };
+  // each span's time less the spans within it, by name: where the time went (a task's own name for what is in no span)
+  const selfByName = (all) => {
+    all.sort((x, y) => x.a - y.a || y.b - x.b);
+    const self = new Map();
+    const stack = [];
+    for (const x of all) {
+      while (stack.length && stack[stack.length - 1].b <= x.a) stack.pop();
+      x.self = x.b - x.a;
+      const up = stack[stack.length - 1];
+      if (up) up.self -= Math.min(x.b, up.b) - x.a;
+      stack.push(x);
+    }
+    for (const x of all) self.set(x.name, (self.get(x.name) || 0) + Math.max(0, x.self));
+    return self;
+  };
   const out = {};
   for (const n of want) {
     // the busiest thread of that name (a second renderer or a spare thread is idle)
-    const ts = [...by.values()].filter((t) => t.name === n).map((t) => ({ busy: union(t.spans), view: union(t.view), swap: union(t.swap) })).sort((a, b) => b.busy - a.busy);
+    const ts = [...by.values()].filter((t) => t.name === n).map((t) => ({ t, busy: union(t.spans), view: union(t.view), swap: union(t.swap) })).sort((a, b) => b.busy - a.busy);
     if (!ts.length) continue;
     const per = (ms) => +(ms / Math.max(1, frames)).toFixed(2);
     out[n] = { busyMsAFrame: per(ts[0].busy), ...(n === 'CrRendererMain' ? { viewFramesMsAFrame: per(ts[0].view) } : { swapAndPresentMsAFrame: per(ts[0].swap) }) };
+    // what a frame's time on the thread was spent in, the 14 largest (ms a frame)
+    const self = [...selfByName(ts[0].t.all)].sort((x, y) => y[1] - x[1]).slice(0, 14);
+    out[n].byName = Object.fromEntries(self.map(([name, us]) => [name, per(us / 1000)]));
   }
   return out;
 }
@@ -256,6 +249,21 @@ function busyOf(raw, frames) {
 
   // 3. turning the view with the mouse
   box = await page.evaluate(() => { const c = [...document.querySelectorAll('canvas')].sort((a, b) => b.width * b.height - a.width * a.height)[0] ?? document.querySelector('.viewport') ?? document.body; const r = c.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }; });
+  // Before turning: whether the view went to sleep (and else what for), and whether the lots' outlines and the
+  // decorations are drawn together (each is a draw of its own until they are). While turning: how often the copies
+  // were sorted again (each sort has those drawn on their own again for a while) and how many draws a frame took.
+  const view = await page.evaluate(() => {
+    const v = window.__kerfViewport;
+    if (!v) return null;
+    const W = (window.__turn = { sorts: 0, draws: 0 });
+    const sort = v.sortCopies;
+    v.sortCopies = function () { W.sorts++; return sort.apply(this, arguments); };
+    const r = v.renderer;
+    const draw = r.renderBufferDirect;
+    r.renderBufferDirect = function () { W.draws++; return draw.apply(this, arguments); };
+    return { asleep: !!v.sleeping, outlinesTogether: !!v.outlines?.whole, decorationsTogether: !!v.decorTogether?.whole };
+  });
+  if (view && !view.asleep) view.awake = await page.evaluate(whyAwake);
   // ORBITTRACE=1: a trace of the turn, for where each frame's time went (busyOf)
   const tracing = process.env.ORBITTRACE === '1' ? (cdp ??= await ctx.newCDPSession(page)) : null;
   if (tracing) await tracing.send('Tracing.start', { traceConfig: { includedCategories: ['-*', 'toplevel', 'devtools.timeline', 'disabled-by-default-devtools.timeline', 'gpu', 'viz'], recordMode: 'recordAsMuchAsPossible' }, transferMode: 'ReturnAsStream' });
@@ -277,6 +285,10 @@ function busyOf(raw, frames) {
     }
     await tracing.send('IO.close', { handle: stream });
     out.phases.orbit.busy = busyOf(parts.join(''), out.phases.orbit.frames);
+  }
+  if (view) {
+    const after = await page.evaluate(() => { const v = window.__kerfViewport; return { sorts: window.__turn.sorts, draws: window.__turn.draws, outlinesTogether: !!v.outlines?.whole, decorationsTogether: !!v.decorTogether?.whole }; });
+    out.phases.orbit.view = { before: view, sortsWhileTurning: after.sorts, drawsAFrame: Math.round(after.draws / Math.max(1, out.phases.orbit.frames)), after: { outlinesTogether: after.outlinesTogether, decorationsTogether: after.decorationsTogether } };
   }
   await page.waitForTimeout(2500);
   }
@@ -359,6 +371,11 @@ function busyOf(raw, frames) {
   console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}${out.floorGloss ? '' : ', no floor mirror (GLOSS=0)'}`);
   for (const k of ['open', 'edit one part', 'edit it back', 'edit 14 parts']) if (p[k]) console.log(line(k));
   for (const k of ['orbit', 'section orbit', 'orbit during checks']) if (p[k]) console.log(`${k}: ${JSON.stringify(p[k])}`);
+  const tv = p.orbit?.view;
+  if (tv) {
+    const yes = (x) => (x ? 'yes' : 'no');
+    console.log(`before turning: the 3D view ${tv.before.asleep ? 'asleep' : `awake (${tv.before.awake?.join('; ') || 'nothing it says'})`}; outlines drawn together ${yes(tv.before.outlinesTogether)}, decorations ${yes(tv.before.decorationsTogether)}. While turning: copies sorted again ${tv.sortsWhileTurning} times, ${tv.drawsAFrame} draws a frame; after: outlines together ${yes(tv.after.outlinesTogether)}, decorations ${yes(tv.after.decorationsTogether)}`);
+  }
   console.log('stops of 100 ms or more, by phase: ' + JSON.stringify(stops));
   console.log('graphics card waits of 8 ms or more, by phase: ' + JSON.stringify(waits));
   console.log(`shader links ${out.shaderLinks}${m.builds ? ` (${m.builds.ahead} handed to the card ahead, ${m.builds.late} met at a draw: ${JSON.stringify(m.builds.lateFor)}${m.builds.atOnce ? `; ${atOnce(m.builds.atOnce)} at once${m.builds.atOnceIdle && m.builds.atOnceIdle !== m.builds.atOnce ? ` (${atOnce(m.builds.atOnceIdle)} with the design built and checked)` : ''}, ${m.builds.heldBack} held back for their turn, ${m.builds.mostHeld} at most at one time` : ''})` : ''}, context lost ${out.contextLost}, errors ${JSON.stringify(out.errors)}`);

@@ -15,13 +15,17 @@
 // screen, a dropped frame is one the screen missed. PROFILE=<folder>: a kept browser profile, as measure.cjs.
 // TABS=<id,...>: which panels (the dock's own ids, its data-tab; all it shows by default). WORDS=<word,...>: what is
 // typed into the command bar. TRACE=0: no traces (no frame counts). NOGL=1 (not on Windows): no graphics card at all,
-// to try the script out where there is none (the 3D view stays empty).
+// to try the script out where there is none (the 3D view stays empty). CPUPROFILE=<what,...>: a CPU profile of the page
+// while each of these opens (a panel's id, settings, commandbar), or over all the command bar's keys (keys): saved
+// beside the results, and put after them by function, with its longest stretches of STRETCH ms or more (30 here).
 const find = (name) => { try { return require(name); } catch { try { return require(require.resolve(name, { paths: [process.cwd()] })); } catch { return null; } } };
 const pw = find('playwright-core') ?? find('playwright');
 if (!pw) { console.error('playwright-core is not installed here: run this from a folder that has it (npm i playwright-core)'); process.exit(1); }
 const { chromium } = pw;
 const fs = require('fs');
 const path = require('path');
+const { whyAwake } = require('./awake.cjs');
+const { busiest } = require('./profile.cjs');
 
 const [url, file, outFile, label = ''] = process.argv.slice(2);
 if (!url || !file || !outFile) { console.error('usage: node bench/ui.cjs <url> <design.kerf> <out.json> [label]'); process.exit(1); }
@@ -32,6 +36,7 @@ const FRAME = 1000 / 120;
 const SAME_ANIMATION_MS = 250;
 const WORDS = (process.env.WORDS || 'motor,battery,checks').split(',').map((w) => w.trim()).filter(Boolean);
 const TRACING = process.env.TRACE !== '0';
+const TO_PROFILE = new Set((process.env.CPUPROFILE || '').split(',').map((s) => s.trim()).filter(Boolean));
 
 /** The page's frames in a trace: each one the compositor began, whether it was shown or dropped, whether an
  * animation ran in it, and when it reached the screen (ms, the trace's clock). Only the busiest renderer's. */
@@ -147,6 +152,9 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     }
     return { waitedMs: Math.round(performance.now() - t0), asleep: !!window.__kerfViewport?.sleeping };
   });
+  // still awake: what for
+  if (!rest.asleep) rest.awake = await page.evaluate(whyAwake);
+  out.rest = rest;
   console.log(`at rest at ${at()}: ${JSON.stringify(rest)}`);
 
   const cdp = TRACING ? await ctx.newCDPSession(page) : null;
@@ -167,6 +175,24 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     }
     await cdp.send('IO.close', { handle: stream });
     return framesOf(parts.join(''));
+  };
+  // CPUPROFILE: a profile of the page over one input (or all the keys), as text after the account
+  const profiled = [];
+  let prof = null;
+  const profileStart = async (what) => {
+    if (!TO_PROFILE.has(what)) return null;
+    prof ??= await ctx.newCDPSession(page);
+    await prof.send('Profiler.enable');
+    await prof.send('Profiler.setSamplingInterval', { interval: 200 });
+    await prof.send('Profiler.start');
+    return what;
+  };
+  const profileEnd = async (what) => {
+    if (!what) return;
+    const { profile } = await prof.send('Profiler.stop');
+    const to = outFile.replace(/\.json$/, '') + '.' + what.replace(/\W+/g, '-') + '.cpuprofile';
+    fs.writeFileSync(to, JSON.stringify(profile));
+    profiled.push(`CPU profile of ${what} (${to}):\n` + busiest(profile, +(process.env.STRETCH || 30)));
   };
   /** until nothing on the page has changed for `quiet` ms, at least `min` ms after the input (or 8 s) */
   const settle = (quiet, min) => page.evaluate(async ({ quiet, min }) => {
@@ -196,13 +222,15 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       longestStop: loaf.length ? Math.round(Math.max(...loaf.map((l) => l[1]))) : null,
     };
   });
-  /** one input, timed: `act` does it */
-  const measure = async (act, { quiet = 500, min = 1200, trace = true } = {}) => {
+  /** one input, timed: `act` does it (`profile`: what to call it for CPUPROFILE) */
+  const measure = async (act, { quiet = 500, min = 1200, trace = true, profile = '' } = {}) => {
     if (trace) await traceStart();
+    const profiling = profile ? await profileStart(profile) : null;
     await page.evaluate(() => window.__ui.reset());
     await act();
     await settle(quiet, min);
     const m = await read();
+    await profileEnd(profiling);
     const frames = trace ? await traceEnd() : null;
     if (frames) m.frames = animation(frames);
     return m;
@@ -225,7 +253,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       await page.evaluate(() => window.__ui.reset());
       await settle(800, 1000);
     }
-    const m = await measure(() => page.click(`.dock [data-tab="${id}"]`));
+    const m = await measure(() => page.click(`.dock [data-tab="${id}"]`), { profile: id });
     out.panels.push({ id, from, ...m });
     console.log(`panel ${id} at ${at()}`);
   }
@@ -233,14 +261,14 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   // the settings
   const settingsBtn = await page.$('[aria-label="Settings"]');
   if (settingsBtn) {
-    out.settings = await measure(() => page.click('[aria-label="Settings"]'));
+    out.settings = await measure(() => page.click('[aria-label="Settings"]'), { profile: 'settings' });
     await page.keyboard.press('Escape');
     await page.evaluate(() => window.__ui.reset());
     await settle(800, 1000);
   }
 
   // the command bar: opened, then typed into a letter at a time
-  out.commandBar = await measure(() => page.keyboard.press('Control+k'));
+  out.commandBar = await measure(() => page.keyboard.press('Control+k'), { profile: 'commandbar' });
   if (!(await page.$('.find input'))) {
     await page.evaluate(() => window.__kerfDbg.Ui.openFind?.());
     await page.waitForSelector('.find input', { timeout: 5000 }).catch(() => {});
@@ -249,6 +277,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   out.keys = [];
   if (await page.$('.find input')) {
     await page.focus('.find input');
+    const profiling = await profileStart('keys');
     for (const word of WORDS) {
       for (const ch of word) {
         const m = await measure(() => page.keyboard.press(ch), { quiet: 120, min: 60, trace: false });
@@ -260,6 +289,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       await page.evaluate(() => window.__ui.reset());
       await settle(300, 300);
     }
+    await profileEnd(profiling);
     await page.keyboard.press('Escape');
   }
   out.errors = errs.slice(0, 20);
@@ -271,6 +301,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const frames = (f) => (!f ? '-' : f.shown || f.dropped ? `${f.shown} shown, ${f.dropped} dropped, longest gap ${ms(f.longestGap)}` : 'no animation');
   const row = (name, m) => `  ${name.padEnd(14)} next paint ${paint(m.nextPaint).padStart(8)}   first ${ms(m.first).padStart(9)}   all ${ms(m.all).padStart(9)}   frames: ${frames(m.frames)}${m.stops ? `   stops: ${m.stops}, longest ${m.longestStop} ms` : ''}`;
   console.log(`== ${label} ${out.design} on ${out.gpu} (${out.threads} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}`);
+  console.log(`before: ${out.rest.asleep ? `the 3D view asleep ${(out.rest.waitedMs / 1000).toFixed(1)} s after the design was checked` : `the 3D view still awake ${(out.rest.waitedMs / 1000).toFixed(0)} s after the design was checked: ${out.rest.awake?.join('; ') || 'nothing it says'}`}`);
   console.log('panels, clicked open from another (plan: open in 50 ms or less):');
   for (const p of out.panels) console.log(row(p.id, p));
   if (out.settings) console.log(row('settings', out.settings));
@@ -287,6 +318,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const f = timed.map((m) => m.frames).filter(Boolean);
   if (f.length) console.log(`animations (plan: 120 frames a second, a gap of ${FRAME.toFixed(1)} ms or less): ${f.reduce((a, x) => a + x.shown, 0)} frames shown, ${f.reduce((a, x) => a + x.dropped, 0)} dropped, ${f.reduce((a, x) => a + x.overFrame, 0)} of ${f.reduce((a, x) => a + x.gaps, 0)} gaps longer, the longest ${ms(Math.max(0, ...f.map((x) => x.longestGap ?? 0)))}`);
   if (errs.length) console.log(`errors: ${JSON.stringify(errs.slice(0, 10))}`);
+  for (const text of profiled) console.log(text);
   await page.evaluate(async () => { const { P } = window.__kerfDbg; try { await P.closeProject(); await P.deleteProject(window.__project); } catch {} }).catch(() => {});
   await ctx.close();
   if (browser) await browser.close();

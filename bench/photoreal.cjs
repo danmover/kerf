@@ -23,6 +23,7 @@ const pw = find('playwright-core') ?? find('playwright');
 if (!pw) { console.error('playwright-core is not installed here: run this from a folder that has it (npm i playwright-core)'); process.exit(1); }
 const { chromium } = pw;
 const fs = require('fs');
+const { whyAwake } = require('./awake.cjs');
 const path = require('path');
 const zlib = require('zlib');
 const { pathToFileURL } = require('url');
@@ -203,6 +204,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     }
     return { asleep: v.sleeping, tracerMadeAhead: !!v.photo, shaderBuilt: !!v.photo && !v.photo.busy, sceneTakenIn: !!v.photo?.prepared, parallelShaderBuilds: parallel, waitedMs: Math.round(performance.now() - t) };
   }, process.env.FIRST === '1');
+  // still awake: what for
+  if (!res.rest.asleep) res.rest.awake = await page.evaluate(whyAwake);
   res.first = process.env.FIRST === '1';
   await page.waitForTimeout(3000);
   console.log(`at rest at ${at()}: ${JSON.stringify(res.rest)}`);
@@ -334,7 +337,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   // a short account to read
   const s = (t) => (t === null || t === undefined ? '-' : `${(t / 1000).toFixed(2)} s`);
   console.log(`== ${label} ${res.design} at ${W} x ${H} (traced at ${run.trace ? run.trace.join(' x ') : '?'}, ${run.quality?.maxSamples ?? '?'} samples, ${run.quality?.bounces ?? '?'} bounces) on ${res.gpu} (${res.threads} threads, ${res.cpu}), ${res.browser}${kept ? ', kept profile' : ', fresh profile'}; camera ${res.camera}`);
-  console.log(`at rest before: ${res.rest.tracerMadeAhead ? `the tracer was made ahead${res.rest.shaderBuilt ? ', its shader built' : ', its shader still building'}${res.rest.sceneTakenIn ? ', the model taken in' : ', the model not taken in'}` : 'no tracer made ahead'}${res.rest.parallelShaderBuilds ? '' : ' (this card builds no shaders alongside the page)'}; ${res.first ? 'as a first switch-on (FIRST=1)' : 'as someone who uses photoreal'}`);
+  console.log(`at rest before: ${res.rest.tracerMadeAhead ? `the tracer was made ahead${res.rest.shaderBuilt ? ', its shader built' : ', its shader still building'}${res.rest.sceneTakenIn ? ', the model taken in' : ', the model not taken in'}` : 'no tracer made ahead'}${res.rest.parallelShaderBuilds ? '' : ' (this card builds no shaders alongside the page)'}; ${res.first ? 'as a first switch-on (FIRST=1)' : 'as someone who uses photoreal'}; ${res.rest.asleep ? `the 3D view asleep after ${(res.rest.waitedMs / 1000).toFixed(1)} s` : `the 3D view still awake after ${(res.rest.waitedMs / 1000).toFixed(0)} s: ${res.rest.awake?.join('; ') || 'nothing it says'}`}`);
   console.log(`from switching on: scene and BVH built ${s(ev('scene and BVH built'))} (BVH ${run.bvh ? `${run.bvh.ms} ms, ${run.bvh.built} of ${run.bvh.shapes} shapes built, ${run.bvh.tris} triangles` : '-'}), first sample ${s(sampleIn(1))}, the traced picture wholly shown ${s(ev('traced picture wholly shown'))} (${run.takeover} samples), finished ${s(run.finishedMs)}`);
   if (pics.length) {
     console.log("picture by picture (samples, on the screen at, FLIP against the finished picture):");

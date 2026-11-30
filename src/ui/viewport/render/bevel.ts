@@ -304,26 +304,43 @@ export function bevelGeometry(b: BevelBands): THREE.BufferGeometry {
 type Done = (key: string, bands: BevelBands | null) => void;
 
 /**
- * Finds the bands off the main thread, one mesh at a time. A mesh asked for again while it waits is not done twice;
- * `drop` forgets one that is no longer shown. Without workers (tests) it does nothing.
+ * How many meshes have their rounded edges found at once, a worker each: as a design opens each mesh found has the
+ * copies sorted again and the picture started again, so the sooner all are found, the sooner the view is at rest. A
+ * thread is left to the page and one to the kernel.
+ */
+export const BEVEL_WORKERS = Math.max(1, Math.min(3, (typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 2) - 2));
+
+/**
+ * Finds the bands off the main thread, on up to BEVEL_WORKERS workers, a mesh at a time each. A mesh asked for again
+ * while it waits or is being found is not done twice; `drop` forgets one that is no longer shown. Without workers
+ * (tests) it does nothing.
  */
 export class BevelBuilder {
-  private worker: Worker | null = null;
+  private workers: { worker: Worker; key: string | null }[] = [];
   private queue: { key: string; data: BevelInput }[] = [];
-  private busy: string | null = null;
   private dropped = new Set<string>();
   private failed = false;
 
-  constructor(private done: Done) {}
+  constructor(
+    private done: Done,
+    private readonly most = BEVEL_WORKERS,
+  ) {}
 
   /** meshes whose rounded edges are still to be found */
   get pending(): number {
-    return this.queue.length + (this.busy ? 1 : 0);
+    let n = this.queue.length;
+    for (const w of this.workers) if (w.key) n++;
+    return n;
   }
 
   request(key: string, data: MeshData) {
     if (this.failed || !data.faceGroups?.length || typeof Worker === "undefined") return;
-    if (this.busy === key || this.queue.some((j) => j.key === key)) return;
+    // being found: wanted after all
+    if (this.workers.some((w) => w.key === key)) {
+      this.dropped.delete(key);
+      return;
+    }
+    if (this.queue.some((j) => j.key === key)) return;
     this.dropped.delete(key);
     this.queue.push({ key, data: { positions: data.positions, normals: data.normals, indices: data.indices, faceGroups: data.faceGroups } });
     this.next();
@@ -331,43 +348,54 @@ export class BevelBuilder {
 
   drop(key: string) {
     this.queue = this.queue.filter((j) => j.key !== key);
-    if (this.busy === key) this.dropped.add(key);
+    if (this.workers.some((w) => w.key === key)) this.dropped.add(key);
   }
 
   private next() {
-    if (this.busy || !this.queue.length) return;
-    if (!this.worker) {
-      try {
-        this.worker = new Worker(new URL("./bevel.worker.ts", import.meta.url), { type: "module", name: "kerf-bevel" });
-      } catch {
-        this.failed = true;
-        this.queue = [];
-        return;
-      }
-      this.worker.onmessage = ({ data }: MessageEvent<{ key: string; bands: BevelBands | null }>) => {
-        const key = this.busy;
-        this.busy = null;
-        if (key && !this.dropped.delete(key)) this.done(key, data.bands);
-        this.next();
-      };
-      this.worker.onerror = () => {
-        // no rounded edges then: the view is as before
-        this.failed = true;
-        this.queue = [];
-        this.busy = null;
-        this.worker?.terminate();
-        this.worker = null;
-      };
+    while (this.queue.length && !this.failed) {
+      const free = this.workers.find((w) => !w.key) ?? (this.workers.length < this.most ? this.spawn() : null);
+      if (!free) return;
+      const job = this.queue.shift()!;
+      free.key = job.key;
+      // copies: the view keeps drawing from the originals
+      free.worker.postMessage({ key: job.key, data: job.data });
     }
-    const job = this.queue.shift()!;
-    this.busy = job.key;
-    // copies: the view keeps drawing from the originals
-    this.worker.postMessage({ key: job.key, data: job.data });
+  }
+
+  private spawn(): { worker: Worker; key: string | null } | null {
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL("./bevel.worker.ts", import.meta.url), { type: "module", name: "kerf-bevel" });
+    } catch {
+      this.fail();
+      return null;
+    }
+    const slot = { worker, key: null as string | null };
+    worker.onmessage = ({ data }: MessageEvent<{ key: string; bands: BevelBands | null }>) => {
+      const key = slot.key;
+      slot.key = null;
+      if (key && !this.dropped.delete(key)) this.done(key, data.bands);
+      this.next();
+      // nothing more for it: all but the first worker go (each holds memory of its own)
+      if (!slot.key && this.workers.indexOf(slot) > 0) {
+        worker.terminate();
+        this.workers.splice(this.workers.indexOf(slot), 1);
+      }
+    };
+    // no rounded edges then: the view is as before
+    worker.onerror = () => this.fail();
+    this.workers.push(slot);
+    return slot;
+  }
+
+  private fail() {
+    this.failed = true;
+    this.dispose();
   }
 
   dispose() {
-    this.worker?.terminate();
-    this.worker = null;
+    for (const w of this.workers) w.worker.terminate();
+    this.workers = [];
     this.queue = [];
   }
 }

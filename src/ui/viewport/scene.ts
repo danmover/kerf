@@ -101,6 +101,12 @@ function mirrored(o: { group: THREE.Object3D; mesh: THREE.Object3D }): boolean {
  * components: at half the view's size and blurred, they are a pixel or two there, and each is a draw.
  */
 const MIRROR_SMALL = 0.015;
+/**
+ * While the view moves, its floor's mirror image (half the view's size, softened) also leaves out whatever it would
+ * show smaller than this across, px: a smudge there at most, each a draw every frame. Once the view stands still the
+ * image is drawn again with them.
+ */
+const MIRROR_MOVING_PX = 4;
 /** How many removed parts' materials are kept so their shaders stay compiled (see retire()). */
 const RETIRED_MAX = 48;
 /** frames in a row that may throw before the view counts as broken (about a third of a second) */
@@ -542,6 +548,8 @@ export class SceneController {
   /** the parts drawn with their copies whose decoration is all drawn with the others' (decorTogether), once it is whole */
   private decorAllTogether = new Set<PartObj>();
   private outlinesAt = 0;
+  /** the selection's mask is being drawn: a hovered part draws itself, not with its copies (syncBatches) */
+  private masking = false;
   private changeDepth: ChangeDepth | null = null;
   /** where the camera is drawing back to, to keep a design's arriving parts in view (see growView) */
   private growTo: { pos: THREE.Vector3; target: THREE.Vector3; at: number } | null = null;
@@ -1389,10 +1397,12 @@ export class SceneController {
     // the next sample, with the shadows this one leaves. It is drawn at half the view's size while the view moves;
     // once it stands still (from the picture's second sample on) once more at full size, on a set without a ground
     // (see drawMirror).
+    // While the view moves its image leaves out the smallest things (MIRROR_MOVING_PX): drawn again with them once
+    // the view stands still, on a set with a ground too.
     const still = i > 0 && !this.preset.ground;
-    if (anew || this.mirrorOld || (still && this.mirror.ready && !this.mirror.full)) {
+    if (anew || this.mirrorOld || (still && this.mirror.ready && !this.mirror.full) || (i > 0 && this.mirrorCulled)) {
       this.mirrorOld = [this.key, ...this.casters].some((l) => l.visible && (!l.shadow.map || l.userData.shadowStamp !== this.shadowStamp));
-      this.drawMirror(cam, heightPx, still);
+      this.drawMirror(cam, heightPx, still, i === 0 && this.frameMoving && cam === this.camera);
     }
   }
 
@@ -1434,9 +1444,11 @@ export class SceneController {
    * The model mirrored in a glossy floor, for this view (none when the floor is matte, glossy floors are off, or the
    * camera is under the floor). `still`: the view stands still, and the set has no ground: the image is drawn at the
    * view's full size and as sharp as the traced floor shows it (its taps half a pixel and a pixel apart), where a
-   * moving view's is drawn at half size and softened.
+   * moving view's is drawn at half size and softened. `moving`: the live view is turning, so the half-size image
+   * leaves out the parts it would show under MIRROR_MOVING_PX across (mirrorPx, hideFromMirror); the first still
+   * sample draws it whole again (mirrorCulled).
    */
-  private drawMirror(cam: THREE.PerspectiveCamera, heightPx: number, still = false) {
+  private drawMirror(cam: THREE.PerspectiveCamera, heightPx: number, still = false, moving = false) {
     const p = this.preset;
     const gloss = this.render$.floorGloss === false ? 0 : (p.gloss ?? 0);
     const above = cam.position.z > this.floorZ;
@@ -1449,9 +1461,18 @@ export class SceneController {
     this.pipe.mirror.tex = null;
     if (!on) {
       if (this.mirror.ready) this.mirror.release();
+      this.mirrorCulled = false;
       return;
     }
     this.mirroring = true;
+    // a moving view's image is half its size: how many of its pixels a unit of length at the model's mirror image is
+    this.mirrorCulled = moving && !full && !this.bounds.isEmpty();
+    if (this.mirrorCulled) {
+      const c = this.bounds.getCenter(this.mirrorAt);
+      c.z = 2 * this.floorZ - c.z;
+      const d = Math.max(cam.position.distanceTo(c), cam.near);
+      this.mirrorPx = (0.5 * heightPx) / (2 * d * Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2));
+    }
     try {
       this.mirror.render(this.scene, cam, this.floorZ, L_OPAQUE, width, heightPx, full);
       // a turning view's frame takes no picture from before where the mirror shows a part (see the pipeline's TAA)
@@ -1461,6 +1482,7 @@ export class SceneController {
       this.walkFresh = true;
     } finally {
       this.mirroring = false;
+      this.mirrorPx = 0;
     }
   }
 
@@ -2365,12 +2387,13 @@ export class SceneController {
 
   /**
    * What a part shares with its copies while it is at rest: they are drawn together (render/batches.ts). Null for a
-   * part that is not at rest: hidden or replaced, see-through or fading, selected or hovered, with any effect
-   * playing on it (arriving, changing, a check's pulse, a ripple), drawn as chain links or a rope's line, or glass.
-   * Those are drawn on their own, as is a part with no copy at rest.
+   * part that is not at rest: hidden or replaced, see-through or fading, selected, with any effect playing on it
+   * (arriving, changing, a check's pulse, a ripple), drawn as chain links or a rope's line, or glass. Those are drawn
+   * on their own, as is a part with no copy at rest. A hovered part stays with its copies (the hover's mask draws it
+   * alone, see syncBatches): a hover coming and going sorts nothing anew.
    */
   private plainKey(o: PartObj): string | null {
-    if (o.removing || !o.group.visible || !o.mesh.visible || o.mesh.layers.mask !== PLAIN_LAYERS || !o.mesh.castShadow) return null;
+    if (o.removing || !o.group.visible || !o.mesh.visible || (o.mesh.layers.mask & ~(1 << L_HOVER)) !== PLAIN_LAYERS || !o.mesh.castShadow) return null;
     if (o.reveal || o.arrive || o.dissolve || o.flash || o.change || o.pulse || o.ripple) return null;
     if (o.opacity < 0.999 || o.opacityTarget < 0.999 || o.mat.transparent || o.look.transmission > 0) return null;
     if (o.u.uTrace.value.y !== 0 || o.links?.object.visible || o.line?.mesh.visible) return null;
@@ -2401,7 +2424,10 @@ export class SceneController {
       this.sortCopies();
     }
     const together = this.decorAllTogether;
+    // the selection's mask draws a hovered part alone, decoration and all (its lot is not on the hover's layer)
+    const masking = this.masking;
     for (const o of this.members) {
+      if (masking && o.mesh.layers.isEnabled(L_HOVER)) continue;
       // drawn all by others: its solid, outline and rounded edges by its lot, its decoration with the others' (and
       // nothing else hangs from it, a finding's marks or a chain's links, and it shows no section's cap)
       if (!o.cap.visible && o.group.children.length === (o.decor ? 4 : 3) && (!o.decor || together.has(o))) this.hideNow(o.group);
@@ -2411,7 +2437,7 @@ export class SceneController {
       }
     }
     // decorations drawn together: their own meshes draw nothing meanwhile
-    for (const m of this.decorTogether.sources) this.hideNow(m);
+    for (const m of this.decorTogether.sources) if (!masking || !m.layers.isEnabled(L_HOVER)) this.hideNow(m);
     if (this.mirroring) this.hideFromMirror();
   }
 
@@ -2431,9 +2457,13 @@ export class SceneController {
     was.length = 0;
   }
 
-  /** Left out of the floor's mirror image: the boards' components, and parts (and lots of copies) too small to show there. */
+  /**
+   * Left out of the floor's mirror image: the boards' components, and parts (and lots of copies) too small to show
+   * there; while the view moves, also what its half-size image would show under MIRROR_MOVING_PX across (mirrorPx).
+   */
   private hideFromMirror() {
-    const limit = this.bounds.isEmpty() ? 0 : this.bounds.getSize(this.mirrorSize).length() * 0.5 * MIRROR_SMALL;
+    let limit = this.bounds.isEmpty() ? 0 : this.bounds.getSize(this.mirrorSize).length() * 0.5 * MIRROR_SMALL;
+    if (this.mirrorPx > 0) limit = Math.max(limit, (0.5 * MIRROR_MOVING_PX) / this.mirrorPx);
     const small = (g: THREE.BufferGeometry) => (g.boundingSphere?.radius ?? Infinity) < limit;
     for (const o of this.parts.values()) {
       if (o.decor) this.hideNow(o.decor.d.object);
@@ -2443,13 +2473,20 @@ export class SceneController {
     for (const m of this.decorTogether.meshes) this.hideNow(m);
   }
   private readonly mirrorSize = new THREE.Vector3();
+  /** while a moving view's mirror image is drawn: its pixels to a unit of length at the model, else 0 (hideFromMirror) */
+  private mirrorPx = 0;
+  /** the mirror image as drawn last left out what a moving view's does (MIRROR_MOVING_PX) */
+  private mirrorCulled = false;
+  private readonly mirrorAt = new THREE.Vector3();
 
-  /** Sort the parts at rest into their copies and draw each lot together. */
+  /**
+   * Sort the parts at rest into their copies and draw each lot together. The outlines and decorations drawn together
+   * (mergeOutlines, mergeDecor) stay when nothing they hold changed: a hover, the display or a look set again, rounded
+   * edges arriving. Anything else (a copy that moved, came or went, a lot new or let go, the outlines' look, a
+   * decoration) has them drawn as they are again once all is still.
+   */
   private sortCopies() {
-    this.outlines.clear();
-    this.decorTogether.clear();
-    this.decorAllTogether.clear();
-    this.outlinesAt = performance.now() + OUTLINES_AFTER_MS;
+    let changed = false;
     const want = this.batchWant;
     const keys = this.restKeys;
     keys.length = 0;
@@ -2475,8 +2512,10 @@ export class SceneController {
       const first = l[0];
       if (!e) {
         const look = this.batchLook(first);
-        e = { ...look, b: new CopyBatch(key, this.batchGroup, look.mat, look.edgeMat, first, l.length, mirrored(first), look.row), edgePlanes: [this.sectionPlane], idle: 0 };
+        // (on the layers of a part at rest: a hovered part is drawn with its copies, and the hover's mask draws it alone)
+        e = { ...look, b: new CopyBatch(key, this.batchGroup, look.mat, look.edgeMat, first, l.length, mirrored(first), look.row, PLAIN_LAYERS), edgePlanes: [this.sectionPlane], idle: 0 };
         this.batches.set(key, e);
+        changed = true;
       }
       // its look as its first part's is now (a colour shown by, a finish changed): the lot's row says it
       if (!e.own) lookRows.write(e.row, first.mat, first.u);
@@ -2486,7 +2525,7 @@ export class SceneController {
       e.edgeMat.clippingPlanes = section ? e.edgePlanes : null;
       e.edgeMat.color.copy(first.edgeMat.color);
       e.edgeMat.opacity = first.edgeMat.opacity;
-      e.b.set(l, first.edges.visible, !!first.bevel?.visible, this.geos.get(first.geoKey)?.together ?? null);
+      if (e.b.set(l, first.edges.visible, !!first.bevel?.visible, this.geos.get(first.geoKey)?.together ?? null)) changed = true;
     }
     lookRows.flush();
     // a lot none of whose parts is at rest draws nothing, and goes after a while (they may well be back: a hover ends)
@@ -2495,7 +2534,7 @@ export class SceneController {
       if (want.get(key)?.length) continue;
       if (!e.idle) {
         e.idle = now;
-        e.b.set([], false, false);
+        if (e.b.set([], false, false)) changed = true;
       } else if (now - e.idle > BATCH_KEEP_MS) this.dropBatch(key);
       if (this.batches.has(key)) idle = true;
     }
@@ -2509,7 +2548,35 @@ export class SceneController {
       o.batched = key !== null && this.batches.has(key);
       if (o.batched) members.push(o);
     }
+    if (changed || !this.togetherHolds()) {
+      // (the lots show their outlines as just set)
+      this.outlines.clear(false);
+      this.decorTogether.clear();
+      this.decorAllTogether.clear();
+      this.outlinesAt = now + OUTLINES_AFTER_MS;
+    } else if (this.outlines.whole) for (const b of this.outlines.lots) b.edges.visible = false;
   }
+
+  /**
+   * Whether the outlines and decorations drawn together (or being put together) still hold for the lots as they are
+   * now set: each lot whose outlines they draw still draws copies, with its outline shown, alike to the one they are
+   * drawn with; and no decoration came or went since.
+   */
+  private togetherHolds(): boolean {
+    const m = this.outlines.mat;
+    for (const b of this.outlines.lots) {
+      const e = this.batches.get(b.key);
+      if (!e || e.b !== b || !b.count || !b.edges.visible) return false;
+      const a = e.edgeMat.clippingPlanes ?? [];
+      const c = m.clippingPlanes ?? [];
+      if (!e.edgeMat.color.equals(m.color) || e.edgeMat.opacity !== m.opacity || a.length !== c.length || a.some((p, i) => p !== c[i])) return false;
+    }
+    return this.decorStamp === this.decorStampTogether;
+  }
+  /** counts each decoration put on a part or taken off (decorate, undecorate) */
+  private decorStamp = 0;
+  /** decorStamp when the decorations drawn together were begun */
+  private decorStampTogether = 0;
   /** when lots none of whose parts is at rest are next looked at, to let them go */
   private batchSweepAt = 0;
   /** when the copies are next sorted for rounded edges that came (SORT_SOON_MS), and whether the picture then starts again */
@@ -2543,8 +2610,10 @@ export class SceneController {
   /** Begin drawing the decorations of the parts drawn with their copies together, those drawn alike in one draw. */
   private mergeDecor() {
     const meshes: THREE.Mesh[] = [];
+    this.decorStampTogether = this.decorStamp;
     for (const o of this.members) {
-      if (!o.decor || !o.decor.d.object.visible || !o.group.visible) continue;
+      // (a hovered part's decoration is on the hover's layer, as its solid is: it draws itself)
+      if (!o.decor || !o.decor.d.object.visible || !o.group.visible || o.mesh.layers.isEnabled(L_HOVER)) continue;
       for (const m of o.decor.meshes) {
         // shown: it and everything it hangs from in the decoration
         let shown = true;
@@ -3113,6 +3182,7 @@ export class SceneController {
     obj.group.add(d.object);
     obj.decor = { d, key, meshes, mats: [...mats] };
     this.batchesDirty = true;
+    this.decorStamp++;
     // drawn as the part is from the first: see-through or solid, and cut as it is (one shader for each, see partShader.ts)
     this.applyOpacity(obj);
     this.updateClipping(obj);
@@ -3124,6 +3194,7 @@ export class SceneController {
     const dc = obj.decor;
     if (!dc) return;
     this.batchesDirty = true;
+    this.decorStamp++;
     obj.group.remove(dc.d.object);
     dc.d.dispose();
     obj.decor = null;
@@ -4634,34 +4705,39 @@ export class SceneController {
       const saveShadow = r.shadowMap.autoUpdate;
       r.shadowMap.autoUpdate = false;
       r.clippingPlanes = this.sectionAnim.on ? [this.sectionPlane] : [];
-      if (this.pipe.hasViewDepth(cam)) {
-        // the selected and hovered parts alone, each fragment tested against the depth this view's first sample kept
-        const u = this.keptMaskU;
-        u.tViewDepth.value = this.pipe.viewDepthRT.texture;
-        u.uRes.value.set(this.pipe.width, this.pipe.height);
-        this.scene.overrideMaterial = this.keptMaskMat;
-        u.uHover.value = 0;
-        cam.layers.set(L_SEL);
-        r.render(this.scene, cam);
-        u.uHover.value = 1;
-        cam.layers.set(L_HOVER);
-        r.render(this.scene, cam);
-      } else {
-        this.scene.overrideMaterial = this.depthOnly;
-        cam.layers.set(L_OPAQUE);
-        r.render(this.scene, cam);
-        this.scene.overrideMaterial = this.maskMat;
-        this.maskMat.color.setRGB(1, 0, 0);
-        this.maskMat.depthFunc = THREE.LessEqualDepth;
-        cam.layers.set(L_SEL);
-        r.render(this.scene, cam);
-        this.maskMat.color.setRGB(0, 0, 1);
-        this.maskMat.depthFunc = THREE.GreaterDepth;
-        r.render(this.scene, cam);
-        this.maskMat.color.setRGB(0, 1, 0);
-        this.maskMat.depthFunc = THREE.LessEqualDepth;
-        cam.layers.set(L_HOVER);
-        r.render(this.scene, cam);
+      this.masking = true;
+      try {
+        if (this.pipe.hasViewDepth(cam)) {
+          // the selected and hovered parts alone, each fragment tested against the depth this view's first sample kept
+          const u = this.keptMaskU;
+          u.tViewDepth.value = this.pipe.viewDepthRT.texture;
+          u.uRes.value.set(this.pipe.width, this.pipe.height);
+          this.scene.overrideMaterial = this.keptMaskMat;
+          u.uHover.value = 0;
+          cam.layers.set(L_SEL);
+          r.render(this.scene, cam);
+          u.uHover.value = 1;
+          cam.layers.set(L_HOVER);
+          r.render(this.scene, cam);
+        } else {
+          this.scene.overrideMaterial = this.depthOnly;
+          cam.layers.set(L_OPAQUE);
+          r.render(this.scene, cam);
+          this.scene.overrideMaterial = this.maskMat;
+          this.maskMat.color.setRGB(1, 0, 0);
+          this.maskMat.depthFunc = THREE.LessEqualDepth;
+          cam.layers.set(L_SEL);
+          r.render(this.scene, cam);
+          this.maskMat.color.setRGB(0, 0, 1);
+          this.maskMat.depthFunc = THREE.GreaterDepth;
+          r.render(this.scene, cam);
+          this.maskMat.color.setRGB(0, 1, 0);
+          this.maskMat.depthFunc = THREE.LessEqualDepth;
+          cam.layers.set(L_HOVER);
+          r.render(this.scene, cam);
+        }
+      } finally {
+        this.masking = false;
       }
       this.scene.overrideMaterial = null;
       r.shadowMap.autoUpdate = saveShadow;

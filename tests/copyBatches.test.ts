@@ -216,6 +216,32 @@ describe("copies drawn together", () => {
     expect(parent.children).not.toContain(drawn);
     expect(la.edges.visible).toBe(true);
     expect(lb.edges.visible).toBe(true);
+    // lots set again since (their outlines shown as that set them) keep them as they are when it is cleared
+    m.start([la, lb]);
+    while (!m.step(1)) {
+      /* copying */
+    }
+    la.set(a, false, false);
+    expect(la.edges.visible).toBe(false);
+    m.clear(false);
+    expect(m.whole).toBe(false);
+    expect(la.edges.visible).toBe(false);
+    expect(lb.edges.visible).toBe(false);
+  });
+
+  it("draws a lot on the layers it is given, whatever layers its first copy is on", () => {
+    const parent = new THREE.Group();
+    const a = [copy(0), copy(10)];
+    // the first copy is hovered: on a layer of its own besides the plain ones
+    a[0].mesh.layers.enable(3);
+    const own = new CopyBatch("own", parent, mat, edgeMat, a[0], 2);
+    expect(own.mesh.layers.isEnabled(3)).toBe(true);
+    const plain = new CopyBatch("plain", parent, mat, edgeMat, a[0], 2, false, 0, 0b11);
+    expect(plain.mesh.layers.mask).toBe(0b11);
+    // and still so once it grows
+    plain.set([...a, copy(20), copy(30), copy(40)], true, false);
+    expect(plain.count).toBe(5);
+    expect(plain.mesh.layers.mask).toBe(0b11);
   });
 
   it("a lot's copies carry its row of the looks' table, and a part alone carries none (white)", () => {

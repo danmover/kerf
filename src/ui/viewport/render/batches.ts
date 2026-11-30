@@ -209,6 +209,8 @@ export class CopyBatch {
     readonly flip = false,
     /** its row of the looks' table, LOOK_ROWS (0: none, each copy drawn with the lot's own material's look) */
     private row = 0,
+    /** the layers its solid is drawn on (null: its first copy's), whatever layers a copy has of its own */
+    private readonly layers: number | null = null,
   ) {
     this.make(first, Math.max(2, Math.ceil(count * 1.25)));
   }
@@ -245,7 +247,7 @@ export class CopyBatch {
     mesh.count = 0;
     mesh.castShadow = first.mesh.castShadow;
     mesh.receiveShadow = first.mesh.receiveShadow;
-    mesh.layers.mask = first.mesh.layers.mask;
+    mesh.layers.mask = this.layers ?? first.mesh.layers.mask;
     mesh.raycast = () => {};
     mesh.userData.batch = "solids";
     this.place(mesh);
@@ -537,14 +539,17 @@ export class MergedOutlines {
     return true;
   }
 
-  /** Stop drawing them together: the lots draw their own outlines again (as they did before it was whole). */
-  clear() {
+  /**
+   * Stop drawing them together: the lots draw their own outlines again (as they did before it was whole), unless
+   * `giveBack` is false: the lots were set since, and show their outlines as that set them.
+   */
+  clear(giveBack = true) {
     if (this.lines) {
       this.parent.remove(this.lines);
       this.lines.geometry.dispose();
       this.lines.dispose();
       this.lines = null;
-      for (const b of this.lots) b.edges.visible = true;
+      if (giveBack) for (const b of this.lots) b.edges.visible = true;
     }
     this.lots = [];
     this.busy = false;
