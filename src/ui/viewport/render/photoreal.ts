@@ -36,6 +36,7 @@ import { environmentInSlices, environmentToWork, setEnvironment, type EnvReady }
 import { drain, mergeScene, packScene, sliced, Slicer, SlicesStopped, uploadScene, type SceneUniforms, type SlicePriority } from "./photoScene";
 import { detailMaps, releaseDetailMaps, ROUGH_MAP_MEAN } from "./detailTextures";
 import { LOOK_TEXELS, MARKS, NOISE, noiseBlock } from "./partShader";
+import { TilePace } from "./tilePace";
 
 export interface PhotoPart {
   id: string;
@@ -1126,18 +1127,11 @@ export class PhotoRenderer {
   changedAt = 0;
   /** the image started over because the view was switched on, not because something moved: trace at once */
   startNow = false;
-  /** tiles traced each frame (see adaptTiles) */
-  private perFrame = 1;
-  /** the tiles sent to the card and not yet traced by it, by their fences, oldest first (see render) */
-  private fences: { sync: WebGLSync; at: number }[] = [];
-  /** when the card was last seen to have traced all it was sent (ms) */
-  private doneAt = 0;
-  /** frames that sent no tiles because the card was still tracing the ones before (diagnostics) */
-  waits = 0;
+  /** how the work is cut up and paced */
+  private pace = new TilePace();
+
   /** until when (ms) the frames may run longer, to have the first samples soon after a start */
   private burstUntil = 0;
-  /** the shortest frame seen lately (ms): about the screen's refresh */
-  private vsync = 16.7;
   quality: PhotoQuality = { maxSamples: 512, scale: 1, bounces: 5 };
   /** the shader could not be patched: floors render without shadows */
   readonly catcherMissing: boolean;
@@ -1595,12 +1589,11 @@ export class PhotoRenderer {
   }
 
   /**
-   * Trace one more tile; true when that finished a whole sample. Call only
-   * while the camera is not jittered. `frameMs` is how long the last
-   * animation frame took when it only traced: the frame is split into more
-   * tiles while frames run long, so the app stays responsive.
+   * Trace this frame's tiles; true when that finished a whole sample. Call only while the camera is not jittered.
+   * `held`: how long the page's own work held this frame up before the tracer's turn (ms); the work is cut into more
+   * tiles while the card runs long, so the page stays responsive (TilePace).
    */
-  render() {
+  render(held = 0) {
     const pt = this.pt;
     if (!this.update("on")) return false;
     if (this.needCamera) {
@@ -1611,40 +1604,26 @@ export class PhotoRenderer {
     const traceH = Math.max(1, this.renderer.domElement.height * this.quality.scale);
     this.rowsU.kerfPx.value = (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2)) / (traceH * this.camera.zoom);
     if (this.done) return false;
-    // At the card's own pace. Each frame's tiles have a fence after them, and no more are sent while it is still
-    // tracing the last CARD_QUEUE frames' (the screen is drawn between them); the time it took for them sizes the
-    // next. Sent at the pace frames came, which says little of the card's while it runs behind, a large model's
-    // tiles queued up on it for seconds, and the page stopped while it caught up (the robot dog on an RX 7800 XT: a
-    // frame of 2 s, one in twenty over 0.2 s).
+    // At the card's own pace (TilePace): a fence after each frame's tiles, and none sent while it still traces the
+    // frames' before
     const now = performance.now();
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    let seen = 0;
-    let from = 0;
-    while (this.fences.length) {
-      const f = this.fences[0];
-      // (one that never says, on a card that never does, is taken as traced after a while)
-      if (gl.getSyncParameter(f.sync, gl.SYNC_STATUS) !== gl.SIGNALED && now - f.at < FENCE_MAX_MS) break;
-      gl.deleteSync(f.sync);
-      this.fences.shift();
-      // the card started on these once they were sent and it had traced those before them
-      if (!seen++) from = Math.max(f.at, this.doneAt);
-      this.doneAt = now;
-    }
-    if (this.fences.length >= CARD_QUEUE) {
-      this.waits++;
-      return false;
-    }
-    this.adaptTiles(seen ? (now - from) / seen : undefined, now);
+    const pace = this.pace;
+    if (!pace.tiles) pace.start(this.renderer.domElement.width * this.renderer.domElement.height * this.quality.scale * this.quality.scale);
+    if (!pace.frame(now, held, now < this.burstUntil)) return false;
+    if (this.pt.tiles.x !== pace.tiles) this.pt.tiles.set(pace.tiles, pace.tiles);
     // report only whole samples: a part-traced frame isn't worth a composite
     const before = Math.floor(pt.samples + 1e-6);
-    for (let k = 0; k < this.perFrame; k++) {
+    let tiles = 0;
+    while (tiles < pace.perFrame) {
       pt.renderSample();
+      tiles++;
       if (this.done) break;
     }
     this.renderer.setRenderTarget(null);
     const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     if (sync) {
-      this.fences.push({ sync, at: now });
+      pace.sent(now, { traced: () => gl.getSyncParameter(sync, gl.SYNC_STATUS) === gl.SIGNALED, drop: () => gl.deleteSync(sync) }, tiles);
       gl.flush();
     }
     if (pt.samples > 0) this.warm = true;
@@ -1695,53 +1674,15 @@ export class PhotoRenderer {
     return changed;
   }
 
-  private tiles = 0;
-  private slow = 0;
-  private fast = 0;
-
-  /**
-   * How the work is cut up. Each draw traces one tile of the frame (so no single draw holds the card for long), and
-   * a frame sends as many tiles as the card traces within its time: about a frame and a quarter of the screen's
-   * refresh, or up to 34 ms for two seconds after a start, so the first samples come soon. Only when one tile is
-   * still too slow are the tiles made smaller. `frameMs`: the card's time for the last frame's tiles (render), seen at
-   * the frames' pace.
-   */
-  private adaptTiles(frameMs: number | undefined, now: number) {
-    if (!this.tiles) {
-      // first guess from the pixel count, then follow the frame time
-      const px = this.renderer.domElement.width * this.renderer.domElement.height * this.quality.scale * this.quality.scale;
-      this.tiles = Math.max(1, Math.min(4, Math.round(Math.sqrt(px / 350_000))));
-      this.perFrame = 1;
-    } else if (frameMs === undefined) {
-      // nothing to go on this frame
-    } else {
-      // the screen's refresh: the shortest frame lately, let drift up slowly
-      this.vsync = Math.min(Math.max(frameMs, 4), this.vsync + 0.05);
-      const budget = now < this.burstUntil ? BURST_FRAME_MS : Math.max(TRACE_FRAME_MS, this.vsync * 1.25);
-      const most = this.tiles * this.tiles * 4;
-      if (frameMs > Math.max(40, budget * 1.5)) {
-        this.fast = 0;
-        if (this.perFrame > 1) this.perFrame = Math.max(1, Math.floor(this.perFrame * 0.6));
-        else if (++this.slow >= 2 && this.tiles < MAX_TILES) {
-          this.tiles = Math.min(MAX_TILES, Math.ceil(this.tiles * Math.min(2, Math.sqrt(frameMs / 25))));
-          this.slow = 0;
-        }
-      } else if (frameMs > budget) {
-        this.slow = this.fast = 0;
-        this.perFrame = Math.max(1, this.perFrame - 1);
-      } else if (frameMs < budget * 0.85) {
-        this.slow = 0;
-        if (this.perFrame < most) this.perFrame = Math.min(most, this.perFrame + Math.max(1, this.perFrame >> 1));
-        else if (++this.fast >= 30 && this.tiles > 1) {
-          // a whole sample or more each frame: bigger tiles, the same work a frame
-          const was = this.tiles * this.tiles;
-          this.tiles--;
-          this.perFrame = Math.max(1, Math.round((this.perFrame * this.tiles * this.tiles) / was));
-          this.fast = 0;
-        }
-      } else this.slow = this.fast = 0;
-    }
-    if (this.pt.tiles.x !== this.tiles) this.pt.tiles.set(this.tiles, this.tiles);
+  /** tiles each way, tiles traced each frame, and frames that sent none, the card still tracing the ones before (diagnostics) */
+  get tiles() {
+    return this.pace.tiles;
+  }
+  get perFrame() {
+    return this.pace.perFrame;
+  }
+  get waits() {
+    return this.pace.waits;
   }
 
   private linearTargets() {
@@ -1863,9 +1804,7 @@ export class PhotoRenderer {
   dispose() {
     // a build in slices stops at its next
     this.disposed = true;
-    const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    for (const f of this.fences) gl.deleteSync(f.sync);
-    this.fences = [];
+    this.pace.clear();
     this.equirect?.dispose();
     // the library's own dispose() trips over a missing quad in this version,
     // and leaves the scene's data textures behind: free it all here
@@ -1908,16 +1847,8 @@ function slicing(s: Slicer, kind: "rest" | "on") {
   s.priority = kind === "on" ? "user-visible" : ("background" as SlicePriority);
 }
 
-/** the frame is split into at most this many tiles each way */
-const MAX_TILES = 12;
-/** how long a frame may take while the view is traced (ms), and for how long after a start it may take longer */
-const TRACE_FRAME_MS = 20;
-const BURST_FRAME_MS = 34;
+/** for how long after a start a frame's tiles may take the card longer (ms, see TilePace) */
 const BURST_MS = 2000;
-/** how many frames' tiles may wait on the card at once (the next is sent while it traces the last), and how long a
- * frame's fence is waited for before its tiles are taken as traced (ms) */
-const CARD_QUEUE = 2;
-const FENCE_MAX_MS = 1000;
 
 function near(a: THREE.Matrix4, b: THREE.Matrix4) {
   const x = a.elements;

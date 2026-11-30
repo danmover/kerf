@@ -4459,8 +4459,9 @@ export class SceneController {
     }
     // anything that moves restarts the photo image, so waiting on the restart covers motion too
     if (photo && !held && (photo.startNow || now - photo.changedAt > PHOTO_DELAY) && this.pipe.samples >= 1) {
-      // (its tiles sized and sent at the card's own pace: see PhotoRenderer.render)
-      if (photo.render()) this.needComposite = true;
+      // (its tiles sized and sent at the card's own pace, this frame's own work before it left out: see
+      // PhotoRenderer.render)
+      if (photo.render(performance.now() - now)) this.needComposite = true;
       if (photo.failed) {
         console.warn("Photoreal: the path tracing shader did not compile on this GPU");
         this.photoError = "The photoreal view doesn't run on this graphics card";

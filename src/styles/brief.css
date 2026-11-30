@@ -6,14 +6,20 @@
   overflow: auto;
   padding: 12px 14px 18px;
 }
+/* columns of cards at least 310 px wide, the cards dealt to them in turn (BriefCols) */
 .brief-cols {
-  columns: 310px auto;
-  column-gap: 12px;
+  display: grid;
+  gap: 12px;
+  align-items: start;
   margin-top: 12px;
 }
+.brief-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
 .brief-card {
-  break-inside: avoid;
-  margin-bottom: 12px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius);
   background: linear-gradient(180deg, var(--bg-2), rgb(var(--bg-2-rgb) / 0.6));
@@ -272,6 +278,8 @@
   padding: 10px 12px;
 }
 .confirm-list {
+  /* (an item confirmed or dropped fades out where it stood, out of the grid: AnimatePresence popLayout) */
+  position: relative;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: 6px;

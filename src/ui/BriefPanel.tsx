@@ -4,7 +4,8 @@
 // file, so Claude reads it, the checks use it, and undo covers it.
 
 import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Children, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { useDesign, meshes } from "../core/engine";
 import { useView, revealSpan } from "../app/view";
 import { useProject } from "../app/project";
@@ -39,7 +40,7 @@ import { fmtNum } from "../lang/values";
 import type { V3 } from "../kernel/recipe";
 import { Icon } from "./icons";
 import { BIcon } from "./briefIcons";
-import { Menu, MenuItem, Toggle } from "./common";
+import { Menu, MenuItem, Toggle, glideFrom, standings, type Standings } from "./common";
 import { useChatDraft } from "./chatDraft";
 import { editBrief, numOrUndef } from "./briefEdit";
 import { RefThumb, openRef } from "./RefViewer";
@@ -91,7 +92,7 @@ export function BriefPanel() {
       <ChangeBar data={data} />
       <Header data={data} />
       <ToConfirm data={data} />
-      <div className="brief-cols">
+      <BriefCols heights={cardHeights(data)}>
         <UsesCard data={data} />
         <RefsCard data={data} />
         <EnvCard data={data} />
@@ -99,7 +100,78 @@ export function BriefPanel() {
         <LimitsCard data={data} />
         <GivensCard data={data} />
         <NotesCard data={data} />
-      </div>
+      </BriefCols>
+    </div>
+  );
+}
+
+/** how narrow a column of the brief's cards may be, and the gap between them (px, as brief.css has them) */
+const COL_MIN = 310;
+const COL_GAP = 12;
+/** the columns the brief's cards were last laid out in: its next opening starts with as many */
+let colsSeen = 0;
+const colsFor = (w: number) => Math.max(1, Math.floor((w + COL_GAP) / (COL_MIN + COL_GAP)));
+
+/** About how tall each of the brief's cards is (px, at the narrowest), in BriefPanel's order. */
+function cardHeights(d: BriefData): number[] {
+  return [
+    100 + 110 * d.uses.length,
+    60 + 125 * Math.max(1, Math.ceil(d.refs.length / 3)),
+    220,
+    330,
+    240,
+    100 + 90 * d.givens.length,
+    80 + 80 * d.assumptions.length,
+  ];
+}
+
+/**
+ * The brief's cards in columns COL_MIN px wide or more, side by side as flex columns, each card in its turn to the
+ * column with the least in it so far (by `heights`, about). CSS columns balanced them, laying the cards out over and
+ * over to find the height: twice the layout (in the cloud at dan's window size 29 ms, 15 so), and 24 ms of the brief's
+ * opening on dan's PC. The count is the last one seen, or at first by the dock's width (laid out already, so read for
+ * nothing), and set right before the frame is painted when it was wrong. The cards stay in their columns until the
+ * count changes (one moved to another is made afresh).
+ */
+function BriefCols({ children, heights }: { children: ReactNode; heights: number[] }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [n, setN] = useState(() => colsSeen || colsFor((document.querySelector(".dock-body")?.clientWidth || window.innerWidth * 0.7) - 28));
+  const shown = useRef(n);
+  shown.current = n;
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    // (told once the frame is laid out, before it is painted)
+    const ro = new ResizeObserver((entries) => {
+      const k = colsFor(entries[entries.length - 1].contentRect.width);
+      colsSeen = k;
+      if (k !== shown.current) flushSync(() => setN(k));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  // (dealt as the count was last set: the heights then)
+  const dealt = useMemo(() => {
+    const out: number[] = [];
+    const filled = new Array<number>(n).fill(0);
+    for (const h of heights) {
+      let k = 0;
+      for (let j = 1; j < n; j++) if (filled[j] < filled[k] - 1) k = j;
+      out.push(k);
+      filled[k] += h + COL_GAP;
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [n]);
+  const cols: ReactNode[][] = Array.from({ length: n }, () => []);
+  Children.toArray(children).forEach((c, i) => cols[dealt[i] ?? i % n].push(c));
+  return (
+    <div className="brief-cols" ref={ref} style={{ gridTemplateColumns: `repeat(${n}, minmax(0, 1fr))` }}>
+      {cols.map((c, i) => (
+        <div key={i} className="brief-col">
+          {c}
+        </div>
+      ))}
     </div>
   );
 }
@@ -617,6 +689,15 @@ function Header({ data }: { data: BriefData }) {
 
 function ToConfirm({ data }: { data: BriefData }) {
   const open = openAssumptions(data);
+  // the others glide to where they land as one is confirmed or dropped (read on the click, played once it is drawn)
+  const list = useRef<HTMLDivElement>(null);
+  const was = useRef<Standings | null>(null);
+  const keys = open.map((o) => `${o.kind}:${o.key}`).join("\n");
+  useLayoutEffect(() => {
+    glideFrom(list.current, was.current);
+    was.current = null;
+  }, [keys]);
+  const moving = () => (was.current = standings(list.current));
   if (!open.length) return null;
   const confirmAll = () =>
     editBrief(
@@ -627,7 +708,8 @@ function ToConfirm({ data }: { data: BriefData }) {
       },
       `confirmed ${open.length} assumption${open.length > 1 ? "s" : ""}`,
     );
-  const drop = (o: (typeof open)[number]) =>
+  const drop = (o: (typeof open)[number]) => {
+    moving();
     editBrief((d) => {
       if (o.kind === "field") {
         const keyMap: Record<string, keyof BriefData> = {
@@ -644,6 +726,7 @@ function ToConfirm({ data }: { data: BriefData }) {
       if (o.kind === "given") d.givens = d.givens.filter((g) => g.name !== o.key);
       if (o.kind === "note") d.assumptions = d.assumptions.filter((a) => a.text !== o.key);
     }, `dropped ${o.label}`);
+  };
   return (
     <div className="brief-confirm">
       <div className="row" style={{ marginBottom: 6 }}>
@@ -661,10 +744,10 @@ function ToConfirm({ data }: { data: BriefData }) {
           <Icon.Check size={13} /> Confirm all
         </button>
       </div>
-      <div className="confirm-list">
-        <AnimatePresence initial={false}>
+      <div className="confirm-list" ref={list}>
+        <AnimatePresence initial={false} mode="popLayout">
           {open.map((o) => (
-            <motion.div key={`${o.kind}:${o.key}`} className="confirm-item" layout initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, scale: 0.96 }}>
+            <motion.div key={`${o.kind}:${o.key}`} data-glide={`${o.kind}:${o.key}`} className="confirm-item" initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, scale: 0.96 }}>
               <span
                 className="mono dim"
                 style={{
@@ -678,7 +761,15 @@ function ToConfirm({ data }: { data: BriefData }) {
               <span className="grow" style={{ minWidth: 0 }}>
                 {o.value}
               </span>
-              <button className="icon-btn sm" onClick={() => editBrief((d) => Object.assign(d, confirmAssumption(d, o.kind, o.key)), `confirmed ${o.label}`)} aria-label={`Confirm ${o.label}`} data-tip="Confirm">
+              <button
+                className="icon-btn sm"
+                onClick={() => {
+                  moving();
+                  editBrief((d) => Object.assign(d, confirmAssumption(d, o.kind, o.key)), `confirmed ${o.label}`);
+                }}
+                aria-label={`Confirm ${o.label}`}
+                data-tip="Confirm"
+              >
                 <Icon.Check size={13} />
               </button>
               <button className="icon-btn sm" onClick={() => drop(o)} aria-label={`Drop ${o.label}`} data-tip="Drop">

@@ -62,6 +62,53 @@ export function Slide({ id, className, as: Tag = "span" }: { id: string; classNa
   return <Tag ref={ref as never} className={className} />;
 }
 
+/** Where a list's items stood (by their data-glide), from the list's corner, and when that was read (ms). */
+export interface Standings {
+  at: Map<string, [number, number]>;
+  when: number;
+}
+
+/**
+ * Where a list's items stand, read on a click before the change that moves them, so that they glide to where they
+ * land after it (glideFrom). Framer's `layout` read every item as the list was first drawn, and everything else
+ * layout-animated on the page with it: the brief's list of assumptions to confirm, a third of its opening on dan's PC.
+ */
+export function standings(list: HTMLElement | null): Standings | null {
+  if (!list || reduceMotionNow()) return null;
+  const box = list.getBoundingClientRect();
+  const at = new Map<string, [number, number]>();
+  for (const c of list.children) {
+    const id = (c as HTMLElement).dataset.glide;
+    if (!id) continue;
+    const r = c.getBoundingClientRect();
+    at.set(id, [r.left - box.left, r.top - box.top]);
+  }
+  return { at, when: performance.now() };
+}
+
+/**
+ * Once the change is drawn (from a layout effect): each item still there glides from where it stood, a transform the
+ * compositor plays. Standings older than 2 s are let go: the change they were read for never came.
+ */
+export function glideFrom(list: HTMLElement | null, was: Standings | null) {
+  if (!list || !was || performance.now() - was.when > 2000) return;
+  const box = list.getBoundingClientRect();
+  for (const c of list.children) {
+    const el = c as HTMLElement;
+    const from = el.dataset.glide ? was.at.get(el.dataset.glide) : undefined;
+    if (!from) continue;
+    const r = el.getBoundingClientRect();
+    const dx = from[0] - (r.left - box.left);
+    const dy = from[1] - (r.top - box.top);
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+    try {
+      el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], { duration: 280, easing: slideEase() });
+    } catch {
+      // an easing this browser does not take: the item is simply there
+    }
+  }
+}
+
 export function Segmented<T extends string>({ value, options, onChange, id }: { value: T; options: { value: T; label: ReactNode; title?: string }[]; onChange: (v: T) => void; id: string }) {
   return (
     <div className="segmented" role="tablist">
