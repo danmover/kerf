@@ -18,6 +18,8 @@
 // to try the script out where there is none (the 3D view stays empty). CPUPROFILE=<what,...>: a CPU profile of the page
 // while each of these opens (a panel's id, settings, commandbar), or over all the command bar's keys (keys): saved
 // beside the results, and put after them by function, with its longest stretches of STRETCH ms or more (30 here).
+// KEYTRACE=1: a trace over all the command bar's keys, and where the page's threads spent their time in it, by name,
+// a key (script, the browser laying out, painting and layering the page, the graphics card's threads).
 const find = (name) => { try { return require(name); } catch { try { return require(require.resolve(name, { paths: [process.cwd()] })); } catch { return null; } } };
 const pw = find('playwright-core') ?? find('playwright');
 if (!pw) { console.error('playwright-core is not installed here: run this from a folder that has it (npm i playwright-core)'); process.exit(1); }
@@ -25,7 +27,7 @@ const { chromium } = pw;
 const fs = require('fs');
 const path = require('path');
 const { whyAwake } = require('./awake.cjs');
-const { busiest } = require('./profile.cjs');
+const { busiest, busyEvents, busyOf } = require('./profile.cjs');
 
 const [url, file, outFile, label = ''] = process.argv.slice(2);
 if (!url || !file || !outFile) { console.error('usage: node bench/ui.cjs <url> <design.kerf> <out.json> [label]'); process.exit(1); }
@@ -278,6 +280,9 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   if (await page.$('.find input')) {
     await page.focus('.find input');
     const profiling = await profileStart('keys');
+    // KEYTRACE=1: where the keys' time went on the page's threads
+    const keyTrace = process.env.KEYTRACE === '1' ? await ctx.newCDPSession(page) : null;
+    if (keyTrace) await keyTrace.send('Tracing.start', { traceConfig: { includedCategories: ['-*', 'toplevel', 'devtools.timeline', 'disabled-by-default-devtools.timeline', 'gpu', 'viz'], recordMode: 'recordAsMuchAsPossible' }, transferMode: 'ReturnAsStream' });
     for (const word of WORDS) {
       for (const ch of word) {
         const m = await measure(() => page.keyboard.press(ch), { quiet: 120, min: 60, trace: false });
@@ -290,6 +295,19 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       await settle(300, 300);
     }
     await profileEnd(profiling);
+    if (keyTrace) {
+      const done = new Promise((ok) => keyTrace.once('Tracing.tracingComplete', ok));
+      await keyTrace.send('Tracing.end');
+      const { stream } = await done;
+      const { events, read } = busyEvents();
+      for (;;) {
+        const c = await keyTrace.send('IO.read', { handle: stream, size: 1 << 22 });
+        read(c.base64Encoded ? Buffer.from(c.data, 'base64').toString() : c.data);
+        if (c.eof) break;
+      }
+      await keyTrace.send('IO.close', { handle: stream });
+      out.keysBusy = busyOf(events, out.keys.length);
+    }
     await page.keyboard.press('Escape');
   }
   out.errors = errs.slice(0, 20);
@@ -311,6 +329,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     const q = (f) => all[Math.min(all.length - 1, Math.floor(all.length * f))];
     console.log(`command bar keys (plan: each within one frame; one frame at 120 a second is ${FRAME.toFixed(1)} ms): ${out.keys.length} typed, all in: median ${ms(q(0.5))}, longest ${ms(q(1))}; next paint over 16 ms: ${out.keys.filter((k) => k.nextPaint !== null).length}`);
     for (const w of WORDS) console.log(`  ${w}: ${out.keys.filter((k) => k.word === w).map((k) => `${k.key} ${k.all ?? '-'}${k.nextPaint !== null ? ` (paint ${k.nextPaint})` : ''}`).join(', ')}  [${out.keys.filter((k) => k.word === w).map((k) => k.rows).join(' ')} rows]`);
+    // (each key's share of everything over the keys, the waits between them included)
+    if (out.keysBusy) for (const [thread, b] of Object.entries(out.keysBusy)) console.log(`  traced, a key: ${thread} busy ${b.busyMsAFrame} ms; by name ${JSON.stringify(b.byName)}`);
   }
   const timed = [...out.panels, ...(out.settings ? [out.settings] : []), out.commandBar];
   const slow = timed.slice().sort((a, b) => (b.all ?? 0) - (a.all ?? 0))[0];

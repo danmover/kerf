@@ -267,11 +267,12 @@ export class FlexDrawing {
     for (const m of this.mats) {
       const id = [...this.cables].find(([, mesh]) => mesh.material === m)?.[0] ?? null;
       const d = id ? dim(id) : allDim;
+      // (another shader only when see-through comes or goes: see WiringOverlay.applyLook)
+      if (m.transparent !== d) m.needsUpdate = true;
       m.transparent = d;
       m.opacity = d ? 0.16 : 1;
       m.depthWrite = !d;
       m.clippingPlanes = planes;
-      m.needsUpdate = true;
     }
   }
 

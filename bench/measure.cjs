@@ -10,7 +10,7 @@ if (!pw) { console.error('playwright-core is not installed here: run this from a
 const { chromium } = pw;
 const fs = require('fs');
 const { whyAwake } = require('./awake.cjs');
-const { busiest } = require('./profile.cjs');
+const { busiest, busyEvents, busyOf } = require('./profile.cjs');
 const [url, file, outFile, label = ''] = process.argv.slice(2);
 const WIN = process.platform === 'win32';
 const ONE = ['cut box(42, 36, 5, at: (63, -66, -1), r: 6) as lighten_1', 'cut box(44, 36, 5, at: (63, -66, -1), r: 6) as lighten_1'];
@@ -36,70 +36,6 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
  * it accounts for (on the page's thread FunctionCall is the page's script, most of the rest Chrome's own: style,
  * layout, paint, commit, input).
  */
-function busyOf(raw, frames) {
-  const parsed = JSON.parse(raw);
-  const events = Array.isArray(parsed) ? parsed : parsed.traceEvents;
-  const names = new Map();
-  for (const e of events) if (e.ph === 'M' && e.name === 'thread_name') names.set(`${e.pid}:${e.tid}`, e.args?.name ?? '');
-  const want = ['CrRendererMain', 'CrGpuMain', 'VizCompositorThread'];
-  const by = new Map();
-  // a begun span ('B') ends at the next 'E' of its thread
-  const open = new Map();
-  for (const e of events) {
-    const k = `${e.pid}:${e.tid}`;
-    const n = names.get(k);
-    if (!want.includes(n)) continue;
-    let x = null;
-    if (e.ph === 'X' && e.dur > 0) x = { name: e.name, a: e.ts, b: e.ts + e.dur };
-    else if (e.ph === 'B') { if (!open.has(k)) open.set(k, []); open.get(k).push(e); }
-    else if (e.ph === 'E') { const b = open.get(k)?.pop(); if (b && e.ts > b.ts) x = { name: b.name, a: b.ts, b: e.ts }; }
-    if (!x) continue;
-    if (!by.has(k)) by.set(k, { name: n, spans: [], view: [], swap: [], all: [] });
-    const t = by.get(k);
-    t.spans.push([x.a, x.b]);
-    t.all.push(x);
-    if (x.name === 'FireAnimationFrame') t.view.push([x.a, x.b]);
-    if (n !== 'CrRendererMain' && /swap|present/i.test(x.name)) t.swap.push([x.a, x.b]);
-  }
-  // overlapping (nested) spans counted once
-  const union = (spans) => {
-    spans.sort((a, b) => a[0] - b[0]);
-    let total = 0, end = -Infinity, start = 0;
-    for (const [a, b] of spans) {
-      if (a > end) { if (end > start) total += end - start; start = a; end = b; } else if (b > end) end = b;
-    }
-    if (end > start) total += end - start;
-    return total / 1000;
-  };
-  // each span's time less the spans within it, by name: where the time went (a task's own name for what is in no span)
-  const selfByName = (all) => {
-    all.sort((x, y) => x.a - y.a || y.b - x.b);
-    const self = new Map();
-    const stack = [];
-    for (const x of all) {
-      while (stack.length && stack[stack.length - 1].b <= x.a) stack.pop();
-      x.self = x.b - x.a;
-      const up = stack[stack.length - 1];
-      if (up) up.self -= Math.min(x.b, up.b) - x.a;
-      stack.push(x);
-    }
-    for (const x of all) self.set(x.name, (self.get(x.name) || 0) + Math.max(0, x.self));
-    return self;
-  };
-  const out = {};
-  for (const n of want) {
-    // the busiest thread of that name (a second renderer or a spare thread is idle)
-    const ts = [...by.values()].filter((t) => t.name === n).map((t) => ({ t, busy: union(t.spans), view: union(t.view), swap: union(t.swap) })).sort((a, b) => b.busy - a.busy);
-    if (!ts.length) continue;
-    const per = (ms) => +(ms / Math.max(1, frames)).toFixed(2);
-    out[n] = { busyMsAFrame: per(ts[0].busy), ...(n === 'CrRendererMain' ? { viewFramesMsAFrame: per(ts[0].view) } : { swapAndPresentMsAFrame: per(ts[0].swap) }) };
-    // what a frame's time on the thread was spent in, the 14 largest (ms a frame)
-    const self = [...selfByName(ts[0].t.all)].sort((x, y) => y[1] - x[1]).slice(0, 14);
-    out[n].byName = Object.fromEntries(self.map(([name, us]) => [name, per(us / 1000)]));
-  }
-  return out;
-}
-
 (async () => {
   const src = fs.readFileSync(file, 'utf8');
   const launch = WIN
@@ -277,14 +213,15 @@ function busyOf(raw, frames) {
     const done = new Promise((ok) => tracing.once('Tracing.tracingComplete', ok));
     await tracing.send('Tracing.end');
     const { stream } = await done;
-    const parts = [];
+    // (read as it comes: the whole trace of a long turn is more than one string can hold)
+    const { events, read } = busyEvents();
     for (;;) {
       const c = await tracing.send('IO.read', { handle: stream, size: 1 << 22 });
-      parts.push(c.base64Encoded ? Buffer.from(c.data, 'base64').toString() : c.data);
+      read(c.base64Encoded ? Buffer.from(c.data, 'base64').toString() : c.data);
       if (c.eof) break;
     }
     await tracing.send('IO.close', { handle: stream });
-    out.phases.orbit.busy = busyOf(parts.join(''), out.phases.orbit.frames);
+    out.phases.orbit.busy = busyOf(events, out.phases.orbit.frames);
   }
   if (view) {
     const after = await page.evaluate(() => { const v = window.__kerfViewport; return { sorts: window.__turn.sorts, draws: window.__turn.draws, outlinesTogether: !!v.outlines?.whole, decorationsTogether: !!v.decorTogether?.whole }; });

@@ -327,6 +327,37 @@ describe("a frame drawn while the card may still be building", () => {
     expect(waited).toEqual([]);
   });
 
+  it("looks the lights over again only when more than the camera changed, and still leaves out a draw the card has not built", () => {
+    const { gate, r, scene, drawn, waited, finish } = builtScene();
+    let walks = 0;
+    const walk = scene.traverseVisible.bind(scene);
+    scene.traverseVisible = (visit) => {
+      walks++;
+      walk(visit);
+    };
+    // a frame where only the camera moved (each frame's draw walks the scene once itself)
+    const turned = () => {
+      gate.begin(true);
+      r.render(scene, cam);
+      return gate.end();
+    };
+    expect(frame(gate, r, scene)).toBe(false);
+    expect(walks).toBe(2);
+    walks = 0;
+    expect(turned()).toBe(false);
+    expect(turned()).toBe(false);
+    expect(walks).toBe(2);
+    // something new all the same: left out of the frame and handed to the card, then drawn once it is built
+    scene.add(part("b", new THREE.MeshPhongMaterial({ name: "new" })));
+    drawn.length = 0;
+    expect(turned()).toBe(true);
+    expect(drawn).toEqual(["a into canvas"]);
+    finish();
+    expect(turned()).toBe(false);
+    expect(drawn.slice(1)).toEqual(["a into canvas", "b into canvas"]);
+    expect(waited).toEqual([]);
+  });
+
   it("leaves out a draw with a material put in place of the part's own, has it built, and draws it once it is", () => {
     const { gate, r, scene, drawn, waited, asked, finish } = builtScene();
     scene.overrideMaterial = new THREE.MeshBasicMaterial({ name: "outline" });

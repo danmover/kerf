@@ -2485,7 +2485,7 @@ export class SceneController {
    * edges arriving. Anything else (a copy that moved, came or went, a lot new or let go, the outlines' look, a
    * decoration) has them drawn as they are again once all is still.
    */
-  private sortCopies() {
+  private sortCopies(): boolean {
     let changed = false;
     const want = this.batchWant;
     const keys = this.restKeys;
@@ -2555,6 +2555,7 @@ export class SceneController {
       this.decorAllTogether.clear();
       this.outlinesAt = now + OUTLINES_AFTER_MS;
     } else if (this.outlines.whole) for (const b of this.outlines.lots) b.edges.visible = false;
+    return changed;
   }
 
   /**
@@ -4264,6 +4265,10 @@ export class SceneController {
       this.edgesCame = false;
       this.changed = true;
     }
+    // Nothing changed since the last frame but where the camera is (a turn, a zoom, a glide): nothing new is drawn, so
+    // the shaders it is drawn with need no looking over first, which on a large design is a walk of the whole scene
+    // twice a frame (shadersBuilt). A draw the card turns out not to be ready for is still left out (ShaderGate).
+    let cameraOnly = moving && !this.changed && !this.sceneMoved && !this.needComposite && this.shadersHeld === null;
     // nothing changed so far but where the camera is: the picture goes on in the new view instead of starting afresh
     let viewOnly = this.taa && !this.changed && !this.sceneMoved;
     if (import.meta.env.DEV && (moving || this.changed)) this.debugReason = `${moving ? "moving " : ""}${controlsMoved ? "controls " : ""}${this.changed ? "changed" : ""}`;
@@ -4281,6 +4286,7 @@ export class SceneController {
       this.grid.visible = this.display.grid && !look;
       this.changed = true;
       viewOnly = false;
+      cameraOnly = false;
       this.repickMeshes();
     }
     if (this.pipe.cameraMoved(this.camera)) {
@@ -4292,9 +4298,13 @@ export class SceneController {
     if (this.lodDue && now >= this.lodDue) {
       this.lodDue = 0;
       this.updateCloseUps();
+      cameraOnly = false;
     }
     // a light set that waited for the card goes in place once the card is done; before the first there is nothing to show
-    if (this.lightingDue?.()) this.applyLighting(false);
+    if (this.lightingDue?.()) {
+      this.applyLighting(false);
+      cameraOnly = false;
+    }
     if (!this.lit) {
       this.shadersHeld ??= now;
       if (!this.shadersTold && now - this.shadersHeld > SHADERS_TOLD_AFTER) this.onShaders((this.shadersTold = true));
@@ -4303,9 +4313,9 @@ export class SceneController {
     // What is new in the scene is built by the graphics card before it is drawn, and the picture stays as it is
     // until the card has finished: a draw with a shader it is still building stops the whole page until it is built,
     // which is seconds for the parts' shader with Direct3D (see ShaderGate).
-    if ((this.changed || this.needComposite || this.shadersHeld !== null) && !this.shadersBuilt(now)) return;
+    if ((this.changed || this.needComposite || this.shadersHeld !== null) && !cameraOnly && !this.shadersBuilt(now)) return;
     // and a draw the card turns out not to be ready for is left out of the frame: such a frame is not shown
-    let whole = this.drawWatched(now, frameMs, dt);
+    let whole = this.drawWatched(now, frameMs, dt, cameraOnly);
     // When the card had the shader for what was left out all along (a new part, drawn with shaders other parts are
     // drawn with), there is nothing to wait for: the frame is drawn again here, whole, instead of the picture
     // missing a turn. While a design is built, a part arrives at most frames.
@@ -4319,14 +4329,25 @@ export class SceneController {
       whole = this.drawWatched(now, frameMs, 0);
     }
     if (!whole) this.shadersHeld ??= now;
+    // Copies to sort again and the scene not drawn (the picture was finished): sorted now. Only a draw of the scene
+    // sorts them (syncBatches), so a sort asked for with the picture finished (a lot left idle that is now to go, the
+    // rounded edges of parts drawn alone) waited for a draw that never came, and the view never went to rest. What a
+    // new lot is drawn with goes to the card now, with nothing waiting on it.
+    if (this.batchesDirty && whole) {
+      this.batchesDirty = false;
+      if (this.sortCopies()) this.pipe.ready(this.scene, this.camera, this.overlay);
+    }
     // the view has had its turn: a picture waiting to be drawn between frames gets a sample
     if (this.shots.length) this.stepShots(now);
   }
 
-  /** Draws a frame of the live view with every draw the card is not ready for left out. False when any was: the frame was not shown. */
-  private drawWatched(now: number, frameMs: number, dt: number): boolean {
+  /**
+   * Draws a frame of the live view with every draw the card is not ready for left out. False when any was: the frame
+   * was not shown. `cameraOnly`: nothing but the camera changed since the last frame (see ShaderGate.begin).
+   */
+  private drawWatched(now: number, frameMs: number, dt: number, cameraOnly = false): boolean {
     let partial = true;
-    this.pipe.frameBegins();
+    this.pipe.frameBegins(cameraOnly);
     try {
       this.draw(now, frameMs, dt);
     } finally {

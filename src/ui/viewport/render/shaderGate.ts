@@ -599,11 +599,12 @@ export class ShaderGate {
 
   /**
    * A frame's drawing starts. Until `end`, a draw the card is not ready for is left out of the frame instead of
-   * being waited for.
+   * being waited for. `same`: nothing but the camera changed since the last frame, so the lights each draw is under
+   * are as they were looked at last (stamp), and are not looked at again: a walk of the whole scene each time.
    */
-  begin() {
+  begin(same = false) {
     if (!this.parallel) return;
-    this.turnNo++;
+    if (!same) this.turnNo++;
     this.prune();
     this.watching = true;
     this.spoiled = false;

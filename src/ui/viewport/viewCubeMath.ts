@@ -16,17 +16,15 @@ export interface CubeFace {
   n: V3;
   u: V3;
   v: V3;
-  /** where the face sits on a CSS cube centred on its origin, before moving out by half the side */
-  css: string;
 }
 
 export const CUBE_FACES: CubeFace[] = [
-  { name: "front", label: "FRONT", axis: "−Y", n: [0, -1, 0], u: [1, 0, 0], v: [0, 0, -1], css: "" },
-  { name: "right", label: "RIGHT", axis: "+X", n: [1, 0, 0], u: [0, 1, 0], v: [0, 0, -1], css: "rotateY(90deg)" },
-  { name: "back", label: "BACK", axis: "+Y", n: [0, 1, 0], u: [-1, 0, 0], v: [0, 0, -1], css: "rotateY(180deg)" },
-  { name: "left", label: "LEFT", axis: "−X", n: [-1, 0, 0], u: [0, -1, 0], v: [0, 0, -1], css: "rotateY(-90deg)" },
-  { name: "top", label: "TOP", axis: "+Z", n: [0, 0, 1], u: [1, 0, 0], v: [0, -1, 0], css: "rotateX(90deg)" },
-  { name: "bottom", label: "BOTTOM", axis: "−Z", n: [0, 0, -1], u: [1, 0, 0], v: [0, 1, 0], css: "rotateX(-90deg)" },
+  { name: "front", label: "FRONT", axis: "−Y", n: [0, -1, 0], u: [1, 0, 0], v: [0, 0, -1] },
+  { name: "right", label: "RIGHT", axis: "+X", n: [1, 0, 0], u: [0, 1, 0], v: [0, 0, -1] },
+  { name: "back", label: "BACK", axis: "+Y", n: [0, 1, 0], u: [-1, 0, 0], v: [0, 0, -1] },
+  { name: "left", label: "LEFT", axis: "−X", n: [-1, 0, 0], u: [0, -1, 0], v: [0, 0, -1] },
+  { name: "top", label: "TOP", axis: "+Z", n: [0, 0, 1], u: [1, 0, 0], v: [0, -1, 0] },
+  { name: "bottom", label: "BOTTOM", axis: "−Z", n: [0, 0, -1], u: [1, 0, 0], v: [0, 1, 0] },
 ];
 
 /** The direction looked from at cell (i, j) of a face: i across (-1 left, 0 middle, 1 right), j down (-1 top, 1 bottom). */
@@ -53,21 +51,74 @@ export function dirName(d: V3): string {
   return words.join(" ");
 }
 
-// the model's axes (Z up) to the cube's CSS axes (x right, y down, z out of the screen) when it shows its front
-const B = new THREE.Matrix4().set(1, 0, 0, 0, 0, 0, -1, 0, 0, -1, 0, 0, 0, 0, 0, 1);
-const FLIP_Y = new THREE.Matrix4().makeScale(1, -1, 1);
-
-/** The cube's CSS transform for a camera orientation: the model's axes as the camera sees them, with y pointing down. */
-export function cubeMatrix(q: THREE.Quaternion, out = new THREE.Matrix4()): THREE.Matrix4 {
-  const view = new THREE.Matrix4().makeRotationFromQuaternion(q).transpose();
-  return out.copy(FLIP_Y).multiply(view).multiply(B);
+/** A face as it lands on the screen: the 2D transform (a, b, c, d, e, f, as a canvas takes it) from the face's own
+ * coordinates (across and down from its centre, half a side each way) to the screen about the cube's centre, y down,
+ * and how squarely it faces the screen (it shows above 0). */
+export interface FaceOnScreen {
+  face: CubeFace;
+  m: [number, number, number, number, number, number];
+  facing: number;
 }
 
-/** A matrix as a CSS matrix3d() (both are column-major). */
-export const cssMatrix = (m: THREE.Matrix4) => `matrix3d(${m.elements.map((v) => (Math.abs(v) < 1e-9 ? 0 : +v.toFixed(6))).join(",")})`;
+const toView = new THREE.Quaternion();
+const w = new THREE.Vector3();
 
-/** The model's axes to the cube's CSS axes, for placing things on the cube. */
-export const toCss = (w: V3): V3 => [w[0], -w[2], -w[1]];
+/** Where each face lands for a camera orientation, the cube drawn flat (no perspective) with half a side `half`. */
+export function facesOnScreen(q: THREE.Quaternion, half: number): FaceOnScreen[] {
+  toView.copy(q).invert();
+  return CUBE_FACES.map((face) => {
+    const u = w.set(...face.u).applyQuaternion(toView);
+    const [a, b] = [u.x, -u.y];
+    const v = w.set(...face.v).applyQuaternion(toView);
+    const [c, d] = [v.x, -v.y];
+    const n = w.set(...face.n).applyQuaternion(toView);
+    return { face, m: [a, b, c, d, half * n.x, -half * n.y], facing: n.z };
+  });
+}
+
+/** A point of the model about the cube's centre as the camera sees it: right, down the screen, and towards the viewer. */
+export function onScreen(p: V3, q: THREE.Quaternion): V3 {
+  const v = w.set(...p).applyQuaternion(toView.copy(q).invert());
+  return [v.x, -v.y, v.z];
+}
+
+/** The cell of the face showing under a point (about the cube's centre, y down): across and down as cellDir() takes
+ * them, the strips round the edge `rim` wide. Null off the cube. */
+export function cellAt(faces: FaceOnScreen[], x: number, y: number, half: number, rim: number): { face: CubeFace; i: number; j: number } | null {
+  for (const { face, m, facing } of faces) {
+    if (facing <= 0.01) continue;
+    const [a, b, c, d, e, f] = m;
+    const det = a * d - b * c;
+    if (Math.abs(det) < 1e-6) continue;
+    const s = (d * (x - e) - c * (y - f)) / det,
+      t = (a * (y - f) - b * (x - e)) / det;
+    if (Math.abs(s) > half || Math.abs(t) > half) continue;
+    const k = (r: number) => (r < rim - half ? -1 : r > half - rim ? 1 : 0);
+    return { face, i: k(s), j: k(t) };
+  }
+  return null;
+}
+
+/** Whether the cube hides a point of the model (about its centre), looked at from `toViewer`: what lies between it and
+ * the viewer. */
+export function behindCube(p: V3, toViewer: THREE.Vector3, half: number): boolean {
+  let near = 0,
+    far = Infinity;
+  for (let k = 0; k < 3; k++) {
+    const o = p[k],
+      dk = toViewer.getComponent(k);
+    if (Math.abs(dk) < 1e-9) {
+      if (o < -half || o > half) return false;
+      continue;
+    }
+    const t1 = (-half - o) / dk,
+      t2 = (half - o) / dk;
+    near = Math.max(near, Math.min(t1, t2));
+    far = Math.min(far, Math.max(t1, t2));
+    if (near > far) return false;
+  }
+  return true;
+}
 
 function snap(v: THREE.Vector3): V3 {
   const a = [Math.abs(v.x), Math.abs(v.y), Math.abs(v.z)];

@@ -114,7 +114,9 @@ node bench/ui.cjs http://localhost:5302/ bench/designs/robot-dog.kerf ui.json ne
 what kept it awake when it did not; `photoreal.cjs` does the same. `CPUPROFILE=<a,b,...>` profiles the page while each
 of those opens (a tab's id, `settings`, `commandbar`) or over all the keys typed (`keys`): each profile is saved beside
 the results (open it in the browser's DevTools, Performance) and put after the account by function, with its longest
-busy stretches (`STRETCH=<ms>`, 30). Profiling slows the page: time without it.
+busy stretches (`STRETCH=<ms>`, 30). Profiling slows the page: time without it. `KEYTRACE=1` traces all the keys
+typed and puts where the page's threads spent their time, by name, a key (script, laying out, painting and layering the
+page, the graphics card's threads), after the keys' timings.
 
 ## What a shader costs to build
 

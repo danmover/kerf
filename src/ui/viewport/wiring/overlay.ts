@@ -214,9 +214,10 @@ export class WiringOverlay implements SceneOverlay {
     this.tint = tint;
     for (const o of this.wires.values()) {
       const c = tint?.(o.w.id) ?? null;
+      // (its wires' own colours or not is another shader; a colour alone is not)
+      if (o.cableMat.vertexColors !== !c) o.cableMat.needsUpdate = true;
       o.cableMat.vertexColors = !c;
       o.cableMat.color.set(c ?? "#ffffff");
-      o.cableMat.needsUpdate = true;
     }
     this.applyLook();
     this.host.requestRender();
@@ -548,6 +549,11 @@ export class WiringOverlay implements SceneOverlay {
       for (const g of o.plugs) g.visible = shown;
       for (const mk of o.marks) mk.visible = shown && this.picked === o.w.id;
       for (const m of o.mats) {
+        // Readied again (a shader looked up afresh at its next draw) only when see-through comes or goes: that is
+        // another shader, while the rest is not (three.js sees to another number of planes cutting it by itself).
+        // Each cable has materials of its own, so readying every one again at every look (a hover, a pick, the
+        // wiring view opening) held the page up for a tenth of a second on the robot dog's harness each time.
+        if (m.transparent !== dim) m.needsUpdate = true;
         m.transparent = dim;
         m.opacity = dim ? DIM : 1;
         m.depthWrite = !dim;
@@ -557,7 +563,6 @@ export class WiringOverlay implements SceneOverlay {
           else m.emissive.setRGB(0.05, 0.05, 0.06);
         } else m.emissive.setRGB(0, 0, 0);
         m.clippingPlanes = this.planes;
-        m.needsUpdate = true;
       }
       for (const sg of o.segs) sg.cable.renderOrder = dim ? 2 : 0;
     }

@@ -1,4 +1,5 @@
-// A CPU profile of the page (Chrome's Profiler, through CDP) put as text, for the benches (measure.cjs, ui.cjs).
+// A CPU profile of the page (Chrome's Profiler, through CDP) put as text, and where a trace's time went on the page's
+// threads, for the benches (measure.cjs, ui.cjs).
 
 /**
  * A CPU profile as text: the time by function over all of it, and its longest stretches without a break, each with
@@ -37,4 +38,119 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
     long.map((r) => ` == at ${(r.a / 1e6).toFixed(2)} s, ${Math.round((r.b - r.a) / 1000)} ms\n${account(r.ss, top)}`).join('\n');
 }
 
-module.exports = { busiest };
+/**
+ * Reads a trace's events a piece at a time as they stream in (a long turn's trace is more than one string can hold),
+ * handing each event object to `onEvent`: call the result with each piece of the trace's text in turn.
+ */
+function eventReader(onEvent) {
+  const stack = [];
+  let inStr = false, esc = false, collecting = false, parts = [], depth = 0;
+  return (chunk) => {
+    let from = collecting ? 0 : -1;
+    for (let i = 0; i < chunk.length; i++) {
+      const c = chunk.charCodeAt(i);
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === 92) esc = true;
+        else if (c === 34) inStr = false;
+        continue;
+      }
+      if (c === 34) inStr = true;
+      else if (c === 123 || c === 91) {
+        // an event: an object straight in the list of events (the trace a list, or {"traceEvents": [...]})
+        if (!collecting && c === 123 && stack.length && stack.length <= 2 && stack[stack.length - 1] === 91) {
+          collecting = true;
+          from = i;
+          depth = stack.length;
+        }
+        stack.push(c);
+      } else if (c === 125 || c === 93) {
+        stack.pop();
+        if (collecting && stack.length === depth) {
+          parts.push(chunk.slice(from, i + 1));
+          const text = parts.join('');
+          parts = [];
+          collecting = false;
+          from = -1;
+          try { onEvent(JSON.parse(text)); } catch {}
+        }
+      }
+    }
+    if (collecting) parts.push(chunk.slice(from));
+  };
+}
+
+/** The events busyOf reads, each cut down to what it reads of it. */
+function busyEvents() {
+  const events = [];
+  const read = eventReader((e) => {
+    if (e.ph === 'M' ? e.name === 'thread_name' : e.ph === 'X' || e.ph === 'B' || e.ph === 'E') events.push({ ph: e.ph, name: e.name, ts: e.ts, dur: e.dur, pid: e.pid, tid: e.tid, args: e.ph === 'M' ? e.args : undefined });
+  });
+  return { events, read };
+}
+
+function busyOf(raw, frames) {
+  const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  const events = Array.isArray(parsed) ? parsed : parsed.traceEvents;
+  const names = new Map();
+  for (const e of events) if (e.ph === 'M' && e.name === 'thread_name') names.set(`${e.pid}:${e.tid}`, e.args?.name ?? '');
+  const want = ['CrRendererMain', 'CrGpuMain', 'VizCompositorThread'];
+  const by = new Map();
+  // a begun span ('B') ends at the next 'E' of its thread
+  const open = new Map();
+  for (const e of events) {
+    const k = `${e.pid}:${e.tid}`;
+    const n = names.get(k);
+    if (!want.includes(n)) continue;
+    let x = null;
+    if (e.ph === 'X' && e.dur > 0) x = { name: e.name, a: e.ts, b: e.ts + e.dur };
+    else if (e.ph === 'B') { if (!open.has(k)) open.set(k, []); open.get(k).push(e); }
+    else if (e.ph === 'E') { const b = open.get(k)?.pop(); if (b && e.ts > b.ts) x = { name: b.name, a: b.ts, b: e.ts }; }
+    if (!x) continue;
+    if (!by.has(k)) by.set(k, { name: n, spans: [], view: [], swap: [], all: [] });
+    const t = by.get(k);
+    t.spans.push([x.a, x.b]);
+    t.all.push(x);
+    if (x.name === 'FireAnimationFrame') t.view.push([x.a, x.b]);
+    if (n !== 'CrRendererMain' && /swap|present/i.test(x.name)) t.swap.push([x.a, x.b]);
+  }
+  // overlapping (nested) spans counted once
+  const union = (spans) => {
+    spans.sort((a, b) => a[0] - b[0]);
+    let total = 0, end = -Infinity, start = 0;
+    for (const [a, b] of spans) {
+      if (a > end) { if (end > start) total += end - start; start = a; end = b; } else if (b > end) end = b;
+    }
+    if (end > start) total += end - start;
+    return total / 1000;
+  };
+  // each span's time less the spans within it, by name: where the time went (a task's own name for what is in no span)
+  const selfByName = (all) => {
+    all.sort((x, y) => x.a - y.a || y.b - x.b);
+    const self = new Map();
+    const stack = [];
+    for (const x of all) {
+      while (stack.length && stack[stack.length - 1].b <= x.a) stack.pop();
+      x.self = x.b - x.a;
+      const up = stack[stack.length - 1];
+      if (up) up.self -= Math.min(x.b, up.b) - x.a;
+      stack.push(x);
+    }
+    for (const x of all) self.set(x.name, (self.get(x.name) || 0) + Math.max(0, x.self));
+    return self;
+  };
+  const out = {};
+  for (const n of want) {
+    // the busiest thread of that name (a second renderer or a spare thread is idle)
+    const ts = [...by.values()].filter((t) => t.name === n).map((t) => ({ t, busy: union(t.spans), view: union(t.view), swap: union(t.swap) })).sort((a, b) => b.busy - a.busy);
+    if (!ts.length) continue;
+    const per = (ms) => +(ms / Math.max(1, frames)).toFixed(2);
+    out[n] = { busyMsAFrame: per(ts[0].busy), ...(n === 'CrRendererMain' ? { viewFramesMsAFrame: per(ts[0].view) } : { swapAndPresentMsAFrame: per(ts[0].swap) }) };
+    // what a frame's time on the thread was spent in, the 14 largest (ms a frame)
+    const self = [...selfByName(ts[0].t.all)].sort((x, y) => y[1] - x[1]).slice(0, 14);
+    out[n].byName = Object.fromEntries(self.map(([name, us]) => [name, per(us / 1000)]));
+  }
+  return out;
+}
+
+module.exports = { busiest, eventReader, busyEvents, busyOf };

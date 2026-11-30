@@ -4,7 +4,7 @@
 // opens the full tab behind it. Selecting a part adds a card for that part
 // with a peek at its code, so the design file is never more than a click away.
 
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useDesign, meshes } from "../core/engine";
 import { useView, revealSpan } from "../app/view";
 import { useProject, previewSource, endPreview, restoreVersion } from "../app/project";
@@ -386,52 +386,58 @@ function useStats(only?: (p: EvalPart) => boolean) {
 
 const n3 = (v: number[], d = 1) => v.map((x) => (Math.abs(x) < 5e-4 ? 0 : +x.toFixed(d))).join(", ");
 
-/** Centre of mass, principal moments and axes, and the inertia tensor, folded away until asked for. */
+/**
+ * Centre of mass, principal moments and axes, and the inertia tensor, folded away until asked for, and only worked out
+ * then: it goes over every point of every solid, which on a large design held up the overview opening by a tenth of a
+ * second (the robot dog's 560 parts).
+ */
 function MassProps({ only }: { only?: (p: EvalPart) => boolean }) {
   const model = useDesign((s) => s.model);
   const meshVersion = useDesign((s) => s.meshVersion);
-  const mp = useMemo(
-    () =>
-      model
-        ? massProperties(
-            model,
-            (h) => {
-              const e = meshes.get(h);
-              return e ? { mesh: e.preview ?? e.final, volume: e.volume } : undefined;
-            },
-            only,
-          )
-        : null,
+  const [open, setOpen] = useState(false);
+  const solidOf = (h: string) => {
+    const e = meshes.get(h);
+    return e ? { mesh: e.preview ?? e.final, volume: e.volume } : undefined;
+  };
+  // whether there is a solid to work them out for
+  const any = useMemo(
+    () => !!model?.parts.some((p) => !p.hidden && (!only || only(p)) && !!solidOf(p.hash)?.mesh),
     [model, meshVersion, only], // eslint-disable-line react-hooks/exhaustive-deps
   );
-  if (!mp?.solids) return null;
+  const mp = useMemo(
+    () => (open && any && model ? massProperties(model, solidOf, only) : null),
+    [open, any, model, meshVersion, only], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  if (!any) return null;
   const kg = (x: number) => x / 1000;
-  const I = mp.inertia.map(kg);
+  const I = mp?.inertia.map(kg) ?? [];
   const d = (x: number) => (x >= 100 ? 0 : x >= 1 ? 2 : 4);
   return (
-    <details className="ov-massprops">
+    <details className="ov-massprops" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>mass properties</summary>
-      <dl className="mono">
-        <dt>centre of mass</dt>
-        <dd>({n3(mp.com)}) mm</dd>
-        <dt>principal moments</dt>
-        <dd>{mp.principal.moments.map((x) => +kg(x).toFixed(d(kg(x)))).join(", ")} kg·mm²</dd>
-        {mp.principal.axes.map((a, k) => (
-          <div key={k} style={{ display: "contents" }}>
-            <dt>axis {k + 1}</dt>
-            <dd>({n3(a, 3)})</dd>
-          </div>
-        ))}
-        <dt>radii of gyration</dt>
-        <dd>{n3(mp.gyration)} mm</dd>
-        <dt title="About the centre of mass, along the world axes; off-diagonal terms are −∫xy dm">inertia tensor</dt>
-        <dd>
-          Ixx {+I[0].toFixed(d(Math.abs(I[0])))}, Iyy {+I[4].toFixed(d(Math.abs(I[4])))}, Izz {+I[8].toFixed(d(Math.abs(I[8])))}
-          <br />
-          Ixy {+I[1].toFixed(d(Math.abs(I[1])))}, Iyz {+I[5].toFixed(d(Math.abs(I[5])))}, Ixz {+I[2].toFixed(d(Math.abs(I[2])))} kg·mm²
-        </dd>
-      </dl>
-      {mp.pending > 0 && <div className="dim">{mp.pending} still building</div>}
+      {mp && mp.solids > 0 && (
+        <dl className="mono">
+          <dt>centre of mass</dt>
+          <dd>({n3(mp.com)}) mm</dd>
+          <dt>principal moments</dt>
+          <dd>{mp.principal.moments.map((x) => +kg(x).toFixed(d(kg(x)))).join(", ")} kg·mm²</dd>
+          {mp.principal.axes.map((a, k) => (
+            <div key={k} style={{ display: "contents" }}>
+              <dt>axis {k + 1}</dt>
+              <dd>({n3(a, 3)})</dd>
+            </div>
+          ))}
+          <dt>radii of gyration</dt>
+          <dd>{n3(mp.gyration)} mm</dd>
+          <dt title="About the centre of mass, along the world axes; off-diagonal terms are −∫xy dm">inertia tensor</dt>
+          <dd>
+            Ixx {+I[0].toFixed(d(Math.abs(I[0])))}, Iyy {+I[4].toFixed(d(Math.abs(I[4])))}, Izz {+I[8].toFixed(d(Math.abs(I[8])))}
+            <br />
+            Ixy {+I[1].toFixed(d(Math.abs(I[1])))}, Iyz {+I[5].toFixed(d(Math.abs(I[5])))}, Ixz {+I[2].toFixed(d(Math.abs(I[2])))} kg·mm²
+          </dd>
+        </dl>
+      )}
+      {mp && mp.pending > 0 && <div className="dim">{mp.pending} still building</div>}
     </details>
   );
 }

@@ -1,9 +1,10 @@
 // The view cube: every face, edge and corner looks from its own direction, each face reads the right way up when
-// looked at square on, and the arrows beside it step round to the faces to either side.
+// looked at square on, the pointer finds the cell under it, and the arrows beside it step round to the faces to
+// either side.
 
 import { describe, expect, it } from "vitest";
 import * as THREE from "three";
-import { CUBE_FACES, cellDir, cubeMatrix, dirKey, dirName, faceFor, squareOn, toCss, type V3 } from "../src/ui/viewport/viewCubeMath";
+import { CUBE_FACES, behindCube, cellAt, cellDir, dirKey, dirName, faceFor, facesOnScreen, onScreen, squareOn, type V3 } from "../src/ui/viewport/viewCubeMath";
 
 /** the camera's orientation looking at the origin from a direction, Z up, as the viewport's presets set it */
 function cameraFrom(d: V3): THREE.Quaternion {
@@ -14,17 +15,6 @@ function cameraFrom(d: V3): THREE.Quaternion {
   cam.position.copy(v.normalize().multiplyScalar(100));
   cam.lookAt(0, 0, 0);
   return cam.quaternion.clone();
-}
-
-/** a face's CSS rotation (the rotateX()/rotateY() it is placed with), as the CSS transforms spec writes the matrices */
-function cssRotation(css: string): THREE.Matrix4 {
-  const m = new THREE.Matrix4();
-  const r = /rotate([XY])\((-?\d+)deg\)/.exec(css);
-  if (!r) return m;
-  const a = (+r[2] * Math.PI) / 180,
-    c = Math.round(Math.cos(a)),
-    s = Math.round(Math.sin(a));
-  return r[1] === "X" ? m.set(1, 0, 0, 0, 0, c, -s, 0, 0, s, c, 0, 0, 0, 0, 1) : m.set(c, 0, s, 0, 0, 1, 0, 0, -s, 0, c, 0, 0, 0, 0, 1);
 }
 
 const round = (v: THREE.Vector3): V3 => [Math.round(v.x) || 0, Math.round(v.y) || 0, Math.round(v.z) || 0];
@@ -47,25 +37,59 @@ describe("view cube", () => {
     expect(faceFor([1, -1, 0])).toBeNull();
   });
 
-  it("places each face where its directions say, and reads it the right way up square on", () => {
+  it("reads each face from outside unmirrored, and the right way up square on", () => {
     for (const f of CUBE_FACES) {
-      // the face's own right, down and outward directions on the CSS cube, back in the model's axes
-      const R = cssRotation(f.css);
-      const axis = (x: number, y: number, z: number) => round(new THREE.Vector3(...toCss(round(new THREE.Vector3(x, y, z).applyMatrix4(R)))));
-      expect(axis(1, 0, 0), `${f.name} right`).toEqual(f.u);
-      expect(axis(0, 1, 0), `${f.name} down`).toEqual(f.v);
-      expect(axis(0, 0, 1), `${f.name} outward`).toEqual(f.n);
-      // looked at from straight in front of it, the face shows unturned and unmirrored
-      const onScreen = cubeMatrix(cameraFrom(f.n)).multiply(R);
-      const e = onScreen.elements;
-      for (const [k, want] of [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1].entries()) expect(e[k], `${f.name} [${k}]`).toBeCloseTo(want, 3);
+      // right, down and outward-into-the-screen make a right-handed set: the face is not drawn mirrored
+      const u = new THREE.Vector3(...f.u),
+        v = new THREE.Vector3(...f.v);
+      expect(round(u.clone().cross(v)), f.name).toEqual(f.n.map((x) => -x || 0));
+      // looked at from straight in front of it, the face fills the cube's square unturned, at its centre
+      const shown = facesOnScreen(cameraFrom(f.n), 25).find((s) => s.face.name === f.name)!;
+      expect(shown.facing, f.name).toBeCloseTo(1, 3);
+      for (const [k, want] of [1, 0, 0, 1, 0, 0].entries()) expect(shown.m[k], `${f.name} [${k}]`).toBeCloseTo(want, k < 4 ? 3 : 1);
     }
   });
 
   it("turns with the camera: the iso view shows the front, right and top", () => {
-    const m = cubeMatrix(cameraFrom([0.9, -1.25, 0.85]));
-    const facing = CUBE_FACES.filter((f) => new THREE.Vector3(0, 0, 1).applyMatrix4(cssRotation(f.css)).applyMatrix4(m).z > 0).map((f) => f.name);
-    expect(facing.sort()).toEqual(["front", "right", "top"]);
+    const q = cameraFrom([0.9, -1.25, 0.85]);
+    expect(facesOnScreen(q, 25).filter((s) => s.facing > 0).map((s) => s.face.name).sort()).toEqual(["front", "right", "top"]);
+    // the model's up is up the screen, and its right runs right
+    const top = onScreen([0, 0, 25], q),
+      right = onScreen([25, 0, 0], q);
+    expect(top[1]).toBeLessThan(0);
+    expect(right[0]).toBeGreaterThan(0);
+  });
+
+  it("finds the cell under the pointer, on whichever face shows there", () => {
+    const iso = facesOnScreen(cameraFrom([0.9, -1.25, 0.85]), 25);
+    // straight through the middle lands near the corner the three faces share
+    const mid = cellAt(iso, 0, 0, 25, 11)!;
+    expect(dirName(cellDir(mid.face, mid.i, mid.j))).toBe("top front right");
+    // the middle of each face showing is that face, its edges' middles the edges
+    for (const s of iso.filter((s) => s.facing > 0)) {
+      const [, , , , e, f] = s.m;
+      const at = cellAt(iso, e, f, 25, 11)!;
+      expect(at.face.name).toBe(s.face.name);
+      expect([at.i, at.j]).toEqual([0, 0]);
+    }
+    // square on to the front, its top edge's strip and its corner square
+    const front = facesOnScreen(cameraFrom([0, -1, 0]), 25);
+    expect(cellAt(front, 0, -20, 25, 11)).toMatchObject({ i: 0, j: -1 });
+    expect(dirName(cellDir(cellAt(front, 0, -20, 25, 11)!.face, 0, -1))).toBe("top front");
+    expect(cellAt(front, 20, 20, 25, 11)).toMatchObject({ i: 1, j: 1 });
+    expect(cellAt(front, 30, 0, 25, 11)).toBeNull();
+  });
+
+  it("knows what the cube hides", () => {
+    // from the front, what is right behind it is hidden; what is in front of it, or off to the side, is not
+    const toViewer = new THREE.Vector3(0, -1, 0);
+    expect(behindCube([0, 40, 0], toViewer, 25)).toBe(true);
+    expect(behindCube([0, -40, 0], toViewer, 25)).toBe(false);
+    expect(behindCube([40, 40, 0], toViewer, 25)).toBe(false);
+    // the X letter, past the cube along X, is hidden only looking at the cube from beyond the far end
+    const xTip: V3 = [41, -26.5, -26.5];
+    expect(behindCube(xTip, new THREE.Vector3(...([0.9, -1.25, 0.85] as V3)).normalize(), 25)).toBe(false);
+    expect(behindCube(xTip, new THREE.Vector3(-1, 0.15, 0.15).normalize(), 25)).toBe(true);
   });
 
   it("knows the face looked at square on, and the faces to step to", () => {

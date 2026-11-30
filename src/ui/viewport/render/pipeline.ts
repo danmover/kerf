@@ -1117,10 +1117,11 @@ export class RenderPipeline {
 
   /**
    * A frame of the live view is about to be drawn. Until frameDrawn(), a draw the card has not built the shader for
-   * is left out of the frame instead of being waited for, and built on the side.
+   * is left out of the frame instead of being waited for, and built on the side. `cameraOnly`: nothing but the camera
+   * changed since the last frame (see ShaderGate.begin).
    */
-  frameBegins() {
-    this.shaderGate().begin();
+  frameBegins(cameraOnly = false) {
+    this.shaderGate().begin(cameraOnly);
   }
 
   /** True when the frame being drawn has had a draw left out: it is not a whole picture, and is not to be shown. */
