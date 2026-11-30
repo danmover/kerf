@@ -1,0 +1,835 @@
+design "Desktop Robot Arm"
+note "A desktop pick-and-place arm on a 12 mm plywood board: base yaw, shoulder, elbow and wrist pitch, and a two-jaw geared gripper. It reaches about 300 mm from the base axis and lifts about 200 g. An Arduino Nano runs it: type commands (fwd, back, up, down, left, right, grab, release, goto x y z), jog it from a two-stick pendant, record points and play them back, or run the built-in pick-and-place program. The firmware works out the joint angles itself (inverse kinematics) and keeps the gripper pointing straight down, so every move is a straight line of the grip point."
+note "Every joint has a servo on one side and a 608 ball bearing on the other, so no servo carries the arm's weight on its spline. The base servo turns the turntable through a pair of printed 32-tooth gears; the turntable runs on two 608s clamped to a fixed M8 bolt, 35 mm apart, which take the arm's tipping load. The shoulder, elbow and wrist bearings each run on an M8 hex bolt that is clamped to the link it belongs to by a nyloc nut. Servos alternate sides (shoulder and wrist splines to -Y, elbow to +Y) so the arm balances side to side."
+note "Servos: DFRobot 35 kg·cm (SER0064) at the shoulder, 20 kg·cm (SER0063) at the base and elbow, MG90D metal-gear micros at the wrist and the gripper. The three big servos take DFRobot's 25-tooth aluminium disc horns (FIT0037), screwed to the links with M3 screws into the horns' tapped holes; the MG90Ds use the round horn in their bag, screwed to the links with its own small self-tapping screws. Everything runs from a 12 V 5 A plug-in supply: a Pololu 6 V 5.5 A regulator feeds the servos through the e-stop's normally closed contact, and the Nano runs straight off the 12 V so it stays up to report a stop."
+note "Print (Bambu X2D): structural parts in PETG-CF (hardened nozzle, 0.2 mm layers, 4 walls, 40 % gyroid), the gripper pads in TPU 95A. Every part prints flat on a face with no supports. The 608 seats printed with their axis vertical are 22.16 mm, the two printed lying down (the hand's) 22.27 mm with a bridged top, as on the jet-vane rig's seats."
+note "Fasteners: M4 and M8 from Bunnings (socket screws, hex bolts, nylocs, washers); M2 and M3 screws, nuts and the brass heat-set inserts from assortment kits on Amazon AU (fasteners.csv lists every one). The servos' own screws are not used except the MG90Ds' horn screws."
+
+brief {
+  purpose: "A desktop robot arm that picks things up and puts them down where it is told: jog it forward, back, up, down, left and right, grab and release, from typed commands or a two-stick pendant, record moves and play them back, all on an Arduino"
+  setting: "Indoors on a desk or workbench, built and programmed by a maker; people stand beside it while it moves"
+  priorities: ["reaches about 300 mm and lifts about 200 g", "every joint carried on a bearing, not on a servo's spline", "prints on the X2D with no supports", "parts from Australian shops and Bunnings", "around AU$300 all up", "safe: an e-stop that cuts the servos' power in hardware", "easy to calibrate and to program"]
+  look: "Clean open mechanism: matte carbon-black PETG-CF links on a pale plywood board, silver servo horns, black socket screws, a red e-stop on the control box"
+
+  temp: 10C .. 35C
+  outdoor: false
+
+  process: mfg.fdm(build: Z, bed: (256, 256, 256))
+  material: "PETG CF"
+  quantity: 1
+  build_volume: (256, 256, 256)
+
+  use pick "Picks a block up off the board and sets it down somewhere else, from its built-in program" { on: jaw_a }
+  use jog "Jogs from typed commands and from the pendant's two sticks, and records and plays back points" { on: hand }
+  use carry "Holds 200 g at full reach without a servo past its torque" { on: upper_l }
+  use safe "Stops and lets go when the e-stop is pressed, and refuses moves it cannot make" { on: turntable }
+
+  given servo_big = 28.8kgcm "DFRobot SER0064 stall torque at 6 V (Little Bird listing)"
+  given servo_mid = 16.5kgcm "DFRobot SER0063 stall torque at 6 V (Little Bird listing)"
+  given servo_micro = 2.4kgcm "MG90D stall torque at 6 V (Adafruit 1143)"
+  given horn_circle = 14mm "FIT0037 disc horn: its four M3 tapped holes taken as on a 14 mm circle at 90° (the listing gives M3 and a 20 mm disc; measure yours)" assumed
+
+  reference shoulder "DFRobot 35 kg·cm IP54 metal-gear digital servo, 180° (Little Bird SER0064)" { url: "https://littlebirdelectronics.com.au/products/high-torque-waterproof-metal-gear-digital-servo-35kg-180-ip54" }
+  reference servo20 "DFRobot 20 kg·cm IP54 metal-gear digital servo, 180° (Little Bird SER0063)" { url: "https://littlebirdelectronics.com.au/products/high-torque-waterproof-metal-gear-digital-servo-20kg-180-ip54" }
+  reference micro "MG90D high-torque metal-gear micro servo (Core Electronics ADA1143)" { url: "https://core-electronics.com.au/micro-servo-high-torque-metal-gear.html" }
+  reference horn "DFRobot metal disc servo horn, 25 T (Core Electronics FIT0037)" { url: "https://core-electronics.com.au/metal-servo-horn.html" }
+  reference reg "Pololu 6 V 5.5 A step-down regulator D36V50F6 (Core Electronics)" { url: "https://core-electronics.com.au/pololu-6v-5-5a-step-down-voltage-regulator-d36v50f6.html" }
+  reference estop "Jaycar SP0786 latching emergency stop, 1 NC + 1 NO" { url: "https://www.jaycar.com.au/latching-emergency-stop-switch/p/SP0786" }
+
+  assume "Printed PETG-CF at 4 walls and 40 % gyroid comes out about 0.75 of solid density; the servo torques in the simulations use the parts' mass properties at that density"
+  assume "The servos' case, tab and spline sizes are the usual standard and MG90 sizes, not published for these exact ones: measure one of each before printing the parts that hold them"
+}
+
+// ── Arm geometry ─────────────────────────────────────────
+param l1 = 140mm range 120 .. 160 "Upper arm: shoulder axis to elbow axis"
+param l2 = 140mm range 120 .. 160 "Forearm: elbow axis to wrist axis"
+let sh_z  = 120                        // shoulder axis height above the board
+let el_z  = sh_z + l1                  // elbow axis (design pose: upper arm straight up)
+let wr_x  = l2                         // wrist axis (design pose: forearm straight out along +X)
+let pz_g  = 215.5                      // gripper jaw pivots
+let grip_z = 184.5                     // the grip point at the design pose (middle of the pads)
+let tool  = el_z - grip_z              // wrist axis to grip point
+let t_pl  = 5                          // link plate thickness
+let brg_up   = 22.16                   // 608 seat printed with its axis vertical
+let brg_side = 22.27                   // 608 seat printed lying down
+let m8c   = 8.4
+let m4c   = 4.5
+let m3c   = 3.4
+let lidc  = 4                          // lid screw holes: room for the four holes to line up after shrink
+// horns, from the spline's face: the top of the horn's web (where its centre screw's head sits); for the MG90D's
+// cross horn, the underside of its arms (where a part that captures the horn starts)
+let hz    = 6.95
+let hp    = 5.35
+let hh    = horn_circle / 2 * 0.7071   // the FIT0037's four tapped holes, at 45° on their circle
+let cg    = 1.5                        // thin collars on the bearing stubs
+
+// Y stack (every link's faces), worked out from the servos' tab heights and the bearing stacks
+let sv_sh = -23                        // shoulder servo's spline face (spline to -Y)
+let ul1   = sv_sh - hz                 // upper arm, left plate: inner face, on the shoulder horn
+let ul0   = ul1 - t_pl                 // ... outer face
+let ur0   = -ul1                       // upper arm, right plate: inner face
+let ur1   = -ul0                       // ... outer face
+let chl0  = sv_sh + 13.5               // shoulder bracket's -Y cheek: the servo's tabs sit on this face
+let chl1  = chl0 + 5
+let chr0  = ur0 + 8 + cg               // +Y cheek: past the bearing (ur0 + 1 .. ur0 + 8) and a collar
+let chr1  = chr0 + 6
+let sv_el = ur1 + 13.5                 // elbow servo's spline face (spline to +Y)
+let fr0   = sv_el + hz                 // forearm, right plate: on the elbow horn
+let fr1   = fr0 + t_pl
+let fl1   = ul0 - 3 - cg               // forearm, left plate: inner face (its bearing boss stops a collar short of the upper arm)
+let fl0   = fl1 - t_pl                 // ... outer face
+let sv_wr = fl0 + 0.5                  // wrist servo's spline face (spline to -Y): its tabs on the plate's inner face
+let hl1   = sv_wr - hp                 // hand, left wall: inner face, its pocket round the wrist horn's arms
+let hl0   = hl1 - t_pl
+let hr0   = fr0 - 9                    // hand, right wall: the wrist bearing's seat (hr0 .. hr0 + 7)
+let hr1   = hr0 + 7                    // ... its outer face, a 2 mm collar short of the forearm
+
+// ── Base board: 12 mm plywood ────────────────────────────
+let ply_t = 12
+part board {
+  label: "Base board: 12 mm plywood, 510 x 360 (Bunnings cuts it)"
+  color: #d8bd92
+  material: "Wood"
+  group: "Base"
+  process: false
+  held: "stands on the desk on four 20 mm stick-on rubber feet"
+  body box(510, 360, ply_t, at: (45, 0, -ply_t), r: 4)
+  // holes for the base's four screws and the control box's four (heads underneath), and clear holes under the axle's
+  // head and the base servo's long screws so a key reaches them from below
+  for p in [(-92, 28), (-92, -28), (22, 28), (22, -28), (-196, 12), (-196, -12), (-134, 30), (-134, -30)] { cut cylinder(d: m4c, h: ply_t + 2, at: (p.x, p.y, -ply_t - 1)) as screw_holes }
+  cut cylinder(d: 22, h: ply_t + 2, at: (0, 0, -ply_t - 1)) as axle_hole
+  for p in [(-82.95, 5), (-82.95, -5), (-33.45, 5), (-33.45, -5)] { cut cylinder(d: 10, h: ply_t + 2, at: (p.x, p.y, -ply_t - 1)) as key_holes }
+}
+
+// ── Base: the axle post and the base servo's tub, one print ──
+part base {
+  label: "Base"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Base"
+  process: mfg.fdm(build: Z, bed: (256, 256, 256), bridge: 25)
+  held: "four M4 x 25 socket screws up through the board, nylocs inside"
+  body box(130, 72, 6, at: (-35, 0, 0), r: 8) as base_floor
+  add cylinder(d: 24, h: 17.5, at: (0, 0, 0)) as post
+  add cylinder(d: 11, h: 2.01, at: (0, 0, 17.49)) as land
+  cut cylinder(d: m8c, h: 20, at: (0, 0, -0.5)) as axle_bore
+  cut extrude(rotate(ngon(6, af: 13.3), 30), 5.6, at: (0, 0, -0.01)) as head_pocket
+  // the tub round the base servo: its tabs sit on the end walls, the case hangs between them
+  add box(12, 30, 34.01, at: (-85, 0, 5.99)) as end_a
+  add box(12, 30, 34.01, at: (-31.5, 0, 5.99)) as end_b
+  for s in [1, -1] { add box(65.5, 4, 34.01, at: (-58.25, s * 13, 5.99)) as sides }
+  cut box(41.6, 22, 40, at: (-58.2, 0, 6)) as servo_well
+  // the base servo's four M4 x 50s come up from under the floor through the end walls, heads in counterbores
+  for p in [(-82.95, 5), (-82.95, -5), (-33.45, 5), (-33.45, -5)] {
+    cut cylinder(d: m4c, h: 42, at: (p.x, p.y, -1)) as tab_bolt_holes
+    cut cylinder(d: 8, h: 4.51, at: (p.x, p.y, -0.01)) as tab_bolt_cbores
+  }
+  // the servo's lead leaves its case end-on: a slot through the end wall lets it straight out
+  cut box(13, 3.4, 8, at: (-31.5, 0, 29.25)) as lead_slot
+  for p in [(-92, 28), (-92, -28), (22, 28), (22, -28)] { cut cylinder(d: m4c, h: 8, at: (p.x, p.y, -1)) as floor_holes }
+  cosmetic {
+    chamfer(0.6, edges: "top")
+  }
+}
+component base_screws = lib.screw(M4, 25) { at: [(-92, 28, -ply_t), (-92, -28, -ply_t), (22, 28, -ply_t), (22, -28, -ply_t)], axis: Z, group: "Base", label: "M4 x 25 socket screw: base to board" }
+component base_nuts = lib.nut(M4, type: "nyloc") { at: [(-92, 28, 6), (-92, -28, 6), (22, 28, 6), (22, -28, 6)], axis: Z, group: "Base" }
+
+// the axle: an M8 x 70 hex bolt, its head held in the post's hex pocket, clamps the two bearings' inner races,
+// the spacer between them and the collar to the post
+component axle = lib.screw(M8, 70, head: "hex") { at: (0, 0, 5.5), axis: Z, group: "Base", label: "M8 x 70 hex bolt: the turntable's axle" }
+part axle_spacer {
+  label: "Axle spacer (between the bearings' inner races)"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Base"
+  process: mfg.fdm(build: Z, bed: (256, 256, 256))
+  held: "clamped on the axle between the two bearings' inner races"
+  body tube(od: 11.5, id: m8c, h: 28, at: (0, 0, 26.5))
+}
+part axle_collar {
+  label: "Axle collar"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Base"
+  process: mfg.fdm(build: Z, bed: (256, 256, 256))
+  held: "clamped on the axle between the top bearing and the axle's nyloc"
+  body tube(od: 11.5, id: m8c, h: 1.5, at: (0, 0, 61.5))
+}
+component axle_nut = lib.nut(M8, type: "nyloc") { at: (0, 0, 63), axis: Z, group: "Base" }
+component turntable_bearings = lib.bearing("608") { at: [(0, 0, 19.5), (0, 0, 54.5)], axis: Z, group: "Base" }
+
+// ── Base servo, its horn and the pinion ──────────────────
+let bx = -48.2                         // pinion centre: 32 + 32 teeth of module 1.5, 0.2 mm apart for backlash
+let bs_z = 53.5                        // base servo's spline face
+component base_servo = lib.servo("dfrobot_ser0063") { price: 27.80, buy: "https://littlebirdelectronics.com.au/products/high-torque-waterproof-metal-gear-digital-servo-20kg-180-ip54", at: (bx, 0, bs_z), axis: Z, role: "base", group: "Base", removable, label: "Base servo: DFRobot SER0063, 20 kg·cm" }
+component base_tab_screws = lib.screw(M4, 50) { at: [(-82.95, 5, 4.5), (-82.95, -5, 4.5), (-33.45, 5, 4.5), (-33.45, -5, 4.5)], axis: Z, group: "Base", label: "M4 x 50 socket screw: base servo's tabs, up through the tub's end walls" }
+component base_tab_nuts = lib.nut(M4, type: "nyloc") { at: [(-82.95, 5, 42.5), (-82.95, -5, 42.5), (-33.45, 5, 42.5), (-33.45, -5, 42.5)], axis: Z, group: "Base" }
+part horn_base {
+  label: "Metal disc horn 25 T (DFRobot FIT0037)"
+  color: #c9ccd1
+  material: "Aluminum 6061"
+  group: "Base"
+  process: false
+  mass: 2g
+  held: "pressed onto the spline and held by its centre screw; the pinion's two screws go into its tapped holes"
+  body cylinder(d: 9, h: 2.1, at: (bx, 0, bs_z + 2))
+  add cylinder(d: 20, h: 2.85, at: (bx, 0, bs_z + 4.1))
+  cut extrude(ngon(25, 5.95), 3.95, at: (bx, 0, bs_z + 1.99)) as spline_bore
+  cut cylinder(d: m3c, h: 1.2, at: (bx, 0, bs_z + 5.9)) as centre_hole
+  for p in [(7, 0), (-7, 0), (0, 7), (0, -7)] { cut cylinder(d: 2.5, h: 3.5, at: (bx + p.x, p.y, bs_z + 3.8)) as tapped }
+}
+component base_horn_screw = lib.screw(M3, 6) { at: (bx, 0, bs_z + hz), axis: -Z, group: "Base", label: "M3 x 6 socket screw: base horn's centre screw" }
+let pn_z = bs_z + hz                   // pinion's underside, on the horn
+part pinion {
+  label: "Base pinion: 32 teeth, module 1.5"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Base"
+  process: mfg.fdm(build: Z, bed: (256, 256, 256))
+  held: "two M3 x 10 socket screws into the horn's tapped holes"
+  body gear(m: 1.5, z: 32, width: 7, bore: 7, at: (bx, 0, pn_z), dir: Z, phase: 5.625)
+  for y in [7, -7] { cut cylinder(d: m3c, h: 9, at: (bx, y, pn_z - 1)) as horn_screw_holes }
+}
+component pinion_screws = lib.screw(M3, 10) { at: [(bx, 7, pn_z + 7), (bx, -7, pn_z + 7)], axis: -Z, group: "Base", label: "M3 x 10 socket screw: pinion to horn" }
+
+// ── Turntable: hub, ring gear and deck, one print (deck down) ──
+part turntable {
+  label: "Turntable"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Turntable"
+  process: mfg.fdm(build: -Z, bed: (256, 256, 256), bridge: 25)
+  held: "on the two 608 bearings on the axle"
+  body tube(od: 30, id: 18, h: 39.6, at: (0, 0, 19.5)) as hub
+  add gear(m: 1.5, z: 32, width: 9.11, bore: 18, at: (0, 0, 59.1), dir: Z) as ring_gear
+  add cylinder(d: 120, h: 10, at: (0, 0, 68.2)) as deck
+  cut cylinder(d: brg_up, h: 7.01, at: (0, 0, 19.49)) as seat_low
+  cut cone(d1: 18, d2: brg_up, h: 2.6, at: (0, 0, 51.9))
+  cut cylinder(d: brg_up, h: 23.81, at: (0, 0, 54.5)) as seat_high
+  for p in [(20, -20), (-20, -20), (18, 50), (-18, 50)] { cut hole(M4, fit: "insert", depth: 9.2, at: (p.x, p.y, 78.2), dir: -Z) as deck_inserts }
+  // the pinion's three screws are reached through this slot with the arm facing forward
+  cut box(7, 14, 12, at: (bx, 0, 67)) as access_slot
+  for y in [7, -7] { cut cylinder(d: 7, h: 12, at: (bx, y, 67)) as access_ends }
+  cosmetic {
+    chamfer(0.8, edges: "top")
+  }
+}
+component deck_inserts = lib.insert(M4) { at: [(20, -20, 78.2), (-20, -20, 78.2), (18, 50, 78.2), (-18, 50, 78.2)], axis: -Z, group: "Turntable" }
+
+// ── Shoulder bracket: base plate and two cheeks, one print ──
+part shoulder_bracket {
+  label: "Shoulder bracket"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Turntable"
+  process: mfg.fdm(build: Z, bed: (256, 256, 256), bridge: 25)
+  held: "four M4 x 12 socket screws into heat-set inserts in the deck"
+  body box(70, 80, 6, at: (-10, 14, 78.2), r: 4) as plate
+  add box(64, 5, 51.81, at: (-10, (chl0 + chl1) / 2, 84.19)) as cheek_l
+  add box(44, 6, 51.81, at: (0, (chr0 + chr1) / 2, 84.19)) as cheek_r
+  // the shoulder servo's case goes through the -Y cheek, its tabs on the outside
+  cut box(41, 7, 21, at: (-10, (chl0 + chl1) / 2, 109.5)) as servo_window
+  for p in [(-34.75, 115), (-34.75, 125), (14.75, 115), (14.75, 125)] { cut cylinder(d: m4c, h: 7, at: (p.x, chl0 - 1, p.y), dir: Y) as tab_holes }
+  cut cylinder(d: m8c, h: 8, at: (0, chr0 - 1, sh_z), dir: Y) as stub_hole
+  cut extrude(polygon([(-2.97, 2.97), (2.97, 2.97), (0, 5.94)]), 8, at: (0, chr0 - 1, sh_z), dir: Y) as stub_teardrop
+  for p in [(20, -20), (-20, -20), (18, 50), (-18, 50)] { cut cylinder(d: m4c, h: 8, at: (p.x, p.y, 77)) as deck_holes }
+  cosmetic {
+    chamfer(0.6, edges: "top")
+  }
+}
+component bracket_screws = lib.screw(M4, 12) { at: [(20, -20, 84.2), (-20, -20, 84.2), (18, 50, 84.2), (-18, 50, 84.2)], axis: -Z, group: "Turntable", label: "M4 x 12 socket screw: shoulder bracket to deck" }
+
+// shoulder servo: spline to -Y, case lying back along -X between the cheeks
+component shoulder_servo = lib.servo("dfrobot_ser0064") { price: 37.10, buy: "https://littlebirdelectronics.com.au/products/high-torque-waterproof-metal-gear-digital-servo-35kg-180-ip54", at: (0, sv_sh, sh_z), axis: -Y, role: "shoulder", group: "Turntable", removable, label: "Shoulder servo: DFRobot SER0064, 35 kg·cm" }
+component shoulder_tab_screws = lib.screw(M4, 16) { at: [(-34.75, chl0 - 2.5, 115), (-34.75, chl0 - 2.5, 125), (14.75, chl0 - 2.5, 115), (14.75, chl0 - 2.5, 125)], axis: Y, group: "Turntable", label: "M4 x 16 socket screw: shoulder servo's tabs" }
+component shoulder_tab_nuts = lib.nut(M4, type: "nyloc") { at: [(-34.75, chl1, 115), (-34.75, chl1, 125), (14.75, chl1, 115), (14.75, chl1, 125)], axis: Y, group: "Turntable" }
+
+// shoulder stub on the +Y cheek: an M8 x 30 hex bolt, head inside, through a collar, the upper arm's bearing,
+// a collar and the cheek, into a washer and nyloc outside
+component shoulder_stub = lib.screw(M8, 30, head: "hex") { at: (0, ur0 - 1.5, sh_z), axis: Y, group: "Turntable", label: "M8 x 30 hex bolt: shoulder bearing stub" }
+part collar_s1 { label: "Collar 11.5 x 2.5"  color: #2d3035  material: "PETG CF"  group: "Turntable"  process: mfg.fdm(build: Y, bed: (256, 256, 256))  held: "clamped on the shoulder stub bolt"  body tube(od: 11.5, id: m8c, h: 2.5, at: (0, ur0 - 1.5, sh_z), dir: Y) }
+part collar_s2 { label: "Collar 11.5 x 1.5"  color: #2d3035  material: "PETG CF"  group: "Turntable"  process: mfg.fdm(build: Y, bed: (256, 256, 256))  held: "clamped on the shoulder stub bolt"  body tube(od: 11.5, id: m8c, h: cg, at: (0, ur0 + 8, sh_z), dir: Y) }
+component shoulder_washer = lib.washer(M8) { at: (0, chr1, sh_z), axis: Y, group: "Turntable" }
+component shoulder_nut = lib.nut(M8, type: "nyloc") { at: (0, chr1 + 1.6, sh_z), axis: Y, group: "Turntable" }
+
+// ── Upper arm: two plates and a bridge ───────────────────
+let ua_prof = circle(r: 11, at: (0, sh_z)) + circle(r: 22, at: (0, el_z)) + polygon([(-10.5, sh_z), (10.5, sh_z), (21.5, el_z), (-21.5, el_z)])
+let ub_z = 200                         // the bridge's screws
+part upper_l {
+  label: "Upper arm, left plate"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Upper arm"
+  process: mfg.fdm(build: Y, bed: (256, 256, 256))
+  held: "four M3 screws into the shoulder horn's tapped holes; the bridge's screws"
+  body extrude(ua_prof, t_pl, at: (0, ul1, 0), dir: -Y)
+  cut cylinder(d: 7, h: t_pl + 2, at: (0, ul1 + 1, sh_z), dir: -Y) as centre_hole
+  for p in [(hh, hh), (-hh, hh), (hh, -hh), (-hh, -hh)] { cut cylinder(d: m3c, h: t_pl + 2, at: (p.x, ul1 + 1, sh_z + p.y), dir: -Y) as ul_horn_holes }
+  cut cylinder(d: m8c, h: t_pl + 2, at: (0, ul1 + 1, el_z), dir: -Y) as stub_hole
+  for x in [8, -8] { cut cylinder(d: m4c, h: t_pl + 2, at: (x, ul1 + 1, ub_z), dir: -Y) as bridge_holes }
+}
+part upper_r {
+  label: "Upper arm, right plate"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Upper arm"
+  process: mfg.fdm(build: Y, bed: (256, 256, 256))
+  held: "on the shoulder bearing; the bridge's screws"
+  body extrude(circle(r: 19, at: (0, sh_z)) + circle(r: 22, at: (0, el_z)) + polygon([(-18.5, sh_z), (18.5, sh_z), (21.5, el_z), (-21.5, el_z)]), t_pl, at: (0, ur0, 0), dir: Y)
+  add cylinder(d: 30, h: 8, at: (0, ur0, sh_z), dir: Y) as boss
+  // the bearing goes in from outside; a 1 mm lip on the bed side holds it
+  cut cylinder(d: 18, h: 1.1, at: (0, ur0 - 0.05, sh_z), dir: Y) as lip
+  cut cylinder(d: brg_up, h: 7.05, at: (0, ur0 + 1, sh_z), dir: Y) as seat
+  // the elbow servo goes through, its tabs on the outside
+  cut box(21, t_pl + 2, 41, at: (0, (ur0 + ur1) / 2, el_z - 30.5)) as servo_window
+  for p in [(5, el_z - 34.75), (-5, el_z - 34.75), (5, el_z + 14.75), (-5, el_z + 14.75)] { cut cylinder(d: m4c, h: t_pl + 2, at: (p.x, ur0 - 1, p.y), dir: Y) as tab_holes }
+  for x in [8, -8] { cut cylinder(d: m4c, h: t_pl + 2, at: (x, ur0 - 1, ub_z), dir: Y) as bridge_holes }
+}
+part upper_bridge {
+  label: "Upper arm bridge"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Upper arm"
+  process: mfg.fdm(build: Z, bed: (256, 256, 256))
+  held: "four M4 x 12 socket screws through the plates into its heat-set inserts"
+  body box(28, ur0 - ul1, 30, at: (0, 0, ub_z - 15), r: 3)
+  cut box(16, ur0 - ul1 - 24, 31, at: (0, 0, ub_z - 15.5), r: 2) as lightening
+  for x in [8, -8] {
+    cut hole(M4, fit: "insert", depth: 9.2, at: (x, ul1, ub_z), dir: Y)
+    cut hole(M4, fit: "insert", depth: 9.2, at: (x, ur0, ub_z), dir: -Y)
+  }
+}
+component ub_inserts_l = lib.insert(M4) { at: [(8, ul1, ub_z), (-8, ul1, ub_z)], axis: Y, group: "Upper arm" }
+component ub_inserts_r = lib.insert(M4) { at: [(8, ur0, ub_z), (-8, ur0, ub_z)], axis: -Y, group: "Upper arm" }
+component ub_screws_l = lib.screw(M4, 12) { at: [(8, ul0, ub_z), (-8, ul0, ub_z)], axis: Y, group: "Upper arm", label: "M4 x 12 socket screw: upper arm plate to bridge" }
+component ub_screws_r = lib.screw(M4, 12) { at: [(8, ur1, ub_z), (-8, ur1, ub_z)], axis: -Y, group: "Upper arm", label: "M4 x 12 socket screw: upper arm plate to bridge" }
+part horn_sh {
+  label: "Metal disc horn 25 T (DFRobot FIT0037)"
+  color: #c9ccd1
+  material: "Aluminum 6061"
+  group: "Upper arm"
+  process: false
+  mass: 2g
+  held: "pressed onto the spline and held by its centre screw; the upper arm's four screws go into its tapped holes"
+  body cylinder(d: 9, h: 2.1, at: (0, sv_sh - 2, sh_z), dir: -Y)
+  add cylinder(d: 20, h: 2.85, at: (0, sv_sh - 4.1, sh_z), dir: -Y)
+  cut extrude(ngon(25, 5.95), 3.95, at: (0, sv_sh - 1.99, sh_z), dir: -Y) as spline_bore
+  cut cylinder(d: m3c, h: 1.2, at: (0, sv_sh - 5.9, sh_z), dir: -Y) as centre_hole
+  for p in [(hh, hh), (-hh, hh), (hh, -hh), (-hh, -hh)] { cut cylinder(d: 2.5, h: 3.5, at: (p.x, sv_sh - 3.8, sh_z + p.y), dir: -Y) as tapped }
+}
+component horn_sh_screw = lib.screw(M3, 6) { at: (0, ul1, sh_z), axis: Y, group: "Upper arm", label: "M3 x 6 socket screw: shoulder horn's centre screw" }
+component horn_sh_screws = lib.screw(M3, 8) { at: [(hh, ul0, sh_z + hh), (-hh, ul0, sh_z + hh), (hh, ul0, sh_z - hh), (-hh, ul0, sh_z - hh)], axis: Y, group: "Upper arm", label: "M3 x 8 socket screw: upper arm to shoulder horn" }
+component shoulder_bearing = lib.bearing("608") { at: (0, ur0 + 1, sh_z), axis: Y, group: "Upper arm" }
+
+// elbow servo on the right plate: spline to +Y, case hanging down inside the upper arm
+component elbow_servo = lib.servo("dfrobot_ser0063") { price: 27.80, buy: "https://littlebirdelectronics.com.au/products/high-torque-waterproof-metal-gear-digital-servo-20kg-180-ip54", at: (0, sv_el, el_z), axis: Y, rotate: 90, role: "elbow", group: "Upper arm", removable, label: "Elbow servo: DFRobot SER0063, 20 kg·cm" }
+component elbow_tab_screws = lib.screw(M4, 16) { at: [(5, ur0, el_z - 34.75), (-5, ur0, el_z - 34.75), (5, ur0, el_z + 14.75), (-5, ur0, el_z + 14.75)], axis: Y, group: "Upper arm", label: "M4 x 16 socket screw: elbow servo's tabs" }
+component elbow_tab_nuts = lib.nut(M4, type: "nyloc") { at: [(5, ur1 + 2.5, el_z - 34.75), (-5, ur1 + 2.5, el_z - 34.75), (5, ur1 + 2.5, el_z + 14.75), (-5, ur1 + 2.5, el_z + 14.75)], axis: Y, group: "Upper arm" }
+
+// elbow stub on the left plate: head inside, through the plate, a collar, the forearm's bearing, a collar, washer, nyloc
+component elbow_stub = lib.screw(M8, 30, head: "hex") { at: (0, ul1, el_z), axis: -Y, group: "Upper arm", label: "M8 x 30 hex bolt: elbow bearing stub" }
+part collar_e1 { label: "Collar 11.5 x 1.5"  color: #2d3035  material: "PETG CF"  group: "Upper arm"  process: mfg.fdm(build: Y, bed: (256, 256, 256))  held: "clamped on the elbow stub bolt"  body tube(od: 11.5, id: m8c, h: cg, at: (0, ul0, el_z), dir: -Y) }
+part collar_e2 { label: "Collar 11.5 x 1.5"  color: #2d3035  material: "PETG CF"  group: "Upper arm"  process: mfg.fdm(build: Y, bed: (256, 256, 256))  held: "clamped on the elbow stub bolt"  body tube(od: 11.5, id: m8c, h: 1.5, at: (0, fl0 + 1, el_z), dir: -Y) }
+component elbow_washer = lib.washer(M8) { at: (0, fl0 - 0.5, el_z), axis: -Y, group: "Upper arm" }
+component elbow_nut = lib.nut(M8, type: "nyloc") { at: (0, fl0 - 2.1, el_z), axis: -Y, group: "Upper arm" }
+
+// ── Forearm: two plates and a bridge ─────────────────────
+// (an extrusion along +Y draws its profile's x along -X)
+let fb_x = [62, 78]                    // the bridge's screws
+part fore_l {
+  label: "Forearm, left plate"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Forearm"
+  process: mfg.fdm(build: Y, bed: (256, 256, 256))
+  held: "on the elbow bearing; the bridge's screws"
+  body extrude(circle(r: 19, at: (0, el_z)) + circle(r: 16, at: (-wr_x, el_z)) + polygon([(0, el_z - 18), (-wr_x, el_z - 15), (-wr_x, el_z + 15), (0, el_z + 18)]), t_pl, at: (0, fl0, 0), dir: Y)
+  add cylinder(d: 30, h: 8, at: (0, fl0, el_z), dir: Y) as boss
+  cut cylinder(d: 18, h: 1.1, at: (0, fl0 - 0.05, el_z), dir: Y) as lip
+  cut cylinder(d: brg_up, h: 7.05, at: (0, fl0 + 1, el_z), dir: Y) as seat
+  // the wrist servo's case goes through; its tabs on the inner face, screwed into it from inside
+  cut box(23.8, t_pl + 2, 13.2, at: (wr_x - 5.9, (fl0 + fl1) / 2, el_z - 6.6)) as servo_window
+  for x in [wr_x - 19.8, wr_x + 8] { cut hole(M2, fit: "tap", depth: t_pl + 0.1, at: (x, fl1, el_z), dir: -Y) as tab_pilots }
+  for x in fb_x { cut cylinder(d: m4c, h: t_pl + 2, at: (x, fl0 - 1, el_z), dir: Y) as bridge_holes }
+}
+part fore_r {
+  label: "Forearm, right plate"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Forearm"
+  process: mfg.fdm(build: Y, bed: (256, 256, 256))
+  held: "four M3 screws into the elbow horn's tapped holes; the bridge's screws"
+  body extrude(circle(r: 14, at: (0, el_z)) + circle(r: 15, at: (-wr_x, el_z)) + polygon([(0, el_z - 13), (-wr_x, el_z - 14), (-wr_x, el_z + 14), (0, el_z + 13)]), t_pl, at: (0, fr0, 0), dir: Y)
+  cut cylinder(d: 7, h: t_pl + 2, at: (0, fr0 - 1, el_z), dir: Y) as centre_hole
+  for p in [(hh, hh), (-hh, hh), (hh, -hh), (-hh, -hh)] { cut cylinder(d: m3c, h: t_pl + 2, at: (p.x, fr0 - 1, el_z + p.y), dir: Y) as fr_horn_holes }
+  cut cylinder(d: m8c, h: t_pl + 2, at: (wr_x, fr0 - 1, el_z), dir: Y) as stub_hole
+  for x in fb_x { cut cylinder(d: m4c, h: t_pl + 2, at: (x, fr0 - 1, el_z), dir: Y) as bridge_holes }
+}
+part fore_bridge {
+  label: "Forearm bridge"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Forearm"
+  process: mfg.fdm(build: Z, bed: (256, 256, 256))
+  held: "four M4 x 12 socket screws through the plates into its heat-set inserts"
+  body box(30, fr0 - fl1, 24, at: (70, (fl1 + fr0) / 2, el_z - 12), r: 3)
+  cut box(18, fr0 - fl1 - 24, 25, at: (70, (fl1 + fr0) / 2, el_z - 12.5), r: 2) as lightening
+  for x in fb_x {
+    cut hole(M4, fit: "insert", depth: 9.2, at: (x, fl1, el_z), dir: Y)
+    cut hole(M4, fit: "insert", depth: 9.2, at: (x, fr0, el_z), dir: -Y)
+  }
+}
+component fb_inserts_l = lib.insert(M4) { at: [(fb_x[0], fl1, el_z), (fb_x[1], fl1, el_z)], axis: Y, group: "Forearm" }
+component fb_inserts_r = lib.insert(M4) { at: [(fb_x[0], fr0, el_z), (fb_x[1], fr0, el_z)], axis: -Y, group: "Forearm" }
+component fb_screws_l = lib.screw(M4, 12) { at: [(fb_x[0], fl0, el_z), (fb_x[1], fl0, el_z)], axis: Y, group: "Forearm", label: "M4 x 12 socket screw: forearm plate to bridge" }
+component fb_screws_r = lib.screw(M4, 12) { at: [(fb_x[0], fr1, el_z), (fb_x[1], fr1, el_z)], axis: -Y, group: "Forearm", label: "M4 x 12 socket screw: forearm plate to bridge" }
+part horn_el {
+  label: "Metal disc horn 25 T (DFRobot FIT0037)"
+  color: #c9ccd1
+  material: "Aluminum 6061"
+  group: "Forearm"
+  process: false
+  mass: 2g
+  held: "pressed onto the spline and held by its centre screw; the forearm's four screws go into its tapped holes"
+  body cylinder(d: 9, h: 2.1, at: (0, sv_el + 2, el_z), dir: Y)
+  add cylinder(d: 20, h: 2.85, at: (0, sv_el + 4.1, el_z), dir: Y)
+  cut extrude(ngon(25, 5.95), 3.95, at: (0, sv_el + 1.99, el_z), dir: Y) as spline_bore
+  cut cylinder(d: m3c, h: 1.2, at: (0, sv_el + 5.9, el_z), dir: Y) as centre_hole
+  for p in [(hh, hh), (-hh, hh), (hh, -hh), (-hh, -hh)] { cut cylinder(d: 2.5, h: 3.5, at: (p.x, sv_el + 3.8, el_z + p.y), dir: Y) as tapped }
+}
+component horn_el_screw = lib.screw(M3, 6) { at: (0, fr0, el_z), axis: -Y, group: "Forearm", label: "M3 x 6 socket screw: elbow horn's centre screw" }
+component horn_el_screws = lib.screw(M3, 8) { at: [(hh, fr1, el_z + hh), (-hh, fr1, el_z + hh), (hh, fr1, el_z - hh), (-hh, fr1, el_z - hh)], axis: -Y, group: "Forearm", label: "M3 x 8 socket screw: forearm to elbow horn" }
+component elbow_bearing = lib.bearing("608") { at: (0, fl0 + 1, el_z), axis: Y, group: "Forearm" }
+
+// wrist servo on the left plate: spline to -Y, case lying back along -X inside the forearm, its lead clear of the plate
+component wrist_servo = lib.servo("mg90d") { price: 19.50, buy: "https://core-electronics.com.au/micro-servo-high-torque-metal-gear.html", at: (wr_x, sv_wr, el_z), axis: -Y, role: "wrist", group: "Forearm", removable, label: "Wrist servo: MG90D" }
+component wrist_tab_screws = lib.screw(M2, 8, head: "pan") { at: [(wr_x - 19.8, fl1 + 2.5, el_z), (wr_x + 8, fl1 + 2.5, el_z)], axis: -Y, group: "Forearm", label: "M2 x 8 pan screw: wrist servo's tabs, into the plate" }
+
+// wrist stub on the right plate: head outside, through the plate, a collar, the hand's bearing, a collar, washer, nyloc
+component wrist_stub = lib.screw(M8, 30, head: "hex") { at: (wr_x, fr1, el_z), axis: -Y, group: "Forearm", label: "M8 x 30 hex bolt: wrist bearing stub" }
+part collar_w2 { label: "Collar 11.5 x 2"  color: #2d3035  material: "PETG CF"  group: "Forearm"  process: mfg.fdm(build: Y, bed: (256, 256, 256))  held: "clamped on the wrist stub bolt"  body tube(od: 11.5, id: m8c, h: 2, at: (wr_x, fr0, el_z), dir: -Y) }
+part collar_w1 { label: "Collar 11.5 x 1.5"  color: #2d3035  material: "PETG CF"  group: "Forearm"  process: mfg.fdm(build: Y, bed: (256, 256, 256))  held: "clamped on the wrist stub bolt"  body tube(od: 11.5, id: m8c, h: 1.5, at: (wr_x, hr0, el_z), dir: -Y) }
+component wrist_washer = lib.washer(M8) { at: (wr_x, hr0 - 1.5, el_z), axis: -Y, group: "Forearm" }
+component wrist_nut = lib.nut(M8, type: "nyloc") { at: (wr_x, hr0 - 3.1, el_z), axis: -Y, group: "Forearm" }
+
+// ── Hand: two walls and a palm, one print (palm down) ────
+let hp_z = 232                         // palm underside
+// the MG90D's cross horn, arms trimmed to 16 mm across, sits in a pocket in whatever it turns
+let cross = rect(16.4, 4.7) + rect(4.7, 16.4) + rotate(rect(7.4, 7.4), 45)   // its hub in the middle, a diamond so it prints
+part hand {
+  label: "Hand"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Hand"
+  process: mfg.fdm(build: Z, bed: (256, 256, 256), bridge: 25)
+  held: "on the wrist horn (left wall, the horn's arms in its pocket and its centre screw) and the wrist bearing (right wall)"
+  body box(32, hr1 - hl0, 6, at: (wr_x, (hl0 + hr1) / 2, hp_z)) as palm
+  add extrude(circle(r: 11, at: (wr_x, el_z)) + rect(21, 14, at: (wr_x, el_z - 7)) + polygon([(wr_x - 16, hp_z), (wr_x + 16, hp_z), (wr_x + 10, el_z - 13), (wr_x - 10, el_z - 13)]), t_pl, at: (0, hl1, 0), dir: -Y) as wall_l
+  add extrude(circle(r: 15, at: (-wr_x, el_z)) + polygon([(-wr_x + 16, hp_z), (-wr_x - 16, hp_z), (-wr_x - 14.5, el_z), (-wr_x + 14.5, el_z)]), 8, at: (0, hr0 - 1, 0), dir: Y) as wall_r
+  // the wrist bearing's seat, printed lying down: a bridged flat on top of it and of the lip
+  cut cylinder(d: 18, h: 1.1, at: (wr_x, hr0 - 1.05, el_z), dir: Y) as lip
+  cut extrude(polygon([(-6.364, 6.364), (6.364, 6.364), (2.528, 10.2), (-2.528, 10.2)]), 1.1, at: (wr_x, hr0 - 1.05, el_z), dir: Y)
+  cut cylinder(d: brg_side, h: 7.05, at: (wr_x, hr0, el_z), dir: Y) as seat
+  cut extrude(polygon([(-7.874, 7.874), (7.874, 7.874), (3.148, 12.6), (-3.148, 12.6)]), 7.05, at: (wr_x, hr0, el_z), dir: Y)
+  // the wrist horn's arms fit a pocket in the left wall; its centre screw comes through from outside
+  cut extrude(cross, 1.7, at: (wr_x, hl1 + 0.01, el_z), dir: -Y) as horn_pocket
+  cut cylinder(d: 2.4, h: t_pl + 2, at: (wr_x, hl1 + 1, el_z), dir: -Y) as centre_hole
+  for p in [(wr_x - 12, -24), (wr_x + 12, -24), (wr_x - 12, 12), (wr_x + 12, 12)] { cut cylinder(d: m3c, h: 8, at: (p.x, p.y, hp_z - 1)) as gripper_holes }
+  cosmetic {
+    chamfer(0.5, edges: "top")
+  }
+}
+part horn_wr {
+  label: "Cross horn from the MG90D's bag, arms trimmed to 16 mm across"
+  color: #e8e9eb
+  material: "Nylon"
+  group: "Hand"
+  process: false
+  mass: 1g
+  held: "pressed onto the spline; its arms sit in the hand's pocket and its centre screw holds both on"
+  body cylinder(d: 7, h: hz - 2, at: (wr_x, sv_wr - 2, el_z), dir: -Y)
+  add extrude(rect(16, 4.5) + rect(4.5, 16), 1.6, at: (wr_x, sv_wr - hp, el_z), dir: -Y)
+  cut extrude(ngon(20, 4.85), 3.95, at: (wr_x, sv_wr - 1.99, el_z), dir: -Y) as spline_bore
+  cut cylinder(d: 2.4, h: 1.2, at: (wr_x, sv_wr - 5.9, el_z), dir: -Y) as centre_hole
+}
+component horn_wr_screw = lib.screw(M2, 8, head: "pan") { at: (wr_x, hl0, el_z), axis: Y, group: "Hand", label: "M2 x 8 pan screw: wrist horn's centre screw, through the hand" }
+component wrist_bearing = lib.bearing("608") { at: (wr_x, hr0, el_z), axis: Y, group: "Hand" }
+
+// ── Gripper: a frame under the palm, two geared jaws, replaceable fingers with TPU pads ──
+let gy  = 11.1                         // jaw pivots either side of the middle: two 22-tooth module 1 gears, 0.2 apart
+let gs_x = 131                         // gripper servo's spline face (spline to +X)
+let jx0 = gs_x + hp                    // the jaws' back faces
+let jx1 = jx0 + 6                      // ... front faces
+let pw0 = gs_x - 4.5                   // servo plate: its back face, under the servo's tabs
+// each jaw keeps only the teeth that ever mesh, its sector's edges in tooth gaps (jaw A: -40.9° to +24.5° from the
+// line to the other jaw; jaw B, half a tooth on, -49.1° to +16.4°)
+let sector_a = polygon([(-gy, pz_g), (0.994, 205.025), (3.935, 210.028), (4.9, 215.5), (3.454, 222.148)])
+let sector_b = polygon([(gy, pz_g), (0.625, 203.406), (-3.935, 210.028), (-4.9, 215.5), (-4.252, 220.007)])
+part gripper_frame {
+  label: "Gripper frame"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Gripper"
+  process: mfg.fdm(build: -Z, bed: (256, 256, 256), bridge: 25)
+  held: "four M3 x 10 socket screws down through the palm into its heat-set inserts"
+  body box(36, 58, 6, at: (134, -8, 226)) as top
+  // the servo plate: the servo's case goes through it, its tabs on the back face, screwed in from behind
+  add box(4, 36, 20.01, at: (pw0 + 2, -17, 206)) as servo_plate
+  cut box(6, 23.6, 13, at: (pw0 + 2, -gy - 5.9, pz_g - 6.5)) as servo_window
+  for y in [-gy - 19.8, -gy + 8] { cut hole(M2, fit: "tap", depth: 4.5, at: (pw0, y, pz_g), dir: X) as tab_pilots }
+  // jaw B's pivot: a post behind it and a wall in front, clamping the sleeve it turns on
+  add box(jx0 - 0.6 - 124, 9, 20.01, at: ((124 + jx0 - 0.6) / 2, gy, 206)) as pivot_post
+  cut hole(M3, fit: "insert", depth: 5, at: (jx0 - 0.6, gy, pz_g), dir: -X) as pivot_insert
+  add box(4, 10, 15.01, at: (jx1 + 0.6 + 2, gy, 211)) as front_wall
+  cut cylinder(d: m3c, h: 6, at: (jx1 + 0.5, gy, pz_g), dir: X) as pivot_hole
+  for p in [(wr_x - 12, -24), (wr_x + 12, -24), (wr_x - 12, 12), (wr_x + 12, 12)] { cut hole(M3, fit: "insert", depth: 5, at: (p.x, p.y, hp_z), dir: -Z) as top_inserts }
+}
+component gripper_inserts = lib.insert(M3, length: 4) { at: [(wr_x - 12, -24, hp_z), (wr_x + 12, -24, hp_z), (wr_x - 12, 12, hp_z), (wr_x + 12, 12, hp_z)], axis: -Z, group: "Gripper" }
+component gripper_screws = lib.screw(M3, 10) { at: [(wr_x - 12, -24, hp_z + 6), (wr_x + 12, -24, hp_z + 6), (wr_x - 12, 12, hp_z + 6), (wr_x + 12, 12, hp_z + 6)], axis: -Z, group: "Gripper", label: "M3 x 10 socket screw: gripper frame to hand" }
+
+component grip_servo = lib.servo("mg90d") { price: 19.50, buy: "https://core-electronics.com.au/micro-servo-high-torque-metal-gear.html", at: (gs_x, -gy, pz_g), axis: X, role: "gripper", group: "Gripper", removable, label: "Gripper servo: MG90D" }
+component grip_tab_screws = lib.screw(M2, 6, head: "pan") { at: [(pw0 - 2.5, -gy - 19.8, pz_g), (pw0 - 2.5, -gy + 8, pz_g)], axis: X, group: "Gripper", label: "M2 x 6 pan screw: gripper servo's tabs, into the plate" }
+part horn_gr {
+  label: "Cross horn from the MG90D's bag, arms trimmed to 16 mm across"
+  color: #e8e9eb
+  material: "Nylon"
+  group: "Gripper"
+  process: false
+  mass: 1g
+  held: "pressed onto the spline; its arms sit in jaw A's pocket and its centre screw holds both on"
+  body cylinder(d: 7, h: hz - 2, at: (gs_x + 2, -gy, pz_g), dir: X)
+  add extrude(rect(4.5, 16) + rect(16, 4.5), 1.6, at: (jx0, -gy, pz_g), dir: X)
+  cut extrude(ngon(20, 4.85), 3.95, at: (gs_x + 1.99, -gy, pz_g), dir: X) as spline_bore
+  cut cylinder(d: 2.4, h: 1.2, at: (gs_x + 5.9, -gy, pz_g), dir: X) as centre_hole
+}
+component horn_gr_screw = lib.screw(M2, 10, head: "pan") { at: (jx1, -gy, pz_g), axis: -X, group: "Gripper", label: "M2 x 10 pan screw: gripper horn's centre screw, through jaw A" }
+
+// jaws: a sector of a 22-tooth gear on a hub, and a block below that the finger screws to
+part jaw_a {
+  label: "Gripper jaw A (on the servo)"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Gripper"
+  process: mfg.fdm(build: X, bed: (256, 256, 256), bridge: 25)
+  held: "on the gripper servo's horn: the horn's arms in its pocket, the centre screw through it"
+  body gear(m: 1, z: 22, width: 6, bore: 2.4, at: (jx0, -gy, pz_g), dir: X)
+  intersect extrude(sector_a, 6, at: (jx0, 0, 0), dir: X)
+  add cylinder(d: 19.5, h: 6, at: (jx0, -gy, pz_g), dir: X) as hub
+  add box(10, 8, 14, at: (jx0 + 5, -18, 196)) as finger_block
+  cut extrude(cross, 1.7, at: (jx0 - 0.01, -gy, pz_g), dir: X) as horn_pocket
+  cut cylinder(d: 2.4, h: 8, at: (jx0 - 1, -gy, pz_g), dir: X) as centre_hole
+  for z in [199.5, 206.5] { cut hole(M3, fit: "insert", depth: 5, at: (jx0 + 5, -22, z), dir: Y) as finger_inserts }
+}
+part jaw_b {
+  label: "Gripper jaw B (on the pivot)"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Gripper"
+  process: mfg.fdm(build: X, bed: (256, 256, 256), bridge: 25)
+  held: "turns on its sleeve, clamped by the M3 pivot screw between the frame's post and front wall"
+  body gear(m: 1, z: 22, width: 6, bore: 6.5, at: (jx0, gy, pz_g), dir: X, phase: 8.1818)
+  intersect extrude(sector_b, 6, at: (jx0, 0, 0), dir: X)
+  add tube(od: 19.5, id: 6.5, h: 6, at: (jx0, gy, pz_g), dir: X) as hub
+  add box(10, 8, 14, at: (jx0 + 5, 18, 196)) as finger_block
+  for z in [199.5, 206.5] { cut hole(M3, fit: "insert", depth: 5, at: (jx0 + 5, 22, z), dir: -Y) as finger_inserts }
+}
+part jaw_b_sleeve {
+  label: "Jaw B pivot sleeve"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Gripper"
+  process: mfg.fdm(build: X, bed: (256, 256, 256))
+  held: "clamped by the pivot screw between the frame's post and front wall"
+  body tube(od: 6, id: m3c, h: jx1 - jx0 + 1.2, at: (jx0 - 0.6, gy, pz_g), dir: X)
+}
+component jaw_a_inserts = lib.insert(M3, length: 4) { at: [(jx0 + 5, -22, 199.5), (jx0 + 5, -22, 206.5)], axis: Y, group: "Gripper" }
+component jaw_b_inserts = lib.insert(M3, length: 4) { at: [(jx0 + 5, 22, 199.5), (jx0 + 5, 22, 206.5)], axis: -Y, group: "Gripper" }
+component jaw_b_pivot = lib.screw(M3, 16) { at: (jx1 + 4.6, gy, pz_g), axis: -X, group: "Gripper", label: "M3 x 16 socket screw: jaw B's pivot" }
+component pivot_insert = lib.insert(M3, length: 4) { at: (jx0 - 0.6, gy, pz_g), axis: -X, group: "Gripper" }
+
+// fingers: a bar up to the jaw's block and a 36 mm wide face; a TPU pad glued on the face
+let finger_prof = rect(10, 38, at: (jx0 + 5, 191)) + rect(36, 23, at: (140, 183.5))
+part finger_a {
+  label: "Finger A"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Gripper"
+  process: mfg.fdm(build: -Y, bed: (256, 256, 256))
+  held: "two M3 x 12 socket screws into the jaw's heat-set inserts"
+  body extrude(finger_prof, 8, at: (0, -22, 0), dir: -Y)
+  for z in [199.5, 206.5] { cut cylinder(d: m3c, h: 10, at: (jx0 + 5, -21, z), dir: -Y) as screw_holes }
+}
+part finger_b {
+  label: "Finger B"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Gripper"
+  process: mfg.fdm(build: Y, bed: (256, 256, 256))
+  held: "two M3 x 12 socket screws into the jaw's heat-set inserts"
+  body mirror(shape_of(finger_a), normal: Y)
+}
+component finger_screws = lib.screw(M3, 12) { at: [(jx0 + 5, -30, 199.5), (jx0 + 5, -30, 206.5)], axis: Y, group: "Gripper", label: "M3 x 12 socket screw: finger to jaw" }
+component finger_screws_b = lib.screw(M3, 12) { at: [(jx0 + 5, 30, 199.5), (jx0 + 5, 30, 206.5)], axis: -Y, group: "Gripper", label: "M3 x 12 socket screw: finger to jaw" }
+part pad_a {
+  label: "Gripper pad (TPU 95A)"
+  color: #e05a2b
+  material: "TPU"
+  group: "Gripper"
+  process: mfg.fdm(build: -Y, bed: (256, 256, 256))
+  held: "glued to the finger's face with cyanoacrylate and primer"
+  body box(36, 2, 21, at: (140, -21, 174))
+  for k in range(4) { cut box(36.2, 0.6, 1.2, at: (140, -20.29, 177.5 + 4.5 * k)) as grooves }
+}
+part pad_b {
+  label: "Gripper pad (TPU 95A)"
+  color: #e05a2b
+  material: "TPU"
+  group: "Gripper"
+  process: mfg.fdm(build: Y, bed: (256, 256, 256))
+  held: "glued to the finger's face with cyanoacrylate and primer"
+  body mirror(shape_of(pad_a), normal: Y)
+}
+
+// ── Control box: the Nano, the servos' 6 V regulator, the power jack and switch; the e-stop on the lid ──
+let cb_x  = -165                       // centre
+let cb_w  = 110                        // across (y)
+let cb_h  = 60                         // walls' height: the e-stop's body and lugs hang 50.5 under the lid's top
+let cb_t  = 3
+let cb_posts = [(-198, 48), (-198, -48), (-132, 48), (-132, -48)]
+let nano_at = (-176, -34, 9)           // on four pegged bosses, USB to the back wall
+let reg_at  = (-178, 34, 8)            // on three tapped bosses
+let reg_holes = [(-10.16, -10.16), (10.16, -10.16), (-10.16, 10.16)]
+let nano_holes = [(20.32, 7.62), (-20.32, 7.62), (20.32, -7.62), (-20.32, -7.62)]
+part ctrl_box {
+  label: "Control box"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Control box"
+  process: mfg.fdm(build: Z, bed: (256, 256, 256), bridge: 25)
+  held: "four M4 x 25 socket screws up through the board, nylocs inside"
+  body box(80, cb_w, cb_h, at: (cb_x, 0, 0), r: 4) as shell
+  cut box(74, cb_w - 2 * cb_t, cb_h, at: (cb_x, 0, cb_t), r: 1) as cb_cavity
+  for p in cb_posts {
+    add box(8, 8, cb_h - cb_t + 0.01, at: (p.x, p.y, cb_t - 0.01)) as posts
+    cut hole(M3, fit: "insert", depth: 8, at: (p.x, p.y, cb_h), dir: -Z) as cb_post_inserts
+  }
+  // the Nano sits on four bosses, a peg in each of its holes
+  for p in nano_holes {
+    add cylinder(d: 4, h: nano_at.z - cb_t + 0.01, at: (nano_at.x + p.x, nano_at.y + p.y, cb_t - 0.01)) as nano_bosses
+    add cylinder(d: 1.5, h: 2.6, at: (nano_at.x + p.x, nano_at.y + p.y, nano_at.z)) as nano_pegs
+  }
+  for p in reg_holes {
+    add cylinder(d: 5, h: reg_at.z - cb_t + 0.01, at: (reg_at.x + p.x, reg_at.y + p.y, cb_t - 0.01)) as reg_bosses
+    cut hole(M2, fit: "tap", depth: 5, at: (reg_at.x + p.x, reg_at.y + p.y, reg_at.z), dir: -Z) as reg_pilots
+  }
+  // back wall: the DC jack, the power switch and the Nano's USB
+  cut cylinder(d: 11.6, h: cb_t + 2, at: (cb_x - 41, 12, 32), dir: X) as jack_hole
+  cut extrude(polygon([(-4.101, 4.101), (4.101, 4.101), (0, 8.202)]), cb_t + 2, at: (cb_x - 41, 12, 32), dir: X) as jack_teardrop
+  cut cylinder(d: 6.4, h: cb_t + 2, at: (cb_x - 41, 36, 32), dir: X) as switch_hole
+  cut box(cb_t + 2, 12, 9, at: (cb_x - 38.5, nano_at.y, nano_at.z - 0.9)) as usb_hole
+  // the servo leads come in low on the arm's side, the pendant's lead on the -Y side; a cable tie round each
+  // through a bridge on the floor takes the pull
+  cut box(cb_t + 2, 30, 12, at: (cb_x + 38.5, 0, 6)) as servo_slot
+  cut cylinder(d: 10, h: cb_t + 2, at: (-140, -cb_w / 2 - 1, 20), dir: Y) as pendant_hole
+  cut extrude(polygon([(-3.536, 3.536), (3.536, 3.536), (0, 7.071)]), cb_t + 2, at: (-140, -cb_w / 2 - 1, 20), dir: Y) as pendant_teardrop
+  for p in [(-140, -44), (-138, 0)] {
+    add box(10, 8, 3.5, at: (p.x, p.y, cb_t - 0.01)) as tie_bridges
+    cut box(10.2, 4, 1.6, at: (p.x, p.y, cb_t)) as tie_tunnels
+  }
+  for p in [(-196, 12), (-196, -12), (-134, 30), (-134, -30)] { cut cylinder(d: m4c, h: cb_t + 2, at: (p.x, p.y, -1)) as floor_holes }
+  cosmetic {
+    chamfer(0.6, edges: "bottom")
+  }
+}
+part ctrl_lid {
+  label: "Control box lid"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Control box"
+  process: mfg.fdm(build: Z, bed: (256, 256, 256))
+  held: "four M3 x 10 socket screws into the box's heat-set inserts"
+  body box(80, cb_w, 3, at: (cb_x, 0, cb_h), r: 4)
+  cut cylinder(d: 22.5, h: 5, at: (cb_x, 0, cb_h - 1)) as estop_hole
+  for p in cb_posts { cut cylinder(d: lidc, h: 5, at: (p.x, p.y, cb_h - 1)) as screw_holes }
+  cosmetic {
+    chamfer(0.6, edges: "top")
+  }
+}
+component cb_screws = lib.screw(M4, 25) { at: [(-196, 12, -ply_t), (-196, -12, -ply_t), (-134, 30, -ply_t), (-134, -30, -ply_t)], axis: Z, group: "Control box", label: "M4 x 25 socket screw: control box to board" }
+component cb_nuts = lib.nut(M4, type: "nyloc") { at: [(-196, 12, cb_t), (-196, -12, cb_t), (-134, 30, cb_t), (-134, -30, cb_t)], axis: Z, group: "Control box" }
+component lid_inserts = lib.insert(M3, length: 4) { at: [(-198, 48, cb_h), (-198, -48, cb_h), (-132, 48, cb_h), (-132, -48, cb_h)], axis: -Z, group: "Control box" }
+component lid_screws = lib.screw(M3, 10) { at: [(-198, 48, cb_h + 3), (-198, -48, cb_h + 3), (-132, 48, cb_h + 3), (-132, -48, cb_h + 3)], axis: -Z, group: "Control box", label: "M3 x 10 socket screw: lid to box" }
+
+component ctrl = lib.controller("arduino_nano_clone") { price: 6.55, buy: "https://core-electronics.com.au/nano-v3-0-board.html", at: nano_at, leads: "soldered", group: "Control box", held: "four printed pegs through its holes, a dab of hot glue on each", label: "Nano V3 (ATmega328P, CH340)" }
+component reg = lib.regulator("d36v50f6") { price: 57.25, buy: "https://core-electronics.com.au/pololu-6v-5-5a-step-down-voltage-regulator-d36v50f6.html", at: reg_at, leads: "soldered", group: "Control box", label: "Pololu D36V50F6: 6 V 5.5 A for the servos" }
+component reg_screws = lib.screw(M2, 6, head: "pan") { at: [(reg_at.x + reg_holes[0].x, reg_at.y + reg_holes[0].y, reg_at.z + 1.6), (reg_at.x + reg_holes[1].x, reg_at.y + reg_holes[1].y, reg_at.z + 1.6), (reg_at.x + reg_holes[2].x, reg_at.y + reg_holes[2].y, reg_at.z + 1.6)], axis: -Z, group: "Control box", label: "M2 x 6 pan screw: regulator to its bosses" }
+component jack = lib.jack("dc_jack_panel") { price: 5.45, buy: "https://core-electronics.com.au/panel-mount-2-1mm-dc-barrel-jack.html", at: (cb_x - 40, 12, 32), axis: -X, role: "12V in", group: "Control box", label: "DC socket 2.1 mm, panel mount (Adafruit 610)" }
+component power = lib.switch("toggle_spst") { price: 2.95, buy: "https://www.jaycar.com.au/p/ST0335", at: (cb_x - 40, 36, 32), axis: -X, role: "power", group: "Control box", label: "Power switch: Jaycar ST0335 mini toggle (SPDT, two of its tags used)" }
+component estop = lib.switch("estop_jaycar_sp0786") { price: 17.50, buy: "https://www.jaycar.com.au/latching-emergency-stop-switch/p/SP0786", at: (cb_x, 0, cb_h + 3), axis: Z, role: "emergency stop", group: "Control box", label: "Jaycar SP0786 latching e-stop, 1 NC + 1 NO" }
+component psu = lib.psu("psu_12v_5a") { price: 53.90, buy: "https://core-electronics.com.au/12v-5a-plugpack-and-iec-power-cord-bundle-adapter-cable-included.html", at: (-300, 80, -ply_t), group: "Control box", label: "12 V 5 A supply with its mains lead (Core CE09340, 2.1 mm plug, centre +)", held: "stands on the desk behind the board; its plug goes in the box's socket" }
+
+// ── Pendant: two thumb sticks in a hand-held box on a 1.5 m lead ──
+let pdx = -300
+let pdy = -120
+let pd_z0 = -ply_t                     // it lies on the desk behind the board
+let pd_l  = 164                        // long enough for the sticks' plugs, which go on along -X
+let pd_h  = 28
+let pd_top = pd_z0 + pd_h
+let js_gap = 14                        // lid's underside to the stick boards' top: their pot cages are 13 tall
+let js_z  = pd_top - js_gap - 1.6      // the stick boards' underside
+let j1_at = (pdx - 30, pdy, js_z)      // the stick sits 2 mm along each board from its middle
+let j2_at = (pdx + 40, pdy, js_z)
+let js_holes = [(j1_at.x - 13.3, pdy + 10.2), (j1_at.x - 13.3, pdy - 10.2), (j2_at.x - 13.3, pdy + 10.2), (j2_at.x - 13.3, pdy - 10.2)]
+let pd_posts = [(pdx + pd_l / 2 - 6, pdy + 24), (pdx + pd_l / 2 - 6, pdy - 24), (pdx - pd_l / 2 + 6, pdy + 24), (pdx - pd_l / 2 + 6, pdy - 24)]
+part pendant {
+  label: "Pendant box"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Pendant"
+  process: mfg.fdm(build: Z, bed: (256, 256, 256), bridge: 25)
+  held: "hand-held at the end of its 1.5 m lead; it lies on the desk behind the board between jobs"
+  body box(pd_l, 60, pd_h, at: (pdx, pdy, pd_z0), r: 6) as shell
+  cut box(pd_l - 5, 55, pd_h, at: (pdx, pdy, pd_z0 + 2.5), r: 4) as pd_cavity
+  for p in pd_posts {
+    add box(7, 7, pd_h - 2.5 + 0.01, at: (p.x, p.y, pd_z0 + 2.49)) as posts
+    cut hole(M3, fit: "insert", depth: 8, at: (p.x, p.y, pd_top), dir: -Z) as pd_post_inserts
+  }
+  // the lead comes in at the +X end; a cable tie round it through the bridge on the floor takes the pull
+  cut cylinder(d: 10, h: 5, at: (pdx + pd_l / 2 - 3.5, pdy, pd_z0 + 9), dir: X) as cable_hole
+  cut extrude(polygon([(-3.536, 3.536), (3.536, 3.536), (0, 7.071)]), 5, at: (pdx + pd_l / 2 - 3.5, pdy, pd_z0 + 9), dir: X) as cable_teardrop
+  add box(8, 10, 3.5, at: (pdx + pd_l / 2 - 12, pdy, pd_z0 + 2.49)) as tie_bridge
+  cut box(4, 10.2, 1.6, at: (pdx + pd_l / 2 - 12, pdy, pd_z0 + 2.5)) as tie_tunnel
+  cosmetic {
+    chamfer(0.6, edges: "bottom")
+  }
+}
+part pendant_lid {
+  label: "Pendant lid"
+  color: #2d3035
+  material: "PETG CF"
+  group: "Pendant"
+  process: mfg.fdm(build: -Z, bed: (256, 256, 256))
+  held: "four M3 x 10 socket screws into the box's heat-set inserts"
+  body box(pd_l, 60, 3, at: (pdx, pdy, pd_top), r: 6)
+  for x in [j1_at.x + 2, j2_at.x + 2] { cut cylinder(d: 24, h: 5, at: (x, pdy, pd_top - 1)) as stick_holes }
+  // the sticks hang under the lid on bosses, an M3 screw down through each into a nut under the board
+  for p in js_holes { add cylinder(d: 6.4, h: js_gap + 0.01, at: (p.x, p.y, js_z + 1.6)) as stick_bosses }
+  // the bosses are flattened where they would touch the sticks' pot cages
+  for j in [j1_at, j2_at] { cut box(25.1, 26, js_gap, at: (j.x + 2, pdy, js_z + 1.6)) as cage_room }
+  for p in js_holes { cut cylinder(d: m3c, h: js_gap + 5, at: (p.x, p.y, js_z + 1)) as stick_screw_holes }
+  for p in pd_posts { cut cylinder(d: lidc, h: 5, at: (p.x, p.y, pd_top - 1)) as screw_holes }
+  cosmetic {
+    chamfer(0.6, edges: "top")
+  }
+}
+component pd_inserts = lib.insert(M3, length: 4) { at: [(pd_posts[0].x, pd_posts[0].y, pd_top), (pd_posts[1].x, pd_posts[1].y, pd_top), (pd_posts[2].x, pd_posts[2].y, pd_top), (pd_posts[3].x, pd_posts[3].y, pd_top)], axis: -Z, group: "Pendant" }
+component pd_screws = lib.screw(M3, 10) { at: [(pd_posts[0].x, pd_posts[0].y, pd_top + 3), (pd_posts[1].x, pd_posts[1].y, pd_top + 3), (pd_posts[2].x, pd_posts[2].y, pd_top + 3), (pd_posts[3].x, pd_posts[3].y, pd_top + 3)], axis: -Z, group: "Pendant", label: "M3 x 10 socket screw: pendant lid to box" }
+component j1 = lib.sensor("joystick_ky023") { price: 9.45, buy: "https://www.jaycar.com.au/p/XC4422", at: j1_at, role: "left", group: "Pendant", label: "Left stick (KY-023): swing and reach, button grabs" }
+component j2 = lib.sensor("joystick_ky023") { price: 9.45, buy: "https://www.jaycar.com.au/p/XC4422", at: j2_at, role: "right", group: "Pendant", label: "Right stick (KY-023): up, down and tilt, button records" }
+component js_screws = lib.screw(M3, 25) { at: [(js_holes[0].x, js_holes[0].y, pd_top + 3), (js_holes[1].x, js_holes[1].y, pd_top + 3), (js_holes[2].x, js_holes[2].y, pd_top + 3), (js_holes[3].x, js_holes[3].y, pd_top + 3)], axis: -Z, group: "Pendant", label: "M3 x 25 socket screw: stick board under the lid" }
+component js_nuts = lib.nut(M3) { at: [(js_holes[0].x, js_holes[0].y, js_z), (js_holes[1].x, js_holes[1].y, js_z), (js_holes[2].x, js_holes[2].y, js_z), (js_holes[3].x, js_holes[3].y, js_z)], axis: -Z, group: "Pendant" }
+
+// ── Wiring ───────────────────────────────────────────────
+// 12 V: the supply → the box's socket → the power switch → the Nano's VIN and the e-stop's NC contact → the 6 V
+// regulator → every servo. Pressing the e-stop cuts the servos' supply in hardware; its NO contact tells the Nano.
+// The Nano's 5 V feeds the two sticks. Servo leads: each servo's own lead plus a 300 mm extension, the three wires
+// of the 6 V bus and ground joined on Wago lever connectors in the box, with a 1000 µF capacitor across them.
+wire psu.VPOS -> jack.PIN { gauge: 18, color: "red", label: "12 V in" }
+wire psu.VNEG -> jack.SLEEVE { gauge: 18, color: "black", label: "12 V return" }
+wire jack.PIN -> power.A { gauge: 18, color: "red" }
+net V12: power.B, ctrl.VIN, estop.NC_1 { gauge: 18, color: "red" }
+wire estop.NC_2 -> reg.VIN { gauge: 18, color: "red", label: "12 V through the e-stop" }
+net SERVO_6V: reg.VOUT, base_servo.V_PLUS, shoulder_servo.V_PLUS, elbow_servo.V_PLUS, wrist_servo.V_PLUS, grip_servo.V_PLUS { gauge: 18, color: "red" }
+net GND: jack.SLEEVE, reg.GND, ctrl.GND, base_servo.GND, shoulder_servo.GND, elbow_servo.GND, wrist_servo.GND, grip_servo.GND, j1.GND, j2.GND, estop.NO_4 { gauge: 18, color: "black" }
+net LOGIC_5V: ctrl.V5, j1.VCC, j2.VCC { gauge: 24, color: "red" }
+wire ctrl.D3 -> base_servo.SIG { gauge: 24, color: "orange" }
+wire ctrl.D5 -> shoulder_servo.SIG { gauge: 24, color: "orange" }
+wire ctrl.D6 -> elbow_servo.SIG { gauge: 24, color: "orange" }
+wire ctrl.D9 -> wrist_servo.SIG { gauge: 24, color: "orange" }
+wire ctrl.D10 -> grip_servo.SIG { gauge: 24, color: "orange" }
+wire ctrl.A0 -> j1.VRX { gauge: 24, color: "white" }
+wire ctrl.A1 -> j1.VRY { gauge: 24, color: "green" }
+wire ctrl.D2 -> j1.SW { gauge: 24, color: "blue" }
+wire ctrl.A2 -> j2.VRX { gauge: 24, color: "yellow" }
+wire ctrl.A3 -> j2.VRY { gauge: 24, color: "brown" }
+wire ctrl.D4 -> j2.SW { gauge: 24, color: "grey" }
+wire ctrl.D8 -> estop.NO_3 { gauge: 24, color: "white", label: "e-stop sense" }
+
+// ── Firmware: the arm sketch, pins from the wiring above ──
+firmware arm {
+  board: ctrl
+  behaviour: "Robot arm: jog, goto, grab and release from typed commands and the pendant, recorded points, and a pick-and-place program"
+  l1: l1
+  l2: l2
+  tool: tool
+  shoulder_z: sh_z
+  dir_base: -1
+  dir_elbow: -1
+  grip_open_deg: 60
+  grip_closed_deg: 87
+  grip_open_mm: 40
+  z_min: 16
+  r_min: 90
+  elbow_min: -140
+  elbow_max: -15
+  program: "release; goto 210 0 70; goto 210 0 18; grab; wait 0.5; up 60; goto 160 120 78; down 58; release; wait 0.5; up 60; home"
+}
+
+// ── Simulations: the arm with this firmware ──────────────
+// Each servo turns its joint about its spline's axis (zero: the servo's angle in the design pose); the base servo
+// turns the pinion and the pinion the turntable, tooth for tooth the other way.
+let turntable_body = [turntable, deck_inserts, turntable_bearings, shoulder_bracket, bracket_screws, shoulder_servo, shoulder_tab_screws, shoulder_tab_nuts, shoulder_stub, collar_s1, collar_s2, shoulder_washer, shoulder_nut]
+let upper_body = [upper_l, upper_r, upper_bridge, ub_inserts_l, ub_inserts_r, ub_screws_l, ub_screws_r, horn_sh, horn_sh_screw, horn_sh_screws, shoulder_bearing, elbow_servo, elbow_tab_screws, elbow_tab_nuts, elbow_stub, collar_e1, collar_e2, elbow_washer, elbow_nut]
+let fore_body = [fore_l, fore_r, fore_bridge, fb_inserts_l, fb_inserts_r, fb_screws_l, fb_screws_r, horn_el, horn_el_screw, horn_el_screws, elbow_bearing, wrist_servo, wrist_tab_screws, wrist_stub, collar_w2, collar_w1, wrist_washer, wrist_nut]
+let hand_body = [hand, horn_wr, horn_wr_screw, wrist_bearing, gripper_frame, gripper_inserts, gripper_screws, grip_servo, grip_tab_screws, jaw_b_sleeve, jaw_b_pivot, pivot_insert]
+let pinion_j   = sim.pivot([pinion, horn_base, base_horn_screw, pinion_screws], at: (bx, 0, 60), axis: Z, drive: base_servo, zero: 90, friction: 5, name: "pinion")
+let base_j     = sim.pivot(turntable_body, at: (0, 0, 60), axis: Z, friction: 20, name: "yaw")
+let base_gears = sim.couple(a: pinion, b: turntable, ratio: -1, efficiency: 0.95, name: "base_gears")
+let shoulder_j = sim.pivot(upper_body, on: turntable, at: (0, 0, sh_z), axis: -Y, drive: shoulder_servo, zero: 90, friction: 15, name: "shoulder")
+let elbow_j    = sim.pivot(fore_body, on: upper_l, at: (0, 0, el_z), axis: Y, drive: elbow_servo, zero: 90, friction: 15, name: "elbow")
+let wrist_j    = sim.pivot(hand_body, on: fore_l, at: (wr_x, 0, el_z), axis: -Y, drive: wrist_servo, zero: 90, friction: 8, name: "wrist")
+let jaw_a_j    = sim.pivot([jaw_a, horn_gr, horn_gr_screw, jaw_a_inserts, finger_a, finger_screws, pad_a], on: hand, at: (137, -gy, pz_g), axis: X, drive: grip_servo, zero: 60, friction: 2, name: "jaw_a")
+let jaw_b_j    = sim.pivot([jaw_b, jaw_b_inserts, finger_b, finger_screws_b, pad_b], on: hand, at: (137, gy, pz_g), axis: X, friction: 2, name: "jaw_b")
+let jaw_gears  = sim.couple(a: jaw_a, b: jaw_b, ratio: -1, efficiency: 0.95, name: "jaw_gears")
+let block = sim.box(size: (30, 30, 24), mass: 80g, at: (210, 0, 12), grip: 0.8, name: "block")
+let arm_mech = [pinion_j, base_j, base_gears, shoulder_j, elbow_j, wrist_j, jaw_a_j, jaw_b_j, jaw_gears]
+
+scenario "Pick a block up and put it down" for pick {
+  let block_lift = 12 + 40               // its centre at least 40 mm off the board on the way
+  world: sim.bench()
+  mechanism: sim.mechanism(pinion_j, base_j, base_gears, shoulder_j, elbow_j, wrist_j, jaw_a_j, jaw_b_j, jaw_gears, block)
+  firmware: arm
+  duration: 26s
+  console: [sim.type("run", at: 2s)]
+  expect "The block ends up where the program put it": abs(block.x - 160) < 12 && abs(block.y - 120) < 12 && block.z < 14
+  expect "It was lifted and carried, not pushed along": block.moved > 120 && block.z_max > block_lift
+  expect "The program ran to the end": state == "done"
+  expect "Every servo carries its load with 40 % of its stall torque to spare": shoulder.hold_torque < 0.6 * servo_big && elbow.hold_torque < 0.6 * servo_mid && wrist.hold_torque < 0.6 * servo_micro
+}
+
+scenario "Jog it from the console and the pendant" for jog {
+  like: "Pick a block up and put it down"
+  world: sim.bench(signals: [sim.signal(on: "j1.VRX", volts: [(0s, 2.5V), (13s, 2.5V), (13.1s, 4.8V), (14.1s, 4.8V), (14.2s, 2.5V)])])
+  duration: 22s
+  console: [sim.type("goto 180 0 100; rec; fwd 40; down 30; rec; left 30; up 10; back 20", at: 1.5s), sim.type("play", at: 15s)]
+  expect "Every typed move ran, then the two recorded points played back": fw.moves == 8 && fw.refused == 0
+  expect "It finishes the playback": state == "done"
+}
+
+scenario "Hold 200 g at full reach" for carry {
+  like: "Pick a block up and put it down"
+  mechanism: sim.mechanism(pinion_j, base_j, base_gears, shoulder_j, elbow_j, wrist_j, jaw_a_j, jaw_b_j, jaw_gears, sim.payload(on: hand, mass: 200g, at: (wr_x, 0, grip_z)))
+  duration: 10s
+  console: [sim.type("goto 275 0 60", at: 1.5s)]
+  expect "It gets out to full reach": fw.moves == 1 && fw.refused == 0
+  expect "Every servo carries its load with 40 % of its stall torque to spare": shoulder.hold_torque < 0.6 * servo_big && elbow.hold_torque < 0.6 * servo_mid && wrist.hold_torque < 0.6 * servo_micro
+}
+
+scenario "E-stop, and a move it cannot make" for safe {
+  like: "Pick a block up and put it down"
+  duration: 8s
+  console: [sim.type("goto 500 0 60", at: 1.5s), sim.type("goto 250 0 100", at: 2s), sim.type("reset", at: 6s)]
+  faults: [sim.press(estop, at: 3.5s)]
+  expect "It refuses the move out of its reach": fw.refused == 1
+  expect "It notices the e-stop and stops": fault_noticed && fw.faults == 1
+}

@@ -19,7 +19,7 @@ A production build has no way in from outside, so the build that is measured get
 throwaway checkout or worktree, never one with work in it:
 
 ```
-node bench/hook.cjs .                     # appends a few lines to src/main.tsx (git checkout src/main.tsx undoes it)
+node bench/hook.cjs .                     # a few lines in src/main.tsx and src/ui/Viewport.tsx (git checkout src/main.tsx src/ui/Viewport.tsx undoes it)
 npx vite build
 npx vite preview --port 5302 --strictPort
 ```
@@ -61,6 +61,28 @@ the end of the first is when the first whole picture was shown. Parts of every f
 
 The code editor is hidden unless its tab is open, and does nothing while it is. `CODE=1` opens the tab before the
 edits, to time them with the design's text on show.
+
+Frame times are held to the screen's refresh: on a 60 Hz screen no frame is shorter than 16.7 ms however little it
+takes. `UNCAPPED=1` draws frames as fast as they can be drawn, so a frame of 8.3 ms or less (the orbit target, 120
+frames a second) shows as it is; time the checks without it, since frames drawn flat out take processor time from
+them. `ONLY=orbit` stops after the design is open and the view has been turned.
+
+## Photoreal: how soon the picture is clean
+
+`photoreal.cjs` times the photoreal view on the same hooked build. It pins the 3D view at 2560 x 1440 (`SIZE=<w>x<h>`
+for another) with the design's camera (`designs/robot-arm.camera.json` beside `designs/robot-arm.kerf`, the design
+the plan's photoreal target is set on: a clean 1440p picture in 3 s or less), and lets the view rest until the path
+tracer has been made ahead of time, as it is in the app. Then it switches photoreal on with the view's button and
+writes down when each sample came in, what the view did on the way and every stop of the page, until the picture is
+finished. Then it does it again holding the tracer at 0, 1, 2, 4, ... samples, takes a picture of what is on the
+screen at each, and scores each picture against the finished one by FLIP (`tests/looks/flip.mjs`). A picture within
+0.02 of the finished one (the picture tests' limit for two pictures that look the same) counts as clean.
+
+```
+node bench/photoreal.cjs http://localhost:5302/ bench/designs/robot-arm.kerf photo-arm new
+```
+
+It writes `photo-arm.json` and the pictures (`photo-arm-n0000.png` is the live preview, before the first sample).
 
 To compare two versions, build each in its own worktree on its own port and run them turn about.
 

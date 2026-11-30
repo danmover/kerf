@@ -54,6 +54,9 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
   const launch = WIN
     ? { channel: 'msedge', headless: false, args: ['--ignore-gpu-blocklist', '--force_high_performance_gpu', '--window-size=1650,1040'] }
     : { args: process.env.NOGL ? ['--disable-gpu', '--disable-webgl', '--disable-webgl2', '--disable-3d-apis'] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--enable-webgl'] };
+  // UNCAPPED=1: frames as fast as they can be drawn, not held to the screen's refresh, so a frame shorter than the
+  // screen's (8.3 ms on a 60 Hz screen) shows as it is (the orbit's target is 120 frames a second)
+  if (process.env.UNCAPPED) launch.args.push('--disable-gpu-vsync', '--disable-frame-rate-limit');
   // PROFILE=<folder>: the browser keeps its files there between runs, so the second run has the shaders the first
   // one built (as the desktop app does after its first start). Without it every run starts from nothing.
   const kept = process.env.PROFILE;
@@ -129,6 +132,7 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
   out.gpu = await page.evaluate(() => { const gl = document.createElement('canvas').getContext('webgl2'); const ext = gl && gl.getExtension('WEBGL_debug_renderer_info'); return ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : 'no webgl2'; });
   out.browser = (browser ?? ctx.browser())?.version() || (await page.evaluate(() => (/Edg\/[\d.]+|Chrome\/[\d.]+/.exec(navigator.userAgent) ?? [''])[0]));
   out.keptProfile = !!kept;
+  out.uncapped = !!process.env.UNCAPPED;
   // a kept profile opens the design it had open last: nothing may be running when the timing starts
   await page.evaluate(async () => { const { P } = window.__kerfDbg; if (P.useProject.getState().current) await P.closeProject(); });
   await page.waitForTimeout(1500);
@@ -177,8 +181,11 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
   await page.waitForTimeout(4000);
   if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
 
-  // ONLY=open: no more than the open (to compare first opens with an empty profile, which take minutes each)
+  // ONLY=open: no more than the open (to compare first opens with an empty profile, which take minutes each);
+  // ONLY=orbit: no more than the open and turning the view
   const more = process.env.ONLY !== 'open';
+  const past = process.env.ONLY !== 'orbit';
+  let box = null;
   if (more) {
   // 2. nothing happening
   await phase('idle');
@@ -186,7 +193,7 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
   out.phases.idle = {};
 
   // 3. turning the view with the mouse
-  const box = await page.evaluate(() => { const c = [...document.querySelectorAll('canvas')].sort((a, b) => b.width * b.height - a.width * a.height)[0] ?? document.querySelector('.viewport') ?? document.body; const r = c.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }; });
+  box = await page.evaluate(() => { const c = [...document.querySelectorAll('canvas')].sort((a, b) => b.width * b.height - a.width * a.height)[0] ?? document.querySelector('.viewport') ?? document.body; const r = c.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }; });
   await frames('orbit', async () => {
     await page.mouse.move(box.x, box.y);
     await page.mouse.down();
@@ -194,6 +201,8 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
     await page.mouse.up();
   });
   await page.waitForTimeout(2500);
+  }
+  if (more && past) {
 
   // 4. picking parts, x-ray and a section: each can need a shader the card has not built yet
   await phase('select');
@@ -269,7 +278,7 @@ function busiest(p, minMs = +(process.env.STRETCH || 150), keep = 14, top = 18) 
   const atOnce = (n) => (Number.isFinite(n) ? n : 'all');
   const p = out.phases;
   const line = (k) => p[k] && p[k].timings ? `${k}: checks ${Math.round(p[k].timings.checksMs)} ms, build ${Math.round(p[k].timings.buildMs)} ms, read ${Math.round(p[k].timings.evalMs)} ms; checked ${p[k].checkedAfterMs} ms after, all settled ${p[k].refinedAfterMs} ms after; counts ${JSON.stringify(p[k].counts)}${p[k].timings.checkSteps ? `; the checks' time by step (kernel, of it the kernel's own work, making checks, fits, holds, report): ${['kernel', 'kernelOwn', 'process', 'fits', 'holds', 'report'].map((x) => Math.round(p[k].timings.checkSteps[x] ?? 0)).join(', ')} ms` : ''}` : `${k}: ${JSON.stringify(p[k])}`;
-  console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}`);
+  console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}`);
   for (const k of ['open', 'edit one part', 'edit it back', 'edit 14 parts']) if (p[k]) console.log(line(k));
   for (const k of ['orbit', 'section orbit', 'orbit during checks']) if (p[k]) console.log(`${k}: ${JSON.stringify(p[k])}`);
   console.log('stops of 100 ms or more, by phase: ' + JSON.stringify(stops));
