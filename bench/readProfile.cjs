@@ -7,12 +7,15 @@
 //     the calls under a function (every call of it merged), as a tree, with the time under each
 //   node bench/readProfile.cjs calls <file.cpuprofile> <function> [rows] <name>...
 //     each call of a function (its samples in a row), longest first, its time split by the named functions under it
+//   node bench/readProfile.cjs after <file.cpuprofile> <function> <ms> [depth] [min ms]
+//     what ran from the first sample under a function for the next <ms> milliseconds (a drag's release, then its
+//     microtasks, the frame after it, the collector), in the order it ran, then as a tree
 'use strict';
 const fs = require('fs');
 
 const [mode, file, ...rest] = process.argv.slice(2);
 if (!mode || !file) {
-  console.log('node bench/readProfile.cjs top|tree|calls <file.cpuprofile> ...');
+  console.log('node bench/readProfile.cjs top|tree|calls|after <file.cpuprofile> ...');
   process.exit(1);
 }
 const prof = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -87,7 +90,49 @@ if (mode === 'top') {
   calls.sort((a, b) => b.us - a.us);
   console.log(`${calls.length} calls of ${fname}; the ${Math.min(+rows, calls.length)} longest:`);
   for (const c of calls.slice(0, +rows)) console.log(`${ms(c.us).padStart(8)} ms  ` + Object.entries(c.by).sort((a, b) => b[1] - a[1]).map(([k, us]) => `${k} ${ms(us)}`).join(', '));
+} else if (mode === 'after') {
+  const [fname, span, depth = 8, min = 1] = rest;
+  let t = 0;
+  const timed = samples.map((x) => ({ ...x, at: (t += x.us) - x.us }));
+  const first = timed.find((x) => stackOf(x.id).some((n) => n.callFrame.functionName === fname));
+  if (!first) {
+    console.log(`no sample under ${fname}`);
+    process.exit(0);
+  }
+  const inside = timed.filter((x) => x.at >= first.at && x.at < first.at + +span * 1000);
+  // in the order it ran: samples in a row under the same calls (the last three of the first eight named ones under
+  // the top) as one stretch
+  const label = (id) => {
+    const named = stackOf(id).slice(1).filter((n) => n.callFrame.functionName).slice(0, 8);
+    return named.length ? named.slice(-3).map((n) => n.callFrame.functionName).join(' > ') : '(anon)';
+  };
+  const runs = [];
+  for (const x of inside) {
+    const k = label(x.id);
+    const last = runs[runs.length - 1];
+    if (last && last.k === k) last.us += x.us;
+    else runs.push({ k, at: x.at - first.at, us: x.us });
+  }
+  console.log(`${ms(inside.reduce((a, x) => a + x.us, 0))} ms from the first sample under ${fname}, in order (stretches of ${min} ms or more):`);
+  for (const r of runs) if (r.us / 1000 >= +min) console.log(`  at ${ms(r.at).padStart(7)} ms  ${ms(r.us).padStart(6)} ms  ${r.k}`);
+  const root = { k: '(all)', us: 0, kids: new Map() };
+  for (const { id, us } of inside) {
+    root.us += us;
+    let node = root;
+    for (const n of stackOf(id).slice(1, 1 + +depth)) {
+      const k = where(n);
+      if (!node.kids.has(k)) node.kids.set(k, { k, us: 0, kids: new Map() });
+      node = node.kids.get(k);
+      node.us += us;
+    }
+  }
+  console.log('as a tree:');
+  const show = (node, ind) => {
+    console.log(`${' '.repeat(ind)}${ms(node.us)} ms ${node.k}`);
+    for (const c of [...node.kids.values()].sort((a, b) => b.us - a.us)) if (c.us / 1000 >= +min) show(c, ind + 2);
+  };
+  show(root, 2);
 } else {
-  console.log(`no mode ${mode}: top, tree or calls`);
+  console.log(`no mode ${mode}: top, tree, calls or after`);
   process.exit(1);
 }

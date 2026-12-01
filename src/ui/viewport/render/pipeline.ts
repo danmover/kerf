@@ -1100,14 +1100,15 @@ export class RenderPipeline {
    * Whether the graphics card has built everything a frame is drawn with: `scene` as renderSample() draws it, this
    * pipeline's own passes, and `over` as it is drawn onto the canvas after composite(). What is new is handed to the
    * card first. While this is false, show nothing drawn: a draw with a shader the card has not finished stops the
-   * page until it has (see ShaderGate).
+   * page until it has (see ShaderGate). `lookAtScene` false: `scene` is known to have nothing new since it was last
+   * looked over, and is not walked again (what was handed to the card from it is still waited for).
    */
-  ready(scene: THREE.Scene, camera: THREE.Camera, over?: THREE.Object3D): boolean {
+  ready(scene: THREE.Scene, camera: THREE.Camera, over?: THREE.Object3D, lookAtScene = true): boolean {
     const gate = this.shaderGate();
     if (!gate.works) return true;
     const passes = (this.passes ??= this.passScenes());
     // every one is asked, so that all of them are with the card at once
-    const built = [gate.ready(passes[0], camera, this.scratch()), gate.ready(passes[1], camera, null), gate.ready(scene, camera, this.sampleRT, true), !over || gate.ready(over, camera, null)];
+    const built = [gate.ready(passes[0], camera, this.scratch()), gate.ready(passes[1], camera, null), !lookAtScene || gate.ready(scene, camera, this.sampleRT, true), !over || gate.ready(over, camera, null)];
     // a picture for a file draws `over` into a buffer: built for that as well, with nothing waiting on it
     if (over) gate.too(over, camera, this.scratch());
     return built.every(Boolean);

@@ -249,7 +249,7 @@ export function ToolBar({ photoLook }: { photoLook: boolean }) {
   };
   // the bar clips what spills out of it, so its tabs and its own button say what they are on a card too
   const tipOn = (key: string, title: string, text: string) => ({
-    onPointerEnter: (e: PointerEvent<HTMLElement>) => hover(key, e.currentTarget, undefined, false, { title, text }),
+    onPointerEnter: (e: PointerEvent<HTMLElement>) => !e.buttons && hover(key, e.currentTarget, undefined, false, { title, text }),
     onFocus: (e: FocusEvent<HTMLElement>) => e.currentTarget.matches(":focus-visible") && hover(key, e.currentTarget, undefined, true, { title, text }),
     onBlur: () => hover(null),
   });
@@ -373,7 +373,7 @@ function ToolButton({ id, facts, keys, iconSize, hover, onMenu, next, grouped, a
       aria-expanded={ui.menu ? open : undefined}
       aria-disabled={why ? true : undefined}
       aria-keyshortcuts={caps ? caps.full.join("+") : undefined}
-      onPointerEnter={(e) => hover(id, e.currentTarget, also)}
+      onPointerEnter={(e) => !e.buttons && hover(id, e.currentTarget, also)}
       onFocus={(e) => e.currentTarget.matches(":focus-visible") && hover(id, e.currentTarget, also, true)}
       onBlur={() => hover(null)}
       onPointerDown={() => hover(null)}

@@ -236,6 +236,11 @@ function variant(m: THREE.Material): number {
   return ((m.id * 1009 + (flips(m) ? 0 : m.version)) * 16 + Math.min(m.clippingPlanes?.length ?? 0, 7) * 2 + (m.clipIntersection ? 1 : 0)) % 9007199254740881;
 }
 
+/** A light, as the shaders drawn under it know it. */
+function lightNote(o: THREE.Object3D): string {
+  return `${o.type}${o.castShadow ? "+" : ""},`;
+}
+
 function variantOf(o: Drawn): number {
   const m = o.material!;
   if (!Array.isArray(m)) return variant(m);
@@ -751,17 +756,20 @@ export class ShaderGate {
    * A number for the lights and surroundings `root` is drawn under by a camera of these layers: a light more or
    * fewer is a different shader for everything lit.
    */
-  private stamp(root: THREE.Object3D, layers: number): number {
+  private stamp(root: THREE.Object3D, layers: number, seenLights?: string): number {
     let had = this.stampOf.get(root);
     if (!had || had.turn !== this.turnNo) this.stampOf.set(root, (had = { turn: this.turnNo, ids: new Map() }));
     const known = had.ids.get(layers);
     if (known !== undefined) return known;
-    let lights = "";
-    const seen = this.lightLayers;
-    seen.mask = layers;
-    root.traverseVisible((o) => {
-      if ((o as THREE.Light).isLight && o.layers.test(seen)) lights += `${o.type}${o.castShadow ? "+" : ""},`;
-    });
+    // (the lights met on a walk of `root` just made, when there was one: see fresh)
+    let lights = seenLights ?? "";
+    if (seenLights === undefined) {
+      const seen = this.lightLayers;
+      seen.mask = layers;
+      root.traverseVisible((o) => {
+        if ((o as THREE.Light).isLight && o.layers.test(seen)) lights += lightNote(o);
+      });
+    }
     const s = root as THREE.Scene;
     const env = (s.isScene ? s.environment : null) as (THREE.Texture & { image?: { height?: number } }) | null | undefined;
     lights += `${env ? `${env.mapping}:${env.image?.height ?? 0}` : "-"}|${s.isScene && s.fog ? 1 : 0}|${this.r.shadowMap.enabled ? this.r.shadowMap.type : "-"}`;
@@ -792,13 +800,18 @@ export class ShaderGate {
   private fresh(scene: THREE.Object3D, camera: THREE.Camera, built = this.built, lit = this.lit, seen = false): Drawn[] {
     const all: Drawn[] = [];
     const fresh: Drawn[] = [];
+    // the lights it has are noted on the same walk (a walk of the robot dog's scene is thousands of objects)
+    const lightMask = this.lightLayers;
+    lightMask.mask = camera.layers.mask;
+    let lighting = "";
     scene.traverseVisible((o) => {
+      if ((o as THREE.Light).isLight && o.layers.test(lightMask)) lighting += lightNote(o);
       const d = o as Drawn;
       if (!d.material || !(d.isMesh || d.isLine || d.isPoints || d.isSprite) || (seen && !d.layers.test(camera.layers))) return;
       all.push(d);
       if (built.get(d) !== variantOf(d)) fresh.push(d);
     });
-    const lights = this.stamp(scene, camera.layers.mask);
+    const lights = this.stamp(scene, camera.layers.mask, lighting);
     if (lit.get(scene) === lights) return fresh;
     lit.set(scene, lights);
     return all;

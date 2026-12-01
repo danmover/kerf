@@ -716,6 +716,14 @@ export class SceneController {
    * (shadersBuilt).
    */
   private hoverOnly = false;
+  /**
+   * The parts' scene has been looked over for shaders since a part's material last changed (applyMaterial) or the
+   * copies were sorted into new lots: a frame that only composes the picture again (an outline fading, an overlay's
+   * handles or glow changing) looks over the overlays and the passes, not the parts, which on the robot dog is a
+   * walk of thousands of objects, most frames while the pointer is over the parts. A draw met unbuilt all the same
+   * is still left out of the frame and built (ShaderGate).
+   */
+  private partsLooked = false;
   /** the picture on screen is to be composed again (and the view woken) */
   private get needComposite(): boolean {
     return this.composeNow;
@@ -771,6 +779,12 @@ export class SceneController {
   /** the focused check's ids (a finding grouped from several copies has one for each), or null */
   private focusCheck: Set<string> | null = null;
   private ro: ResizeObserver;
+  /**
+   * The view's size in CSS pixels as resize() last set it (the canvas is drawn at this size until the next): asking
+   * the page for it (clientWidth) after the page has changed lays the whole page out again there and then, 7 ms of
+   * letting go of a drag on the robot dog, where the selection's bar asks where the parts are.
+   */
+  private sizeSeen = { w: 1, h: 1 };
   private raycaster = new THREE.Raycaster();
   private swatchPipe: RenderPipeline | null = null;
   /** pictures being drawn a sample at a time between the view's frames, the first in the list first (see captureBetweenFrames) */
@@ -1830,12 +1844,12 @@ export class SceneController {
   /** World point to pixels in the viewport; `front` is false behind the camera. */
   toScreen(p: [number, number, number]): { x: number; y: number; front: boolean } {
     const v = new THREE.Vector3(p[0], p[1], p[2]).project(this.camera);
-    return { x: ((v.x + 1) / 2) * this.container.clientWidth, y: ((1 - v.y) / 2) * this.container.clientHeight, front: v.z < 1 };
+    return { x: ((v.x + 1) / 2) * this.sizeSeen.w, y: ((1 - v.y) / 2) * this.sizeSeen.h, front: v.z < 1 };
   }
 
   /** The ray through a pixel of the viewport. */
   rayAt(x: number, y: number): { o: [number, number, number]; d: [number, number, number] } {
-    const ndc = new THREE.Vector2((x / Math.max(1, this.container.clientWidth)) * 2 - 1, -(y / Math.max(1, this.container.clientHeight)) * 2 + 1);
+    const ndc = new THREE.Vector2((x / this.sizeSeen.w) * 2 - 1, -(y / this.sizeSeen.h) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
     const { origin: o, direction: d } = this.raycaster.ray;
     return { o: [o.x, o.y, o.z], d: [d.x, d.y, d.z] };
@@ -1843,7 +1857,7 @@ export class SceneController {
 
   /** The part surface under a pixel: its point and outward normal, for sketching on a face. */
   surfaceAt(x: number, y: number): { partId: string; point: [number, number, number]; normal: [number, number, number] } | null {
-    const ndc = new THREE.Vector2((x / Math.max(1, this.container.clientWidth)) * 2 - 1, -(y / Math.max(1, this.container.clientHeight)) * 2 + 1);
+    const ndc = new THREE.Vector2((x / this.sizeSeen.w) * 2 - 1, -(y / this.sizeSeen.h) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
     const meshes = [...this.parts.values()].filter((p) => p.group.visible && !p.removing).map((p) => p.mesh);
     prepareRay(this.raycaster.ray, meshes);
@@ -1908,7 +1922,7 @@ export class SceneController {
         this.takeCamera();
         if (tp.turn) this.orbitBy(tp.dx * TOUCHPAD_TURN, tp.dy * TOUCHPAD_TURN);
         else {
-          const h = this.renderer.domElement.clientHeight || 1;
+          const h = this.sizeSeen.h;
           this.slideNow(tp.dx / h, tp.dy / h);
         }
         return;
@@ -2362,7 +2376,7 @@ export class SceneController {
   /** Once the camera stops: the parts it is close enough to for their threads' ridges to show get the real ones. */
   private updateCloseUps() {
     if (!this.lastMeshes) return;
-    const h = this.container.clientHeight || 1;
+    const h = this.sizeSeen.h;
     const c = new THREE.Vector3();
     const flipped: PartObj[] = [];
     for (const obj of this.parts.values()) {
@@ -3155,6 +3169,7 @@ export class SceneController {
 
   private applyMaterial(obj: PartObj) {
     this.batchesDirty = true;
+    this.partsLooked = false;
     const d = this.display;
     const p = obj.part;
     const look = this.lookFor(p);
@@ -3266,6 +3281,8 @@ export class SceneController {
         // and the copies are sorted again only when the hover changed how one of them is drawn with the others (its
         // outline, shown while hovered with outlines off): sorting them goes through every part
         const dirty = this.batchesDirty;
+        // (nor is there anything new to look over for shaders: see hoverOnly)
+        const looked = this.partsLooked;
         let regroup = false;
         for (const id of [was.hovered, d.hovered]) {
           const o = id ? this.parts.get(id) : undefined;
@@ -3275,6 +3292,7 @@ export class SceneController {
           if (this.plainKey(o) !== before) regroup = true;
         }
         if (!regroup) this.batchesDirty = dirty;
+        this.partsLooked = looked && !regroup;
       }
     } else {
       for (const obj of this.parts.values()) this.applyMaterial(obj);
@@ -4124,7 +4142,7 @@ export class SceneController {
     const v = (local ? new THREE.Vector3(...local) : obj.center.clone()).applyMatrix4(obj.mesh.matrixWorld);
     const front = v.clone().sub(this.camera.position).dot(this.camera.getWorldDirection(new THREE.Vector3())) > 0;
     v.project(this.camera);
-    return { x: ((v.x + 1) / 2) * this.container.clientWidth, y: ((1 - v.y) / 2) * this.container.clientHeight, front };
+    return { x: ((v.x + 1) / 2) * this.sizeSeen.w, y: ((1 - v.y) / 2) * this.sizeSeen.h, front };
   }
 
   /**
@@ -4132,8 +4150,7 @@ export class SceneController {
    * motion: the corners of their boxes that are in front of the camera. Null when none of them shows.
    */
   screenBox(ids: string[]): { x0: number; y0: number; x1: number; y1: number } | null {
-    const w = this.container.clientWidth;
-    const h = this.container.clientHeight;
+    const { w, h } = this.sizeSeen;
     const look = this.camera.getWorldDirection(new THREE.Vector3());
     const eye = this.camera.position;
     const v = new THREE.Vector3();
@@ -4187,6 +4204,7 @@ export class SceneController {
   private resize() {
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
+    this.sizeSeen = { w, h };
     this.renderer.setSize(w, h, false);
     this.renderer.domElement.style.width = w + "px";
     this.renderer.domElement.style.height = h + "px";
@@ -4688,14 +4706,19 @@ export class SceneController {
     // view, and as its rounded edges come in after it is built).
     if (this.batchesDirty) {
       this.batchesDirty = false;
-      if (this.sortCopies() && (cameraOnly || !(this.changed || this.needComposite || this.shadersHeld !== null))) this.pipe.ready(this.scene, this.camera, this.overlay);
+      if (this.sortCopies()) {
+        this.partsLooked = false;
+        if (cameraOnly || !(this.changed || this.needComposite || this.shadersHeld !== null)) this.pipe.ready(this.scene, this.camera, this.overlay);
+      }
     }
     // What is new in the scene is built by the graphics card before it is drawn, and the picture stays as it is
     // until the card has finished: a draw with a shader it is still building stops the whole page until it is built,
     // which is seconds for the parts' shader with Direct3D (see ShaderGate).
     const hoverOnly = this.hoverOnly && !this.changed;
     this.hoverOnly = false;
-    if ((this.changed || (this.needComposite && !hoverOnly) || this.shadersHeld !== null) && !cameraOnly && !this.shadersBuilt(now)) return;
+    // (a picture composed again with nothing changed in the parts' scene: only the overlays are looked over)
+    const overOnly = !this.changed && this.shadersHeld === null && this.partsLooked;
+    if ((this.changed || (this.needComposite && !hoverOnly) || this.shadersHeld !== null) && !cameraOnly && !this.shadersBuilt(now, overOnly)) return;
     // and a draw the card turns out not to be ready for is left out of the frame: such a frame is not shown
     let whole = this.drawWatched(now, dt, cameraOnly);
     // When the card had the shader for what was left out all along (a new part, drawn with shaders other parts are
@@ -4717,7 +4740,10 @@ export class SceneController {
     // new lot is drawn with goes to the card now, with nothing waiting on it.
     if (this.batchesDirty && whole) {
       this.batchesDirty = false;
-      if (this.sortCopies()) this.pipe.ready(this.scene, this.camera, this.overlay);
+      if (this.sortCopies()) {
+        this.partsLooked = false;
+        this.pipe.ready(this.scene, this.camera, this.overlay);
+      }
     }
     // the view has had its turn: a picture waiting to be drawn between frames gets a sample
     if (this.shots.length) during("3D view: a picture drawn between frames (the thumbnail, a change's before and after)", () => this.stepShots(now));
@@ -4863,8 +4889,10 @@ export class SceneController {
    * frame that goes through to meet what else needs building, and is not shown): the picture stays as it is, and
    * after a moment the page is told, so it can say what the view is waiting for.
    */
-  private shadersBuilt(now: number): boolean {
-    if (this.pipe.ready(this.scene, this.camera, this.overlay)) {
+  private shadersBuilt(now: number, overOnly = false): boolean {
+    const ready = this.pipe.ready(this.scene, this.camera, this.overlay, !overOnly);
+    if (!overOnly) this.partsLooked = true;
+    if (ready) {
       if (this.shadersHeld !== null) {
         this.shadersHeld = null;
         // what moved while the picture was held is drawn now, and what a frame with draws left out got wrong

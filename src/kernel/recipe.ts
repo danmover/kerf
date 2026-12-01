@@ -410,15 +410,29 @@ function reflection(o: V3, normal: V3): number[] {
   const r = [1 - 2 * x * x, -2 * x * y, -2 * x * z, 0, -2 * x * y, 1 - 2 * y * y, -2 * y * z, 0, -2 * x * z, -2 * y * z, 1 - 2 * z * z, 0, 0, 0, 0, 1];
   return mul(translation(o), mul(r, translation([-o[0], -o[1], -o[2]])));
 }
+/**
+ * a × b, both column-major 4x4. Written out term by term in the order a loop over them adds them up (from 0, so the
+ * same numbers to the last bit): placing the robot dog's parts after each edit multiplied thousands of them.
+ */
 export function mul(a: number[], b: number[]): number[] {
-  const out = new Array(16).fill(0);
-  for (let col = 0; col < 4; col++)
-    for (let row = 0; row < 4; row++) {
-      let s = 0;
-      for (let k = 0; k < 4; k++) s += a[k * 4 + row] * b[col * 4 + k];
-      out[col * 4 + row] = s;
-    }
-  return out;
+  return [
+    0 + a[0] * b[0] + a[4] * b[1] + a[8] * b[2] + a[12] * b[3],
+    0 + a[1] * b[0] + a[5] * b[1] + a[9] * b[2] + a[13] * b[3],
+    0 + a[2] * b[0] + a[6] * b[1] + a[10] * b[2] + a[14] * b[3],
+    0 + a[3] * b[0] + a[7] * b[1] + a[11] * b[2] + a[15] * b[3],
+    0 + a[0] * b[4] + a[4] * b[5] + a[8] * b[6] + a[12] * b[7],
+    0 + a[1] * b[4] + a[5] * b[5] + a[9] * b[6] + a[13] * b[7],
+    0 + a[2] * b[4] + a[6] * b[5] + a[10] * b[6] + a[14] * b[7],
+    0 + a[3] * b[4] + a[7] * b[5] + a[11] * b[6] + a[15] * b[7],
+    0 + a[0] * b[8] + a[4] * b[9] + a[8] * b[10] + a[12] * b[11],
+    0 + a[1] * b[8] + a[5] * b[9] + a[9] * b[10] + a[13] * b[11],
+    0 + a[2] * b[8] + a[6] * b[9] + a[10] * b[10] + a[14] * b[11],
+    0 + a[3] * b[8] + a[7] * b[9] + a[11] * b[10] + a[15] * b[11],
+    0 + a[0] * b[12] + a[4] * b[13] + a[8] * b[14] + a[12] * b[15],
+    0 + a[1] * b[12] + a[5] * b[13] + a[9] * b[14] + a[13] * b[15],
+    0 + a[2] * b[12] + a[6] * b[13] + a[10] * b[14] + a[14] * b[15],
+    0 + a[3] * b[12] + a[7] * b[13] + a[11] * b[14] + a[15] * b[15],
+  ];
 }
 
 // ---------- hashing ----------

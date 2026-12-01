@@ -681,6 +681,9 @@ function themeColors(): Colors {
 
 export const hasPreview = (id: string) => id in SCENES;
 
+/** the least time between two pictures of a film: 13 ms, a picture every frame at 60 Hz, every other at 120 to 144 */
+const FILM_FRAME_MS = 13;
+
 /** A tool's little film, playing while it is shown (one still frame when motion is reduced). */
 export function ToolPreviewArt({ id }: { id: string }) {
   const scene = SCENES[id];
@@ -691,8 +694,14 @@ export function ToolPreviewArt({ id }: { id: string }) {
   useEffect(() => {
     if (!scene || reduceMotionNow()) return;
     const t0 = performance.now();
+    let shown = -Infinity;
     const tick = (now: number) => {
-      setT(((now - t0) % 2000) / 2000);
+      // at most about 60 pictures a second: a screen of 240 Hz drew the film four times as often, each a render of
+      // its picture (7% of the page's time on the robot dog while a card was up)
+      if (now - shown >= FILM_FRAME_MS) {
+        shown = now;
+        setT(((now - t0) % 2000) / 2000);
+      }
       raf.current = requestAnimationFrame(tick);
     };
     raf.current = requestAnimationFrame(tick);
