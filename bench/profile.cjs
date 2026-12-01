@@ -194,4 +194,47 @@ function busyOf(raw, frames, windows = null) {
   return out;
 }
 
-module.exports = { busiest, eventReader, busyEvents, busyOf, keyWindows };
+/** What a trace of the graphics process takes in: the page's tasks and that process's work (Chrome's and ANGLE's). */
+const GPU_CATEGORIES = ['-*', 'toplevel', 'gpu', 'gpu.angle', 'gpu.service', 'viz', 'devtools.timeline', 'disabled-by-default-devtools.timeline',
+  'disabled-by-default-gpu.angle', 'disabled-by-default-gpu.service', 'disabled-by-default-gpu.decoder'];
+
+/**
+ * A trace with GPU_CATEGORIES ended, and from it the page's tasks of 50 ms or more from `mark` on (the 6 longest; the
+ * page marks it with console.timeStamp), each with where the page's main thread and the graphics process's main thread
+ * spent it (ms by name, the 10 largest), then the graphics process over the `secs` seconds from the mark.
+ * A WebGL call that asks the card something (a shader's info log, a program's uniforms) waits for every command sent
+ * before it: what the graphics process was doing then is what the page waited on.
+ */
+async function gpuWaits(cdp, mark, secs) {
+  const done = new Promise((ok) => cdp.once('Tracing.tracingComplete', ok));
+  await cdp.send('Tracing.end');
+  const { stream } = await done;
+  const { events, read } = busyEvents();
+  for (;;) {
+    const c = await cdp.send('IO.read', { handle: stream, size: 1 << 22 });
+    read(c.base64Encoded ? Buffer.from(c.data, 'base64').toString() : c.data);
+    if (c.eof) break;
+  }
+  await cdp.send('IO.close', { handle: stream });
+  const on = events.find((e) => e.name === 'TimeStamp' && e.args?.message === mark);
+  if (!on) return `  (${mark} was not found in the trace)`;
+  const main = `${on.pid}:${on.tid}`;
+  const top = (o, n = 10) => JSON.stringify(Object.fromEntries(Object.entries(o ?? {}).slice(0, n)));
+  const long = events.filter((e) => `${e.pid}:${e.tid}` === main && e.ph === 'X' && /RunTask/.test(e.name) && e.dur >= 50_000 && e.ts + e.dur >= on.ts);
+  long.sort((a, b) => b.dur - a.dur);
+  // (a task within a longer one counted once)
+  const tasks = [];
+  for (const e of long) if (tasks.length < 6 && !tasks.some((t) => e.ts < t.ts + t.dur && e.ts + e.dur > t.ts)) tasks.push(e);
+  tasks.sort((a, b) => a.ts - b.ts);
+  const lines = [];
+  for (const t of tasks) {
+    const b = busyOf(events, 0, [[t.ts, t.ts + t.dur]]);
+    const at = `at ${Math.round((t.ts - on.ts) / 1000)} ms for ${Math.round(t.dur / 1000)} ms`;
+    lines.push(`  ${at}: the page ${top(b.CrRendererMain?.byName)}; the graphics process busy ${b.CrGpuMain?.busyMsAFrame ?? '-'} ms of it: ${top(b.CrGpuMain?.byName)}`);
+  }
+  const all = busyOf(events, 0, [[on.ts, on.ts + secs * 1e6]]);
+  lines.push(`  over the ${secs} s, the graphics process's main thread busy ${all.CrGpuMain?.busyMsAFrame ?? '-'} ms: ${top(all.CrGpuMain?.byName, 14)}`);
+  return `${tasks.length ? '' : '  no task of the page took 50 ms or more\n'}${lines.join('\n')}`;
+}
+
+module.exports = { busiest, eventReader, busyEvents, busyOf, keyWindows, GPU_CATEGORIES, gpuWaits };

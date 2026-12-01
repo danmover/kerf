@@ -20,7 +20,8 @@
 // given too; CPUPROFILE=rest: a CPU profile of that rest (where the tracer is made and takes the model in), saved
 // beside the results and put after them by function, with its stretches of STRETCH ms or more (50 here);
 // CPUPROFILE=on: one of the first ONSECS seconds (8) after switching on. Both: CPUPROFILE=rest,on. CAUSES=1: each time
-// the live view's picture started again in those seconds, and why (causes.cjs).
+// the live view's picture started again in those seconds, and why (causes.cjs). GPUTRACE=1: a trace of those seconds
+// with the graphics process in it, and for each long task of the page where its time and the graphics process's went.
 // On Windows it drives the installed Microsoft Edge in a window, as measure.cjs does; leave the window alone.
 const find = (name) => { try { return require(name); } catch { try { return require(require.resolve(name, { paths: [process.cwd()] })); } catch { return null; } } };
 const pw = find('playwright-core') ?? find('playwright');
@@ -28,7 +29,7 @@ if (!pw) { console.error('playwright-core is not installed here: run this from a
 const { chromium } = pw;
 const fs = require('fs');
 const { whyAwake } = require('./awake.cjs');
-const { busiest } = require('./profile.cjs');
+const { busiest, GPU_CATEGORIES, gpuWaits } = require('./profile.cjs');
 const causes = require('./causes.cjs');
 const path = require('path');
 const zlib = require('zlib');
@@ -249,6 +250,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const onProfile = profiled('on') ? await ctx.newCDPSession(page) : null;
   const onSecs = +(process.env.ONSECS || 8);
   if (process.env.CAUSES === '1') await page.evaluate(causes.install);
+  const gpuTrace = process.env.GPUTRACE === '1' ? await ctx.newCDPSession(page) : null;
+  if (gpuTrace) await gpuTrace.send('Tracing.start', { traceConfig: { includedCategories: GPU_CATEGORIES, recordMode: 'recordAsMuchAsPossible' }, transferMode: 'ReturnAsStream' });
   if (onProfile) {
     await onProfile.send('Profiler.enable');
     await onProfile.send('Profiler.setSamplingInterval', { interval: 500 });
@@ -282,6 +285,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     t0 = performance.now();
     rec.t0 = t0;
     mark('photoreal on');
+    // (for GPUTRACE)
+    console.timeStamp('kerf-photo-on');
     document.querySelector('.vp-photo-btn').click();
     requestAnimationFrame(watch);
     // (until it is finished, or the view says it can't path trace here)
@@ -313,6 +318,11 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     const { profile } = await onProfile.send('Profiler.stop');
     fs.writeFileSync(`${out}-on.cpuprofile`, JSON.stringify(profile));
     onText = busiest(profile, +(process.env.STRETCH || 50));
+  }
+  let gpuText = '';
+  if (gpuTrace) {
+    if (!onProfile) await Promise.race([running.catch(() => {}), new Promise((ok) => setTimeout(ok, onSecs * 1000))]);
+    gpuText = await gpuWaits(gpuTrace, 'kerf-photo-on', onSecs);
   }
   const run = await running;
   if (process.env.CAUSES === '1') run.causes = causes.text(await page.evaluate(() => window.__causes), run.t0, onSecs * 1000);
@@ -444,6 +454,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   if (errs.length) console.log(`errors: ${JSON.stringify(errs.slice(0, 10))}`);
   if (restText) console.log(`CPU profile while it rested before switching on (${out}-rest.cpuprofile):\n${restText}`);
   if (onText) console.log(`CPU profile of the first ${onSecs} s after switching on (${out}-on.cpuprofile):\n${onText}`);
+  if (gpuText) console.log(`traced, the first ${onSecs} s after switching on: the page's tasks of 50 ms or more (ms after switching on), where its main thread and the graphics process's main thread spent each (ms by name):\n${gpuText}`);
   await page.evaluate(async (was) => { const { P, Set } = window.__kerfDbg; try { Set.updateSettings({ photoreal: false, ...(was ? { quality: was } : {}) }); await P.closeProject(); await P.deleteProject(window.__project); } catch {} }, quality).catch(() => {});
   await ctx.close();
   if (browser) await browser.close();

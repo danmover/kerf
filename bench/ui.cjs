@@ -2,8 +2,9 @@
 // the command bar answering each keystroke within one frame, and every animation at 120 frames a second.
 //   node bench/ui.cjs <url> <design.kerf> <out.json> [label]
 // The url is a production build with bench/hook.cjs in it (as for measure.cjs). It opens the design and waits until
-// it rests, then opens each of the dock's panels by its tab (from another one already open, so each is its first
-// opening), opens the settings, then the command bar, and types into it letter by letter. For each input:
+// it is checked, its cables are routed and checked, and it rests, then opens each of the dock's panels by its tab
+// (from another one already open, so each is its first opening), opens the settings, then the command bar, and types
+// into it letter by letter. For each input:
 //   next paint  the browser's own time from the input to the first frame shown after it (Event Timing; it counts in
 //               8 ms steps and says nothing under 16 ms, shown as "< 16")
 //   first, all  from the input to the end of the frame that showed the page's first and its last change for it
@@ -166,8 +167,12 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     await P.openProject(p.id);
     await E.whenChecked(1_800_000);
     if (E.whenRefined) await E.whenRefined(1_800_000);
+    // the cables routed and checked as well (the robot dog's come in about 45 s after it opens on dan's PC): the wiring
+    // panel opened before them, as in round 13, timed their answer coming in and every cable made from nothing
+    const W = window.__kerfDbg.W;
+    if (W?.whenWiringChecked) await W.whenWiringChecked(E.useDesign.getState().model, 1_800_000);
   }, src);
-  console.log(`opened and checked at ${at()}`);
+  console.log(`opened and checked, cables in, at ${at()}`);
   // at rest: nothing changed on the page for 3 s and the 3D view asleep (or 2 minutes)
   const rest = await page.evaluate(async () => {
     const u = window.__ui;
