@@ -52,6 +52,7 @@ import { FlowLayer } from "./FlowLayer";
 import { MeasureButton, MeasureTool, measuring } from "./viewport/MeasureTool";
 import { PickFilterMenu, PickLayer } from "./viewport/PickLayer";
 import { HandlesLayer } from "./viewport/HandlesLayer";
+import { RoundLayer } from "./viewport/RoundLayer";
 import { FacePush } from "./viewport/FacePush";
 import { DragLayer } from "./viewport/DragLayer";
 import { FindingPin } from "./viewport/FindingPin";
@@ -714,6 +715,7 @@ export function Viewport() {
       <LayerBoundary label="Handles" retry={model}>
         {scene && <HandlesLayer host={pickHost} scene={scene} />}
         {scene && <FacePush host={pickHost} scene={scene} />}
+        {scene && <RoundLayer host={pickHost} scene={scene} />}
       </LayerBoundary>
       <LayerBoundary label="Dragging" retry={model}>
         {scene && !inSketch && <DragLayer host={pickHost} scene={scene} />}

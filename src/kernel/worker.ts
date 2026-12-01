@@ -151,7 +151,11 @@ async function run(msg: ToWorker) {
         }
         try {
           await ensureFonts(fontsIn(msg.req.recipe));
-          const result = buildStage(msg.req);
+          // a stage before that is a whole part built here already is taken from the cache (a fillet tried on a part)
+          const result = buildStage(msg.req, (key) => {
+            const e = core.get(key);
+            return e ? { so: { shape: e.shape, features: e.features, warnings: e.warnings }, mesh: core.mesh(key, "preview") } : null;
+          });
           const m = result.mesh;
           const transfer: Transferable[] = [m.positions.buffer, m.normals.buffer, m.indices.buffer, m.edges.buffer];
           if (m.faceGroups) transfer.push(m.faceGroups.buffer);

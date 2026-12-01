@@ -5,7 +5,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { evaluate } from "../src/lang/evaluator";
 import { buildPart, meshShape, type MeshData } from "../src/kernel/build";
-import { bendOf, edgeAt, edgesOfMesh, faceAt, faceFact, faceOutline, loopOf, similarEdges, tangentChain, type EdgeFact } from "../src/ui/viewport/edgeFacts";
+import { bendOf, edgeAt, edgesOfMesh, faceAt, faceFact, faceOutline, loopOf, outwardOf, similarEdges, tangentChain, type EdgeFact } from "../src/ui/viewport/edgeFacts";
 import { initKernel } from "./helpers/kernel";
 
 const meshOf = (body: string): MeshData => {
@@ -53,6 +53,27 @@ describe("edges and faces read off a part's mesh", () => {
     expect(valley.shape).toBe("line");
     expect(bendOf(d, valley).bend).toBe("concave");
     expect(bendOf(d, edgeThrough(d, 15, 0, 5)).bend).toBe("convex");
+    // the way out of the solid from each: up and out of the ridge, up and back over the valley's open corner
+    const out = (e: EdgeFact) => outwardOf(d, e)!.toArray().map((x) => Math.round(x * 1000) / 1000);
+    expect(out(edgeThrough(d, 15, 0, 5))).toEqual([0.707, 0, 0.707]);
+    expect(out(valley)).toEqual([0.707, 0, 0.707]);
+    expect(out(edgeThrough(d, -15, 0, 10))).toEqual([-0.707, 0, 0.707]);
+    // across each face from the ridge at the step's foot: in along the lower top, down the right side
+    const b = bendOf(d, edgeThrough(d, 15, 0, 5));
+    const r3 = (v: { toArray(): number[] }) => v.toArray().map((x) => Math.round(x * 1000) / 1000 + 0);
+    const pairs = b.normals!.map((n, i) => [r3(n), r3(b.across![i])]);
+    expect(pairs).toEqual(
+      expect.arrayContaining([
+        [
+          [0, 0, 1],
+          [-1, 0, 0],
+        ],
+        [
+          [1, 0, 0],
+          [0, 0, -1],
+        ],
+      ]),
+    );
     // edges like the valley: only itself (the other 20 long edges are ridges)
     expect(similarEdges(d, valley).map((e) => e.index)).toEqual([valley.index]);
   });
@@ -71,6 +92,12 @@ describe("edges and faces read off a part's mesh", () => {
     expect(bendOf(d, rim).bend).toBe("convex");
     expect(loopOf(d, rim)).toEqual([rim]);
     expect(similarEdges(d, rim).length).toBe(2);
+    // where a rounded corner runs on flat into a side the faces meet without a crease, however coarse the mesh
+    for (const m of [d, meshShape(buildPart(evaluate('design "t"\npart p {\nbody box(40, 30, 10)\nfillet(5, edges: "vertical")\n}\n').parts[0].recipe), "preview")]) {
+      expect(bendOf(m, edgeThrough(m, 15, 15, 5)).bend).toBe("smooth");
+      expect(bendOf(m, edgeThrough(m, 20, 10, 5)).bend).toBe("smooth");
+      expect(bendOf(m, edgeThrough(m, 0, -15, 10)).bend).toBe("convex");
+    }
   });
 
   it("reads a face's area, flatness, facing, a point on it and its outline", () => {

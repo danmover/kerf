@@ -22,6 +22,8 @@ export interface StageRequest {
   prev: { key: string; ops: number } | null;
   /** build the detail the 3D view shows (knurls, cosmetic steps), threads left plain */
   detail: boolean;
+  /** how much of what the step made each picture corner shows (the feature tree's pictures); false: not wanted */
+  views?: boolean;
 }
 
 export interface StageResult {
@@ -247,17 +249,30 @@ function trim() {
   }
 }
 
-/** Build one stage of a part (carrying on from the stage before when it is kept), mesh it and mark what it made. */
-export function buildStage(req: StageRequest): StageResult {
+/** A whole part the worker has built already (its cache), by its recipe's hash: the solid so far and its mesh. */
+export type BuiltPart = (key: string) => { so: PartSoFar; mesh: MeshData } | null;
+
+/**
+ * Build one stage of a part (carrying on from the stage before when it is kept), mesh it and mark what it made. A
+ * stage before that is a whole part the worker has built (`built`: a fillet tried on a part as it is) is taken from
+ * there rather than built again.
+ */
+export function buildStage(req: StageRequest, built?: BuiltPart): StageResult {
   const t0 = performance.now();
   const opts = { detail: req.detail, threads: false };
   let before = req.prev ? kept.get(req.prev.key) : undefined;
   if (before && before.detail !== req.detail) before = undefined;
   // the stage before was let go (or the worker restarted): build it again, to carry on from and to compare with
   if (req.prev && !before) {
-    const so = buildPartTo(req.recipe, req.prev.ops, opts);
-    const mesh = meshShape(so.shape, "preview");
-    before = { so, ops: req.prev.ops, detail: req.detail, hashes: hashesOf(mesh), faces: null, used: ++tick };
+    const whole = req.detail ? null : built?.(req.prev.key);
+    if (whole) {
+      // its own handle on the solid: the cache may let its copy go
+      before = { so: { ...whole.so, shape: whole.so.shape.clone() }, ops: req.prev.ops, detail: false, hashes: hashesOf(whole.mesh), faces: null, used: ++tick };
+    } else {
+      const so = buildPartTo(req.recipe, req.prev.ops, opts);
+      const mesh = meshShape(so.shape, "preview");
+      before = { so, ops: req.prev.ops, detail: req.detail, hashes: hashesOf(mesh), faces: null, used: ++tick };
+    }
     kept.set(req.prev.key, before);
   }
   if (before) before.used = ++tick;
@@ -268,7 +283,8 @@ export function buildStage(req: StageRequest): StageResult {
   kept.set(req.key, { so, ops: req.recipe.ops.length, detail: req.detail, hashes: hashesOf(raw), faces: null, used: ++tick });
   trim();
   const bbox = boxOf(so.shape);
-  const views = made === "all" || !(out.changedShare > 0) ? null : cornerViews({ positions: out.mesh.positions, normals: out.mesh.normals, indices: out.mesh.indices, changedFrom: out.changedFrom }, bbox);
+  const { positions, normals, indices } = out.mesh;
+  const views = made === "all" || !(out.changedShare > 0) || req.views === false ? null : cornerViews({ positions, normals, indices, changedFrom: out.changedFrom }, bbox);
   return { mesh: out.mesh, changedFrom: out.changedFrom, changedShare: out.changedShare, bbox, views, ms: performance.now() - t0 };
 }
 

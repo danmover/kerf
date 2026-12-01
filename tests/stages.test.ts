@@ -4,6 +4,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { loadOC } from "./occt";
 import { buildStage, dropStages, type StageResult } from "../src/kernel/stages";
+import { buildPartTo, meshShape } from "../src/kernel/build";
 import type { PartOp, PartRecipe, V3 } from "../src/kernel/recipe";
 import { bestCorner, CORNERS, renderThumb, type ThumbMesh } from "../src/kernel/stagePicture";
 
@@ -96,6 +97,30 @@ describe("stages: a part built a step at a time", () => {
     expect(alone.mesh.indices.length).toBe(carried[3].mesh.indices.length);
     expect(alone.changedFrom).toBe(carried[3].changedFrom);
     expect(alone.bbox[1][2]).toBeCloseTo(18, 5);
+  });
+
+  it("starts from a whole part built already, with its own hold on the solid", () => {
+    dropStages();
+    const carried = stages();
+    dropStages();
+    // the part up to its second step, as the worker's cache has it
+    const whole = buildPartTo(upTo(2), 2);
+    const mesh = meshShape(whole.shape, "preview");
+    let asked = "";
+    const s3 = buildStage({ key: "t3", recipe: upTo(3), prev: { key: "whole", ops: 2 }, detail: false, views: false }, (key) => {
+      asked = key;
+      return { so: whole, mesh };
+    });
+    expect(asked).toBe("whole");
+    expect(s3.mesh.indices.length).toBe(carried[3].mesh.indices.length);
+    expect(s3.changedFrom).toBe(carried[3].changedFrom);
+    expect(s3.views).toBeNull();
+    // the cache lets its solid go: the stage kept from it still carries on
+    whole.shape.delete();
+    const boss = { op: "add", shape: { t: "cyl", d: 12, h: 4, at: [10, 0, 10], dir: [0, 0, 1] } };
+    const again = buildStage({ key: "t3b", recipe: { ...upTo(3), ops: [...OPS.slice(0, 2), boss] }, prev: { key: "whole", ops: 2 }, detail: false });
+    expect(again.changedShare).toBeGreaterThan(0);
+    expect(again.bbox[1][2]).toBeCloseTo(14, 5);
   });
 });
 

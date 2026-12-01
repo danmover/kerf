@@ -1037,7 +1037,13 @@ export function LivePill({ text, overlay }: { text: string; overlay: HandleOverl
       const el = ref.current;
       const c = o.liveAnchor();
       if (el && c) {
-        el.style.transform = `translate(${c.x.toFixed(1)}px, ${c.y.toFixed(1)}px) translate(-50%, -140%)`;
+        // kept inside the view, whole, near the edges of it
+        const W = el.parentElement?.clientWidth ?? 0;
+        const H = el.parentElement?.clientHeight ?? 0;
+        const w = el.offsetWidth / 2 + 8;
+        const x = W > 2 * w ? Math.min(Math.max(c.x, w), W - w) : c.x;
+        const y = H ? Math.min(Math.max(c.y, el.offsetHeight * 1.4 + 8), H - 8) : c.y;
+        el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -140%)`;
         el.style.visibility = "visible";
       }
       raf = requestAnimationFrame(place);

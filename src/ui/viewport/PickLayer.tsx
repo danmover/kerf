@@ -29,6 +29,7 @@ import { PickGlow, type GlowGroup, type GlowState } from "./pickGlow";
 import { bendOf, edgeAt, faceAt, faceOutline, loopOf, similarEdges, tangentChain, type EdgeFact } from "./edgeFacts";
 import type { SceneController } from "./scene";
 import { directPicked, roundPicked } from "../../app/quickRun";
+import { roundActions, shortWhy, useRound, type RoundKind } from "../../app/roundTrial";
 import type { DirectAsk } from "../../core/directEdits";
 import { select, useView } from "../../app/view";
 import { toast, useUi } from "../../app/ui";
@@ -249,8 +250,11 @@ export function PickLayer({ host, scene }: { host: () => PickHost | null; scene?
     redraw();
     // picks are lit as they are made, not when React next draws
     const unsub = usePicks.subscribe((s, p) => s.picks !== p.picks && redraw());
+    // edges at fault pulse red; picked edges on parts shown filleted are not there to light
+    const unsubRound = useRound.subscribe((s, p) => (s.failed !== p.failed || s.covered !== p.covered) && redraw());
     return () => {
       unsub();
+      unsubRound();
       glow.current = null;
       scene.removeOverlay(g);
       g.dispose();
@@ -664,7 +668,7 @@ function finishBox(h: PickHost, d: { x0: number; y0: number; x1: number; y1: num
 // ---------- lighting the picks on the model ----------
 
 /** The same edge or face (wherever along or on it), or the same corner. */
-const glowKey = (p: Pick) => (p.kind === "vertex" || !p.range ? `${p.partId}|${p.kind}|${p.at.join(",")}` : `${p.partId}|${p.kind}|${p.range[0]}`);
+export const glowKey = (p: Pick) => (p.kind === "vertex" || !p.range ? `${p.partId}|${p.kind}|${p.at.join(",")}` : `${p.partId}|${p.kind}|${p.range[0]}`);
 
 // what each pick is drawn with, kept so that the same pick hands the glow the same arrays (and is not made again)
 const edgeLines = new WeakMap<MeshData, Map<number, Float32Array>>();
@@ -769,11 +773,15 @@ function showGlow(glow: PickGlow, h: PickHost, picks: readonly Pick[], hover: Pi
   glow.setColors(h.canvas.closest(".viewport")?.getAttribute("data-backdrop") === "light" ? GLOW_LIGHT : GLOW_DARK);
   const byId = partMeshes(h.scene);
   const out: GlowGroup[] = [];
-  if (picks.length > 60) out.push(...manyGlow(picks, byId));
+  const round = useRound.getState();
+  const failed = new Set(round.failed?.picks);
+  const covered = new Set(round.covered);
+  if (picks.length > 60 && !failed.size && !covered.size) out.push(...manyGlow(picks, byId));
   else
     for (const p of picks) {
       const mesh = byId.get(p.partId);
-      if (mesh) glowOf(p, mesh, "pick", `p|${glowKey(p)}`, out, true);
+      const fail = failed.has(glowKey(p));
+      if (mesh && (fail || !covered.has(p.partId))) glowOf(p, mesh, fail ? "fail" : "pick", `${fail ? "f" : "p"}|${glowKey(p)}`, out, !fail);
     }
   if (hover) {
     const k = glowKey(hover);
@@ -828,10 +836,64 @@ function infoText(e: EntityInfo | undefined, kind: Pick["kind"]): string {
   return `${type}${e.kind}`;
 }
 
+/** The pick card's line on the fillet or chamfer: the largest size that builds, or why the size tried doesn't. */
+/** how long the pointer rests on the Fillet or Chamfer button before the kind looked at stays, ms */
+const PEEK_MS = 300;
+
+type RoundFailed = ReturnType<typeof useRound.getState>["failed"];
+
+function RoundNote({ kind, max, failed, trying, onUse }: { kind: RoundKind; max: number | null | undefined; failed: RoundFailed; trying: boolean; onUse: (r: number) => void }) {
+  const word = kind === "fillet" ? "fillet" : "chamfer";
+  const largest =
+    max === undefined ? `Finding the largest ${word} that builds…` : max === null ? `No ${word} builds on these edges` : `Largest ${word} that builds: ${fmtNum(max, max < 1 ? 2 : 1)} mm`;
+  if (failed && failed.kind === kind)
+    return (
+      <div className="round-note fail" role="status" data-tip={failed.why}>
+        <span>
+          {fmtNum(failed.r, 2)} mm doesn't build: {shortWhy(failed.why, failed.picks.length ? failed.alone : undefined)}
+          {failed.picks.length ? ` (the ${failed.picks.length === 1 ? "edge" : `${failed.picks.length} edges`} in red)` : ""}.
+        </span>
+        {typeof max === "number" && (
+          <button className="btn sm" onClick={() => onUse(max)} data-tip={`Make the ${word} at the largest size that builds`}>
+            {kind === "fillet" ? <Icon.Fillet size={12} /> : <Icon.Chamfer size={12} />} {fmtNum(max, max < 1 ? 2 : 1)} mm
+          </button>
+        )}
+      </div>
+    );
+  return (
+    <div className="round-note muted" role="status">
+      {largest}
+      {trying ? " · trying…" : ""}
+    </div>
+  );
+}
+
 function PickCard({ picks }: { picks: Pick[] }) {
   const model = useDesign((s) => s.model);
   const setDraft = useChatDraft((s) => s.set);
-  const [size, setSize] = useState("1");
+  // the fillet or chamfer's size, shared with the radius arrow on the model, and what is known of the sizes that
+  // build
+  const size = useRound((s) => s.size);
+  const round = { kind: useRound((s) => s.kind), max: useRound((s) => s.max[s.kind]), failed: useRound((s) => s.failed), shown: useRound((s) => s.shown) };
+  const sizeFocused = useRef(false);
+  const setSize = (v: string) => {
+    const r = Number(v);
+    useRound.setState(sizeFocused.current && r > 0 ? { size: v, preview: { kind: useRound.getState().kind, r } } : { size: v });
+  };
+  // the result on the model while a button is pointed at or the size is being typed. The kind looked at stays (the
+  // radius arrow drags it) once the pointer has rested on its button; one crossing it on the way to the arrow leaves
+  // the kind as it was
+  const peek = useRef<{ was: RoundKind; at: number } | null>(null);
+  const showRound = (kind: RoundKind | null) => {
+    const r = Number(useRound.getState().size);
+    if (kind) {
+      peek.current ??= { was: useRound.getState().kind, at: performance.now() };
+      return useRound.setState({ kind, preview: r > 0 ? { kind, r } : null });
+    }
+    const p = peek.current;
+    peek.current = null;
+    useRound.setState(p && performance.now() - p.at < PEEK_MS ? { kind: p.was, preview: null } : { preview: null });
+  };
   const [infos, setInfos] = useState<Map<string, EntityInfo>>(new Map());
   const groups = useMemo(() => picksByBlock(model, picks), [model, picks]);
   const edges = picks.filter((p) => p.kind === "edge");
@@ -929,9 +991,12 @@ function PickCard({ picks }: { picks: Pick[] }) {
     const added = usePicks.getState().picks.length - before;
     toast({ kind: "info", title: added ? `Added ${added} edge${added === 1 ? "" : "s"} like ${edges.length === 1 ? "it" : "them"}` : "No other edge of the part is like it" }, 2400);
   };
-  const round = (k: "fillet" | "chamfer") => {
+  const makeRound = (k: RoundKind) => {
+    peek.current = null;
     const r = Number(size);
     if (!(r > 0)) return toast({ kind: "warn", title: `Give the ${k} a size in mm` });
+    // tried first, shown, and not made at a size that doesn't build (the 3D view's round layer)
+    if (roundActions.make) return void roundActions.make(k, r);
     const res = roundPicked(
       k,
       r,
@@ -1024,24 +1089,67 @@ function PickCard({ picks }: { picks: Pick[] }) {
         </div>
       )}
       {edges.length > 0 && (
-        <div className="row" style={{ marginTop: 10, gap: 6, flexWrap: "wrap" }}>
-          <label className="row" style={{ gap: 4 }} data-tip="Fillet radius or chamfer size, in mm">
-            <input className="input mono" style={{ width: 40 }} value={size} onChange={(e) => setSize(e.target.value)} onKeyDown={(e) => e.key === "Enter" && roundable && round("fillet")} aria-label="Fillet or chamfer size" />
-            <span className="muted">mm</span>
-          </label>
-          <button className="btn sm" disabled={!roundable} onClick={() => round("fillet")} data-tip={roundable ? `Round the ${edges.length === 1 ? "edge" : `${edges.length} edges`}` : "Only parts made in this design can be rounded"}>
-            <Icon.Fillet size={13} /> Fillet
-          </button>
-          <button className="btn sm" disabled={!roundable} onClick={() => round("chamfer")} data-tip={roundable ? `Bevel the ${edges.length === 1 ? "edge" : `${edges.length} edges`}` : "Only parts made in this design can be chamfered"}>
-            <Icon.Chamfer size={13} /> Chamfer
-          </button>
-          <button className="btn sm" onClick={takeLoop} data-tip="Take the loop the edge makes round a face it is on (press again for the face on its other side; or double-click an edge)">
-            Loop
-          </button>
-          <button className="btn sm" onClick={takeSimilar} data-tip="Add every edge of the part like this one: the same shape, length and size, with its faces meeting the same way">
-            Similar
-          </button>
-        </div>
+        <>
+          <div className="row" style={{ marginTop: 10, gap: 6, flexWrap: "wrap" }}>
+            <label className="row" style={{ gap: 4 }} data-tip="Fillet radius or chamfer size, in mm: the result shows on the model as you type" data-tip-pos="top">
+              <input
+                className="input mono"
+                style={{ width: 50 }}
+                value={size}
+                onChange={(e) => setSize(e.target.value)}
+                onFocus={() => {
+                  sizeFocused.current = true;
+                  if (roundable) showRound(useRound.getState().kind);
+                }}
+                onBlur={() => {
+                  sizeFocused.current = false;
+                  showRound(null);
+                }}
+                onKeyDown={(e) => e.key === "Enter" && roundable && makeRound(useRound.getState().kind)}
+                aria-label="Fillet or chamfer size"
+              />
+              <span className="muted">mm</span>
+            </label>
+            {(["fillet", "chamfer"] as const).map((k) => (
+              <button
+                key={k}
+                className={`btn sm ${round.shown?.kind === k ? "previewing" : ""}`}
+                disabled={!roundable}
+                onClick={() => makeRound(k)}
+                onPointerEnter={() => roundable && showRound(k)}
+                onPointerLeave={() => showRound(null)}
+                onFocus={() => roundable && showRound(k)}
+                onBlur={() => showRound(null)}
+                data-tip={
+                  roundable
+                    ? `${k === "fillet" ? "Round" : "Bevel"} the ${edges.length === 1 ? "edge" : `${edges.length} edges`}: the result shows on the model while the pointer is here`
+                    : `Only parts made in this design can be ${k === "fillet" ? "rounded" : "chamfered"}`
+                }
+                data-tip-pos="top"
+              >
+                {k === "fillet" ? <Icon.Fillet size={13} /> : <Icon.Chamfer size={13} />} {k === "fillet" ? "Fillet" : "Chamfer"}
+              </button>
+            ))}
+            <button className="btn sm" onClick={takeLoop} data-tip="Take the loop the edge makes round a face it is on (press again for the face on its other side; or double-click an edge)">
+              Loop
+            </button>
+            <button className="btn sm" onClick={takeSimilar} data-tip="Add every edge of the part like this one: the same shape, length and size, with its faces meeting the same way">
+              Similar
+            </button>
+          </div>
+          {roundable && (
+            <RoundNote
+              kind={round.kind}
+              max={round.max}
+              failed={round.failed}
+              trying={round.shown?.state === "trying"}
+              onUse={(r) => {
+                useRound.setState({ size: String(r) });
+                void roundActions.make?.(round.kind, r);
+              }}
+            />
+          )}
+        </>
       )}
       {faces.length > 0 && (
         <>

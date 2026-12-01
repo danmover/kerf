@@ -6516,6 +6516,25 @@ button.mp-stat:hover {
   padding-top: 8px;
   border-top: 1px solid var(--line-2);
 }
+/* the fillet or chamfer shown on the model: its button lit, and a line on the sizes that build */
+.pick-card .btn.previewing {
+  border-color: rgb(55 198 224 / 0.65);
+  box-shadow: inset 0 0 0 1px rgb(55 198 224 / 0.25);
+}
+.pick-card .round-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.pick-card .round-note.fail {
+  color: var(--fail-ink);
+}
+.pick-card .round-note .btn {
+  flex: none;
+}
 
 /* schematic sheet (build tab, wiring: schematic) */
 .sch {

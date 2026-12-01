@@ -62,7 +62,7 @@ interface Facts {
   ends: Map<string, [number, 0 | 1][]>;
   faces: Map<number, FaceFact>;
   outlines: Map<number, Float32Array>;
-  bends: Map<number, { bend: Bend; faces: number[] }>;
+  bends: Map<number, EdgeBend>;
 }
 
 const kept = new WeakMap<MeshData, Facts>();
@@ -257,21 +257,65 @@ function apex(t: THREE.Triangle, a: THREE.Vector3, b: THREE.Vector3): THREE.Vect
   return [t.a, t.b, t.c].reduce((m, p) => (far(p) > far(m) ? p : m));
 }
 
+/** The normal the mesh gives at the corner of triangle `t` that is at `p` (unit), or null. */
+function cornerNormal(d: MeshData, t: number, p: THREE.Vector3): THREE.Vector3 | null {
+  const N = d.normals;
+  if (!N) return null;
+  for (let k = 0; k < 3; k++) {
+    const i = d.indices[t + k] * 3;
+    const P = d.positions;
+    if ((P[i] - p.x) ** 2 + (P[i + 1] - p.y) ** 2 + (P[i + 2] - p.z) ** 2 < 1e-8) {
+      const n = new THREE.Vector3(N[i], N[i + 1], N[i + 2]);
+      return n.lengthSq() > 1e-12 ? n.normalize() : null;
+    }
+  }
+  return null;
+}
+
+/** How the faces either side of an edge meet, which faces they are, and which way each faces at the edge's middle. */
+export interface EdgeBend {
+  bend: Bend;
+  faces: number[];
+  /** the two faces' outward normals by the edge's middle (none for an open edge) */
+  normals?: [THREE.Vector3, THREE.Vector3];
+  /** the way across each face away from the edge, square to it, by its middle (matched to `normals`) */
+  across?: [THREE.Vector3, THREE.Vector3];
+}
+
 /** How the faces either side of an edge meet, and which faces they are. */
-export function bendOf(d: MeshData, e: EdgeFact): { bend: Bend; faces: number[] } {
+export function bendOf(d: MeshData, e: EdgeFact): EdgeBend {
   const f = factsOf(d);
   const was = f.bends.get(e.index);
   if (was) return was;
   const tris = trianglesOn(d, e.midA, e.midB);
   const faces = [...new Set(tris.map((t) => faceOfTriangle(d, t)).filter((x) => x >= 0))];
   let bend: Bend = "open";
+  let normals: [THREE.Vector3, THREE.Vector3] | undefined;
+  let across: [THREE.Vector3, THREE.Vector3] | undefined;
   if (tris.length >= 2) {
     // one triangle on each side, from two faces when there are two
     const t0 = tris[0];
     const t1 = tris.find((t) => faceOfTriangle(d, t) !== faceOfTriangle(d, t0)) ?? tris[1];
     setTri(d, t0, tA).getNormal(nA);
     setTri(d, t1, tB).getNormal(nB);
-    if (faces.length < 2 || nA.dot(nB) > 0.9998) bend = "smooth";
+    // the surfaces' own normals at the edge, as the kernel gave them at the corner there: a coarse triangle of a
+    // curve leans by half its angle, which would make an edge where a curve runs on flat into a face look like a
+    // crease
+    const sA = cornerNormal(d, t0, e.midA) ?? nA.clone();
+    const sB = cornerNormal(d, t1, e.midA) ?? nB.clone();
+    normals = [sA, sB];
+    // from the edge towards each triangle's far corner, square to the edge: into that face
+    const along = e.midB.clone().sub(e.midA).normalize();
+    const m0 = e.midA.clone().add(e.midB).multiplyScalar(0.5);
+    const into = (t: THREE.Triangle, n: THREE.Vector3) => {
+      const v = apex(t, e.midA, e.midB).clone().sub(m0);
+      v.addScaledVector(along, -v.dot(along));
+      // kept in the face's plane, where a coarse curved face's triangle leans off it
+      v.addScaledVector(n, -v.dot(n));
+      return v.lengthSq() > 1e-12 ? v.normalize() : n.clone().cross(along).normalize();
+    };
+    across = [into(tA, sA), into(tB, sB)];
+    if (faces.length < 2 || sA.dot(sB) > 0.9995) bend = "smooth";
     else {
       const m = e.midA.clone().add(e.midB).multiplyScalar(0.5);
       // the far corner of each triangle lies behind the other's face at a ridge, in front of it in a valley
@@ -279,9 +323,20 @@ export function bendOf(d: MeshData, e: EdgeFact): { bend: Bend; faces: number[] 
       bend = s < 0 ? "convex" : "concave";
     }
   }
-  const out = { bend, faces };
+  const out: EdgeBend = { bend, faces, normals, across };
   f.bends.set(e.index, out);
   return out;
+}
+
+/**
+ * The way out of the solid from an edge's middle, between its two faces (their normals' sum): where a fillet's radius
+ * arrow points. Along the one face's normal where the faces meet flat; null for an open edge.
+ */
+export function outwardOf(d: MeshData, e: EdgeFact): THREE.Vector3 | null {
+  const n = bendOf(d, e).normals;
+  if (!n) return null;
+  const out = n[0].clone().add(n[1]);
+  return out.lengthSq() > 1e-6 ? out.normalize() : n[0].clone();
 }
 
 /**

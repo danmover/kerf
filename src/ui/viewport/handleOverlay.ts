@@ -227,6 +227,8 @@ export class HandleOverlay implements SceneOverlay {
   private extras = new THREE.Group();
   private axisLine: THREE.LineSegments | null = null;
   private axisDrag: { origin: THREE.Vector3; dir: THREE.Vector3; value: number; step: number; color: number } | null = null;
+  /** a mark across the axis at a value it should not go past (the largest fillet that builds), and its colour */
+  private limit: { value: number; color: number; line: THREE.LineSegments } | null = null;
   private arc: { mesh: THREE.Mesh; ticks: THREE.LineSegments; center: THREE.Vector3; axis: THREE.Vector3; u: THREE.Vector3; v: THREE.Vector3; from: number; to: number; color: number } | null = null;
   private ghostMeshes: THREE.Object3D[] = [];
   private ghostMat = ghostMaterial(0xc9d6ff, 0.26);
@@ -435,6 +437,31 @@ export class HandleOverlay implements SceneOverlay {
     this.view.invalidate();
   }
 
+  /** A mark across the axis shown (showAxis) at `value` along it, in `color`: a size not to go past. Null: none. */
+  showLimit(value: number | null, color = 0xffb547) {
+    if (value === null) {
+      if (this.limit) {
+        this.extras.remove(this.limit.line);
+        this.limit.line.geometry.dispose();
+        (this.limit.line.material as THREE.Material).dispose();
+        this.limit = null;
+        this.view.invalidate();
+      }
+      return;
+    }
+    if (!this.limit) {
+      const line = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.95, depthTest: false, depthWrite: false }));
+      line.renderOrder = 893;
+      line.frustumCulled = false;
+      this.extras.add(line);
+      this.limit = { value, color, line };
+    }
+    this.limit.value = value;
+    (this.limit.line.material as THREE.LineBasicMaterial).color.set(color);
+    this.moving = true;
+    this.view.invalidate();
+  }
+
   /**
    * The arc a turn has swept so far, from `from` to `to` (radians from u towards v), with 15° ticks round the ring.
    */
@@ -493,6 +520,7 @@ export class HandleOverlay implements SceneOverlay {
   clearDrag() {
     this.clearGhosts();
     this.showClash(new Set());
+    this.showLimit(null);
     this.axisDrag = null;
     if (this.axisLine) {
       this.extras.remove(this.axisLine);
@@ -631,6 +659,23 @@ export class HandleOverlay implements SceneOverlay {
     const geo = this.axisLine.geometry;
     geo.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
     geo.computeBoundingSphere();
+    // the limit: a bar across the axis with short wings pointing back, like a stop
+    const lim = this.limit;
+    if (lim) {
+      const c = a.origin.clone().addScaledVector(a.dir, lim.value);
+      const kl = this.pxAt(c);
+      const w = 11 * kl;
+      const back = 5 * kl;
+      const q: number[] = [];
+      for (const s of [-1, 1]) {
+        const e = c.clone().addScaledVector(across, s * w);
+        q.push(c.x, c.y, c.z, e.x, e.y, e.z);
+        const b = e.clone().addScaledVector(a.dir, -back);
+        q.push(e.x, e.y, e.z, b.x, b.y, b.z);
+      }
+      lim.line.geometry.setAttribute("position", new THREE.Float32BufferAttribute(q, 3));
+      lim.line.geometry.computeBoundingSphere();
+    }
   }
 
   private drawArc() {
