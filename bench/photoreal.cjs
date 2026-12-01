@@ -316,6 +316,16 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   }
   const run = await running;
   if (process.env.CAUSES === '1') run.causes = causes.text(await page.evaluate(() => window.__causes), run.t0, onSecs * 1000);
+  // the shaders the card built from switching on (BUILDS=1): those met at a draw, and every build it finished
+  if (process.env.BUILDS === '1')
+    run.builds = await page.evaluate((t0) => {
+      const sb = window.__kerfDbg?.Gate?.shaderBuilds;
+      if (!sb) return null;
+      return {
+        met: sb.lateFor.filter((l) => parseFloat(l) * 1000 >= t0 - 50).map((l) => l.replace(/^[\d.]+ s/, (t) => `${Math.round(parseFloat(t) * 1000 - t0)} ms`)),
+        built: sb.built.filter((b) => b[1] >= t0 - 50).map(([what, at, took, waited, by]) => [what, Math.round(at - t0), took, waited, by]),
+      };
+    }, run.t0);
   const longs = await page.evaluate(() => window.__m.longs);
   run.stops = longs.filter(([t, d]) => t + d >= run.t0 && t <= run.t0 + run.finishedMs).map(([t, d]) => [Math.round(t - run.t0), d]);
   res.restStops = longs.filter(([t, d]) => t + d >= restFrom && t < run.t0).map(([t, d]) => [Math.round(t - run.t0), d]);
@@ -426,6 +436,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   if (run.longFrames?.length) console.log(`  the first frames of 50 ms or more, and what ran (ms after switching on, ms, of it from the start of drawing, the longest scripts, Kerf's own work in it): ${JSON.stringify(run.longFrames)}`);
   console.log(`events (ms after switching on): ${JSON.stringify(run.events)}`);
   if (run.restarts) console.log(`the picture started again (ms after switching on, why): ${JSON.stringify(run.restarts.slice(0, 20))}`);
+  if (run.builds) console.log(`shaders built from switching on: met at a draw (ms after switching on, what, where) ${JSON.stringify(run.builds.met)}; every build the card finished (what, sent at ms after switching on, took ms, a picture waited, what asked for it) ${JSON.stringify(run.builds.built)}`);
+  else if (process.env.BUILDS === '1') console.log('shaders built from switching on: not watched (no shader gate on this card)');
   if (run.causes) console.log(`the live view's picture started again in the first ${onSecs} s (ms after switching on: by what; what was marked changed since, and by whom):\n${run.causes}`);
   console.log(`samples (count, ms, tiles across, tiles a frame): ${JSON.stringify(run.samples.slice(0, 24))}${run.samples.length > 24 ? ' ...' : ''}`);
   if (run.pace?.length) console.log(`the tracer's pace, ${run.pace.length} of its looks at the card, the first and those around each change of the tiles' size (ms after switching on, ms since the frame before, the page's own work before the tracer's turn, watched 1 or not 0, tiles the card had traced, their ms as seen, the page's own work taken off that, then tiles a frame, tiles across): ${JSON.stringify(run.pace)}`);

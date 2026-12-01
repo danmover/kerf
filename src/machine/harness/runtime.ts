@@ -77,8 +77,20 @@ function ensureWorker(): Worker {
       const splices = msg.splices ?? [];
       const st = useHarness.getState();
       if (st.harness) placeSplices(st.harness, splices);
-      useHarness.setState({ routes: new Map((msg.result?.wires ?? []).map((r) => [r.id, r])), plan: msg.plan, status: "done", error: "", findings: msg.findings ?? null, mounts: msg.mounts ?? null, splices, checked: st.key });
-    } else useHarness.setState({ status: "error", error: msg.error });
+      // The routes shown now (the 3D view's cables, the wiring panel), and the report made again with their checks in
+      // a turn of its own, the checks counted as in from then: all in one, the robot dog's answer held the page 87 to
+      // 122 ms on dan's PC.
+      useHarness.setState({ routes: new Map((msg.result?.wires ?? []).map((r) => [r.id, r])), plan: msg.plan, status: "done", error: "", findings: msg.findings ?? null, mounts: msg.mounts ?? null, splices });
+      const key = st.key;
+      void breathe().then(() => {
+        // (a newer request went out meanwhile: its answer counts them)
+        if (useHarness.getState().key !== key) return;
+        useHarness.setState({ checked: key });
+        refreshReport();
+      });
+      return;
+    }
+    useHarness.setState({ status: "error", error: msg.error });
     refreshReport();
   };
   w.onerror = (e) => {

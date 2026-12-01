@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { evaluate } from "../src/lang/evaluator";
 import { buildHarness } from "../src/machine/harness/harness";
 import type { RoutedWire } from "../src/machine/harness/route";
+import type { WiringFindings } from "../src/machine/harness/clash";
 import { WiringOverlay } from "../src/ui/viewport/wiring/overlay";
 
 const demo = (name: string) => evaluate(readFileSync(join(__dirname, `../src/demos/${name}.kerf`), "utf8"));
@@ -193,6 +194,31 @@ describe("the cables in the 3D view", () => {
     expect(o.size).toBe(0);
     expect(o.set(h, null, model.parts)).toBe(true);
     expect(o.size).toBe(h.wires.length);
+    o.dispose();
+  });
+  it("make the cable ties a part's at a time with the cables, not all in the router's answer", () => {
+    const model = demo("printer");
+    const o = new WiringOverlay(host());
+    o.buildNowMs = 0;
+    o.buildFrameMs = 0;
+    const h = buildHarness(model);
+    const routes = new Map(h.wires.slice(0, 3).map((w) => [w.id, run(w.id, 5)]));
+    const parts = [...new Set(h.wires.flatMap((w) => w.ends.map((e) => e.partId)))].slice(0, 3);
+    expect(parts.length).toBe(3);
+    const findings = { ties: parts.map((part, i) => ({ at: [i * 10, 0, 5], dir: [1, 0, 0], part, wires: [h.wires[0].id], relief: false })) } as unknown as WiringFindings;
+    const made = () => (o as unknown as { ties: unknown[] }).ties.length;
+    expect(o.set(h, routes, model.parts, undefined, null, findings)).toBe(true);
+    // one thing made in the answer's own turn (here a part's ties), the rest a frame at a time
+    expect(made()).toBe(1);
+    o.prepare(0);
+    expect(made()).toBe(2);
+    o.still();
+    expect(made()).toBe(3);
+    expect(o.waiting).toBe(0);
+    // asked again from the same: nothing made again
+    const kept = [...o.object.children];
+    expect(o.set(h, routes, model.parts, undefined, null, findings)).toBe(false);
+    expect(o.object.children.every((c, i) => c === kept[i])).toBe(true);
     o.dispose();
   });
 });

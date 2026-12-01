@@ -19,7 +19,7 @@ import { xformMatrix } from "../../../kernel/recipe";
 import type { EvalPart } from "../../../core/model";
 import { PLUG_BACK, contactX, leadLength, placeFrame, type Harness, type HarnessWire, type PlugEnd, type Splice } from "../../../machine/harness/harness";
 import type { RoutedWire } from "../../../machine/harness/route";
-import type { WiringFindings } from "../../../machine/harness/clash";
+import type { Tie, WiringFindings } from "../../../machine/harness/clash";
 import { endAxes, slotPoint, type FlexLink, type PieceEnd, type TravelPlan } from "../../../machine/harness/travel";
 import { MeshBuilder, norm } from "./builder";
 import { plugBody, socketBody } from "./bodies";
@@ -167,6 +167,8 @@ export class WiringOverlay implements SceneOverlay {
   /** headers and terminals, and cable ties, each on its part */
   private sockets: SocketObj[] = [];
   private ties: SocketObj[] = [];
+  /** cable ties still to be made, a part's at a time with the cables (see build) */
+  private tieTodo: { id: string; ties: Tie[]; follow: Follow }[] = [];
   /** what the chains and loops, the headers and the ties drawn now were built from (see set) */
   private flexFrom = "";
   private socketFrom = "";
@@ -384,7 +386,7 @@ export class WiringOverlay implements SceneOverlay {
       // runtime.ts placeSplices) and the sleeves of those it hosts, its routes, the plan it runs through chains and
       // loops by, and where the parts it follows were placed
       const followed = new Set([...plugFollows, ...runs.flatMap((r) => [r.a.follow, r.b.follow])]);
-      const from = [text(w), ...w.ends.map((e) => (e.splice ? `${JSON.stringify(e.splice)} ${e.splice.host === w.id ? sleeveR(e.splice, this.byWire, w) : ""}` : "-")), ...runs.map((r) => (r.route ? text(r.route) : "-")), pieces ? planText : "", ...[...followed].map((f) => `${f.partId}@${f.at}`)].join("\n");
+      const from = [text(w), ...w.ends.map((e) => (e.splice ? `${JSON.stringify(e.splice)} ${e.splice.host === w.id ? sleeveR(e.splice, this.byWire, w) : ""}` : "-")), ...runs.map((r) => (r.route ? routeKey(r.route) : "-")), pieces ? planText : "", ...[...followed].map((f) => `${f.partId}@${f.at}`)].join("\n");
       const had = this.wires.get(w.id) ?? this.spare.get(w.id);
       if (had && had.from === from) {
         // (following the parts by their follows as they are now: the same places)
@@ -464,44 +466,21 @@ export class WiringOverlay implements SceneOverlay {
       this.socketFrom = socketFrom;
       changed = true;
     } else for (const s of this.sockets) follow(s.follow.partId);
-    // cable ties round the bundles, on the parts they are tied to
+    // cable ties round the bundles, on the parts they are tied to: made a part's at a time with the cables (see build).
+    // All made here, the robot dog's 42 held up the router's answer with everything else it brings (87 ms on dan's PC).
     const tieFrom = (findings?.ties ?? []).map((t) => [text(t), placed(t.part), ...t.wires.map((id) => this.byWire.get(id)?.d ?? "-")].join(" ")).join("\n");
     if (tieFrom !== this.tieFrom) {
       this.dropFixed(this.ties);
       this.ties = [];
-      const ties = new Map<string, MeshBuilder>();
-      for (const t of findings?.ties ?? []) {
-        const ws = t.wires.map((id) => this.byWire.get(id)).filter((x): x is HarnessWire => !!x);
-        if (!ws.length) continue;
-        const r = Math.max(...ws.map((x) => x.d / 2)) * Math.sqrt(ws.length) * 0.75 + 0.5;
-        const b = ties.get(t.part) ?? new MeshBuilder();
-        ties.set(t.part, b);
-        const d = norm(t.dir);
-        const u = norm(Math.abs(d[2]) < 0.9 ? [d[1], -d[0], 0] : [0, d[2], -d[1]]);
-        const v: V3 = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]];
-        const ring: V3[] = [];
-        const nrm: V3[] = [];
-        const bin: V3[] = [];
-        for (let k = 0; k <= 24; k++) {
-          const a = (k / 24) * Math.PI * 2;
-          const c = Math.cos(a);
-          const sn = Math.sin(a);
-          ring.push([t.at[0] + (u[0] * c + v[0] * sn) * r, t.at[1] + (u[1] * c + v[1] * sn) * r, t.at[2] + (u[2] * c + v[2] * sn) * r]);
-          nrm.push([u[0] * c + v[0] * sn, u[1] * c + v[1] * sn, u[2] * c + v[2] * sn]);
-          bin.push(d);
-        }
-        b.tube(ring, nrm, bin, 0.45, TIE_COLOR, 5, ring.map(() => 0));
-      }
-      for (const [id, b] of ties) {
-        const group = new THREE.Group();
-        group.matrixAutoUpdate = false;
-        group.add(still(new THREE.Mesh(b.build(), this.plastic)));
-        this.object.add(group);
-        this.ties.push({ group, follow: follow(id) });
-      }
+      const byPart = new Map<string, Tie[]>();
+      for (const t of findings?.ties ?? []) byPart.set(t.part, [...(byPart.get(t.part) ?? []), t]);
+      this.tieTodo = [...byPart].map(([id, ties]) => ({ id, ties, follow: follow(id) }));
       this.tieFrom = tieFrom;
       changed = true;
-    } else for (const s of this.ties) follow(s.follow.partId);
+    } else {
+      for (const s of this.ties) follow(s.follow.partId);
+      for (const j of this.tieTodo) j.follow = follow(j.id);
+    }
     if (!changed) return false;
     // what was drawn together is not what is drawn now: each piece draws itself until it is again
     this.unmerge();
@@ -522,12 +501,16 @@ export class WiringOverlay implements SceneOverlay {
    * drawn. False when none were waiting.
    */
   private build(ms: number): boolean {
-    if (this.next >= this.todo.length) return false;
+    if (this.next >= this.todo.length && !this.tieTodo.length) return false;
     const end = performance.now() + ms;
     do {
-      const t = this.todo[this.next++];
-      this.wires.set(t.w.id, this.buildWire(t.w, t.runs, t.plugFollows, t.from));
-    } while (this.next < this.todo.length && performance.now() < end);
+      const j = this.tieTodo.shift();
+      if (j) this.makeTies(j);
+      else {
+        const t = this.todo[this.next++];
+        this.wires.set(t.w.id, this.buildWire(t.w, t.runs, t.plugFollows, t.from));
+      }
+    } while ((this.tieTodo.length || this.next < this.todo.length) && performance.now() < end);
     if (this.next >= this.todo.length) {
       this.todo = [];
       this.next = 0;
@@ -545,6 +528,37 @@ export class WiringOverlay implements SceneOverlay {
       this.applyLook();
       this.host.requestRender();
     }
+  }
+
+  /** One part's cable ties, made and put on it. */
+  private makeTies(j: { ties: Tie[]; follow: Follow }) {
+    const b = new MeshBuilder();
+    for (const t of j.ties) {
+      const ws = t.wires.map((id) => this.byWire.get(id)).filter((x): x is HarnessWire => !!x);
+      if (!ws.length) continue;
+      const r = Math.max(...ws.map((x) => x.d / 2)) * Math.sqrt(ws.length) * 0.75 + 0.5;
+      const d = norm(t.dir);
+      const u = norm(Math.abs(d[2]) < 0.9 ? [d[1], -d[0], 0] : [0, d[2], -d[1]]);
+      const v: V3 = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]];
+      const ring: V3[] = [];
+      const nrm: V3[] = [];
+      const bin: V3[] = [];
+      for (let k = 0; k <= 24; k++) {
+        const a = (k / 24) * Math.PI * 2;
+        const c = Math.cos(a);
+        const sn = Math.sin(a);
+        ring.push([t.at[0] + (u[0] * c + v[0] * sn) * r, t.at[1] + (u[1] * c + v[1] * sn) * r, t.at[2] + (u[2] * c + v[2] * sn) * r]);
+        nrm.push([u[0] * c + v[0] * sn, u[1] * c + v[1] * sn, u[2] * c + v[2] * sn]);
+        bin.push(d);
+      }
+      b.tube(ring, nrm, bin, 0.45, TIE_COLOR, 5, ring.map(() => 0));
+    }
+    if (!b.vertexCount) return;
+    const group = new THREE.Group();
+    group.matrixAutoUpdate = false;
+    group.add(still(new THREE.Mesh(b.build(), this.plastic)));
+    this.object.add(group);
+    this.ties.push({ group, follow: j.follow });
   }
 
   /** A cable drawn, built now if it was still waiting its turn (it is wanted at once: framed, its plugs shown). */
@@ -853,7 +867,7 @@ export class WiringOverlay implements SceneOverlay {
 
   /** Cables are still to be built (see build), or the wiring to be copied together (see settle): the view keeps drawing frames for it. */
   busy(): boolean {
-    return this.next < this.todo.length || (!this.merged.whole && this.alike());
+    return this.next < this.todo.length || this.tieTodo.length > 0 || (!this.merged.whole && this.alike());
   }
 
   /** A still picture of it: every cable built now. */
@@ -864,7 +878,7 @@ export class WiringOverlay implements SceneOverlay {
   /** While nothing moves: the wiring copied together a little each frame, then drawn so. True when that changed what is drawn. */
   private settle(now: number): boolean {
     // (not before every cable is built)
-    if (this.merged.whole || !this.alike() || this.next < this.todo.length || now - this.stillSince < MERGE_AFTER_MS) return false;
+    if (this.merged.whole || !this.alike() || this.next < this.todo.length || this.tieTodo.length || now - this.stillSince < MERGE_AFTER_MS) return false;
     if (!this.merged.busy) this.merged.start(this.pieces(), this.object);
     if (!this.merged.step(MERGE_STEP_MS)) return false;
     this.showMerged();
@@ -1013,6 +1027,7 @@ export class WiringOverlay implements SceneOverlay {
     this.wires.clear();
     this.todo = [];
     this.next = 0;
+    this.tieTodo = [];
     this.flexes = [];
     this.sockets = [];
     this.ties = [];
@@ -1055,6 +1070,28 @@ function text(o: object, make: () => string = () => JSON.stringify(o)): string {
   let t = texts.get(o);
   if (t === undefined) texts.set(o, (t = make()));
   return t;
+}
+
+/**
+ * What a routed cable is built from, short: its points (to a thousandth of a millimetre), size and crossings. Written
+ * out whole, the robot dog's routes came to 1.5 million characters at every answer of the router.
+ */
+const routeKeys = new WeakMap<RoutedWire, string>();
+function routeKey(r: RoutedWire): string {
+  let k = routeKeys.get(r);
+  if (k === undefined) {
+    let a = 0x811c9dc5;
+    let b = r.points.length;
+    for (const p of r.points)
+      for (let i = 0; i < 3; i++) {
+        const v = Math.round(p[i] * 1024) | 0;
+        a = Math.imul(a ^ v, 0x01000193);
+        b = (Math.imul(b ^ v, 0x5bd1e995) + (a >>> 7)) | 0;
+      }
+    k = `${r.points.length} ${(a >>> 0).toString(36)} ${(b >>> 0).toString(36)} ${r.r} ${r.length} ${r.through} ${r.straight ? 1 : 0}${r.via ? ` ${JSON.stringify(r.via)}` : ""}`;
+    routeKeys.set(r, k);
+  }
+  return k;
 }
 
 /**
