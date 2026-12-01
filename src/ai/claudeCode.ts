@@ -14,6 +14,9 @@ import { useChat } from "./chat";
 import { beginAsks } from "./asks";
 import { useDesign } from "../core/engine";
 import { useProject } from "../app/project";
+import { useView } from "../app/view";
+import { picksSummary } from "../app/picks";
+import { drawingContext } from "../drawing/engine";
 import { appDeps, reviewMaterials } from "./review";
 import { reviewerPrompt } from "./review/prompt";
 import { desktop } from "../app/desktop";
@@ -30,7 +33,7 @@ const GUIDE_TOOL = "kerf_instructions";
 const DESIGN_CHANGES = new Set(["edit_design", "write_design", "set_material", "place_fasteners", "group_parts", "set_option"]);
 
 const PREAMBLE = (clientName: string) => `You are working in Kerf through ${clientName}. Your tool calls run in Kerf, and the person watches the design change in Kerf's window. The guide below is written for Kerf's own chat, so read it with these differences:
-- There is no context note. Call get_design at the start of each task, and again whenever the person may have changed the design in Kerf.
+- There is no context note. Call get_design at the start of each task: it also says what the person has selected or picked in Kerf's window and the drawing they have open, which "this", "these" and "here" in their messages mean. A tool's answer says when the person changed the design in Kerf since you last read it: call get_design again before your next edit.
 - ask_user, suggest_next_steps and build_subassemblies are not available here. Ask questions and offer follow-ups in your reply, and build subassemblies one after another yourself.
 - review_design gives what Kerf's reviewer is shown instead of a review: the renders from 7 angles, the measurements of every custom part, the checks, the asks and what changed, with the reviewer's instructions. Where the guide says to call review_design, have a subagent call it and review what it returns, so that the review is independent; with no subagents, review it yourself as a separate pass, as strictly as its instructions say. Then fix what it finds, and review again with each finding and what you did about it in earlier.
 - update_plan shows your plan in Kerf's plan panel beside the design.
@@ -70,6 +73,17 @@ const REVIEW_MCP = {
 
 /** The source when Claude Code's work under review began, by project: the first change since the last review (see `review`). */
 const reviewFrom = new Map<string, string>();
+
+/** The source as Claude Code last read or wrote it, by project: a change since was the person's (or Kerf's chat's). */
+const seenSource = new Map<string, string>();
+
+/** What the person has chosen in Kerf's window, with get_design: the chat has it in its context note at every turn. */
+function inKerf(): string {
+  const { model } = useDesign.getState();
+  const { selected } = useView.getState();
+  const lines = [selected.length ? `Selected: ${selected.slice(0, 20).join(", ")}${selected.length > 20 ? ` and ${selected.length - 20} more` : ""}.` : "", picksSummary(model), drawingContext()].filter(Boolean);
+  return lines.length ? `<in_kerf note="what the person has chosen in Kerf's window now: “this”, “these” and “here” in their messages mean these">\n${lines.join("\n")}\n</in_kerf>` : "";
+}
 
 async function review(args: unknown, signal: AbortSignal): Promise<McpToolResult> {
   const a = ReviewMcpInput.safeParse(args ?? {});
@@ -200,10 +214,19 @@ export async function callTool(params: { name?: unknown; arguments?: unknown }, 
       }
     }
     // the work a review looks at starts with its first change
-    if (DESIGN_CHANGES.has(name) && !reviewFrom.has(project)) reviewFrom.set(project, useDesign.getState().source);
+    const before = useDesign.getState().source;
+    if (DESIGN_CHANGES.has(name) && !reviewFrom.has(project)) reviewFrom.set(project, before);
+    const seen = seenSource.get(project);
     const out = await runTool(name, params.arguments ?? {}, { signal, check: true });
     if (!out.isError && DESIGN_CHANGES.has(name)) toast({ kind: "info", title: `${clientName} changed the design`, detail: out.card.title });
-    return { content: toMcp(out.content), ...(out.isError ? { isError: true } : {}) };
+    const content = toMcp(out.content);
+    if (name === "get_design" && !out.isError) {
+      const k = inKerf();
+      if (k) content.push({ type: "text", text: k });
+    } else if (seen !== undefined && seen !== before) content.push({ type: "text", text: "The person changed the design in Kerf's window since you last read it: call get_design before your next edit." });
+    // (what this call changed it to, when Claude Code knew the design as it was; until get_design, once the person changed it)
+    if (!out.isError && (name === "get_design" || seen === before || (seen === undefined && DESIGN_CHANGES.has(name)))) seenSource.set(project, useDesign.getState().source);
+    return { content, ...(out.isError ? { isError: true } : {}) };
   };
   const p = queue.then(run, run);
   queue = p.catch(() => undefined);

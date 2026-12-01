@@ -15,6 +15,7 @@ import { evaluate } from "../src/lang/evaluator";
 import { templateById } from "../src/demos/templates";
 import { clearAsks } from "../src/ai/asks";
 import { updateSettings } from "../src/app/settings";
+import { useView } from "../src/app/view";
 
 const TOKEN = "t".repeat(43);
 const textOf = (r: McpToolResult) => r.content.map((c) => (c.type === "text" ? c.text : "")).join("");
@@ -198,6 +199,27 @@ describe("Kerf's tools in Claude Code", () => {
     useChat.setState({ busy: true });
     const clash = await callTool({ name: "catalog_lookup", arguments: { id: "lipo_3s_2200" } }, signal);
     expect(textOf(clash)).toContain("Kerf's own chat is working");
+  });
+
+  it("says what the person has chosen in Kerf with the design, and when they have changed it since", async () => {
+    const signal = new AbortController().signal;
+    const source = templateById("enclosure")!.source;
+    useDesign.setState({ source, model: evaluate(source) });
+    useProject.setState({ current: { id: "p2" } as never });
+    useView.setState({ selected: ["lid"] });
+    const read = await callTool({ name: "get_design" }, signal);
+    expect(textOf(read)).toContain("<in_kerf");
+    expect(textOf(read)).toContain("Selected: lid.");
+    useView.setState({ selected: [] });
+    expect(textOf(await callTool({ name: "get_design" }, signal))).not.toContain("<in_kerf");
+    const lookup = () => callTool({ name: "catalog_lookup", arguments: { id: "lipo_3s_2200" } }, signal);
+    expect(textOf(await lookup())).not.toContain("changed the design");
+    // an edit by hand in Kerf: said with every answer until the design is read again
+    useDesign.setState({ source: `${source}\n// moved by hand\n` });
+    expect(textOf(await lookup())).toContain("The person changed the design in Kerf's window since you last read it");
+    expect(textOf(await lookup())).toContain("changed the design");
+    await callTool({ name: "get_design" }, signal);
+    expect(textOf(await lookup())).not.toContain("changed the design");
   });
 
   it("gives a review's materials only with a project open and a 3D view to render them in", async () => {
