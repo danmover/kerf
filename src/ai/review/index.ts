@@ -20,7 +20,7 @@ import { lineDiff } from "../../core/sourceEdit";
 import type { Box } from "../../app/viewportApi";
 import type { EvalPart } from "../../core/model";
 import { captureCloseup, captureViews, contactSheet, type Capture } from "./renders";
-import { callReviewer, ReviewError } from "./reviewer";
+import { callReviewer, materialBlocks, ReviewError } from "./reviewer";
 import { verdictOf } from "./session";
 import type { Brief, Finding, ReviewProgress, ReviewResult } from "./types";
 import { asksForReview } from "../asks";
@@ -102,10 +102,8 @@ export interface ReviewRequest {
   onProgress?: (p: ReviewProgress) => void;
 }
 
-export async function runReview(req: ReviewRequest, deps: ReviewDeps): Promise<ReviewResult> {
-  const t0 = performance.now();
-  const client = deps.client();
-  if (!client) throw new ReviewError("Add your Claude API key to run a review.");
+/** The design as built and checked, rendered from every review angle and measured: what any reviewer is shown. */
+async function gather(req: Pick<ReviewRequest, "scope" | "signal" | "onProgress">, deps: Pick<ReviewDeps, "capture" | "design" | "inspect" | "bbox">) {
   const capture = deps.capture();
   if (!capture) throw new ReviewError("The 3D view is not available, so there is nothing to render.");
 
@@ -127,6 +125,14 @@ export async function runReview(req: ReviewRequest, deps: ReviewDeps): Promise<R
 
   const inventory = await buildInventory(d.model, d.source, deps.inspect, deps.bbox, req.scope);
   abortIf(req.signal);
+  return { capture, d: { ...d, model: d.model }, views, inventory };
+}
+
+export async function runReview(req: ReviewRequest, deps: ReviewDeps): Promise<ReviewResult> {
+  const t0 = performance.now();
+  const client = deps.client();
+  if (!client) throw new ReviewError("Add your Claude API key to run a review.");
+  const { capture, d, views, inventory } = await gather(req, deps);
 
   const out = await callReviewer({
     client,
@@ -189,6 +195,29 @@ export async function runReview(req: ReviewRequest, deps: ReviewDeps): Promise<R
     usage: out.usage,
     ms: Math.round(performance.now() - t0),
   };
+}
+
+/**
+ * What a reviewer is shown, for one outside Kerf (the person's own Claude Code, see claudeCode.ts): the renders from
+ * every review angle, the measurements, the checks, the asks and what changed, without the source (read with
+ * get_design there) and without calling a reviewer on Kerf's key. `earlier`: the last round's findings and what the
+ * designer did about each, as they put it.
+ */
+export async function reviewMaterials(req: { brief: Brief; scope?: string[]; focus?: string; since?: string; earlier?: string; signal?: AbortSignal }, deps: Pick<ReviewDeps, "capture" | "design" | "inspect" | "bbox">) {
+  const { d, views, inventory } = await gather(req, deps);
+  const round = req.earlier ? 2 : 1;
+  return materialBlocks({
+    brief: req.brief,
+    round,
+    designSummary: `${modelSummary(d.model)}\n\n${reportSummary(d.report)}`,
+    inventory: inventoryText(inventory),
+    views,
+    earlier: req.earlier,
+    changes: req.since !== undefined ? changesText(req.since, d.source) : undefined,
+    asks: req.scope?.length ? undefined : asksForReview(),
+    focus: req.focus,
+    scope: req.scope,
+  });
 }
 
 const diag = (b: [V3, V3]) => Math.hypot(b[1][0] - b[0][0], b[1][1] - b[0][1], b[1][2] - b[0][2]);

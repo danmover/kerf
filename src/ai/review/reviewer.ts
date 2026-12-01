@@ -161,24 +161,43 @@ export interface ReviewerOutput {
 /** request features a model rejected this session */
 const unsupported = new Set<"effort" | "thinking" | "fallbacks">();
 
-function firstMessage(i: ReviewerInput): BetaContentBlockParam[] {
+/** What a reviewer is shown, Kerf's own or one in the person's Claude Code (see reviewMaterials). */
+export interface Materials {
+  brief: Brief;
+  round: number;
+  designSummary: string;
+  inventory: string;
+  /** numbered; left out where the reviewer reads it itself */
+  source?: string;
+  /** the earlier round's findings and the designer's answer to each, as text */
+  earlier?: string;
+  changes?: string;
+  asks?: string;
+  focus?: string;
+  scope?: string[];
+  views: ReviewView[];
+}
+
+/** The earlier round's findings with what the designer said about each, for the next round's reviewer. */
+export function earlierText(earlier: Finding[]): string {
+  return earlier
+    .map((f) => {
+      const said = f.status === "fixed" ? "fixed it" : f.status === "declined" ? "kept it" : f.status === "needs_user" ? "left it for the user" : "did not respond";
+      return `${f.id} [${f.severity}, ${f.area}] ${f.title}. Fix asked: ${f.fix}\n   Designer ${said}${f.response ? `: ${f.response}` : ""}${f.note ? `\n   You said last round: ${f.note}` : ""}`;
+    })
+    .join("\n");
+}
+
+/** The brief, the design and its checks, the measurements, the source, the earlier round, the asks, what changed and the renders. */
+export function materialBlocks(i: Materials): BetaContentBlockParam[] {
   const blocks: BetaContentBlockParam[] = [];
   const text = (t: string) => blocks.push({ type: "text", text: t });
   text(`<brief from="${i.brief.from}">\n${i.brief.text || "(The user gave no description beyond the design itself. Infer the purpose from the design's name, notes and requirements.)"}\n</brief>`);
   if (i.scope?.length) text(`Review only this subassembly: ${i.scope.join(", ")}. Other parts are context.`);
   text(`<design>\n${i.designSummary}\n</design>`);
   text(`<detail_inventory>\n${i.inventory}\n</detail_inventory>`);
-  text(`<source>\n${i.source}\n</source>`);
-  if (i.earlier.length) {
-    text(
-      `<earlier_findings round="${i.round - 1}">\n${i.earlier
-        .map((f) => {
-          const said = f.status === "fixed" ? "fixed it" : f.status === "declined" ? "kept it" : f.status === "needs_user" ? "left it for the user" : "did not respond";
-          return `${f.id} [${f.severity}, ${f.area}] ${f.title}. Fix asked: ${f.fix}\n   Designer ${said}${f.response ? `: ${f.response}` : ""}${f.note ? `\n   You said last round: ${f.note}` : ""}`;
-        })
-        .join("\n")}\n</earlier_findings>`,
-    );
-  }
+  if (i.source !== undefined) text(`<source>\n${i.source}\n</source>`);
+  if (i.earlier) text(`<earlier_findings round="${i.round - 1}">\n${i.earlier}\n</earlier_findings>`);
   if (i.asks) text(`<asks measured_by="Kerf">\n${i.asks}\n</asks>`);
   if (i.changes) text(`<changes since="${i.round > 1 ? "the last review round" : "the start of this piece of work"}">\n${i.changes}\n</changes>`);
   if (i.focus) text(`The designer asks you to look especially at: ${i.focus}`);
@@ -186,7 +205,12 @@ function firstMessage(i: ReviewerInput): BetaContentBlockParam[] {
     text(`View: ${v.label}`);
     blocks.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: v.image.split(",")[1] ?? "" } });
   }
-  text(`This is review round ${i.round}. Review the design against the brief, then call submit_review.`);
+  return blocks;
+}
+
+function firstMessage(i: ReviewerInput): BetaContentBlockParam[] {
+  const blocks = materialBlocks({ ...i, earlier: i.earlier.length ? earlierText(i.earlier) : undefined });
+  blocks.push({ type: "text", text: `This is review round ${i.round}. Review the design against the brief, then call submit_review.` });
   // the renders, source and inventory are sent again with every close-up the reviewer asks for: read them from the cache
   blocks[blocks.length - 1] = { ...blocks[blocks.length - 1], cache_control: { type: "ephemeral" } } as BetaContentBlockParam;
   return blocks;

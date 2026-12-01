@@ -148,10 +148,14 @@ describe("Kerf's tools in Claude Code", () => {
   it("offers the chat's tools except those that need Kerf's own chat, plus the design guide", () => {
     const names = mcpTools().map((t) => t.name);
     expect(names.slice(0, 2)).toEqual(["kerf_instructions", "read_reference"]);
-    for (const n of ["get_design", "edit_design", "write_design", "capture_view", "run_checks", "update_plan", "catalog_lookup"]) expect(names).toContain(n);
-    for (const n of ["ask_user", "suggest_next_steps", "review_design", "build_subassemblies"]) expect(names).not.toContain(n);
-    expect(names.length).toBe(TOOL_DEFS.length - 4 + 2);
+    for (const n of ["get_design", "edit_design", "write_design", "capture_view", "run_checks", "update_plan", "catalog_lookup", "review_design"]) expect(names).toContain(n);
+    for (const n of ["ask_user", "suggest_next_steps", "build_subassemblies"]) expect(names).not.toContain(n);
+    expect(names.length).toBe(TOOL_DEFS.length - 3 + 2);
     for (const t of mcpTools()) expect((t.inputSchema as { type: string }).type).toBe("object");
+    // the review is Claude Code's own: what Kerf's reviewer is shown, for a subagent of its own to review
+    const review = mcpTools().find((t) => t.name === "review_design")!;
+    expect(review.description).toContain("subagent");
+    expect(Object.keys((review.inputSchema as { properties: object }).properties)).toEqual(["asked", "focus", "parts", "earlier"]);
   });
 
   it("turns tool results into MCP content", () => {
@@ -194,6 +198,18 @@ describe("Kerf's tools in Claude Code", () => {
     useChat.setState({ busy: true });
     const clash = await callTool({ name: "catalog_lookup", arguments: { id: "lipo_3s_2200" } }, signal);
     expect(textOf(clash)).toContain("Kerf's own chat is working");
+  });
+
+  it("gives a review's materials only with a project open and a 3D view to render them in", async () => {
+    const signal = new AbortController().signal;
+    expect(textOf(await callTool({ name: "review_design" }, signal))).toContain("No project is open");
+    useProject.setState({ current: { id: "p1" } as never });
+    const none = await callTool({ name: "review_design", arguments: { asked: "a lighter lid" } }, signal);
+    expect(none.isError).toBe(true);
+    expect(textOf(none)).toContain("The 3D view is not available");
+    const bad = await callTool({ name: "review_design", arguments: { parts: "lid" } }, signal);
+    expect(bad.isError).toBe(true);
+    expect(textOf(bad)).toContain("parts is a list of names");
   });
 
   it("gives the guide, and the reference's sections it leaves out, in parts that Claude Code keeps whole", async () => {

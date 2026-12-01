@@ -5,7 +5,7 @@
 // Kerf never sees those credentials.
 
 import { z } from "zod";
-import { TOOL_DEFS, runTool, type ToolResultContent } from "./tools";
+import { TOOL_DEFS, briefSummary, runTool, type ToolResultContent } from "./tools";
 import { systemPrompt } from "./prompt";
 import { lessonsPrompt } from "./lessons";
 import { DEFERRED, REFERENCE_TOOL, ReferenceInput, headingsIn, pieces, referenceText } from "./leanReference";
@@ -14,11 +14,16 @@ import { useChat } from "./chat";
 import { beginAsks } from "./asks";
 import { useDesign } from "../core/engine";
 import { useProject } from "../app/project";
+import { appDeps, reviewMaterials } from "./review";
+import { reviewerPrompt } from "./review/prompt";
 import { desktop } from "../app/desktop";
 import { toast } from "../app/ui";
 
-/** Tools that need Kerf's own chat: questions and follow-up chips show there, and the reviewer and parallel agents call the API with Kerf's key. */
-const CHAT_ONLY = new Set(["ask_user", "suggest_next_steps", "review_design", "build_subassemblies"]);
+/**
+ * Tools that need Kerf's own chat: questions and follow-up chips show there, and parallel agents call the API with
+ * Kerf's key. review_design is Claude Code's own here (REVIEW_MCP): what the reviewer is shown, for it to review.
+ */
+const CHAT_ONLY = new Set(["ask_user", "suggest_next_steps", "build_subassemblies"]);
 
 const GUIDE_TOOL = "kerf_instructions";
 /** Tools that change the design, so the person sees a toast in Kerf's window when Claude Code makes one. */
@@ -26,7 +31,8 @@ const DESIGN_CHANGES = new Set(["edit_design", "write_design", "set_material", "
 
 const PREAMBLE = (clientName: string) => `You are working in Kerf through ${clientName}. Your tool calls run in Kerf, and the person watches the design change in Kerf's window. The guide below is written for Kerf's own chat, so read it with these differences:
 - There is no context note. Call get_design at the start of each task, and again whenever the person may have changed the design in Kerf.
-- ask_user, suggest_next_steps, review_design and build_subassemblies are not available here. Ask questions in your reply, offer follow-ups in your reply, review your own work before you report (capture_view from every side, inspect_part on the details), and build subassemblies one after another yourself.
+- ask_user, suggest_next_steps and build_subassemblies are not available here. Ask questions and offer follow-ups in your reply, and build subassemblies one after another yourself.
+- review_design gives what Kerf's reviewer is shown instead of a review: the renders from 7 angles, the measurements of every custom part, the checks, the asks and what changed, with the reviewer's instructions. Where the guide says to call review_design, have a subagent call it and review what it returns, so that the review is independent; with no subagents, review it yourself as a separate pass, as strictly as its instructions say. Then fix what it finds, and review again with each finding and what you did about it in earlier.
 - update_plan shows your plan in Kerf's plan panel beside the design.
 - The specialist sections of the language reference are left out, each with a note: read one with read_reference before you write or change what it covers, as its note says. A long one comes in parts: read them all.`;
 
@@ -38,6 +44,53 @@ const PREAMBLE = (clientName: string) => `You are working in Kerf through ${clie
 export const PART_CHARS = 30_000;
 
 const PartInput = z.object({ part: z.number().int().min(1).optional() });
+const ReviewMcpInput = z.object({
+  asked: z.string().max(4000).optional(),
+  focus: z.string().max(500).optional(),
+  parts: z.array(z.string().min(1).max(80)).max(40).optional(),
+  earlier: z.string().max(8000).optional(),
+});
+
+/** review_design in Claude Code: what Kerf's reviewer is shown, for Claude Code to review (a subagent of its own at best). */
+const REVIEW_MCP = {
+  name: "review_design",
+  description:
+    "What Kerf's design reviewer is shown, for a review before you report back: the model rendered from 7 angles, every custom part measured on the exact geometry (sharp edges, bare hole rims, sharp internal corners, wall thickness, print support, dimensions typed into the geometry), the checks, the asks as Kerf measured them and what changed since the last review, with the reviewer's instructions. Kerf does not review it here: have a subagent call this and review what it returns, so that the review is independent (it reads the source with get_design). Then fix what it finds and review again, with each finding and what you did about it in earlier.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      asked: { type: "string", description: "What the person asked for in this conversation, in their own words: the review judges the design against it (and the project's brief)." },
+      focus: { type: "string", description: "Anything to look at especially." },
+      parts: { type: "array", items: { type: "string" }, maxItems: 40, description: "Review only these parts and components (a subassembly), by their names in the source; the rest is context." },
+      earlier: { type: "string", description: "On a later round: each finding of the last review and what you did about it (fixed: what changed; kept: why)." },
+    },
+    additionalProperties: false,
+  },
+};
+
+/** The source when Claude Code's work under review began, by project: the first change since the last review (see `review`). */
+const reviewFrom = new Map<string, string>();
+
+async function review(args: unknown, signal: AbortSignal): Promise<McpToolResult> {
+  const a = ReviewMcpInput.safeParse(args ?? {});
+  if (!a.success) return refuse("asked, focus and earlier are text; parts is a list of names.");
+  const project = useProject.getState().current?.id ?? "";
+  const brief = [briefSummary(), a.data.asked ? `What the user asked for in this conversation:\n${a.data.asked}` : ""].filter(Boolean).join("\n\n");
+  const blocks = await reviewMaterials(
+    { brief: { text: brief, from: briefSummary() ? "project" : "conversation" }, scope: a.data.parts, focus: a.data.focus, since: reviewFrom.get(project), earlier: a.data.earlier, signal },
+    appDeps(() => null),
+  );
+  // the next round sees what changed from here
+  reviewFrom.set(project, useDesign.getState().source);
+  const round = a.data.earlier ? "a later review round" : "the first review round";
+  return {
+    content: [
+      { type: "text", text: `${reviewerPrompt({ claudeCode: true })}\n\nThis is ${round}. What you are shown follows.` },
+      ...toMcp(blocks as ToolResultContent),
+      { type: "text", text: "Review the design against the brief, and report as the instructions say." },
+    ],
+  };
+}
 const SectionInput = ReferenceInput.extend({ part: z.number().int().min(1).optional() });
 const PART = { type: "integer", minimum: 1, description: "Which part, from 1. Leave it out for the first, which says how many there are." };
 
@@ -92,7 +145,7 @@ function referencePart(args: unknown): McpToolResult {
 type McpContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string } | { type: "resource"; resource: { uri: string; mimeType: string; blob: string } };
 
 export function mcpTools() {
-  const tools = TOOL_DEFS.filter((t) => "input_schema" in t && !CHAT_ONLY.has(t.name)).map((t) => ({ name: t.name, description: t.description, inputSchema: t.input_schema }));
+  const tools = TOOL_DEFS.filter((t) => "input_schema" in t && !CHAT_ONLY.has(t.name)).map((t) => (t.name === REVIEW_MCP.name ? REVIEW_MCP : { name: t.name, description: t.description, inputSchema: t.input_schema }));
   return [
     {
       name: GUIDE_TOOL,
@@ -138,6 +191,16 @@ export async function callTool(params: { name?: unknown; arguments?: unknown }, 
     if (useChat.getState().busy) return refuse("Kerf's own chat is working on this design right now. Ask the person to wait for it or stop it, so the two don't edit at once.");
     // Kerf never sees Claude Code's messages, so its asks are measured against the design as it is when it notes them
     if (name === "record_asks") beginAsks(useDesign.getState().model, false);
+    const project = useProject.getState().current!.id;
+    if (name === REVIEW_MCP.name) {
+      try {
+        return await review(params.arguments, signal);
+      } catch (e) {
+        return refuse(e instanceof Error ? e.message : String(e));
+      }
+    }
+    // the work a review looks at starts with its first change
+    if (DESIGN_CHANGES.has(name) && !reviewFrom.has(project)) reviewFrom.set(project, useDesign.getState().source);
     const out = await runTool(name, params.arguments ?? {}, { signal, check: true });
     if (!out.isError && DESIGN_CHANGES.has(name)) toast({ kind: "info", title: `${clientName} changed the design`, detail: out.card.title });
     return { content: toMcp(out.content), ...(out.isError ? { isError: true } : {}) };
