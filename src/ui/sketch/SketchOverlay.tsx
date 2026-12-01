@@ -2,6 +2,9 @@
 // draws the open sketch on its plane (following the camera), and turns
 // clicks and drags into sketch edits. Geometry is coloured by how
 // constrained it is; dimensions and relations sit next to what they act on.
+// While a line, rectangle, circle or ellipse is drawn, a box beside the
+// pointer takes typed sizes (Tab moves between them), and a line lines up
+// with lines nearby: square to them, along them, or running on from an arc.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SceneController } from "../viewport/scene";
@@ -23,6 +26,7 @@ import { labelWidth, layoutDims, layoutGlyphs, type DimGfx } from "./dims";
 import { commitSource } from "../../app/project";
 import { useView } from "../../app/view";
 import { evaluate } from "../../lang/evaluator";
+import { ENTRY_FIELDS, FIELD_LABEL, FIELD_UNIT, alongRay, angleStatement, entryKey, entryNum, entryTyped, isEntryKind, lineTarget, lineUp, newEntry, normAngle, rectTarget, tangentUp, type Entry, type EntryField, type EntryKind, type LineRef } from "./entry";
 
 type Draft =
   | { t: "line"; start: Snap }
@@ -46,6 +50,25 @@ type Draft =
   /** mirror: what to copy is chosen, waiting for the line to mirror across */
   | { t: "mirror" };
 
+/**
+ * Where a line being drawn ends, and what it holds to: level or upright, a line or arc it lines up with, typed sizes.
+ */
+interface LineEnd {
+  end: Snap;
+  hv: "h" | "v" | null;
+  along?: { id: string; rel: "parallel" | "perpendicular" | "tangent" };
+  len?: number;
+  ang?: number;
+}
+
+/** The point a shape being drawn grows from: the box starts empty for each new one. */
+const anchorOf = (d: Draft): V2 | null =>
+  d.t === "line" ? d.start.p : d.t === "rect" ? d.a.p : d.t === "crect" || d.t === "circle" || d.t === "ellipse" ? d.c.p : null;
+const entryKeyOf = (d: Draft | null): string => {
+  const at = d && isEntryKind(d.t) ? anchorOf(d) : null;
+  return at ? `${d!.t}:${at[0]},${at[1]}` : "";
+};
+
 const HIDDEN_POINTS = new Set(["x_axis.end", "y_axis.end"]);
 /** tools that change geometry already drawn: no snapping, the cursor picks curves */
 const MODIFY = new Set<SketchTool>(["trim", "extend", "offset", "mirror", "pattern", "project"]);
@@ -60,6 +83,16 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [typed, setTyped] = useState("");
   const [hoverDim, setHoverDim] = useState<number | null>(null);
+  // the box beside the pointer, kept with the shape it belongs to (a new shape starts it empty)
+  const [boxState, setBoxState] = useState<{ key: string; e: Entry } | null>(null);
+  const boxKey = entryKeyOf(draft);
+  const entry: Entry | null = boxKey ? (boxState?.key === boxKey ? boxState.e : newEntry(draft!.t as EntryKind)) : null;
+  const setEntry = (e: Entry) => setBoxState({ key: entryKeyOf(state.current.draft), e });
+  useEffect(() => {
+    if (!boxKey) setBoxState(null);
+  }, [boxKey]);
+  // lines the pointer passed over while drawing a line: the ones a new line may line up with
+  const woken = useRef<string[]>([]);
 
   // follow the camera: redraw when the view matrix changes
   useEffect(() => {
@@ -119,6 +152,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     setDraft(ready ? { t: "mirror" } : null);
     if (ready) flash("Click the line to mirror across, or the x or y axis.");
     setTyped("");
+    woken.current = [];
   }, [s.tool, s.active]);
 
   const proj = useMemo(() => (sk ? new Projector(ctl, sk.frame) : null), [ctl, sk]);
@@ -131,8 +165,8 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
 
   // ---------------- pointer and keyboard handling ----------------
 
-  const state = useRef({ sk, s, draft, typed, P, proj, cursor });
-  state.current = { sk, s, draft, typed, P, proj, cursor };
+  const state = useRef({ sk, s, draft, typed, P, proj, cursor, entry });
+  state.current = { sk, s, draft, typed, P, proj, cursor, entry };
 
   const local = (e: { clientX: number; clientY: number }): Px => {
     const r = root.current!.getBoundingClientRect();
@@ -297,29 +331,21 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         addPoint(snap);
         return;
       case "line":
-        if (draft?.t === "line") finishLine(draft.start, snap);
+        if (draft?.t === "line") place(draft, snap);
         else setDraft({ t: "line", start: snap });
         return;
       case "rect":
-        if (draft?.t === "rect") {
-          addRect(draft.a, snap);
-          setDraft(null);
-        } else setDraft({ t: "rect", a: snap });
+        if (draft?.t === "rect") place(draft, snap);
+        else setDraft({ t: "rect", a: snap });
         return;
       case "circle":
-        if (draft?.t === "circle") {
-          addCircle(draft.c, dist(draft.c.p, snap.p));
-          setDraft(null);
-        } else setDraft({ t: "circle", c: snap });
+        if (draft?.t === "circle") place(draft, snap);
+        else setDraft({ t: "circle", c: snap });
         return;
       case "ellipse":
-        if (draft?.t === "ellipse" && draft.a) {
-          addEllipse(draft.c, ellipseFrom(draft.c.p, draft.a.p, snap.p));
-          setDraft(null);
-          setTyped("");
-        } else if (draft?.t === "ellipse") {
-          if (pxDist(state.current.proj!.S(draft.c.p), px) < 4) return;
-          setDraft({ ...draft, a: snap });
+        if (draft?.t === "ellipse") {
+          if (!draft.a && pxDist(state.current.proj!.S(draft.c.p), px) < 4 && !entryTyped(state.current.entry)) return;
+          place(draft, snap);
         } else setDraft({ t: "ellipse", c: snap });
         return;
       case "spline": {
@@ -349,10 +375,8 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         else setDraft({ t: "slot", a: snap });
         return;
       case "crect":
-        if (draft?.t === "crect") {
-          addCenterRect(draft.c, snap);
-          setDraft(null);
-        } else setDraft({ t: "crect", c: snap });
+        if (draft?.t === "crect") place(draft, snap);
+        else setDraft({ t: "crect", c: snap });
         return;
       case "rect3":
         if (draft?.t === "rect3" && draft.b) {
@@ -436,6 +460,11 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       return;
     }
     const modify = MODIFY.has(s.tool);
+    if (s.tool === "line") {
+      // a line passed over while drawing is one a new line can then line up with
+      const h = hitTest(px, true);
+      if (h && sk.curves.find((c) => c.id === h)?.kind === "line" && woken.current[0] !== h) woken.current = [h, ...woken.current.filter((x) => x !== h)].slice(0, 4);
+    }
     const hover = s.tool === "select" || s.tool === "dimension" ? hitTest(px) : modify ? modifyHover(px) : null;
     if (hover !== s.hover) useSketch.setState({ hover });
     const snap = s.tool === "select" || modify ? null : draftSnap(px);
@@ -498,7 +527,15 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
 
   const consPrefix = () => (useSketch.getState().construction ? "construction " : "");
   const arg = (sn: Snap) => sn.ref ?? fmtPt(sn.p);
-  const extras = (sn: Snap, name: string): string[] => (sn.ref ? [] : sn.on ? [`coincident ${name}, ${sn.on}`] : sn.mid ? [`midpoint ${name}, ${sn.mid}`] : []);
+  const extras = (sn: Snap, name: string): string[] => {
+    if (sn.ref) return [];
+    if (sn.mid) return [`midpoint ${name}, ${sn.mid}`];
+    if (!sn.on) return [];
+    const out = [`coincident ${name}, ${sn.on}`];
+    if (sn.on2) out.push(`coincident ${name}, ${sn.on2}`);
+    if (sn.quad) out.push(`${sn.quad.way === "h" ? "horizontal" : "vertical"} ${name}, ${sn.quad.centre}`);
+    return out;
+  };
 
   function hv(a: V2, b: V2): "h" | "v" | null {
     const d = sub(b, a);
@@ -509,35 +546,123 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     return null;
   }
 
-  function lineEnd(start: Snap, end: Snap, typedLen?: number): { end: Snap; hv: "h" | "v" | null } {
-    let e = end;
-    let k = !end.ref ? hv(start.p, end.p) : null;
-    if (k === "h") e = { ...e, p: [e.p[0], start.p[1]] };
-    if (k === "v") e = { ...e, p: [start.p[0], e.p[1]] };
-    if (typedLen && typedLen > 0) {
-      const d = sub(e.p, start.p);
-      const l = len(d) || 1;
-      e = { p: add(start.p, mul(d, typedLen / l)), guides: [] };
-      k = hv(start.p, e.p);
-    }
-    return { end: e, hv: k };
+  const same = (a: string, b: string) => {
+    const al = state.current.sk?.aliases ?? {};
+    return (al[a] ?? a) === (al[b] ?? b);
+  };
+
+  /** Lines a new line from `start` may line up with: those it starts from, and those the pointer passed over. */
+  function lineRefs(start: Snap): LineRef[] {
+    const { sk, P } = state.current;
+    if (!sk) return [];
+    const ids = new Set(woken.current);
+    if (start.ref) for (const c of sk.curves) if (c.kind === "line" && c.pts.some((id) => same(id, start.ref!))) ids.add(c.id);
+    return sk.curves.filter((c) => c.kind === "line" && ids.has(c.id) && P[c.pts[0]] && P[c.pts[1]]).map((c) => ({ id: c.id, a: P[c.pts[0]], b: P[c.pts[1]] }));
   }
 
-  function finishLine(start: Snap, endIn: Snap, typedLen?: number) {
+  /** Arcs that end where a new line starts: it may run on from them smoothly. */
+  function arcsFrom(start: Snap): { id: string; c: V2 }[] {
+    const { sk, P } = state.current;
+    if (!sk || !start.ref) return [];
+    return sk.curves.filter((c) => c.kind === "arc" && (same(c.pts[0], start.ref!) || same(c.pts[1], start.ref!)) && P[c.pts[2]]).map((c) => ({ id: c.id, c: P[c.pts[2]] }));
+  }
+
+  /** Where a line from `start` towards the pointer ends: typed sizes hold, then lining up with what is near. */
+  function lineEnd(start: Snap, end: Snap, box: Entry | null): LineEnd {
+    const L = entryNum(box, "len");
+    const A = entryNum(box, "ang");
+    // a typed angle settles the way; the pointer says how far, unless the length is typed too
+    if (A !== undefined) return { end: { p: lineTarget(start.p, end.p, box).end, guides: [], label: L ? undefined : "along the typed angle" }, hv: null, len: L, ang: A };
+    const free = !end.ref && !end.on && !end.mid;
+    let e: Snap = end;
+    let k: "h" | "v" | null = null;
+    let along: LineEnd["along"];
+    const tan = free || L ? tangentUp(start.p, end.p, arcsFrom(start)) : null;
+    if (tan) {
+      along = { id: tan.id, rel: "tangent" };
+      e = { p: alongRay(start.p, tan.dir, end.p), guides: [], label: `running on from ${tan.id}` };
+    } else {
+      k = !end.ref ? hv(start.p, end.p) : null;
+      if (k === "h") e = { ...e, p: [e.p[0], start.p[1]] };
+      if (k === "v") e = { ...e, p: [start.p[0], e.p[1]] };
+      const up = !k && (free || L) ? lineUp(start.p, end.p, lineRefs(start)) : null;
+      if (up) {
+        along = { id: up.id, rel: up.rel };
+        const ref = lineRefs(start).find((r) => r.id === up.id)!;
+        e = { p: alongRay(start.p, up.dir, end.p), guides: [[ref.a, ref.b]], label: `${up.rel === "parallel" ? "along" : "square to"} ${up.id}` };
+      }
+    }
+    if (L) {
+      const d = sub(e.p, start.p);
+      const l = len(d);
+      e = { p: l > 1e-9 ? add(start.p, mul(d, L / l)) : add(start.p, [L, 0]), guides: along ? e.guides : [], label: along ? e.label : undefined };
+      if (!along) k = hv(start.p, e.p);
+    }
+    return { end: e, hv: k, along, len: L };
+  }
+
+  function finishLine(start: Snap, endIn: Snap) {
     const cur = activeSketch();
     if (!cur) return;
-    const { end, hv: k } = lineEnd(start, endIn, typedLen);
+    const r = lineEnd(start, endIn, state.current.entry);
+    const end = r.end;
     if (dist(start.p, end.p) < 1e-6) return;
     const taken = takenNames(cur);
     const n = nextName(taken, "l");
     const cons = [...extras(start, `${n}.start`), ...extras(end, `${n}.end`)];
-    if (k === "h") cons.push(`horizontal ${n}`);
-    if (k === "v") cons.push(`vertical ${n}`);
-    if (typedLen) cons.push(`length ${n} = ${fmt(typedLen)}`);
+    if (r.ang !== undefined) cons.push(angleStatement(n, r.ang, fmt));
+    else if (r.hv) cons.push(`${r.hv === "h" ? "horizontal" : "vertical"} ${n}`);
+    else if (r.along) cons.push(`${r.along.rel} ${n}, ${r.along.id}`);
+    if (r.len) cons.push(`length ${n} = ${fmt(r.len)}`);
     editSketch((src, s2) => addStatements(src, s2, { geometry: [`${consPrefix()}line ${n} = ${arg(start)} -> ${arg(end)}`], constraints: cons }), `added line ${n}`);
     // keep drawing from the new end unless the line closed onto existing geometry
     if (end.ref && end.ref !== start.ref) setDraft(null);
     else setDraft({ t: "line", start: { p: end.p, ref: `${n}.end`, guides: [] } });
+  }
+
+  /**
+   * A click (or Enter) while a line, rectangle, circle or ellipse is drawn: typed sizes hold, the pointer gives the
+   * rest.
+   */
+  function place(d: Draft, at: Snap) {
+    const box = state.current.entry;
+    switch (d.t) {
+      case "line":
+        return finishLine(d.start, at);
+      case "rect":
+        addRect(d.a, at, box);
+        return setDraft(null);
+      case "crect":
+        addCenterRect(d.c, at, box);
+        return setDraft(null);
+      case "circle": {
+        const D = entryNum(box, "d");
+        addCircle(d.c, dist(d.c.p, at.p), D);
+        return setDraft(null);
+      }
+      case "ellipse": {
+        const W = entryNum(box, "w");
+        const H = entryNum(box, "h");
+        // the first click gives the first axis; with both sizes typed the ellipse goes down at once
+        if (!d.a && (W === undefined || H === undefined)) {
+          const e = ellipseNow(d, at.p, box);
+          const t = (e.angle * Math.PI) / 180;
+          return setDraft({ ...d, a: W !== undefined ? { p: add(d.c.p, [Math.cos(t) * e.rx, Math.sin(t) * e.rx]), guides: [] } : at });
+        }
+        addEllipse(d.c, ellipseNow(d, at.p, box));
+        setDraft(null);
+        return setTyped("");
+      }
+    }
+  }
+
+  /** The ellipse as it would go down now: from the axes clicked and the pointer, with typed sizes holding. */
+  function ellipseNow(d: Extract<Draft, { t: "ellipse" }>, at: V2 | null, box: Entry | null) {
+    const W = entryNum(box, "w");
+    const H = entryNum(box, "h");
+    const toward = at && dist(at, d.c.p) > 1e-9 ? at : add(d.c.p, [1, 0]);
+    const e = ellipseFrom(d.c.p, d.a ? d.a.p : toward, d.a ? toward : null);
+    return { rx: W !== undefined ? W / 2 : e.rx, ry: H !== undefined ? H / 2 : d.a || W === undefined ? e.ry : W / 4, angle: e.angle };
   }
 
   function addPoint(sn: Snap) {
@@ -547,11 +672,12 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     editSketch((src, s2) => addStatements(src, s2, { geometry: [`point ${n} = ${fmtPt(sn.p)}`], constraints: extras(sn, n) }), `added point ${n}`);
   }
 
-  function addRect(a: Snap, c: Snap, size?: [number, number]) {
+  function addRect(a: Snap, c: Snap, box: Entry | null) {
     const cur = activeSketch();
     if (!cur) return;
-    let C = c;
-    if (size) C = { p: [a.p[0] + size[0] * Math.sign(c.p[0] - a.p[0] || 1), a.p[1] + size[1] * Math.sign(c.p[1] - a.p[1] || 1)], guides: [] };
+    const W = entryNum(box, "w");
+    const H = entryNum(box, "h");
+    const C: Snap = W !== undefined || H !== undefined ? { p: rectTarget(a.p, c.p, box).corner, guides: [] } : c;
     if (Math.abs(C.p[0] - a.p[0]) < 1e-6 || Math.abs(C.p[1] - a.p[1]) < 1e-6) return;
     const taken = takenNames(cur);
     const [l1, l2, l3, l4] = [nextName(taken, "l"), nextName(taken, "l"), nextName(taken, "l"), nextName(taken, "l")];
@@ -563,16 +689,18 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       `${cp}line ${l4} = ${l3}.end -> ${l1}.start`,
     ];
     const cons = [`horizontal ${l1}, ${l3}`, `vertical ${l2}, ${l4}`, ...extras(a, `${l1}.start`), ...extras(C, `${l2}.end`)];
-    if (size) cons.push(`length ${l1} = ${fmt(size[0])}`, `length ${l2} = ${fmt(size[1])}`);
+    if (W !== undefined) cons.push(`length ${l1} = ${fmt(W)}`);
+    if (H !== undefined) cons.push(`length ${l2} = ${fmt(H)}`);
     editSketch((src, s2) => addStatements(src, s2, { geometry, constraints: cons }), `added rectangle ${l1}–${l4}`);
   }
 
   /** A rectangle drawn out from its centre: the corner clicked and the one opposite stay symmetric about the centre. */
-  function addCenterRect(c: Snap, k: Snap, size?: [number, number]) {
+  function addCenterRect(c: Snap, k: Snap, box: Entry | null) {
     const cur = activeSketch();
     if (!cur) return;
-    let K = k;
-    if (size) K = { p: [c.p[0] + (size[0] / 2) * Math.sign(k.p[0] - c.p[0] || 1), c.p[1] + (size[1] / 2) * Math.sign(k.p[1] - c.p[1] || 1)], guides: [] };
+    const W = entryNum(box, "w");
+    const H = entryNum(box, "h");
+    const K: Snap = W !== undefined || H !== undefined ? { p: rectTarget(c.p, k.p, box, true).corner, guides: [] } : k;
     if (Math.abs(K.p[0] - c.p[0]) < 1e-6 || Math.abs(K.p[1] - c.p[1]) < 1e-6) return;
     const taken = takenNames(cur);
     const [l1, l2, l3, l4] = [nextName(taken, "l"), nextName(taken, "l"), nextName(taken, "l"), nextName(taken, "l")];
@@ -593,7 +721,8 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       cons.push(...extras(c, centre));
     }
     cons.push(`symmetric ${l1}.start, ${l2}.end, ${centre}`);
-    if (size) cons.push(`length ${l1} = ${fmt(size[0])}`, `length ${l2} = ${fmt(size[1])}`);
+    if (W !== undefined) cons.push(`length ${l1} = ${fmt(W)}`);
+    if (H !== undefined) cons.push(`length ${l2} = ${fmt(H)}`);
     editSketch((src, s2) => addStatements(src, s2, { geometry, constraints: cons }), `added centre rectangle ${l1}–${l4}`);
   }
 
@@ -913,7 +1042,26 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       else commitOffset(draft.ids, raw, Number(typed) || undefined);
       return true;
     }
-    // typed sizes while drawing
+    // the box beside the pointer: sizes typed while a line, rectangle, circle or ellipse is drawn
+    const box = state.current.entry;
+    if (box && draft && isEntryKind(draft.t)) {
+      if (key === "Enter" && entryTyped(box)) {
+        place(draft, cursor?.snap ?? { p: anchorOf(draft)!, guides: [] });
+        return true;
+      }
+      // Escape takes back what was typed first, then the shape
+      if (key === "Escape" && (entryTyped(box) || Object.keys(box.values).length)) {
+        setEntry(newEntry(box.kind));
+        return true;
+      }
+      const next = entryKey(box, e.key === "Tab" ? "Tab" : key, e.shiftKey);
+      if (next) {
+        setEntry(next);
+        return true;
+      }
+      // an empty box: Backspace has nothing to take back, and must not delete what is selected
+      if (key === "Backspace" || key === "Tab") return true;
+    }
     // the polygon tool takes its number of sides as typed, before or after the centre
     if (s.tool === "polygon" && /^[0-9]$/.test(key)) {
       const next = (typed + key).replace(/^0+/, "").slice(-2);
@@ -931,39 +1079,8 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       setDraft(draft.pts.length > 1 ? { t: "spline", pts: draft.pts.slice(0, -1) } : null);
       return true;
     }
-    const sized = draft?.t === "rect" || draft?.t === "crect" || draft?.t === "ellipse";
-    if (draft && ["line", "rect", "crect", "circle", "ellipse"].includes(draft.t) && (/^[0-9.]$/.test(key) || (key === "," && sized) || (key === "x" && sized && typed))) {
-      setTyped(typed + (key === "x" ? "," : key));
-      return true;
-    }
     if (key === "Backspace" && typed) {
       setTyped(typed.slice(0, -1));
-      return true;
-    }
-    if (key === "Enter" && typed && draft) {
-      const nums = typed.split(",").map(Number).filter((n) => n > 0);
-      const snap = cursor?.snap ?? draft;
-      if (draft.t === "line" && nums[0] && cursor?.snap) finishLine(draft.start, cursor.snap, nums[0]);
-      if (draft.t === "circle" && nums[0]) {
-        addCircle(draft.c, 0, nums[0]);
-        setDraft(null);
-      }
-      if (draft.t === "rect" && nums.length === 2 && cursor?.snap) {
-        addRect(draft.a, cursor.snap, [nums[0], nums[1]]);
-        setDraft(null);
-      }
-      if (draft.t === "crect" && nums.length === 2 && cursor?.snap) {
-        addCenterRect(draft.c, cursor.snap, [nums[0], nums[1]]);
-        setDraft(null);
-      }
-      if (draft.t === "ellipse" && nums.length === 2) {
-        // width and height along its own axes; the turn from the first axis when it was clicked
-        const angle = draft.a ? ellipseFrom(draft.c.p, draft.a.p, null).angle : 0;
-        addEllipse(draft.c, { rx: nums[0] / 2, ry: nums[1] / 2, angle });
-        setDraft(null);
-      }
-      void snap;
-      setTyped("");
       return true;
     }
     if (key === "Escape") {
@@ -1121,13 +1238,44 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
           <Dim key={`d${d.index}`} d={d} selected={sel.has(`#${d.index}`)} editing={s.editDim === d.index} onHover={(on) => setHoverDim(on ? d.index : null)} />
         ))}
         {/* drafting preview */}
-        <DraftPreview draft={draft} cursor={cursor} typed={typed} proj={proj} sk={sk} lineEnd={lineEnd} />
+        <DraftPreview draft={draft} cursor={cursor} entry={entry} proj={proj} sk={sk} lineEnd={lineEnd} ellipseNow={ellipseNow} circleR={circleR} />
         {MODIFY.has(s.tool) && <ModifyPreview sk={sk} P={P} proj={proj} tool={s.tool} hover={s.hover} cursor={cursor} draft={draft} typed={typed} selection={s.selection} />}
       </svg>
       {s.editDim !== null && <DimEditor sk={sk} index={s.editDim} dims={dims} />}
+      {entry && draft && cursor?.snap && <EntryBox entry={entry} {...boxValues(draft, cursor.snap, entry)} at={cursor.px} w={W} h={H} layer={root.current?.getBoundingClientRect()} />}
       {draft?.t === "box" && <div className="sk-box" style={{ left: Math.min(draft.from.x, draft.to.x), top: Math.min(draft.from.y, draft.to.y), width: Math.abs(draft.to.x - draft.from.x), height: Math.abs(draft.to.y - draft.from.y) }} />}
     </div>
   );
+
+  /** A circle's radius as it would go down: typed, or out to the pointer on round numbers for the zoom. */
+  function circleR(c: V2, at: V2, box: Entry | null): number {
+    const D = entryNum(box, "d");
+    return D !== undefined ? D / 2 : roundTo(dist(c, at), niceStep(state.current.proj?.scale(c) ?? 1));
+  }
+
+  /** What the box shows in its fields while nothing is typed there: the shape's sizes as the pointer has them. */
+  function boxValues(d: Draft, at: Snap, box: Entry): { values: Partial<Record<EntryField, number>>; label?: string } {
+    switch (d.t) {
+      case "line": {
+        const r = lineEnd(d.start, at, box);
+        const v = sub(r.end.p, d.start.p);
+        return { values: { len: len(v), ang: len(v) > 1e-9 ? normAngle((Math.atan2(v[1], v[0]) * 180) / Math.PI) : undefined }, label: r.end.label };
+      }
+      case "rect":
+      case "crect": {
+        const t = d.t === "rect" ? rectTarget(d.a.p, at.p, box) : rectTarget(d.c.p, at.p, box, true);
+        return { values: { w: t.w, h: t.h }, label: at.label };
+      }
+      case "circle":
+        return { values: { d: 2 * circleR(d.c.p, at.p, box) }, label: at.label };
+      case "ellipse": {
+        const e = ellipseNow(d, at.p, box);
+        return { values: { w: 2 * e.rx, h: d.a || entryNum(box, "h") !== undefined ? 2 * e.ry : undefined }, label: at.label };
+      }
+      default:
+        return { values: {} };
+    }
+  }
 
   function applySuggestion(stmt: string, dimension: boolean) {
     const cur = activeSketch();
@@ -1237,32 +1385,93 @@ function FreeArrow({ dir }: { dir: Px }) {
   );
 }
 
-function DraftPreview({ draft, cursor, typed, proj, sk, lineEnd }: { draft: Draft | null; cursor: { px: Px; snap: Snap | null } | null; typed: string; proj: Projector; sk: EvalSketch; lineEnd: (a: Snap, b: Snap) => { end: Snap; hv: "h" | "v" | null } }) {
+/** The small square in the corner where a new line meets the line it is square to, at its start. */
+function squareMark(a: V2, b: V2, proj: Projector): string {
+  const A = proj.S(a);
+  const B = proj.S(b);
+  const l = Math.hypot(B.x - A.x, B.y - A.y);
+  if (l < 20) return "";
+  const u = { x: (B.x - A.x) / l, y: (B.y - A.y) / l };
+  const k = 8;
+  const p1 = { x: A.x + u.x * k, y: A.y + u.y * k };
+  const p2 = { x: p1.x - u.y * k, y: p1.y + u.x * k };
+  const p3 = { x: A.x - u.y * k, y: A.y + u.x * k };
+  return `M${p1.x.toFixed(1)},${p1.y.toFixed(1)}L${p2.x.toFixed(1)},${p2.y.toFixed(1)}L${p3.x.toFixed(1)},${p3.y.toFixed(1)}`;
+}
+
+const BOX_W = 196;
+
+/**
+ * The box beside the pointer: each size of the shape being drawn, what is typed holding, the field taking keys lit.
+ */
+function EntryBox({ entry, values, label, at, w, h, layer }: { entry: Entry; values: Partial<Record<EntryField, number>>; label?: string; at: Px; w: number; h: number; layer?: DOMRect }) {
+  const fields = ENTRY_FIELDS[entry.kind];
+  const typedAny = Object.keys(entry.values).length > 0;
+  const tall = 30 + fields.length * 25 + (label ? 20 : 0);
+  // below and right of the pointer, flipped clear of the side panel and the hint along the bottom
+  const side = layer && document.querySelector(".sk-side")?.getBoundingClientRect();
+  const besideSide = side && side.top - layer.top < at.y + 22 + tall && side.bottom - layer.top > at.y - 22 - tall;
+  const right = besideSide ? side.left - layer.left - 8 : w - 8;
+  const hint = layer && document.querySelector(".sk-hint")?.getBoundingClientRect();
+  const floor = hint ? Math.min(h, hint.top - layer.top) - 8 : h - 8;
+  const left = at.x + 22 + BOX_W > right ? at.x - 22 - BOX_W : at.x + 22;
+  const top = at.y + 22 + tall > floor ? Math.max(8, Math.min(at.y - 22, floor) - tall) : at.y + 22;
+  return (
+    <div className="sk-entry" style={{ left, top, width: BOX_W }} role="status" aria-live="polite">
+      {label && <div className="sk-entry-snap">{label}</div>}
+      {fields.map((f, i) => {
+        const t = entry.values[f];
+        const v = values[f];
+        const held = entryNum(entry, f) !== undefined;
+        return (
+          <div key={f} className={`sk-entry-row ${i === entry.at ? "on" : ""} ${held ? "held" : ""}`}>
+            <span className="k">{FIELD_LABEL[f]}</span>
+            <span className="v">
+              {t ?? (v !== undefined ? fmt(v) : "")}
+              {i === entry.at && <i className="caret" />}
+            </span>
+            <span className="u">{FIELD_UNIT[f]}</span>
+            <svg className="lock" width="9" height="10" viewBox="0 0 9 10" aria-label={held ? "held" : undefined}>
+              {held && (
+                <>
+                  <path d="M2.2 4.4V3.1a2.3 2.3 0 0 1 4.6 0v1.3" fill="none" />
+                  <rect x="1" y="4.4" width="7" height="5" rx="1.2" />
+                </>
+              )}
+            </svg>
+          </div>
+        );
+      })}
+      <div className="sk-entry-hint">{typedAny ? "Enter or click to place · Esc clears" : fields.length > 1 ? "Type a size · Tab for the next" : "Type a size · Enter to place"}</div>
+    </div>
+  );
+}
+
+function DraftPreview({ draft, cursor, entry, proj, sk, lineEnd, ellipseNow, circleR }: { draft: Draft | null; cursor: { px: Px; snap: Snap | null } | null; entry: Entry | null; proj: Projector; sk: EvalSketch; lineEnd: (a: Snap, b: Snap, box: Entry | null) => LineEnd; ellipseNow: (d: Extract<Draft, { t: "ellipse" }>, at: V2 | null, box: Entry | null) => { rx: number; ry: number; angle: number }; circleR: (c: V2, at: V2, box: Entry | null) => number }) {
   const S = proj.S;
   const snap = cursor?.snap;
   const path = (pts: V2[]) => pts.map((p, i) => `${i ? "L" : "M"}${S(p).x.toFixed(1)},${S(p).y.toFixed(1)}`).join("");
   const out: JSX.Element[] = [];
   let readout = "";
   if (snap) {
-    for (const [i, g] of snap.guides.entries()) out.push(<path key={`gd${i}`} className="sk-guide" d={path(g)} />);
-    if (draft?.t === "line") {
-      const { end, hv } = lineEnd(draft.start, snap);
-      out.push(<path key="pl" className="sk-draft" d={path([draft.start.p, end.p])} />);
-      const L = dist(draft.start.p, end.p);
-      const ang = (Math.atan2(end.p[1] - draft.start.p[1], end.p[0] - draft.start.p[0]) * 180) / Math.PI;
-      readout = `${typed ? `length ${typed}▌` : fmt(L)}${hv ? (hv === "h" ? "  H" : "  V") : `  ${fmt(ang)}°`}`;
+    // a line's end may move off the pointer to line up with something, or to a typed size: guides and marker follow
+    // it
+    const line = draft?.t === "line" ? lineEnd(draft.start, snap, entry) : null;
+    const mark = line ? line.end : snap;
+    for (const [i, g] of mark.guides.entries()) out.push(<path key={`gd${i}`} className="sk-guide" d={path(g)} />);
+    if (draft?.t === "line" && line) {
+      out.push(<path key="pl" className="sk-draft" d={path([draft.start.p, line.end.p])} />);
+      if (line.along?.rel === "perpendicular") out.push(<path key="sq" className="sk-guide square" d={squareMark(draft.start.p, line.end.p, proj)} />);
     } else if (draft?.t === "rect") {
       const a = draft.a.p;
-      const c = snap.p;
+      const c = rectTarget(a, snap.p, entry).corner;
       out.push(<path key="pr" className="sk-draft" d={path([a, [c[0], a[1]], c, [a[0], c[1]], a])} />);
-      readout = typed ? `size ${typed}▌` : `${fmt(Math.abs(c[0] - a[0]))} × ${fmt(Math.abs(c[1] - a[1]))}`;
     } else if (draft?.t === "crect") {
       const c = draft.c.p;
-      const k = snap.p;
+      const k = rectTarget(c, snap.p, entry, true).corner;
       const o: V2 = [2 * c[0] - k[0], 2 * c[1] - k[1]];
       out.push(<path key="pr" className="sk-draft" d={path([o, [k[0], o[1]], k, [o[0], k[1]], o])} />);
       out.push(<path key="pd" className="sk-draft dash" d={path([o, k])} />);
-      readout = typed ? `size ${typed}▌` : `${fmt(2 * Math.abs(k[0] - c[0]))} × ${fmt(2 * Math.abs(k[1] - c[1]))}`;
     } else if (draft?.t === "rect3") {
       if (!draft.b) {
         out.push(<path key="pr" className="sk-draft" d={path([draft.a.p, snap.p])} />);
@@ -1286,17 +1495,15 @@ function DraftPreview({ draft, cursor, typed, proj, sk, lineEnd }: { draft: Draf
       out.push(<path key="pc" className="sk-draft dash" d={path(circlePoints(draft.c.p, R))} />);
       readout = `${n} sides · ⌀${fmt(2 * R)} across corners`;
     } else if (draft?.t === "circle") {
-      const r = dist(draft.c.p, snap.p);
+      const r = circleR(draft.c.p, snap.p, entry);
       out.push(<path key="pc" className="sk-draft" d={path(circlePoints(draft.c.p, r))} />);
-      readout = typed ? `⌀ ${typed}▌` : `⌀${fmt(2 * r)}`;
     } else if (draft?.t === "ellipse") {
-      const e = ellipseThrough(draft.c.p, draft.a ? draft.a.p : snap.p, draft.a ? snap.p : null, niceStep(proj.scale(draft.c.p)));
+      const e = ellipseNow(draft, snap.p, entry);
       const pts = sampleEllipse({ c: draft.c.p, rx: e.rx, ry: e.ry, rot: e.angle }, 120);
-      out.push(<path key="pe" className={`sk-draft ${draft.a ? "" : "dash"}`} d={path([...pts, pts[0]])} />);
+      out.push(<path key="pe" className={`sk-draft ${draft.a || entryNum(entry, "h") !== undefined ? "" : "dash"}`} d={path([...pts, pts[0]])} />);
       const t = (e.angle * Math.PI) / 180;
       const ax: V2 = [Math.cos(t) * e.rx, Math.sin(t) * e.rx];
       out.push(<path key="pa" className="sk-draft dash" d={path([sub(draft.c.p, ax), add(draft.c.p, ax)])} />);
-      readout = typed ? `size ${typed}▌` : `${fmt(2 * e.rx)} × ${draft.a ? fmt(2 * e.ry) : "…"}${e.angle ? `  ${fmt(e.angle)}°` : ""}`;
     } else if (draft?.t === "spline") {
       const pts = [...draft.pts.map((q) => q.p), snap.p];
       const closing = draft.pts.length >= 3 && dist(snap.p, draft.pts[0].p) * proj.scale(snap.p) < 8;
@@ -1330,9 +1537,10 @@ function DraftPreview({ draft, cursor, typed, proj, sk, lineEnd }: { draft: Draf
     } else if (!draft && useSketch.getState().tool === "polygon") readout = `${useSketch.getState().polygonSides} sides (type a number to change)`;
     else if (!draft && useSketch.getState().tool === "spline") readout = "first point";
     else if (!draft && useSketch.getState().tool === "ellipse") readout = "centre";
-    const q = S(snap.p);
-    out.push(<circle key="snap" className={`sk-snap ${snap.ref || snap.on || snap.mid ? "hit" : ""}`} cx={q.x} cy={q.y} r={snap.ref ? 6 : 3.5} />);
-    const label = [snap.label, readout].filter(Boolean).join(" · ");
+    const q = S(mark.p);
+    out.push(<circle key="snap" className={`sk-snap ${mark.ref || mark.on || mark.mid ? "hit" : ""}`} cx={q.x} cy={q.y} r={mark.ref ? 6 : 3.5} />);
+    // the box beside the pointer says what it snapped to while a shape with typed sizes is drawn
+    const label = draft && isEntryKind(draft.t) ? "" : [snap.label, readout].filter(Boolean).join(" · ");
     if (label)
       out.push(
         <g key="ro" className="sk-readout" transform={`translate(${(cursor!.px.x + 16).toFixed(1)},${(cursor!.px.y + 22).toFixed(1)})`}>

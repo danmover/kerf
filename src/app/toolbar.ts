@@ -71,8 +71,8 @@ export const BAR_TOOLS: readonly BarToolDef[] = [
 
   // ---- sketch: drawing, then changing what is drawn, then the solid ----
   SK("sk.select", "Select", "Click or box-select geometry; drag points and curves and the constraints keep holding", "V", "draw"),
-  SK("sk.line", "Line", "Click points for connected lines; type a length and press Enter", "L", "draw"),
-  SK("sk.rect", "Rectangle", "Click two corners; type width, height (40,25) for an exact size", "R", "draw", "rect"),
+  SK("sk.line", "Line", "Click points for connected lines; type a length, Tab, then an angle", "L", "draw"),
+  SK("sk.rect", "Rectangle", "Click two corners; type the width, Tab, then the height", "R", "draw", "rect"),
   SK("sk.crect", "Centre rect", "Click the centre, then a corner", "R", "draw", "rect"),
   SK("sk.rect3", "3-point rect", "Click two corners along one side at any angle, then a point for the width", "R", "draw", "rect"),
   SK("sk.circle", "Circle", "Click the centre, then the radius; type a diameter for an exact size", "C", "draw", "round"),

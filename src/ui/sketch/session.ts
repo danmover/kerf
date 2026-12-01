@@ -136,7 +136,7 @@ export function createSketch(plane: string, offset?: number, origin?: string) {
   const r = addSketch(source, model, { plane, offset, origin });
   commitSource(r.src, "you", `New sketch ${r.name} on ${plane}${offset ? ` + ${offset}` : ""}`);
   enterSketch(r.name);
-  set({ tool: "line", hint: "Click to start a line. Type a length while drawing for an exact size." });
+  set({ tool: "line", hint: "Click to start a line. While drawing, type a length, Tab, then an angle." });
 }
 
 /**

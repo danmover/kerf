@@ -68,20 +68,26 @@ export function samplePiece(g: Geo, t0: number, t1: number, n = 24): V2[] {
   return Array.from({ length: n + 1 }, (_, k) => pointAt(g, t0 + ((t1 - t0) * k) / n));
 }
 
+/** True when p (a point on h's carrier) lies within h itself: between a line's ends, or on an arc's sweep. */
+function onExtent(h: Geo, p: V2, tol: number): boolean {
+  if (h.kind === "line") {
+    const u = paramOf(h, p);
+    const L = Math.hypot(h.b[0] - h.a[0], h.b[1] - h.a[1]);
+    return u >= -tol / L && u <= 1 + tol / L;
+  }
+  if (h.kind === "circle") return true;
+  const u = wrap(Math.atan2(p[1] - h.c[1], p[0] - h.c[0]) - h.t0);
+  const slack = tol / Math.max(h.r, 1e-9);
+  return u <= h.sweep + slack || u >= TAU - slack;
+}
+
+/** Where two curves themselves cross (not their carriers run on). */
+export const meets = (g: Geo, h: Geo, tol = 1e-6): V2[] => crossings(g, h, tol).filter((p) => onExtent(g, p, tol));
+
 /** Where the infinite carrier of curve g (a line, or the whole circle) crosses curve h, within h's own extent. */
 function crossings(g: Geo, h: Geo, tol: number): V2[] {
   const out: V2[] = [];
-  const within = (p: V2) => {
-    if (h.kind === "line") {
-      const u = paramOf(h, p);
-      const L = Math.hypot(h.b[0] - h.a[0], h.b[1] - h.a[1]);
-      return u >= -tol / L && u <= 1 + tol / L;
-    }
-    if (h.kind === "circle") return true;
-    const u = wrap(Math.atan2(p[1] - h.c[1], p[0] - h.c[0]) - h.t0);
-    const slack = tol / Math.max(h.r, 1e-9);
-    return u <= h.sweep + slack || u >= TAU - slack;
-  };
+  const within = (p: V2) => onExtent(h, p, tol);
   const carrierLine = (x: Geo): [V2, V2] | null => (x.kind === "line" ? [x.a, x.b] : null);
   const circleOf = (x: Geo): [V2, number] | null => (x.kind === "line" ? null : [x.c, x.r]);
   const lg = carrierLine(g);

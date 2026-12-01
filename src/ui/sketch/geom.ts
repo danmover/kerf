@@ -3,6 +3,7 @@
 
 import type { V2, V3 } from "../../kernel/recipe";
 import { sampleEllipse, splinePolyline } from "../../sketch/curves";
+import { meets, type Geo } from "../../sketch/modify";
 import { toLocal, toWorld } from "../../sketch/planes";
 import type { EvalSketch, Frame, SkCurve } from "../../sketch/types";
 
@@ -143,6 +144,10 @@ export interface Snap {
   on?: string;
   /** a line whose midpoint this is (adds midpoint) */
   mid?: string;
+  /** a second curve it lies on too: where two curves cross (adds a second coincident) */
+  on2?: string;
+  /** a quarter point of the circle or arc it is on: level with or straight across from that centre */
+  quad?: { centre: string; way: "h" | "v" };
   /** alignment guides to draw, in sketch coordinates */
   guides: [V2, V2][];
   /** label next to the cursor: "end", "midpoint", "on l2"... */
@@ -151,8 +156,29 @@ export interface Snap {
 
 const REF_HIDDEN = new Set(["x_axis.end", "y_axis.end"]);
 
+/** A line, circle or arc as it now stands, for finding where curves cross. */
+function geoIn(sk: EvalSketch, c: SkCurve, P: Positions): Geo | null {
+  if (c.kind === "line") return { kind: "line", a: P[c.pts[0]], b: P[c.pts[1]] };
+  if (c.kind === "circle") return { kind: "circle", c: P[c.pts[0]], r: radiusOf(sk, c, P) };
+  if (c.kind !== "arc") return null;
+  const [a, b, ctr] = [P[c.pts[0]], P[c.pts[1]], P[c.pts[2]]];
+  const t0 = Math.atan2(a[1] - ctr[1], a[0] - ctr[0]);
+  const TAU = 2 * Math.PI;
+  let sweep = (((Math.atan2(b[1] - ctr[1], b[0] - ctr[0]) - t0) % TAU) + TAU) % TAU;
+  if (sweep < 1e-12) sweep = TAU;
+  return { kind: "arc", c: ctr, r: dist(a, ctr), t0, sweep };
+}
+
+const QUARTERS = [
+  [0, "h", "right of"],
+  [1, "v", "top of"],
+  [2, "h", "left of"],
+  [3, "v", "bottom of"],
+] as const;
+
 /**
  * What the cursor snaps to: existing points first, then line midpoints, then
+ * where two curves cross and the quarter points of circles and arcs, then
  * curves and the axes, then alignment with other points, then a rounded
  * grid position.
  */
@@ -182,24 +208,50 @@ export function snapAt(sk: EvalSketch, P: Positions, proj: Projector, cursor: Px
     ["x_axis", [-1e5, 0], [1e5, 0]],
     ["y_axis", [0, -1e5], [0, 1e5]],
   ];
-  const onCandidates: { id: string; q: V2 }[] = [];
+  const onCandidates: { id: string; q: V2; d: number; g: Geo | null; centre?: string }[] = [];
   for (const c of sk.curves) {
     if (c.pts.some((id) => ex.has(id)) || smoothKind(c)) continue;
-    if (c.kind === "line") onCandidates.push({ id: c.id, q: closestOnSeg(raw, P[c.pts[0]], P[c.pts[1]]).q });
-    else {
-      const ctr = P[c.kind === "circle" ? c.pts[0] : c.pts[2]];
+    const g = geoIn(sk, c, P);
+    if (c.kind === "line") {
+      const q = closestOnSeg(raw, P[c.pts[0]], P[c.pts[1]]).q;
+      onCandidates.push({ id: c.id, q, d: pxDist(S(q), cursor), g });
+    } else {
+      const centre = c.kind === "circle" ? c.pts[0] : c.pts[2];
+      const ctr = P[centre];
       const r = radiusOf(sk, c, P);
       const v = sub(raw, ctr);
       const l = len(v) || 1;
       const q: V2 = add(ctr, mul(v, r / l));
       if (c.kind === "arc" && !ccwThrough(ctr, P[c.pts[0]], P[c.pts[1]], q)) continue;
-      onCandidates.push({ id: c.id, q });
+      onCandidates.push({ id: c.id, q, d: pxDist(S(q), cursor), g, centre });
     }
   }
-  for (const [id, a, b] of axes) onCandidates.push({ id, q: closestOnSeg(raw, a, b).q });
+  for (const [id, a, b] of axes) {
+    const q = closestOnSeg(raw, a, b).q;
+    onCandidates.push({ id, q, d: pxDist(S(q), cursor), g: { kind: "line", a, b } });
+  }
+  // close to two curves at once: where they cross; close to a circle or arc: its quarter points
+  const near = onCandidates.filter((o) => o.d < tol * 2 && o.g);
+  for (let i = 0; i < near.length; i++)
+    for (let j = i + 1; j < near.length; j++)
+      for (const q of meets(near[i].g!, near[j].g!)) {
+        const d = pxDist(S(q), cursor);
+        if (d < tol * 0.8 && (!best || d < best.d)) best = { d, snap: { p: q, on: near[i].id, on2: near[j].id, guides: [], label: `where ${near[i].id} meets ${near[j].id}` } };
+      }
+  for (const o of near) {
+    const g = o.g!;
+    if (g.kind === "line" || !o.centre) continue;
+    for (const [k, way, words] of QUARTERS) {
+      const t = (k * Math.PI) / 2;
+      if (g.kind === "arc" && (((t - g.t0) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) > g.sweep + 1e-9) continue;
+      const q: V2 = [g.c[0] + g.r * Math.cos(t), g.c[1] + g.r * Math.sin(t)];
+      const d = pxDist(S(q), cursor);
+      if (d < tol * 0.8 && (!best || d < best.d)) best = { d, snap: { p: q, on: o.id, quad: { centre: o.centre, way }, guides: [], label: `${words} ${o.id}` } };
+    }
+  }
+  if (best) return best.snap;
   for (const o of onCandidates) {
-    const d = pxDist(S(o.q), cursor);
-    if (d < tol * 0.7 && (!best || d < best.d)) best = { d, snap: { p: o.q, on: o.id, guides: [], label: `on ${o.id}` } };
+    if (o.d < tol * 0.7 && (!best || o.d < best.d)) best = { d: o.d, snap: { p: o.q, on: o.id, guides: [], label: `on ${o.id}` } };
   }
   if (best) return best.snap;
   // free position: rounded, then aligned with other points (and with where the line started)

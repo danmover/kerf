@@ -101,12 +101,12 @@ function SketchHeader({ sk, ctl }: { sk: EvalSketch; ctl: SceneController }) {
 
 const TOOLS: { id: SketchTool; label: string; key: string; icon: ReactNode; help: string }[] = [
   { id: "select", label: "Select", key: "V", icon: <T.Pointer />, help: "Click or box-select geometry. Drag points and curves; the constraints keep holding." },
-  { id: "line", label: "Line", key: "L", icon: <T.Line />, help: "Click points to draw connected lines. Type a length and press Enter. Double-click or Esc to stop." },
-  { id: "rect", label: "Rectangle", key: "R", icon: <T.Rect />, help: "Click two corners. Type width, height (40,25) and press Enter for an exact size. Press R again for a centre or 3-point rectangle." },
-  { id: "crect", label: "Centre rectangle", key: "R", icon: <T.RectCenter />, help: "Click the centre, then a corner. Type width, height (40,25) and press Enter for an exact size. Centre it on the origin to keep it centred." },
+  { id: "line", label: "Line", key: "L", icon: <T.Line />, help: "Click points to draw connected lines. While drawing, type a length, Tab, then an angle; what you type holds and the pointer gives the rest. Pass over a line first to draw along it or square to it. Double-click or Esc to stop." },
+  { id: "rect", label: "Rectangle", key: "R", icon: <T.Rect />, help: "Click two corners. While drawing, type the width, Tab, then the height (or 40,25), and press Enter. Press R again for a centre or 3-point rectangle." },
+  { id: "crect", label: "Centre rectangle", key: "R", icon: <T.RectCenter />, help: "Click the centre, then a corner. While drawing, type the width, Tab, then the height, and press Enter. Centre it on the origin to keep it centred." },
   { id: "rect3", label: "3-point rectangle", key: "R", icon: <T.Rect3 />, help: "Click two corners along one side (at any angle), then a point for the width." },
-  { id: "circle", label: "Circle", key: "C", icon: <T.Circle />, help: "Click the centre, then the radius. Type a diameter and press Enter for an exact size. Press C again for an ellipse." },
-  { id: "ellipse", label: "Ellipse", key: "C", icon: <T.Ellipse />, help: "Click the centre, then the end of one axis (its length and turn), then a point for the other axis. Type width, height (40,20) and press Enter for an exact size. Its sizes are in the panel when it is selected." },
+  { id: "circle", label: "Circle", key: "C", icon: <T.Circle />, help: "Click the centre, then the radius. While drawing, type a diameter and press Enter. Press C again for an ellipse." },
+  { id: "ellipse", label: "Ellipse", key: "C", icon: <T.Ellipse />, help: "Click the centre, then the end of one axis (its length and turn), then a point for the other axis. While drawing, type the width, Tab, then the height, and press Enter. Its sizes are in the panel when it is selected." },
   { id: "arc", label: "Arc", key: "A", icon: <T.Arc />, help: "Click the start, the end, then a point the arc passes through. Starting on a line end makes it tangent." },
   { id: "spline", label: "Spline", key: "S", icon: <T.Spline />, help: "Click the points the curve passes through; it bends smoothly through each one. Enter or double-click to finish, click the first point to close it round, Backspace to take the last point back. Drag the points afterwards to reshape it." },
   { id: "slot", label: "Slot", key: "O", icon: <T.Slot />, help: "Click the two centres, then the width." },
