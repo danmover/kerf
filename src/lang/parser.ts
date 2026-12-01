@@ -2,7 +2,7 @@
 // Recovers at statement boundaries so the editor can show several errors.
 
 import type { Arg, BriefItem, BriefProp, ConfigRowNode, DecisionOptionNode, DefParam, Expr, Item, OptionEntry, Program, SketchEntityKind, ScenarioItem, SketchItem, Span, Stmt } from "./ast";
-import { endLine, lex, LexError, type Token } from "./lexer";
+import { endLine, lex, LexError, lexFrom, type Token } from "./lexer";
 
 export interface Diagnostic {
   message: string;
@@ -72,10 +72,98 @@ export function parseShared(src: string): ReturnType<typeof parse> {
     if (i !== recent.length - 1) recent.push(...recent.splice(i, 1));
     return r.parsed;
   }
-  const parsed = parse(src);
+  const parsed = reread(src) ?? parse(src);
   recent.push({ src, parsed });
   if (recent.length > RECENT) recent.shift();
   return parsed;
+}
+
+/**
+ * `src` read by way of a text read just before it that differs from it inside one top-level statement (a part's
+ * handle let go, a value typed in the editor): only that statement is read again. The statements before it are
+ * shared with the earlier reading, and the ones after it copied with their positions moved. Reading the whole of the
+ * robot dog took 13 to 19 ms on dan's PC and made 12 MB for the collector, at every drag let go. Null when it can't
+ * be done (the change reaches outside one statement or near its start, the earlier reading had errors, or the
+ * statement now reads as something that ends somewhere else): the whole text is read then.
+ */
+function reread(src: string): ReturnType<typeof parse> | null {
+  for (let r = recent.length - 1; r >= 0 && r >= recent.length - 2; r--) {
+    try {
+      const parsed = rereadFrom(recent[r].src, recent[r].parsed, src);
+      if (parsed) return parsed;
+    } catch {
+      // read the whole text instead, which says what is wrong with it
+    }
+  }
+  return null;
+}
+
+/** the tokens a statement's reading may look ahead past its end, and at its start back into the one before */
+const LOOK_AHEAD = 4;
+
+function rereadFrom(old: string, before: ReturnType<typeof parse>, src: string): ReturnType<typeof parse> | null {
+  if (before.diagnostics.length || old === src) return null;
+  const stmts = before.program.stmts;
+  // where the texts differ: from `from` to `oldTo` in the old one, to `oldTo + shift` in the new one
+  const n = Math.min(old.length, src.length);
+  let from = 0;
+  while (from < n && old.charCodeAt(from) === src.charCodeAt(from)) from++;
+  let same = 0;
+  while (same < n - from && old.charCodeAt(old.length - 1 - same) === src.charCodeAt(src.length - 1 - same)) same++;
+  const oldTo = old.length - same;
+  const shift = src.length - old.length;
+  // the statement it is in, its first and last characters left as they were
+  let k = -1;
+  for (let lo = 0, hi = stmts.length - 1; lo <= hi; ) {
+    const mid = (lo + hi) >> 1;
+    if (stmts[mid].span.start < from) {
+      k = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  if (k < 0 || oldTo >= stmts[k].span.end) return null;
+  const { start, end } = stmts[k].span;
+  const newEnd = end + shift;
+  // the line it starts on
+  let line = 1;
+  let lineStart = 0;
+  for (let j = src.indexOf("\n"); j >= 0 && j < start; j = src.indexOf("\n", j + 1)) {
+    line++;
+    lineStart = j + 1;
+  }
+  const tokens = lexFrom(src, start, line, lineStart, newEnd, LOOK_AHEAD);
+  let count = 0;
+  while (tokens[count].kind !== "eof" && tokens[count].start < newEnd) count++;
+  // Its first tokens unchanged, so that the statement before it (which may look at them to see where it ends) reads
+  // as it did, and its last ending where it did. Then it reads as the whole text would read it if, read with the
+  // tokens that follow it, it ends where it did.
+  if (count <= LOOK_AHEAD || tokens[LOOK_AHEAD - 1].end + 2 > from || tokens[count - 1].end !== newEnd) return null;
+  const p = new Parser(tokens);
+  const stmt = p.stmt();
+  if (p.i !== count || p.diagnostics.length || stmt.span.start !== start || stmt.span.end !== newEnd) return null;
+  const out = stmts.slice(0, k);
+  out.push(stmt);
+  for (let j = k + 1; j < stmts.length; j++) out.push(shift ? (moved(stmts[j], shift) as Stmt) : stmts[j]);
+  return { program: { stmts: out }, diagnostics: [] };
+}
+
+/** The fields of the tree that are offsets in the text: a span's ends, where some blocks' insides start or end. */
+const OFFSETS = new Set(["start", "end", "bodyStart", "bodyEnd", "setsStart"]);
+
+/** A copy of part of the tree with every offset in it moved by `by`. */
+function moved(v: unknown, by: number): unknown {
+  if (Array.isArray(v)) {
+    const out = new Array(v.length);
+    for (let i = 0; i < v.length; i++) out[i] = moved(v[i], by);
+    return out;
+  }
+  const o = v as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key in o) {
+    const x = o[key];
+    out[key] = typeof x === "number" ? (OFFSETS.has(key) ? x + by : x) : typeof x === "object" && x !== null ? moved(x, by) : x;
+  }
+  return out;
 }
 
 /** Parse a single expression (a selector typed into a tool, for example). */

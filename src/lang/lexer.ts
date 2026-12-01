@@ -193,11 +193,19 @@ export class LexError extends Error {
 }
 
 export function lex(src: string): Token[] {
+  return lexFrom(src, 0, 1, 0);
+}
+
+/**
+ * The tokens of `src` from offset `i`, where a token may start (not inside a token or a comment), on line `line`,
+ * which starts at offset `lineStart`. With `until`: only as far as `more` tokens starting at or after it, then an
+ * eof token where they stop (a statement read again on its own, and the tokens its reading may look ahead to: see
+ * reread in parser.ts).
+ */
+export function lexFrom(src: string, i: number, line: number, lineStart: number, until = Infinity, more = 0): Token[] {
   const tokens: Token[] = [];
-  let i = 0;
-  let line = 1;
-  let lineStart = 0;
   const n = src.length;
+  let past = 0;
 
   const push = (kind: TokenKind, value: string, start: number) => {
     tokens.push({ kind, value, start, end: i, line, col: start - lineStart + 1 });
@@ -236,6 +244,10 @@ export function lex(src: string): Token[] {
       continue;
     }
     const start = i;
+    if (start >= until && past++ === more) {
+      tokens.push({ kind: "eof", value: "", start, end: start, line, col: start - lineStart + 1 });
+      return tokens;
+    }
     // number (with optional unit). A leading '.' digit is allowed ('.5')
     if (isDigit(src, i) || (c === "." && isDigit(src, i + 1) && src[i - 1] !== ".")) {
       while (isDigit(src, i)) i++;
