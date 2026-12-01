@@ -117,7 +117,7 @@ describe("stages: a part built a step at a time", () => {
     expect(s3.views).toBeNull();
     // the cache lets its solid go: the stage kept from it still carries on
     whole.shape.delete();
-    const boss = { op: "add", shape: { t: "cyl", d: 12, h: 4, at: [10, 0, 10], dir: [0, 0, 1] } };
+    const boss: PartOp = { op: "add", shape: { t: "cyl", d: 12, h: 4, at: [10, 0, 10], dir: [0, 0, 1] } };
     const again = buildStage({ key: "t3b", recipe: { ...upTo(3), ops: [...OPS.slice(0, 2), boss] }, prev: { key: "whole", ops: 2 }, detail: false });
     expect(again.changedShare).toBeGreaterThan(0);
     expect(again.bbox[1][2]).toBeCloseTo(14, 5);

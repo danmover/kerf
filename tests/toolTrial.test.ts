@@ -73,7 +73,7 @@ function plan(cmd: QuickCommand | null, spot: SpotRef | null = null): ToolPlan {
 describe("the steps two recipes share", () => {
   const box = { t: "box" as const, w: 40, d: 30, h: 10, at: [0, 0, 0] as [number, number, number], r: 0 };
   const hole = { op: "cut" as const, shape: { t: "hole" as const, d: 3.4, depth: 10, at: [5, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] } };
-  const fillet = { op: "fillet" as const, r: 1, edges: { s: "all" as const } };
+  const fillet = { op: "fillet" as const, r: 1, edges: "all" as const };
   const a: PartRecipe = { base: box, ops: [hole] };
 
   it("counts the steps alike from the start", () => {
