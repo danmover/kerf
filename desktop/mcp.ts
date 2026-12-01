@@ -27,7 +27,7 @@ const MAX_BODY = 20 * 1024 * 1024;
 
 /** What Claude Code is told when it connects, by the server or by the bridge while Kerf is closed. */
 export const MCP_INSTRUCTIONS =
-  "Kerf is the mechanical CAD app open on this computer. These tools read and change the design open in its window, and the person watches every change there live. Before you work on a design, call kerf_instructions once and follow it: it is Kerf's design guide and the reference for its design language. Start each task with get_design.";
+  "Kerf is the mechanical CAD app open on this computer. These tools read and change the design open in its window, and the person watches every change there live. Before you work on a design, read kerf_instructions, every part of it, and follow it: it is Kerf's design guide and the reference for its design language. Start each task with get_design.";
 
 /** Every reply carries this header with the running Kerf's id, so a self-check can tell Kerf's answer from another program's. */
 export const KERF_HEADER = "x-kerf";

@@ -4,8 +4,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { createServer } from "node:net";
 import { startMcp, type McpBackend, type McpSeen, type RunningMcp } from "../desktop/mcp";
-import { callTool, mcpTools, toMcp, type McpToolResult } from "../src/ai/claudeCode";
+import { PART_CHARS, callTool, mcpTools, toMcp, type McpToolResult } from "../src/ai/claudeCode";
 import { TOOL_DEFS } from "../src/ai/tools";
+import { systemPrompt } from "../src/ai/prompt";
+import { pieces, referenceText } from "../src/ai/leanReference";
 import { useProject } from "../src/app/project";
 import { useChat } from "../src/ai/chat";
 import { useDesign } from "../src/core/engine";
@@ -145,10 +147,10 @@ describe("Kerf's tools in Claude Code", () => {
 
   it("offers the chat's tools except those that need Kerf's own chat, plus the design guide", () => {
     const names = mcpTools().map((t) => t.name);
-    expect(names[0]).toBe("kerf_instructions");
+    expect(names.slice(0, 2)).toEqual(["kerf_instructions", "read_reference"]);
     for (const n of ["get_design", "edit_design", "write_design", "capture_view", "run_checks", "update_plan", "catalog_lookup"]) expect(names).toContain(n);
     for (const n of ["ask_user", "suggest_next_steps", "review_design", "build_subassemblies"]) expect(names).not.toContain(n);
-    expect(names.length).toBe(TOOL_DEFS.length - 4 + 1);
+    expect(names.length).toBe(TOOL_DEFS.length - 4 + 2);
     for (const t of mcpTools()) expect((t.inputSchema as { type: string }).type).toBe("object");
   });
 
@@ -192,6 +194,66 @@ describe("Kerf's tools in Claude Code", () => {
     useChat.setState({ busy: true });
     const clash = await callTool({ name: "catalog_lookup", arguments: { id: "lipo_3s_2200" } }, signal);
     expect(textOf(clash)).toContain("Kerf's own chat is working");
+  });
+
+  it("gives the guide, and the reference's sections it leaves out, in parts that Claude Code keeps whole", async () => {
+    const signal = new AbortController().signal;
+    /** a part read, as Claude Code gets it, and what it is a part of (after its first line) */
+    const read = async (name: string, args: Record<string, unknown>) => {
+      const r = await callTool({ name, arguments: args }, signal);
+      expect(r.isError).toBeUndefined();
+      const t = textOf(r);
+      // Claude Code saves a text result over 50,000 characters to a file instead, and warns over 10,000 tokens
+      expect(t.length).toBeLessThan(PART_CHARS + 2_000);
+      return { head: t.slice(0, t.indexOf("\n\n")), body: t.slice(t.indexOf("\n\n") + 2) };
+    };
+    const first = await read("kerf_instructions", {});
+    const n = Number(first.head.match(/comes in (\d+) parts/)![1]);
+    expect(n).toBeGreaterThan(3);
+    expect(first.head).toContain(`call kerf_instructions for parts 2 to ${n} now, in one response`);
+    expect(first.head).toContain("Detailed modelling");
+    const bodies = [first.body];
+    for (let i = 2; i <= n; i++) {
+      const p = await read("kerf_instructions", { part: i });
+      expect(p.head).toMatch(new RegExp(`^Kerf's guide, part ${i} of ${n}: .+\\.$`));
+      bodies.push(p.body);
+    }
+    expect((await read("kerf_instructions", { part: 1 })).body).toBe(first.body);
+    // all of the slimmer prompt, after what is different here
+    const whole = bodies.join("");
+    expect(whole.startsWith("You are working in Kerf through Claude Code.")).toBe(true);
+    expect(whole.endsWith(systemPrompt({ lean: true }))).toBe(true);
+    expect(whole).toContain('call read_reference with section "machines"');
+    expect((await callTool({ name: "kerf_instructions", arguments: { part: n + 1 } }, signal)).isError).toBe(true);
+    expect((await callTool({ name: "kerf_instructions", arguments: { part: 0 } }, signal)).isError).toBe(true);
+
+    // a section several times what an answer carries, in parts
+    const m = await read("read_reference", { section: "machines" });
+    const k = Number(m.head.match(/comes in (\d+) parts/)![1]);
+    expect(k).toBeGreaterThan(2);
+    const machines = [m.body];
+    for (let i = 2; i <= k; i++) machines.push((await read("read_reference", { section: "machines", part: i })).body);
+    expect(machines.join("")).toBe(referenceText("machines"));
+    // a short one whole
+    const step = await read("read_reference", { section: "step" });
+    expect([step.head, step.body]).toEqual(["The reference's step section.", referenceText("step")]);
+    expect((await callTool({ name: "read_reference", arguments: { section: "nope" } }, signal)).isError).toBe(true);
+    expect((await callTool({ name: "read_reference", arguments: { section: "step", part: 2 } }, signal)).isError).toBe(true);
+  });
+
+  it("cuts a text into pieces at its headings, then blank lines and lines, that give it back whole", () => {
+    const sec = (h: string, n: number) => `## ${h}\n${Array.from({ length: n }, (_, i) => `Line ${i} of ${h}.`).join("\n")}\n`;
+    const text = `Opening.\n${sec("A", 3)}${sec("B", 40)}${sec("C", 2)}### Under C\n${"x".repeat(250)}\n\nAfter.\n${sec("D", 1)}`;
+    for (const limit of [60, 100, 300, 1000, text.length]) {
+      const p = pieces(text, limit);
+      expect(p.join("")).toBe(text);
+      for (const q of p) expect(q.length).toBeLessThanOrEqual(limit);
+    }
+    // at the headings where the sections fit (the text is 928 characters)
+    expect(pieces(text, 800).map((q) => q.split("\n")[0])).toEqual(["Opening.", "## C"]);
+    // and within a section too long for one piece: at its "### " headings, else at its lines
+    expect(pieces(text, 300).map((q) => q.split("\n")[0])).toEqual(["Opening.", "## B", "Line 21 of B.", "## C", "### Under C"]);
+    expect(pieces(sec("A", 3) + sec("B", 3), sec("A", 3).length + 5)).toEqual([sec("A", 3), sec("B", 3)]);
   });
 
   it("measures Claude Code's asks against the design as it was when it noted them", async () => {
