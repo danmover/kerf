@@ -63,7 +63,7 @@ function settings(t: THREE.Texture) {
 
 function expectSameInfo(mine: Omit<EnvReady, "cube">, lib: EquirectHdrInfoUniform) {
   expect(settings(mine.map)).toEqual(settings(lib.map));
-  expect(bits((mine.map.image as { data: Uint16Array }).data).equals(bits((lib.map.image as { data: Uint16Array }).data))).toBe(true);
+  expect(bits((mine.map.image as unknown as { data: Uint16Array }).data).equals(bits((lib.map.image as unknown as { data: Uint16Array }).data))).toBe(true);
   const lm = lib.marginalWeights.image as unknown as { width: number; height: number; data: Uint16Array };
   const lc = lib.conditionalWeights.image as unknown as { width: number; height: number; data: Uint16Array };
   expect([mine.height, 1]).toEqual([lm.width, lm.height]);

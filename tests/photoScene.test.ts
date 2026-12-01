@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import { MeshBVH, MeshBVHUniformStruct, SAH, UIntVertexAttributeTexture, type MeshBVHOptions } from "three-mesh-bvh";
 import { PathTracingSceneGenerator } from "three-gpu-pathtracer";
+// @ts-expect-error: the library ships no types for this file (its own class, which the packing is compared with)
 import { AttributesTextureArray } from "three-gpu-pathtracer/src/uniforms/AttributesTextureArray.js";
 import { BlueNoiseTexture } from "three-gpu-pathtracer/src/textures/BlueNoiseTexture.js";
 import { boxProjected, boxSteps } from "../src/ui/viewport/render/photoreal";
