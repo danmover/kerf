@@ -26,6 +26,7 @@ import { AccessEditor } from "./make/AccessEditor";
 import { MachineEditor } from "./make/MachineEditor";
 import "../styles/make.css";
 import { onStall, stallReport, stallSummary, STALL_MS } from "../app/stalls";
+import { noteLinkInfo } from "../app/claudeCodeLink";
 import { desktop, graphicsCard, isSoftwareRenderer, showMaterial, type ClaudeCodeInfo, type ClaudeCodeReport, type DesktopInfo, type GraphicsBackend } from "../app/desktop";
 import { MOUSE_SCHEMES, MOUSE_SCHEME_IDS, type MouseScheme } from "../app/mouse";
 import type { TouchpadMode } from "../app/trackpad";
@@ -320,6 +321,8 @@ function ClaudeCodeSection() {
   const cc = desktop()?.claudeCode;
   const [info, setInfo] = useState<ClaudeCodeInfo | null>(null);
   const [report, setReport] = useState<ClaudeCodeReport | null>(null);
+  // the light in the top bar follows what this finds
+  useEffect(() => void (info && noteLinkInfo(info)), [info]);
   const [busy, setBusy] = useState<"" | "connect" | "check" | "other">("");
   useEffect(() => {
     void cc?.info().then(setInfo);
@@ -346,6 +349,7 @@ function ClaudeCodeSection() {
       const r = await f();
       setInfo(r.info);
       setReport(r);
+      if (kind === "connect" && r.ok) noteLinkInfo(r.info, true);
       if (kind === "connect" && r.ok) toast({ kind: "success", title: "Claude Code is connected to Kerf", detail: "Start Claude Code in a terminal and ask it to design something here." });
     } catch (e) {
       setReport({ ok: false, steps: [{ ok: false, t: "Kerf couldn't finish", d: (e as Error).message }], info: info! });

@@ -19,7 +19,6 @@ import { useSettings, updateSettings, MODELS, SPEEDS } from "../app/settings";
 import { openSettings, confirmDialog, toast } from "../app/ui";
 import { useProject } from "../app/project";
 import { audienceById, templateById, TEMPLATES } from "../demos/templates";
-import { desktop } from "../app/desktop";
 import { diffStats } from "../core/sourceEdit";
 import { useDesign } from "../core/engine";
 import { describeQuick } from "../core/quickCommands";
@@ -40,6 +39,7 @@ import { PlanPane } from "./PlanPane";
 import { ReviewCard } from "./ReviewCard";
 import { AsksCard } from "./AsksCard";
 import { OutsideControls, OutsideLine } from "./OutsideWork";
+import { ClaudeCodeOffer } from "./ClaudeCodeLink";
 import { useOutside } from "../ai/outside";
 import { AttachButton, MessageFiles, PendingFiles, useAttachments } from "./Attachments";
 import { useStickToBottom } from "./useStickToBottom";
@@ -207,17 +207,21 @@ function Welcome({ hasKey }: { hasKey: boolean }) {
   const prompts = t.id === "blank" ? (audienceById(audience)?.briefs ?? t.prompts) : t.prompts;
   if (!hasKey)
     return (
-      <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="card" style={{ padding: 18 }}>
-        <div className="row" style={{ marginBottom: 8, color: "var(--accent-2)" }}>
-          <Icon.Key size={18} />
-          <span style={{ fontWeight: 600, color: "var(--text)" }}>Connect an AI model to design by conversation</span>
+      <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}>
+        <div className="card" style={{ padding: 18 }}>
+          <div className="row" style={{ marginBottom: 8, color: "var(--accent-2)" }}>
+            <Icon.Key size={18} />
+            <span style={{ fontWeight: 600, color: "var(--text)" }}>Connect an AI model to design by conversation</span>
+          </div>
+          <div className="muted" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+            Add a Claude or OpenAI API key in Settings → AI, then choose a model. Everything else (the modelling tools, checks, analyses and exports) works without a key.
+          </div>
+          <button className="btn primary" style={{ marginTop: 14 }} onClick={() => openSettings("ai")}>
+            <Icon.Key size={14} /> Add API key
+          </button>
         </div>
-        <div className="muted" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
-          Add a Claude or OpenAI API key in Settings → AI, then choose a model.{desktop() ? " On a Claude Pro or Max plan, you can let your own Claude Code design here instead, from the same page." : ""} Everything else (the modelling tools, checks, analyses and exports) works without a key.
-        </div>
-        <button className="btn primary" style={{ marginTop: 14 }} onClick={() => openSettings("ai")}>
-          <Icon.Key size={14} /> Add API key
-        </button>
+        {/* in the desktop app, the person's own Claude Code can design here instead, on their Claude plan */}
+        <ClaudeCodeOffer />
       </motion.div>
     );
   return (
@@ -233,6 +237,7 @@ function Welcome({ hasKey }: { hasKey: boolean }) {
           </motion.button>
         ))}
       </div>
+      <ClaudeCodeOffer compact />
     </motion.div>
   );
 }

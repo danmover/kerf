@@ -87,3 +87,160 @@
     animation: none;
   }
 }
+
+/* ---------- the light in the top bar, its panel, and the offer to build with Claude Code (ui/ClaudeCodeLink.tsx) */
+
+.cc-light.working {
+  color: var(--text);
+}
+.cc-light.fix {
+  color: var(--fail-ink);
+}
+/* the light: a dot on the Claude Code mark, its colour the state, and its shape too while it waits or needs fixing */
+.cc-light .cc-dot {
+  position: absolute;
+  top: 5px;
+  right: 4px;
+  outline: 2px solid var(--bg-1);
+}
+.cc-dot.connected {
+  background: var(--pass);
+  box-shadow: 0 0 7px rgb(var(--pass-rgb) / 0.6);
+  animation: none;
+}
+.cc-dot.ready {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--text-3);
+  animation: none;
+}
+.cc-dot.fix {
+  background: var(--fail);
+  box-shadow: 0 0 7px rgb(var(--fail-rgb) / 0.6);
+  animation: none;
+}
+/* the dot, in the light and in its panel */
+.cc-light .cc-dot,
+.cc-panel .cc-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.cc-dot.working {
+  background: var(--accent);
+  box-shadow: 0 0 9px rgb(109 139 255 / 0.85);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.cc-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  font-size: 12.5px;
+}
+.cc-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+}
+.cc-panel-d {
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.cc-busy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cc-panel-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.cc-cmd {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+.cc-cmd code {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-0);
+  color: var(--text-2);
+  font-size: 11.5px;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.cc-report {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line-2);
+  background: rgb(var(--bg-0-rgb) / 0.4);
+}
+.cc-report-t {
+  font-weight: 600;
+  color: var(--text);
+}
+.cc-report-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.cc-report-step .dot {
+  margin-top: 5px;
+}
+
+.cc-offer {
+  margin-top: 12px;
+  padding: 16px 18px;
+}
+.cc-offer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--accent-2);
+}
+.cc-offer-head b {
+  color: var(--text);
+  font-weight: 600;
+}
+.cc-offer-d {
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.cc-offer .cc-cmd {
+  margin-top: 12px;
+}
+.cc-offer.compact {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px dashed var(--line-2);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.cc-offer-fail {
+  flex-basis: 100%;
+  margin-top: 8px;
+  color: var(--fail-ink);
+  font-size: 12px;
+  line-height: 1.5;
+}

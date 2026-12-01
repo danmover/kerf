@@ -12,6 +12,8 @@ import { AUDIENCES, TEMPLATES, audienceById, templateById } from "../demos/templ
 import { LogoMark } from "../ui/Logo";
 import { Icon } from "../ui/icons";
 import { Toggle } from "../ui/common";
+import { ClaudeCodeOffer } from "../ui/ClaudeCodeLink";
+import { linkOffered } from "../app/claudeCodeLink";
 
 export function Onboarding() {
   const settings = useSettings();
@@ -172,6 +174,15 @@ function KeyStep({ onDone }: { onDone: () => void }) {
         Chatting with Claude uses your own API key. You can skip this and add it later in Settings; the editor, checks and exports work without it.
       </div>
       <KeyForm onSaved={onDone} />
+      {/* the desktop app can use the person's own Claude Code instead, on their Claude plan */}
+      {linkOffered() && (
+        <>
+          <div className="dim" style={{ fontSize: 12, marginTop: 16, textAlign: "center" }}>
+            or
+          </div>
+          <ClaudeCodeOffer onConnected={onDone} />
+        </>
+      )}
       <div className="row" style={{ marginTop: 22, justifyContent: "space-between" }}>
         <span className="dim" style={{ fontSize: 12 }}>
           <Icon.Shield size={12} /> Sent only to Anthropic, straight from this device.

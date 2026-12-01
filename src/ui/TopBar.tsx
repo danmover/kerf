@@ -16,6 +16,7 @@ import { ThemeSwitch } from "./ThemeSwitch";
 import { SyncBadge } from "./Account";
 import { FindButton } from "./FindPalette";
 import { TaskSwitch } from "./TaskSwitch";
+import { ClaudeCodeLight } from "./ClaudeCodeLink";
 
 export function TopBar() {
   const project = useProject((s) => s.current);
@@ -75,6 +76,7 @@ export function TopBar() {
       <div className="grow" />
       <Pipeline />
       <div className="grow" />
+      <ClaudeCodeLight />
       <TaskSwitch />
       <FindButton />
       <div className="tb-group">

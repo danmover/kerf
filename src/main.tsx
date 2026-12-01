@@ -27,6 +27,8 @@ createRoot(document.getElementById("root")!).render(
 
 // the desktop app can offer Kerf's design tools to the person's own Claude Code
 if ("kerfDesktop" in window) void import("./ai/claudeCode").then((m) => m.serveClaudeCode());
+// and follows its link to Claude Code, for the light in the top bar
+if ("kerfDesktop" in window) void import("./app/claudeCodeLink").then((m) => m.watchLink());
 // and checks the 3D view can use the graphics card, going back to Auto graphics if a chosen backend fails
 if ("kerfDesktop" in window)
   void Promise.all([import("./app/desktop"), import("./app/ui")]).then(([d, ui]) => {
