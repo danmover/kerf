@@ -10,7 +10,8 @@ import type { BranchRecord, ProjectRecord, ScriptRecord, VersionRecord } from ".
 import { MAX_SCRIPTS, MAX_SCRIPT_CHARS, cleanScriptName, scriptNameProblem } from "../scripts/records";
 import { MAX_OWN_BLOCKS, MAX_OWN_CHARS, MAX_OWN_FILES, MAX_OWN_FILE_CHARS, OWN_FILE, type FirmwareCodeRecord } from "../machine/firmware/ownCode";
 import { MAIN, branchLine, branchList, branchNameProblem, branchOf, cleanBranchName, mainSource, merge3, mergeBase, mergedText, type MergeResult } from "../core/branches";
-import { loadSource, setSource, useDesign } from "../core/engine";
+import { evaluateSource, loadSource, setSource, useDesign } from "../core/engine";
+import { afterFrame } from "../core/slices";
 import { describeChange } from "../core/sourceEdit";
 import type { Model } from "../core/model";
 import { templateById } from "../demos/templates";
@@ -238,7 +239,8 @@ function summarise(model: Model | null, fallback: string) {
  * Apply a whole new source as one undoable change with a version entry.
  * Used by the parameter panel, the AI, restore and the structure tree.
  */
-export function commitSource(source: string, author: VersionRecord["author"], message?: string, opts: { undoBase?: string } = {}) {
+export function commitSource(source: string, author: VersionRecord["author"], message?: string, opts: { undoBase?: string; evaluated?: Model | null } = {}) {
+  source = afterSoon(source);
   // a commit made while previewing builds on what was previewed; one undo goes back past both
   const base = settlePreview();
   if (base !== null && source === base) return setSource(base);
@@ -246,13 +248,62 @@ export function commitSource(source: string, author: VersionRecord["author"], me
   if (source === committed.source && source === useDesign.getState().source) return useDesign.getState().model!;
   // a parallel build previews uncommitted states; undo goes back to before it started
   const prev = opts.undoBase ?? base ?? useDesign.getState().source;
-  const model = setSource(source);
+  const model = setSource(source, { evaluated: opts.evaluated });
   set((s) => ({ undo: [...s.undo, prev].slice(-200), redo: [] }));
   void addVersion(author, message ?? summarise(model, "Edited design"), source);
   committed = { source, model };
   scheduleSave();
   adoptDesignName(model);
   return model;
+}
+
+/** The edit commitSoon has still to make (see flushSoon): makes it, and says what it changed (null when it didn't). */
+let soon: (() => { before: string; after: string } | null) | null = null;
+
+/**
+ * Commit an edit over the next frames, in two steps with a frame drawn before each: the design read and evaluated,
+ * then shown (React, the view, the wiring, and the build and checks started). Letting go of a drag on the robot dog
+ * did all of it in the pointer's release, one stop of 100 to 120 ms on dan's PC that the frame letting go waited
+ * behind; in steps, the release is drawn at once and each step is a stop of its own, about half as long. Editing,
+ * undoing or previewing before then makes it first (flushSoon), so edits keep their order. Left unmade when the design
+ * changes some other way meanwhile (another opened): it was an edit of what was there.
+ */
+export function commitSoon(source: string, author: VersionRecord["author"], message: string): void {
+  flushSoon();
+  const base = useDesign.getState().source;
+  let evaluated: Model | null = null;
+  let done = false;
+  const go = () => {
+    if (done) return null;
+    done = true;
+    if (soon === go) soon = null;
+    if (useDesign.getState().source !== base) return null;
+    commitSource(source, author, message, { evaluated });
+    return { before: base, after: useDesign.getState().source };
+  };
+  soon = go;
+  void afterFrame()
+    .then(() => {
+      if (!done && useDesign.getState().source === base) evaluated = evaluateSource(source);
+      return afterFrame();
+    })
+    .then(go);
+}
+
+/** Make the edit commitSoon has still to make, now: before anything else edits, undoes or previews the design. */
+export function flushSoon(): { before: string; after: string } | null {
+  return soon?.() ?? null;
+}
+
+/**
+ * The edit commitSoon has still to make made first, and `source` with it: a source made from the design as it was
+ * before that edit (read in the same moment, by the AI say) keeps that edit too, where the two change other lines.
+ */
+function afterSoon(source: string): string {
+  const made = flushSoon();
+  if (!made || source === made.after) return source;
+  const r = merge3(made.before, made.after, source);
+  return r.conflicts.length ? source : mergedText(r, () => "theirs");
 }
 
 /** A project still called "Untitled design" takes the name the design gives itself. */
@@ -265,6 +316,7 @@ function adoptDesignName(model: Model | null) {
 
 /** Live edit from the code editor: evaluate now, record a version once typing pauses. */
 export function typeSource(source: string) {
+  source = afterSoon(source);
   settlePreview();
   setSource(source);
   scheduleSave();
@@ -295,6 +347,7 @@ function undoBlocked() {
 }
 
 export function undo() {
+  flushSoon();
   // undo while previewing just ends the preview
   if (previewBase !== null) return endPreview(), true;
   if (undoBlocked()) return false;
@@ -311,6 +364,7 @@ export function undo() {
 }
 
 export function redo() {
+  flushSoon();
   if (previewBase !== null) return endPreview(), true;
   if (undoBlocked()) return false;
   const { redo: r } = get();
@@ -601,6 +655,7 @@ export function deleteFirmwareCode(block: string) {
  * first preview remembers the real source; later ones replace the shown one.
  */
 export function previewSource(preview: Preview, source: string) {
+  source = afterSoon(source);
   if (typingTimer) commitTyping();
   if (previewBase === null) previewBase = useDesign.getState().source;
   set({ preview });

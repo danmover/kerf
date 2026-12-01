@@ -21,7 +21,7 @@ import { draggedValue, sizeHandles, type SizeHandle } from "../../core/handles";
 import { applyQuick, type QuickCommand, type Vec3 } from "../../core/quickCommands";
 import { dragHow } from "../../core/mateDrag";
 import type { V3 } from "../../kernel/recipe";
-import { commitSource, endPreview, previewSource, realSource } from "../../app/project";
+import { commitSoon, commitSource, endPreview, flushSoon, previewSource, realSource } from "../../app/project";
 import { revealSpan, useView } from "../../app/view";
 import { toast, useUi } from "../../app/ui";
 import { isCommand } from "../../app/shortcuts";
@@ -534,6 +534,8 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
 
     // ----- starting a drag -----
     const begin = (id: string, x: number, y: number, ray: THREE.Ray): Drag | string | null => {
+      // (a drag let go a moment ago has its edit made first: this one builds on it)
+      flushSoon();
       const c: Common = { id, x0: x, y0: y, moved: false, typed: "", x, y };
       const { parts, source, model, can } = L();
       if (id.startsWith("size:")) {
@@ -773,7 +775,8 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
       const many = mv.targets.length > 1;
       const title = many ? `${d.kind === "turn" ? "Turned" : "Moved"} ${mv.targets.length} parts: ${describe(d)}` : titles[0];
       settle();
-      commitSource(src, "you", title);
+      // the release drawn at once, the edit made over the next frames (the part shows where it was let go meanwhile)
+      commitSoon(src, "you", title);
     };
 
     const describe = (d: Drag): string => {

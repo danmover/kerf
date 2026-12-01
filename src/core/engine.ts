@@ -257,18 +257,23 @@ export function loadSource(src: string) {
 }
 
 /** Evaluate new source and start the rebuild pipeline. Returns the evaluated model. */
-export function setSource(src: string, opts: { force?: boolean } = {}): Model {
+export function setSource(src: string, opts: { force?: boolean; evaluated?: Model | null } = {}): Model {
   const s = get();
   if (!opts.force && src === s.source && s.model) return s.model;
   const rev = s.rev + 1;
   const t0 = performance.now();
   const parsed = parseCached(src);
-  const model = evaluate(src, { parsed });
+  const model = opts.evaluated ?? evaluate(src, { parsed });
   const evalMs = performance.now() - t0;
   set({ rev, source: src, model, stage: "building", timings: { ...s.timings, evalMs } });
   void runPipeline(rev, src, model, parsed);
   solveIfNeeded(rev, src, model);
   return model;
+}
+
+/** Read and evaluate a design as setSource would (its reading kept for it), to be shown later (project.ts commitSoon). */
+export function evaluateSource(src: string): Model {
+  return evaluate(src, { parsed: parseCached(src) });
 }
 
 /** Evaluate without committing (used by the AI to preview an edit). */
