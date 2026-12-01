@@ -12,7 +12,8 @@ import { turns, type Motion } from "../core/model";
 import { findHolds, prepareHolds } from "../core/holds";
 import { ropeParts } from "../core/ropeChecks";
 import { planExplode } from "../core/explode";
-import { useView, revealSpan, select } from "../app/view";
+import { useView, revealSpan, select, type ViewState } from "../app/view";
+import { useShallow } from "zustand/react/shallow";
 import { useSettings, updateSettings } from "../app/settings";
 import { useReduceMotion } from "../app/motion";
 import { useChat } from "../ai/chat";
@@ -106,6 +107,12 @@ const RESTARTS_ALLOWED = 3;
 /** long enough that a view which takes a while to break each time (a slow shader compile) still counts as a loop */
 const RESTART_WINDOW_MS = 10 * 60_000;
 
+/** The view's state without the part hovered (see Viewport). */
+function butHover(s: ViewState): Omit<ViewState, "hovered"> {
+  const { hovered: _hovered, ...rest } = s;
+  return rest;
+}
+
 export function Viewport() {
   const mount = useRef<HTMLDivElement>(null);
   const ctl = useRef<SceneController | null>(null);
@@ -133,7 +140,10 @@ export function Viewport() {
   const kernelError = useDesign((s) => s.kernelError);
   const kernelStarted = useDesign((s) => s.kernelStarted);
   const stage = useDesign((s) => s.stage);
-  const view = useView();
+  // all of the view's state but the part hovered: the 3D view shows a hover itself, in the frame after the pointer
+  // moved (scene.showHover); this component drawn again for each one took a millisecond or more of the move's own
+  // time on the robot dog
+  const view = useView(useShallow(butHover));
   const settings = useSettings();
   // the setting, or the system's: either turns the 3D effects off
   const reduceMotion = useReduceMotion();
@@ -439,7 +449,7 @@ export function Viewport() {
     ctl.current?.setDisplay({
       hidden: new Set([...view.hiddenIds, ...soloIds]),
       selected: new Set(view.selected),
-      hovered: view.hovered,
+      hovered: useView.getState().hovered,
       focus: new Set(view.focusParts),
       isolate: view.isolate,
       xray: view.xray,
@@ -447,7 +457,7 @@ export function Viewport() {
       grid: settings.grid,
       reduceMotion,
     });
-  }, [view.hiddenIds, soloIds, view.selected, view.hovered, view.focusParts, view.isolate, view.xray, settings.edges, settings.grid, reduceMotion, model, meshVersion, scene]);
+  }, [view.hiddenIds, soloIds, view.selected, view.focusParts, view.isolate, view.xray, settings.edges, settings.grid, reduceMotion, model, meshVersion, scene]);
 
   // while Claude builds, the camera goes to see a change out of view and comes back
   useEffect(() => ctl.current?.setFollowChanges(claudeBusy || filmOn), [claudeBusy, filmOn, scene]);

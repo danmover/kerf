@@ -792,10 +792,41 @@ export class HandleOverlay implements SceneOverlay {
     this.onAnchors(out);
   }
 
+  /**
+   * One of each thing the handles draw with, never drawn itself: the view has the card build their shaders while it
+   * rests, so the handles show at once when a part is first picked (each shader built then held that picture up 30 to
+   * 40 ms on dan's PC). Kept as long as the overlay, so the shaders built are kept too.
+   */
+  ahead(): THREE.Object3D {
+    if (this.aheadGroup) return this.aheadGroup;
+    const g = new THREE.Group();
+    const tri = new THREE.BufferGeometry();
+    tri.setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0, 1, 0, 0, 0, 1, 0], 3));
+    tri.setAttribute("normal", new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 1, 0, 0, 1], 3));
+    const fill = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.2, depthTest: false, depthWrite: false, side: THREE.DoubleSide });
+    const line = new THREE.LineBasicMaterial({ transparent: true, opacity: 0.9, depthTest: false, depthWrite: false });
+    for (const m of [coreMaterial(0xffffff), haloMaterial(0xffffff), this.ghostMat, this.flashMat, fill]) g.add(new THREE.Mesh(tri, m));
+    for (const m of [this.ghostLines, line]) g.add(new THREE.LineSegments(tri, m));
+    g.updateMatrixWorld(true);
+    this.aheadGroup = g;
+    return g;
+  }
+  private aheadGroup: THREE.Group | null = null;
+
   dispose() {
     this.set([]);
     this.still();
     this.clearDrag();
+    if (this.aheadGroup) {
+      const mats = new Set<THREE.Material>();
+      this.aheadGroup.traverse((o) => {
+        const m = (o as THREE.Mesh).material as THREE.Material | undefined;
+        if (m) mats.add(m);
+      });
+      for (const m of mats) if (m !== this.ghostMat && m !== this.flashMat && m !== this.ghostLines) m.dispose();
+      (this.aheadGroup.children[0] as THREE.Mesh).geometry.dispose();
+      this.aheadGroup = null;
+    }
     this.ghostMat.dispose();
     this.clashMat.dispose();
     this.clashOtherMat.dispose();

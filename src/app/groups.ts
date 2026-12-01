@@ -4,7 +4,7 @@
 
 import type { Model } from "../core/model";
 import { setBlockProps } from "../core/sourceEdit";
-import { parse } from "../lang/parser";
+import { parseShared } from "../lang/parser";
 
 /** A group name as the source writes it: trimmed, one line, at most 60 characters. */
 export function cleanGroupName(name: string): string {
@@ -20,7 +20,7 @@ export function cleanGroupName(name: string): string {
 export function withGroup(src: string, model: Model, blocks: string[], group: string): { src: string; changed: string[]; missing: string[] } {
   const name = cleanGroupName(group);
   const wanted = [...new Set(blocks.map((b) => model.parts.find((p) => p.id === b)?.name ?? b))];
-  const top = new Set(parse(src).program.stmts.flatMap((s) => (s.k === "part" || s.k === "component" ? [s.name] : [])));
+  const top = new Set(parseShared(src).program.stmts.flatMap((s) => (s.k === "part" || s.k === "component" ? [s.name] : [])));
   const changed: string[] = [];
   const missing: string[] = [];
   let out = src;

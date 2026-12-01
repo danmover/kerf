@@ -6,7 +6,7 @@
 // Claude need nothing extra. Nothing here calls Claude.
 
 import type { Arg, Expr, Item, Span, Stmt } from "../lang/ast";
-import { parse } from "../lang/parser";
+import { parse, parseShared } from "../lang/parser";
 import { MODIFIER_PARAMS, SHAPE_FNS, MATH_FNS } from "../lang/builtins";
 import { MODELLING_FNS } from "../lang/modelling";
 import { fmtNum } from "../lang/values";
@@ -396,13 +396,13 @@ function innerFn(e: Extract<Expr, { k: "call" }>): string | undefined {
 }
 
 function blockOf(src: string, block: string): PartStmt | CompStmt | undefined {
-  const { program } = parse(src);
+  const { program } = parseShared(src);
   return program.stmts.find((s): s is PartStmt | CompStmt => (s.k === "part" || s.k === "component") && s.name === block);
 }
 
 /** The steps of a part (or the library call of a component), in build order, with its placement last. */
 export function partSteps(src: string, block: string): PartSteps | null {
-  const { program } = parse(src);
+  const { program } = parseShared(src);
   const stmt = program.stmts.find((s): s is PartStmt | CompStmt => (s.k === "part" || s.k === "component") && s.name === block);
   if (!stmt) return null;
   // a use of the design's own feature names its values by the feature's parameters

@@ -10,7 +10,7 @@ export type DockTab = "overview" | "brief" | "code" | "checks" | "analysis" | "g
 /** the built-in tabs; features can add more through LEFT_TABS in ui/LeftPanel */
 export type LeftTab = "structure" | "params" | "decisions" | "history" | (string & {});
 
-interface ViewState {
+export interface ViewState {
   /** selected part ids (instances) */
   selected: string[];
   hovered: string | null;

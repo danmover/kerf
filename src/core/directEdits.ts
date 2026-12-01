@@ -5,7 +5,7 @@
 // change: component x = step("f") { at: … } turns into part x { at: … body step("f") }.
 
 import type { Stmt } from "../lang/ast";
-import { parse } from "../lang/parser";
+import { parseShared } from "../lang/parser";
 import { fmtNum } from "../lang/values";
 import type { Model } from "./model";
 import { insertItem } from "./quickCommands";
@@ -29,7 +29,7 @@ const num = (n: number) => fmtNum(Math.abs(n) < 1e-9 ? 0 : n, 3);
 const faceWord = (n: number) => (n === 1 ? "a face" : `${n} faces`);
 
 function blockOf(src: string, name: string): PartStmt | CompStmt | undefined {
-  return parse(src).program.stmts.find((s): s is PartStmt | CompStmt => (s.k === "part" || s.k === "component") && s.name === name);
+  return parseShared(src).program.stmts.find((s): s is PartStmt | CompStmt => (s.k === "part" || s.k === "component") && s.name === name);
 }
 
 /** The modifier line for an edit. */

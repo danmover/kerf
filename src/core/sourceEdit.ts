@@ -3,7 +3,7 @@
 
 import type { EvalParam, Model } from "./model";
 import { fmtNum } from "../lang/values";
-import { parse } from "../lang/parser";
+import { parseShared } from "../lang/parser";
 import type { Stmt } from "../lang/ast";
 import { UNITS } from "../lang/lexer";
 
@@ -189,7 +189,7 @@ export function toggleParamLock(src: string, p: EvalParam): string {
  * removes the property. Returns the source unchanged if the block is missing.
  */
 export function setBlockProps(src: string, blockName: string, props: Record<string, string | null>): string {
-  const { program } = parse(src);
+  const { program } = parseShared(src);
   const stmt = editableBlock(program.stmts, blockName);
   if (!stmt) return src;
   return setPropsOf(src, stmt, props);
@@ -197,7 +197,7 @@ export function setBlockProps(src: string, blockName: string, props: Record<stri
 
 /** Set properties on a firmware block (`code: "own"`), as setBlockProps does on parts. */
 export function setFirmwareProps(src: string, blockName: string, props: Record<string, string | null>): string {
-  const { program } = parse(src);
+  const { program } = parseShared(src);
   const stmt = program.stmts.find((s): s is Extract<Stmt, { k: "firmware" }> => s.k === "firmware" && s.name === blockName);
   return stmt ? setPropsOf(src, stmt, props) : src;
 }
@@ -239,7 +239,7 @@ function setPropsOf(src: string, stmt: Extract<Stmt, { k: "part" | "component" |
 
 /** Lock a part or component block (Claude then keeps it as it is) or unlock it. Returns the source unchanged if the block is missing. */
 export function setBlockLocked(src: string, blockName: string, locked: boolean): string {
-  const { program } = parse(src);
+  const { program } = parseShared(src);
   const stmt = editableBlock(program.stmts, blockName);
   if (!stmt) return src;
   const flag = stmt.items.find((i) => i.k === "flag" && i.name === "locked");

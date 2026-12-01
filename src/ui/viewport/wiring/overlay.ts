@@ -25,6 +25,7 @@ import { MeshBuilder, norm } from "./builder";
 import { plugBody, socketBody } from "./bodies";
 import { FlexDrawing } from "./flex";
 import { MergedWiring, type Piece } from "./merged";
+import { prepareRay, treeStale } from "../fastPick";
 
 interface Host {
   partGroup(id: string): THREE.Group | undefined;
@@ -890,14 +891,29 @@ export class WiringOverlay implements SceneOverlay {
     this.applyLook();
   }
 
+  /**
+   * The cables, for trees built ahead while the view rests (fastPick.treesAhead): a hover over the robot dog cast its
+   * ray through every triangle of each cable whose box it crossed, about 2 ms a move.
+   */
+  pickables(): THREE.Mesh[] {
+    const out: THREE.Mesh[] = [];
+    for (const o of this.wires.values()) for (const sg of o.segs) out.push(sg.cable);
+    return out;
+  }
+
   /** The nearest cable or plug along a ray. */
   hitTest(ray: THREE.Raycaster): WireHit | null {
     const targets: THREE.Object3D[] = [];
+    const cables: THREE.Mesh[] = [];
     for (const o of this.wires.values()) {
       if (this.shown && !this.shown.has(o.w.id)) continue;
       // a faded cable can still be picked: that is how you move to another one
-      targets.push(...o.segs.map((sg) => sg.cable), ...o.plugs.flatMap((g) => g.children));
+      for (const sg of o.segs) cables.push(sg.cable);
+      targets.push(...o.plugs.flatMap((g) => g.children));
     }
+    // (a cable the ray reaches without a tree gets one now: a few hundred triangles, well under a millisecond)
+    prepareRay(ray.ray, cables, CABLE_TREE_MIN);
+    targets.push(...cables);
     for (const f of this.flexes) targets.push(...f.d.targets);
     const hits = ray.intersectObjects(targets, false);
     for (const h of hits) {
@@ -1167,7 +1183,14 @@ function stretch(sg: Seg, extra: [THREE.Vector3 | null, THREE.Vector3 | null] = 
   pos.needsUpdate = true;
   sg.cable.geometry.computeBoundingSphere();
   sg.cable.geometry.computeBoundingBox();
+  treeStale(sg.cable.geometry);
 }
+
+/**
+ * Cables of at least this many triangles are picked through a tree of their own (fastPick.ts; as OVERLAY_TREE_MIN in
+ * scene.ts).
+ */
+const CABLE_TREE_MIN = 200;
 
 /** A box in a part's frame as an axis-aligned box in the world. */
 function worldBox(m: number[], [lo, hi]: [V3, V3]): [V3, V3] {

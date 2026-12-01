@@ -18,7 +18,7 @@ import type { MeshEntry } from "../../core/engine";
 import { inputLately, workWaiting } from "../../core/slices";
 import { shotTurn, type ShotWaiting } from "./shotTurn";
 import { closeEnough, pickMesh, threadPitch } from "./threadLod";
-import { prepareRay } from "./fastPick";
+import { prepareRay, treesAhead } from "./fastPick";
 import type { MeshData } from "../../kernel/build";
 import type { Interference } from "../../kernel/protocol";
 import { hasDetail, xformMatrix } from "../../kernel/recipe";
@@ -79,6 +79,8 @@ const SEE_KEY = "see";
 
 /** How long copies drawn together are kept ready once none of them is at rest, ms (a hover ends, an effect plays out) */
 const BATCH_KEEP_MS = 5000;
+/** an overlay's mesh with at least this many triangles gets a pick tree while the view rests (restAhead) */
+const OVERLAY_TREE_MIN = 200;
 /** how long a frame may spend putting solids and their rounded edges together (withBevel), ms */
 const TOGETHER_MS = 2;
 /**
@@ -407,6 +409,13 @@ export interface SceneOverlay {
   readonly ghosts?: ReadonlyMap<string, number>;
   /** what the overlay draws along a ray, so a click or hover there goes to it rather than to a part behind */
   hitTest?(ray: THREE.Raycaster): OverlayHit | null;
+  /** meshes its hit test casts rays at, to be given trees while the view rests (fastPick.treesAhead) */
+  pickables?(): Iterable<THREE.Mesh>;
+  /**
+   * What it draws with now and then (handles appear when a part is picked), to be built by the card while the view
+   * rests: drawn first when wanted, each new shader held that picture up 30 to 40 ms on dan's PC (ShaderGate)
+   */
+  ahead?(): THREE.Object3D | null;
   /** a click on the overlay's hit, or null for a click anywhere else */
   pick?(hit: OverlayHit | null, additive: boolean): void;
   /** the pointer is over the overlay's hit, or null when it is not */
@@ -701,6 +710,12 @@ export class SceneController {
   private shadersTold = false;
   private maskDirty = true;
   private composeNow = true;
+  /**
+   * The picture is to be composed again for a hover alone (setDisplay): the next frame draws nothing new, so it does
+   * not look the scene over for shaders first, which on the robot dog is a walk of thousands of objects
+   * (shadersBuilt).
+   */
+  private hoverOnly = false;
   /** the picture on screen is to be composed again (and the view woken) */
   private get needComposite(): boolean {
     return this.composeNow;
@@ -1197,10 +1212,35 @@ export class SceneController {
     cancelAnimationFrame(this.raf);
     this.asleep = true;
     this.nap = window.setTimeout(() => this.wake(true), IDLE_CHECK_MS);
+    this.restAhead();
     if (this.photoWarm || this.photoLoading || this.render$.photoreal) return;
     if (!this.photo) this.photoWarm = window.setTimeout(() => this.warmPhoto(), PHOTO_WARM_MS);
     else if (this.photoUsed) this.photoWarm = window.setTimeout(() => this.preparePhoto(), PHOTO_WARM_MS);
   }
+
+  /**
+   * At rest, what the next hover or pick would otherwise make on the spot: the pick trees of the parts and of what
+   * overlays hit test (built on a worker), and the shaders of what overlays draw now and then (built by the card).
+   */
+  private restAhead() {
+    if (this.contextLost || !this.parts.size) return;
+    const meshes: THREE.Mesh[] = [];
+    for (const o of this.parts.values()) if (!o.removing) meshes.push(o.mesh);
+    // every part's, small ones too: a drag tests the parts near the one moved for clashes tree against tree
+    // (dragClash.ts), and built when the drag began, they held its first frames up; and the cables' and such, those
+    // big enough to be picked through a tree (see WiringOverlay's hitTest)
+    for (const o of this.overlays) for (const m of o.pickables?.() ?? []) if ((m.geometry.index?.count ?? 0) >= 3 * OVERLAY_TREE_MIN) meshes.push(m);
+    treesAhead(meshes, 1, () => this.asleep && !this.disposed);
+    for (const o of this.overlays) {
+      if (!this.aheadDone.has(o)) {
+        const a = o.ahead?.();
+        if (a) this.pipe.readyOnScreen(a, this.camera);
+        this.aheadDone.add(o);
+      }
+    }
+  }
+  /** overlays whose shaders went to the card ahead (restAhead) */
+  private aheadDone = new WeakSet<SceneOverlay>();
 
   /**
    * At rest, with a model open, the path tracer is made ahead of time, so that switching photoreal on starts tracing
@@ -3220,12 +3260,22 @@ export class SceneController {
     this.display = d;
     // Only the hovered part changed, or nothing did (the view handing on a hover already shown): the parts it touches
     // are looked at again, not all of them, which for a design of a few hundred parts is most of a frame.
-    if (this.shownEpoch === this.lookEpoch && sameButHover(was, d)) {
-      if (was.hovered !== d.hovered)
+    const hoverOnly = this.shownEpoch === this.lookEpoch && sameButHover(was, d);
+    if (hoverOnly) {
+      if (was.hovered !== d.hovered) {
+        // and the copies are sorted again only when the hover changed how one of them is drawn with the others (its
+        // outline, shown while hovered with outlines off): sorting them goes through every part
+        const dirty = this.batchesDirty;
+        let regroup = false;
         for (const id of [was.hovered, d.hovered]) {
           const o = id ? this.parts.get(id) : undefined;
-          if (o) this.applyMaterial(o);
+          if (!o) continue;
+          const before = this.plainKey(o);
+          this.applyMaterial(o);
+          if (this.plainKey(o) !== before) regroup = true;
         }
+        if (!regroup) this.batchesDirty = dirty;
+      }
     } else {
       for (const obj of this.parts.values()) this.applyMaterial(obj);
       this.shownEpoch = this.lookEpoch;
@@ -3268,6 +3318,7 @@ export class SceneController {
       this.hoverKey = hk;
       this.maskDirty = true;
     }
+    if (hoverOnly && !this.composeNow && !this.changed) this.hoverOnly = true;
     this.needComposite = true;
   }
 
@@ -4642,7 +4693,9 @@ export class SceneController {
     // What is new in the scene is built by the graphics card before it is drawn, and the picture stays as it is
     // until the card has finished: a draw with a shader it is still building stops the whole page until it is built,
     // which is seconds for the parts' shader with Direct3D (see ShaderGate).
-    if ((this.changed || this.needComposite || this.shadersHeld !== null) && !cameraOnly && !this.shadersBuilt(now)) return;
+    const hoverOnly = this.hoverOnly && !this.changed;
+    this.hoverOnly = false;
+    if ((this.changed || (this.needComposite && !hoverOnly) || this.shadersHeld !== null) && !cameraOnly && !this.shadersBuilt(now)) return;
     // and a draw the card turns out not to be ready for is left out of the frame: such a frame is not shown
     let whole = this.drawWatched(now, dt, cameraOnly);
     // When the card had the shader for what was left out all along (a new part, drawn with shaders other parts are
@@ -5145,15 +5198,21 @@ export class SceneController {
           else m.layers.disable(L_SEL);
         };
         const coming = fresh.filter((o) => o.mesh.layers.isEnabled(L_SEL));
+        // (a pass is a draw of the whole scene, whatever is on its layer: none for a layer with nothing on it)
+        const steady = [...this.display.selected].some((id) => {
+          const o = shown(id);
+          return !!o && o.mesh.layers.isEnabled(L_SEL) && !coming.includes(o);
+        });
         for (const o of coming) sel(o, false);
         try {
-          pass(L_SEL, "sel");
+          if (steady) pass(L_SEL, "sel");
         } finally {
           for (const o of coming) sel(o, true);
         }
         alone(coming, () => pass(L_FADING, "sel", smooth(this.selIn.at(now))));
         alone(going, () => pass(L_FADING, "sel", smooth(this.selGone.at(now))));
-        pass(L_HOVER, "hover");
+        const hovered = this.display.hovered ? shown(this.display.hovered) : null;
+        if (hovered?.mesh.layers.isEnabled(L_HOVER)) pass(L_HOVER, "hover");
         if (before) alone([before], () => pass(L_FADING, "before"));
       } finally {
         this.masking = false;

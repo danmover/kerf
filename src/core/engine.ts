@@ -3,7 +3,7 @@
 // show fast preview meshes first, then run checks and refine the meshes.
 
 import { create } from "zustand";
-import { parse } from "../lang/parser";
+import { parse, parseShared } from "../lang/parser";
 import { evaluate } from "../lang/evaluator";
 import { detailKernel, kernel, type KernelStatus, type PartResult } from "../kernel/client";
 import type { MeshData, MeshQuality } from "../kernel/build";
@@ -228,7 +228,8 @@ export function startEngine() {
 
 function parseCached(src: string) {
   if (parsedCache?.src === src) return parsedCache.parsed;
-  const parsed = parse(src);
+  // (read once for the build, the handles and quick commands alike)
+  const parsed = parseShared(src);
   parsedCache = { src, parsed };
   return parsed;
 }

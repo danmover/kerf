@@ -1,7 +1,7 @@
 // Writing a design's own option into its source: the options block, one entry a line, made when there is none and
 // taken out when its last entry goes. The Options window and the AI's set_option both edit through here.
 
-import { parse } from "../lang/parser";
+import { parseShared } from "../lang/parser";
 import type { Stmt } from "../lang/ast";
 import { formatOption, optionDef, type OptionValue } from "./options";
 
@@ -15,7 +15,7 @@ export function optionValueText(v: OptionValue): string {
 
 /** The design's options blocks, in source order. */
 function optionBlocks(src: string): OptionsStmt[] {
-  return parse(src).program.stmts.filter((s): s is OptionsStmt => s.k === "options");
+  return parseShared(src).program.stmts.filter((s): s is OptionsStmt => s.k === "options");
 }
 
 /** Where a line starts and ends (without its newline). */
@@ -85,7 +85,7 @@ export function setDesignOption(src: string, id: string, value: OptionValue | nu
   }
   // a new block: under the design's name when it has one, else at the top
   const block = `options {\n  ${line}\n}\n`;
-  const design = parse(src).program.stmts.find((s) => s.k === "design");
+  const design = parseShared(src).program.stmts.find((s) => s.k === "design");
   if (design) {
     const [, end] = lineAround(src, design.span.end);
     return src.slice(0, end) + `\n\n${block.trimEnd()}` + src.slice(end);

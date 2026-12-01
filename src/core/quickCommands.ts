@@ -6,7 +6,7 @@
 // Everything here is a text edit on the design source, like any other.
 
 import type { Item, Stmt } from "../lang/ast";
-import { parse } from "../lang/parser";
+import { parseShared } from "../lang/parser";
 import { fmtNum } from "../lang/values";
 import { MATERIAL_DB } from "../library/materialDb";
 import type { EvalParam, EvalPart, Model } from "./model";
@@ -671,13 +671,13 @@ type PartStmt = Extract<Stmt, { k: "part" }>;
 type CompStmt = Extract<Stmt, { k: "component" }>;
 
 function blockStmt(src: string, name: string): PartStmt | CompStmt | undefined {
-  const { program } = parse(src);
+  const { program } = parseShared(src);
   return program.stmts.find((s): s is PartStmt | CompStmt => (s.k === "part" || s.k === "component") && s.name === name);
 }
 
 /** A frame member moves and takes a colour with its whole frame; the rest of it (profile, length, ends) is set by the frame block. */
 function applyFrameMember(cmd: QuickCommand, part: EvalPart, ctx: QuickContext): QuickResult {
-  const { program } = parse(ctx.src);
+  const { program } = parseShared(ctx.src);
   const fr = program.stmts.find((s): s is Extract<Stmt, { k: "frame" }> => s.k === "frame" && s.name === part.frame);
   if (!fr) return fail(`There is no frame called ${part.frame}.`);
   if (fr.items.some((i) => i.k === "flag" && i.name === "locked")) return fail(`Frame ${fr.name} is locked. Unlock it in the parts list first.`);

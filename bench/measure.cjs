@@ -311,8 +311,9 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
           during = await page.evaluate(() => ({ sources: window.__drag.sources, models: window.__drag.models }));
           await page.mouse.up();
           work = await workIn(name);
-          // what the page does once the drag is let go has a phase of its own (its stops are listed under it)
-          await phase(`${name}, let go`);
+          // what the page does once the drag is let go has a phase of its own (its stops are listed under it; no
+          // comma in its name, so CPUPROFILE can name it)
+          await phase(`${name} let go`);
         });
         // (the edit's build and checks start a moment after the drag is let go)
         await page.waitForTimeout(500);

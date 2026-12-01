@@ -55,6 +55,29 @@ export function parse(src: string): { program: Program; diagnostics: Diagnostic[
   }
 }
 
+/** the texts read last and what each read as, the newest last (parseShared) */
+const recent: { src: string; parsed: ReturnType<typeof parse> }[] = [];
+const RECENT = 4;
+
+/**
+ * As parse, for those that only read what comes back: the same text is read once, however many ask. Picking a part
+ * read the open design's text four times over (the handles, which quick commands apply, the steps of its size
+ * handles), and letting go of a drag twice more before the build read it again: about 20 ms each on the robot dog.
+ * What comes back is shared with every other caller, so it must never be changed.
+ */
+export function parseShared(src: string): ReturnType<typeof parse> {
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const r = recent[i];
+    if (r.src !== src) continue;
+    if (i !== recent.length - 1) recent.push(...recent.splice(i, 1));
+    return r.parsed;
+  }
+  const parsed = parse(src);
+  recent.push({ src, parsed });
+  if (recent.length > RECENT) recent.shift();
+  return parsed;
+}
+
 /** Parse a single expression (a selector typed into a tool, for example). */
 export function parseExpression(src: string): { expr?: Expr; error?: string } {
   try {

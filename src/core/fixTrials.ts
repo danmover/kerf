@@ -4,7 +4,7 @@
 // copy is checked as the design itself would be (engine.ts trialReport). A fix is offered only when the finding is
 // gone and no other check fails or warns that did not before; what each attempt did is kept, to say why none was.
 
-import { parse } from "../lang/parser";
+import { parseShared } from "../lang/parser";
 import { fmtNum } from "../lang/values";
 import type { CheckItem, CheckStatus, FixIdea } from "./checks";
 import type { Model } from "./model";
@@ -52,7 +52,7 @@ export function ideaEdit(idea: FixIdea, src: string, model: Model): { src: strin
 
 /** lib.screw(size, length, …): the length written as a number, changed (or given, where the default was used). */
 function screwLength(src: string, block: string, length: number): { src: string; title: string } | null {
-  const stmt = parse(src).program.stmts.find((s) => s.k === "component" && s.name === block);
+  const stmt = parseShared(src).program.stmts.find((s) => s.k === "component" && s.name === block);
   if (!stmt || stmt.k !== "component") return null;
   const callee = src.slice(stmt.call.callee.span.start, stmt.call.callee.span.end).replace(/\s+/g, "");
   if (callee !== "lib.screw") return null;
@@ -88,7 +88,7 @@ const angle = (d: number) => {
 
 /** The ngon(6, …) in a part (the one `af` across the flats, where it has several) turned `deg` more by its rot:. */
 function turnHex(src: string, block: string, af: number, deg: number): { src: string; title: string } | null {
-  const stmt = parse(src).program.stmts.find((s) => s.k === "part" && s.name === block);
+  const stmt = parseShared(src).program.stmts.find((s) => s.k === "part" && s.name === block);
   if (!stmt) return null;
   const from = stmt.span.start;
   const text = src.slice(from, stmt.span.end);

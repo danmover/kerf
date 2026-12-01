@@ -5,7 +5,7 @@
 
 import type { Brief, Model } from "./model";
 import type { V3 } from "../kernel/recipe";
-import { parse } from "../lang/parser";
+import { parseShared } from "../lang/parser";
 import { fmtNum } from "../lang/values";
 import { processFromText } from "../mfg/spec";
 import type { ProcessId } from "../mfg/types";
@@ -267,7 +267,7 @@ export function keepBrief(next: string, before: string, model: Model | null): st
 /** Add a brief block after the design name and notes at the top of the file. */
 function placeBrief(src: string, text: string): string {
   let at = 0;
-  for (const s of parse(src).program.stmts) {
+  for (const s of parseShared(src).program.stmts) {
     if (s.k !== "design" && s.k !== "note") break;
     at = s.span.end;
   }
