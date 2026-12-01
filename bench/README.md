@@ -77,6 +77,18 @@ Every run also says, before the turn, whether the 3D view had gone to sleep (and
 `awake.cjs` reads it off the view), whether the lots' outlines and the decorations were drawn together; and for the
 turn, how often the copies were sorted again and how many draws a frame took.
 
+## Hovering and handles
+
+`ONLY=handles` opens the design, then moves the pointer over its parts in rows across the view, and then picks a
+part near the middle and drags its move arrow and its turn ring, the handles stage's targets: a hover answered within
+a frame at 120 Hz (8.3 ms), and drags at 120 frames a second with the model built again once, when the drag is let
+go. For the hover it gives how long the page's pointer handlers took for each move (the hover's ray is cast in
+them), and for each change of the part hovered how long from the pointer event to the end of the frame that drew it
+(`eventToFrameShownMs`) and that frame's work with the handlers'. For each drag, the gaps between frames, the 3D
+view's work in each, and how often the design's text and model changed while dragging and after letting go (0 and 1
+when the drag only poses the parts). Use `UNCAPPED=1` for what the work allows, and leave it off for what a person
+sees on that screen. `MOVES=<n>` makes fewer moves, to try the script where frames take a second (the cloud).
+
 ## Photoreal: how soon the picture is clean
 
 `photoreal.cjs` times the photoreal view on the same hooked build. It pins the 3D view at 2560 x 1440 (`SIZE=<w>x<h>`

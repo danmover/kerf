@@ -165,6 +165,175 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     out.phases[name] = await page.evaluate(() => { const F = window.__frames; F.on = false; const g = F.gaps.slice(1).sort((a, b) => a - b); const q = (p) => Math.round(g[Math.min(g.length - 1, Math.floor(g.length * p))] * 10) / 10; return { frames: g.length, medianMs: q(0.5), p95Ms: q(0.95), p99Ms: q(0.99), worstMs: q(1) }; });
   };
 
+  /**
+   * The handles stage's targets on the design: a hover answered within a frame at 120 Hz (8.3 ms), and dragging a
+   * part's move arrow and turn ring at 120 frames a second, the model built again once, when the drag ends. Each move
+   * of the pointer over the parts, how long the page's handlers took (the hover's ray is cast in them); each change
+   * of the part hovered, how long from the pointer event to the end of the frame that drew it, and that frame's work
+   * with the handlers'. A drag: the gaps between frames, the view's work in each, and how often the design's text and
+   * model changed while dragging and after letting go. Best with UNCAPPED=1, so frames are not held to the screen.
+   */
+  const handles = async () => {
+    // the view's frames timed (the work in each, by phase), and the hover each one drew
+    await page.evaluate(() => {
+      const v = window.__kerfViewport;
+      const W = (window.__work = { by: {}, hover: null });
+      const own = v.frame;
+      v.frame = function () {
+        const a = performance.now();
+        const H = W.hover;
+        const shown = this.display.hovered;
+        // changed outside a pointer event (a move held over to the next frame): the last move made it
+        if (H && shown !== H.known) { H.known = shown; H.cause = H.last; H.handlerOf = 0; }
+        try {
+          return own.call(this);
+        } finally {
+          const b = performance.now();
+          (W.by[window.__m.phase] ??= []).push(b - a);
+          if (H && shown !== H.drawn) { H.drawn = shown; H.changes.push([b - H.cause, b - a + H.handlerOf]); }
+        }
+      };
+    });
+    const q = (list, p) => { const g = list.slice().sort((a, b) => a - b); return g.length ? Math.round(g[Math.min(g.length - 1, Math.floor(g.length * p))] * 10) / 10 : null; };
+    const spread = (list) => ({ median: q(list, 0.5), p95: q(list, 0.95), worst: q(list, 1) });
+    const workIn = async (name) => spread(await page.evaluate((n) => window.__work.by[n] ?? [], name));
+    const view = await page.evaluate(() => { const r = window.__kerfViewport.renderer.domElement.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; });
+    await page.waitForTimeout(3000);
+
+    // 1. over the parts, as a person moves the pointer across them: rows across the middle of the view
+    await phase('hover');
+    await page.evaluate(() => {
+      const v = window.__kerfViewport;
+      const H = (window.__work.hover = { last: 0, cause: 0, t0: 0, handlerOf: 0, known: v.display.hovered, drawn: v.display.hovered, changes: [], handlers: [] });
+      window.addEventListener('pointermove', (e) => { H.t0 = performance.now(); H.last = e.timeStamp; }, { capture: true });
+      window.addEventListener('pointermove', (e) => {
+        const ms = performance.now() - H.t0;
+        H.handlers.push(ms);
+        if (v.display.hovered !== H.known) { H.known = v.display.hovered; H.cause = e.timeStamp; H.handlerOf = ms; }
+      });
+    });
+    // (MOVES=<n>: fewer moves, to try the script where frames are slow)
+    const few = +(process.env.MOVES || 0);
+    const rows = few ? 2 : 6;
+    const per = few || 90;
+    for (let row = 0; row < rows; row++) {
+      const y = view.y + view.h * (0.28 + 0.09 * row);
+      for (let i = 0; i <= per; i++) {
+        await page.mouse.move(view.x + view.w * (0.18 + 0.64 * (row % 2 ? 1 - i / per : i / per)), y);
+        await page.waitForTimeout(10);
+      }
+    }
+    await page.waitForTimeout(500);
+    const hov = await page.evaluate(() => { const H = window.__work.hover; window.__work.hover = null; return { handlers: H.handlers, toShown: H.changes.map((c) => c[0]), work: H.changes.map((c) => c[1]) }; });
+    out.phases.hover = {
+      moves: hov.handlers.length,
+      hoverChanges: hov.toShown.length,
+      moveHandlersMs: spread(hov.handlers),
+      eventToFrameShownMs: spread(hov.toShown),
+      shownWithin8_3ms: hov.toShown.filter((x) => x <= 8.3).length,
+      handlersAndFrameMs: spread(hov.work),
+      frameWorkMs: await workIn('hover'),
+    };
+    await page.mouse.move(view.x + 4, view.y + view.h - 4);
+    await page.waitForTimeout(1500);
+
+    // 2. a part near the middle of the view picked: its move arrows and turn rings
+    const part = await page.evaluate(([x, y]) => window.__kerfViewport.rayHit(x, y)?.object.userData.partId ?? null, [view.x + view.w / 2, view.y + view.h / 2]);
+    if (!part) { out.phases['move drag'] = { error: 'no part at the middle of the view' }; return; }
+    await page.evaluate((id) => window.__kerfDbg.View.useView.setState({ selected: [id] }), part);
+    await page.waitForTimeout(3000);
+    await page.evaluate(() => {
+      const { E } = window.__kerfDbg;
+      const D = (window.__drag = { sources: 0, models: 0 });
+      E.useDesign.subscribe((s, p) => { if (s.source !== p.source) D.sources++; if (s.model !== p.model) D.models++; });
+    });
+    // where on the page a handle of a kind can be grabbed: points along an arrow or round a ring, from the handle
+    // that shows longest on screen, each tried with the pointer until the overlay says the pointer is over it
+    const spots = (kind) => page.evaluate((kind) => {
+      const v = window.__kerfViewport;
+      const o = [...v.overlays].find((x) => x.object && x.object.name === 'handles');
+      if (!o || !o.items) return [];
+      const r = v.renderer.domElement.getBoundingClientRect();
+      const scr = (p) => { const s = p.clone().project(v.camera); return [r.left + (s.x * 0.5 + 0.5) * r.width, r.top + (-s.y * 0.5 + 0.5) * r.height]; };
+      const out = [];
+      for (const it of o.items.values()) {
+        if (it.spec.kind !== kind || it.spec.off || !it.group.visible) continue;
+        const V = it.spec.at.constructor;
+        it.group.updateMatrixWorld(true);
+        if (kind === 'arrow') {
+          const k = o.pxAt(it.spec.at);
+          const line = [];
+          for (const d of [70, 60, 80, 50, 40]) line.push(scr(it.spec.at.clone().addScaledVector(it.spec.dir, k * d)));
+          const a = scr(it.spec.at.clone().addScaledVector(it.spec.dir, k * 50));
+          const b = scr(it.spec.at.clone().addScaledVector(it.spec.dir, k * 90));
+          const size = Math.hypot(b[0] - a[0], b[1] - a[1]);
+          out.push({ id: it.spec.id, size, tries: line, dir: [(b[0] - a[0]) / Math.max(1e-6, size), (b[1] - a[1]) / Math.max(1e-6, size)] });
+        } else {
+          // round the ring, every 5 degrees (its group is sized to the screen: the torus's radius is 70 pixels)
+          const ring = [];
+          for (let d = 0; d < 360; d += 5) ring.push(scr(it.group.localToWorld(new V(70 * Math.cos((d * Math.PI) / 180), 70 * Math.sin((d * Math.PI) / 180), 0))));
+          let area = 0;
+          for (let i = 0; i < ring.length; i++) { const [x0, y0] = ring[i]; const [x1, y1] = ring[(i + 1) % ring.length]; area += x0 * y1 - x1 * y0; }
+          out.push({ id: it.spec.id, size: Math.abs(area) / 2, ring });
+        }
+      }
+      return out.sort((a, b) => b.size - a.size);
+    }, kind);
+    const over = () => page.evaluate(() => [...window.__kerfViewport.overlays].find((x) => x.object && x.object.name === 'handles')?.hoveredId ?? null);
+    const drag = async (name, kind) => {
+      for (const h of await spots(kind)) {
+        // a point on the handle the pointer finds it at, and the way to drag from there
+        let at = -1;
+        const tries = kind === 'arrow' ? h.tries : [45, 135, 225, 315, 20, 70, 110, 160, 200, 250, 290, 340].map((d) => h.ring[d / 5]);
+        for (let i = 0; i < tries.length && at < 0; i++) {
+          await page.mouse.move(tries[i][0], tries[i][1], { steps: 3 });
+          await page.waitForTimeout(400);
+          if ((await over()) === h.id) at = i;
+        }
+        if (at < 0) continue;
+        const from = tries[at];
+        const d0 = await page.evaluate(() => ({ sources: window.__drag.sources, models: window.__drag.models }));
+        let during = null;
+        let work = null;
+        await frames(name, async () => {
+          await page.mouse.down();
+          for (let i = 1; i <= (few || 240); i++) {
+            const k = Math.sin(i / 30);
+            if (kind === 'arrow') await page.mouse.move(from[0] + h.dir[0] * 140 * k, from[1] + h.dir[1] * 140 * k);
+            else {
+              // along the ring, a quarter of the way round each way
+              const deg = ([45, 135, 225, 315, 20, 70, 110, 160, 200, 250, 290, 340][at] + 90 * k + 360) % 360;
+              const p = h.ring[Math.round(deg / 5) % h.ring.length];
+              await page.mouse.move(p[0], p[1]);
+            }
+            await page.waitForTimeout(8);
+          }
+          during = await page.evaluate(() => ({ sources: window.__drag.sources, models: window.__drag.models }));
+          await page.mouse.up();
+          work = await workIn(name);
+          // what the page does once the drag is let go has a phase of its own (its stops are listed under it)
+          await phase(`${name}, let go`);
+        });
+        // (the edit's build and checks start a moment after the drag is let go)
+        await page.waitForTimeout(500);
+        const after = await settle();
+        const d1 = await page.evaluate(() => ({ sources: window.__drag.sources, models: window.__drag.models }));
+        out.phases[name] = {
+          ...out.phases[name],
+          handle: h.id,
+          frameWorkMs: work,
+          whileDragging: { textChanges: during.sources - d0.sources, modelChanges: during.models - d0.models },
+          afterLettingGo: { textChanges: d1.sources - during.sources, modelChanges: d1.models - during.models, checkedAfterMs: after.checkedAfterMs },
+        };
+        await page.waitForTimeout(2500);
+        return;
+      }
+      out.phases[name] = { error: `no ${kind} the pointer could find` };
+    };
+    await drag('move drag', 'arrow');
+    await drag('turn drag', 'ring');
+  };
+
   // 1. open the design from cold
   await phase('open');
   await page.evaluate(async ([src]) => { const { P } = window.__kerfDbg; const p = await P.createProject('blank', 'measure', src); window.__project = p.id; await P.openProject(p.id); }, [src]);
@@ -173,8 +342,9 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
 
   // ONLY=open: no more than the open (to compare first opens with an empty profile, which take minutes each);
-  // ONLY=orbit: no more than the open and turning the view
-  const more = process.env.ONLY !== 'open';
+  // ONLY=orbit: no more than the open and turning the view; ONLY=handles: the open, then hovering over the parts and
+  // dragging a part's handles (handles below)
+  const more = process.env.ONLY !== 'open' && process.env.ONLY !== 'handles';
   const past = process.env.ONLY !== 'orbit';
   let box = null;
   if (more) {
@@ -286,6 +456,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   }
   }
 
+  if (process.env.ONLY === 'handles') await handles();
+
   await phase('end');
   const m = await page.evaluate(() => {
     const M = window.__m;
@@ -307,7 +479,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const line = (k) => p[k] && p[k].timings ? `${k}: checks ${Math.round(p[k].timings.checksMs)} ms, build ${Math.round(p[k].timings.buildMs)} ms, read ${Math.round(p[k].timings.evalMs)} ms; checked ${p[k].checkedAfterMs} ms after, all settled ${p[k].refinedAfterMs} ms after; counts ${JSON.stringify(p[k].counts)}${p[k].timings.checkSteps ? `; the checks' time by step (kernel, of it the kernel's own work, making checks, fits, holds, report): ${['kernel', 'kernelOwn', 'process', 'fits', 'holds', 'report'].map((x) => Math.round(p[k].timings.checkSteps[x] ?? 0)).join(', ')} ms` : ''}` : `${k}: ${JSON.stringify(p[k])}`;
   console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}${out.floorGloss ? '' : ', no floor mirror (GLOSS=0)'}`);
   for (const k of ['open', 'edit one part', 'edit it back', 'edit 14 parts']) if (p[k]) console.log(line(k));
-  for (const k of ['orbit', 'section orbit', 'orbit during checks']) if (p[k]) console.log(`${k}: ${JSON.stringify(p[k])}`);
+  for (const k of ['orbit', 'section orbit', 'orbit during checks', 'hover', 'move drag', 'turn drag']) if (p[k]) console.log(`${k}: ${JSON.stringify(p[k])}`);
   const tv = p.orbit?.view;
   if (tv) {
     const yes = (x) => (x ? 'yes' : 'no');
