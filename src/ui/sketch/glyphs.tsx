@@ -121,6 +121,20 @@ export const T = {
       <path d="M12 4v16" />
     </I>
   ),
+  /** a corner rounded off, the sharp corner it had dashed */
+  Fillet: (p: P) => (
+    <I {...p}>
+      <path d="M4 20v-7a8 8 0 0 1 8-8h8" />
+      <path d="M4 13V5h8" strokeDasharray="2 2.6" opacity="0.55" />
+    </I>
+  ),
+  /** a corner cut off straight, the sharp corner it had dashed */
+  Chamfer: (p: P) => (
+    <I {...p}>
+      <path d="M4 20v-8l7-7h9" />
+      <path d="M4 12V5h7" strokeDasharray="2 2.6" opacity="0.55" />
+    </I>
+  ),
   /** a line run on to a wall */
   Extend: (p: P) => (
     <I {...p}>

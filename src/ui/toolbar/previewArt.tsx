@@ -554,6 +554,14 @@ Object.assign(SCENES, {
   "sk.dimension": sketch((t, c) => [drawn("M40 60 H 128", 1, c, { part: 1 }), drawn("M40 42 V 56 M128 42 V 56 M44 46 H 124 M44 46 l5 -3 M44 46 l5 3 M124 46 l-5 -3 M124 46 l-5 3", t, c, { stroke: c.accent, width: 1.2 })]),
   "sk.trim": sketch((t, c) => [drawn("M30 52 H 140", 1, c, { part: 1 }), drawn("M84 20 V 52", 1, c, { part: 1 }), { k: "path", d: "M84 52 V 88", stroke: c.cut, width: 1.8, alpha: 1 - act(t) }]),
   "sk.extend": sketch((t, c) => [drawn("M130 20 V 88", 1, c, { part: 1 }), { k: "path", d: `M30 52 H ${lerp(90, 130, act(t))}`, stroke: c.line, width: 1.8 }]),
+  "sk.fillet": sketch((t, c) => {
+    const r = 22 * act(t);
+    return [{ k: "path", d: "M40 80 V 30 H 128", stroke: c.faint, width: 1, dash: "3 2" }, { k: "path", d: `M40 80 V ${30 + r} A ${r} ${r} 0 0 1 ${40 + r} 30 H 128`, stroke: c.line, width: 1.8 }];
+  }),
+  "sk.chamfer": sketch((t, c) => {
+    const d = 22 * act(t);
+    return [{ k: "path", d: "M40 80 V 30 H 128", stroke: c.faint, width: 1, dash: "3 2" }, { k: "path", d: `M40 80 V ${30 + d} L ${40 + d} 30 H 128`, stroke: c.line, width: 1.8 }];
+  }),
   "sk.offset": sketch((t, c) => {
     const o = 12 * act(t);
     return [drawn("M50 70 V 36 H 118 V 70", 1, c, { part: 1 }), { k: "path", d: `M${50 - o} 70 V ${36 - o} H ${118 + o} V 70`, stroke: c.accent, width: 1.6, alpha: act(t) }];

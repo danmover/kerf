@@ -104,7 +104,24 @@
   fill: none;
   stroke: var(--text);
   stroke-width: 2;
-  opacity: 0.9;
+  stroke-linecap: round;
+}
+.sk-corner.st-free {
+  stroke: var(--info);
+}
+.sk-corner.st-conflict {
+  stroke: var(--fail);
+}
+/* the sharp tip of a corner rounded or cut off: dimensions still measure to it */
+.sk-curve-tip {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 1.1;
+  stroke-dasharray: 2 3;
+  opacity: 0.45;
+}
+.sk-curve-tip.st-free {
+  stroke: var(--info);
 }
 @keyframes sk-pulse {
   50% {
@@ -291,6 +308,39 @@
 .sk-draft.dash {
   stroke-dasharray: 4 4;
   opacity: 0.7;
+}
+.sk-draft.bad {
+  stroke: var(--fail);
+}
+/* fillet and chamfer: a ring on each corner the tool can take, the one under the pointer brighter */
+.sk-corner-spot {
+  fill: rgb(var(--bg-1-rgb) / 0.35);
+  stroke: color-mix(in srgb, var(--accent-2) 70%, transparent);
+  stroke-width: 1.2;
+  transition:
+    r 0.12s ease-out,
+    stroke-width 0.12s ease-out;
+}
+/* the sharp corner a round or cut takes away, darkened out of the region's shading */
+.sk-corner-cut {
+  fill: rgb(var(--bg-0-rgb) / 0.55);
+  stroke: none;
+}
+.sk-corners .sk-guide {
+  fill: none;
+}
+.sk-corner-spot.done {
+  stroke-dasharray: 2 2.4;
+}
+.sk-corner-spot.on {
+  fill: color-mix(in srgb, var(--accent-2) 18%, transparent);
+  stroke: var(--accent-2);
+  stroke-width: 1.8;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sk-corner-spot {
+    transition: none;
+  }
 }
 .sk-guide {
   stroke: rgb(var(--warn-rgb) / 0.6);

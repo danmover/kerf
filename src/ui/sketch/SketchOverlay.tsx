@@ -14,10 +14,11 @@ import { setSource, useDesign } from "../../core/engine";
 import type { V2, V3 } from "../../kernel/recipe";
 import { budgetMs, solveSketch } from "../../sketch/solver";
 import { buildProfile } from "../../sketch/regions";
-import { addFeature, addStatements, consId, deleteSelection, dimensionFor, fmt, fmtPt, nextName, regionRef, setConstraintValue, suggestionsFor, takenNames, toggleConstruction, writePositions, type FeatureSpec } from "../../sketch/edits";
+import { addFeature, addStatements, applyChanges, consId, deleteSelection, dimensionFor, fmt, fmtPt, nextName, regionRef, setConstraintValue, suggestionsFor, takenNames, toggleConstruction, writePositions, type FeatureSpec } from "../../sketch/edits";
 import { toWorld } from "../../sketch/planes";
 import { toast } from "../../app/ui";
 import { RegionPull, fillAt, fillOf, firstDepth, frameToPull, regionMiddle, type Room } from "./regionPull";
+import { cornerDefault, cornerFromPointer, cornerShape, cornerStatement, cornersOf, type Corner, type CornerKind } from "./corner";
 import { Icon } from "../icons";
 import type { EvalSketch, SkConstraint } from "../../sketch/types";
 import { MAX_POLYGON_SIDES, activeSketch, editSketch, exitSketch, flash, makePattern, patternSpec, setSelection, setTool, useSketch, type LiveSolve, type SketchTool } from "./session";
@@ -56,7 +57,9 @@ type Draft =
   /** mirror: what to copy is chosen, waiting for the line to mirror across */
   | { t: "mirror" }
   /** pulling a picked region's arrow: along the normal `n` from `A`, from depth h0 */
-  | { t: "pull"; A: V3; n: V3; s0: number; h0: number; moved: boolean };
+  | { t: "pull"; A: V3; n: V3; s0: number; h0: number; moved: boolean }
+  /** a corner pressed on with the fillet or chamfer tool: dragged away from, its size is `v` */
+  | { t: "corner"; c: Corner; kind: CornerKind; from: Px; v: number; moved: boolean };
 
 /**
  * Where a line being drawn ends, and what it holds to: level or upright, a line or arc it lines up with, typed sizes.
@@ -107,6 +110,14 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
   const [pullTyped, setPullTyped] = useState("");
   const [pullOp, setPullOp] = useState<"auto" | "new" | "add" | "cut">("auto");
   const pull = useRef<RegionPull | null>(null);
+  // the fillet and chamfer tools: the corner under the pointer, the box its size is typed into, the sizes last used,
+  // and the statement the last corner went into (the next one joins it while the size stays the same)
+  const [corner, setCorner] = useState<Corner | null>(null);
+  const [cornerBoxState, setCornerBox] = useState<Entry | null>(null);
+  const cornerKind: CornerKind | null = s.tool === "fillet" || s.tool === "chamfer" ? s.tool : null;
+  const cornerBox = cornerKind ? (cornerBoxState?.kind === cornerKind ? cornerBoxState : newEntry(cornerKind)) : null;
+  const cornerSizes = useRef<Partial<Record<CornerKind, number>>>({});
+  const lastCorner = useRef<{ kind: CornerKind; v: number; index: number } | null>(null);
   useEffect(() => {
     if (!s.active) return;
     const r = new RegionPull(ctl);
@@ -176,6 +187,9 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     if (ready) flash("Click the line to mirror across, or the x or y axis.");
     setTyped("");
     woken.current = [];
+    setCorner(null);
+    setCornerBox(null);
+    lastCorner.current = null;
   }, [s.tool, s.active]);
 
   const proj = useMemo(() => (sk ? new Projector(ctl, sk.frame) : null), [ctl, sk]);
@@ -185,6 +199,41 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     return s.live ? { ...base, ...s.live.points } : base;
   }, [sk, s.live]);
   const radii = s.live?.radii ?? {};
+  // corners two lines make: for the fillet and chamfer tools, and to end lines short of a corner rounded or cut
+  const hasCornerStmts = !!sk?.constraints.some((c) => c.kind === "fillet" || c.kind === "chamfer");
+  const allCorners = useMemo(() => (sk && (cornerKind || hasCornerStmts) ? cornersOf(sk, P) : []), [sk, P, cornerKind, hasCornerStmts]);
+  const corners = cornerKind ? allCorners : [];
+  // the sharp tips rounded or cut off the profile, by line: drawn faintly, as dimensions still measure to them
+  const tips = useMemo(() => {
+    const out = new Map<string, { from: V2; to: V2 }[]>();
+    if (!sk) return out;
+    for (const c of allCorners) {
+      const q = c.by !== undefined ? sk.constraints.find((k) => k.index === c.by) : undefined;
+      if (!q?.value || (q.kind !== "fillet" && q.kind !== "chamfer") || !sk.profile.corners.some((k) => k.src === q.index)) continue;
+      const shape = cornerShape(c, q.kind, q.value);
+      if (shape.fits) c.lines.forEach((id, i) => out.set(id, [...(out.get(id) ?? []), { from: c.at, to: i === 0 ? shape.t1 : shape.t2 }]));
+    }
+    return out;
+  }, [sk, allCorners]);
+  // the corner being rounded or cut: pressed on (and dragged), or under the pointer
+  const cornerNow = ((): { c: Corner; v: number; label: string } | null => {
+    const held = draft?.t === "corner" ? draft.c : corner;
+    // as the sketch now stands (a corner just rounded says so)
+    const c = held ? (corners.find((k) => k.pt === held.pt) ?? null) : null;
+    if (!cornerKind || !c) return null;
+    const v = draft?.t === "corner" && draft.moved ? draft.v : (entryNum(cornerBox, cornerKind === "fillet" ? "r" : "dist") ?? cornerSizes.current[cornerKind] ?? cornerDefault(c, cornerKind));
+    const fits = cornerShape(c, cornerKind, v).fits;
+    const had = c.by !== undefined ? sk?.constraints.find((q) => q.index === c.by) : undefined;
+    const k = c.len[0] <= c.len[1] ? 0 : 1;
+    const label = !fits
+      ? `Too big for ${c.lines[k]} (${fmt(c.len[k])} mm)`
+      : had?.kind === cornerKind
+        ? `${cornerKind === "fillet" ? "Rounded" : "Cut"} already: click to change it`
+        : had
+          ? `${had.kind === "fillet" ? "Rounded" : "Cut"} now: click to ${cornerKind === "fillet" ? "round" : "cut"} it instead`
+          : `Corner of ${c.lines[0]} and ${c.lines[1]}`;
+    return { c, v, label };
+  })();
 
   // ---------------- pointer and keyboard handling ----------------
 
@@ -201,8 +250,8 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     r.show(sk.frame, picked.map((i) => sk.profile.fills[i]), s.region.at, pullDepth);
   }, [sk, s.region, pullDepth, picked.join()]);
 
-  const state = useRef({ sk, s, draft, typed, P, proj, cursor, entry, pullDepth, pullOp, pullTyped });
-  state.current = { sk, s, draft, typed, P, proj, cursor, entry, pullDepth, pullOp, pullTyped };
+  const state = useRef({ sk, s, draft, typed, P, proj, cursor, entry, pullDepth, pullOp, pullTyped, corner, corners, cornerKind, cornerBox });
+  state.current = { sk, s, draft, typed, P, proj, cursor, entry, pullDepth, pullOp, pullTyped, corner, corners, cornerKind, cornerBox };
 
   const local = (e: { clientX: number; clientY: number }): Px => {
     const r = root.current!.getBoundingClientRect();
@@ -368,6 +417,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       }
       return;
     }
+    if (tool === "fillet" || tool === "chamfer") return cornerDown(px);
     if (MODIFY.has(tool)) return modifyDown(e, px);
     const snap = draftSnap(px);
     if (!snap) return;
@@ -513,6 +563,21 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       perFrame(() => useSketch.setState({ live: dragSolve(sk, draft, d, raw, step) }));
       return;
     }
+    if (draft?.t === "corner") {
+      const raw = sketchAt(px);
+      if (!raw || (!draft.moved && pxDist(px, draft.from) < 4)) return;
+      // round numbers for the zoom, never below one step
+      const step = niceStep(state.current.proj!.scale(raw));
+      setDraft({ ...draft, v: Math.max(step, roundTo(cornerFromPointer(draft.c, draft.kind, raw), step)), moved: true });
+      setCursor({ px, snap: null });
+      return;
+    }
+    if (s.tool === "fillet" || s.tool === "chamfer") {
+      setCorner(cornerUnder(px));
+      if (s.hover) useSketch.setState({ hover: null });
+      setCursor({ px, snap: null });
+      return;
+    }
     const modify = MODIFY.has(s.tool);
     if (s.tool === "line") {
       // a line passed over while drawing is one a new line can then line up with
@@ -535,6 +600,11 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     if (draft.t === "pull") {
       setDraft(null);
       pull.current?.hold(false);
+      return;
+    }
+    if (draft.t === "corner") {
+      setDraft(null);
+      applyCorner(draft.c, draft.kind, draft.moved ? draft.v : cornerSize(draft.c, draft.kind), draft.moved);
       return;
     }
     if (draft.t === "box") {
@@ -594,6 +664,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       setDraft(null);
       useSketch.setState({ live: null });
     }
+    if (draft.t === "corner") setDraft(null);
   }
 
   // ---------------- creating geometry ----------------
@@ -945,6 +1016,93 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     applySuggestion(sug.stmt, true);
   }
 
+  // ---------------- rounding and cutting corners ----------------
+
+  /** The corner nearest the pointer, within reach of it. */
+  function cornerUnder(px: Px): Corner | null {
+    const { proj, corners } = state.current;
+    if (!proj) return null;
+    let best: { c: Corner; d: number } | null = null;
+    for (const c of corners) {
+      const d = pxDist(proj.S(c.at), px);
+      if (d < 22 && (!best || d < best.d)) best = { c, d };
+    }
+    return best?.c ?? null;
+  }
+
+  /** The size a corner gets now: typed, else the last one used, else one to suit it. */
+  function cornerSize(c: Corner, kind: CornerKind): number {
+    return entryNum(state.current.cornerBox, kind === "fillet" ? "r" : "dist") ?? cornerSizes.current[kind] ?? cornerDefault(c, kind);
+  }
+
+  function cornerDown(px: Px) {
+    const kind = state.current.cornerKind;
+    const c = cornerUnder(px);
+    if (!kind) return;
+    if (!c) return flash(`Click a corner where two lines meet to ${kind === "fillet" ? "round" : "cut"} it.`);
+    setDraft({ t: "corner", c, kind, from: px, v: cornerSize(c, kind), moved: false });
+  }
+
+  /**
+   * Round (or cut) a corner to `v`. A corner done that way already gets the new size when dragged, or its size to
+   * type when clicked; one done the other way is changed over. Corners done one after another at the same size share
+   * one statement, so they keep the same size.
+   */
+  function applyCorner(held: Corner, kind: CornerKind, v: number, dragged: boolean) {
+    const cur = activeSketch();
+    if (!cur) return;
+    // as the sketch now stands: a corner rounded a moment ago is rounded
+    const c = cornersOf(cur, positionsOf(cur)).find((k) => k.pt === held.pt) ?? held;
+    const word = kind === "fillet" ? "radius" : "distance";
+    const shape = cornerShape(c, kind, v);
+    if (!shape.fits) {
+      const k = c.len[0] <= c.len[1] ? 0 : 1;
+      return flash(`A ${word} of ${fmt(v)} needs more than the ${fmt(c.len[k])} mm of ${c.lines[k]}. Use a smaller one.`);
+    }
+    const had = c.by !== undefined ? cur.constraints.find((q) => q.index === c.by) : undefined;
+    if (had?.kind === kind) {
+      if (dragged) editSketch((src) => setConstraintValue(src, had, v), `${kind} ${had.args.join(", ")} = ${fmt(v)}`);
+      else {
+        useSketch.setState({ editDim: had.index, selection: [`#${had.index}`] });
+        flash(`That corner is ${kind === "fillet" ? "rounded" : "cut"} already: type its ${word}, or drag it.`);
+      }
+      return;
+    }
+    const pos = (sk2: EvalSketch, id: string): V2 | null => {
+      const p = sk2.points.find((q) => q.id === id);
+      return p ? [p.x, p.y] : null;
+    };
+    const here = (sk2: EvalSketch, id: string) => {
+      const p = pos(sk2, id);
+      return !!p && Math.hypot(p[0] - c.at[0], p[1] - c.at[1]) < 1e-6;
+    };
+    const last = lastCorner.current;
+    const join =
+      !had && last && last.kind === kind && Math.abs(last.v - v) < 1e-9
+        ? cur.constraints.find((q) => q.index === last.index && q.kind === kind && q.value !== undefined && Math.abs(q.value - v) < 1e-9 && q.ids.every((id) => !!pos(cur, id)))
+        : undefined;
+    const value = fmt(v);
+    const next = editSketch(
+      (src, s2) => {
+        if (join) return applyChanges(src, [{ from: join.span.start, to: join.span.end, insert: cornerStatement(kind, [...join.args, c.pt], join.valueText ?? value) }]);
+        if (had) {
+          // the other kind on this corner: changed over in place, the rest of its corners kept as they were
+          const rest = had.ids.every((id) => !!pos(s2, id)) ? had.args.filter((_, i) => !here(s2, had.ids[i])) : [];
+          const indent = src.slice(src.lastIndexOf("\n", had.span.start - 1) + 1, had.span.start);
+          const keep = rest.length ? `${cornerStatement(had.kind as CornerKind, rest, had.valueText ?? fmt(had.value ?? 0))}\n${indent}` : "";
+          return applyChanges(src, [{ from: had.span.start, to: had.span.end, insert: keep + cornerStatement(kind, [c.pt], value) }]);
+        }
+        return addStatements(src, s2, { constraints: [cornerStatement(kind, [c.pt], value)] });
+      },
+      `${kind === "fillet" ? "rounded" : "cut"} the corner at ${c.pt}, ${value} mm`,
+    );
+    const made = next?.constraints.filter((q) => q.kind === kind && q.ids.some((id) => here(next, id))).pop();
+    cornerSizes.current[kind] = v;
+    lastCorner.current = made ? { kind, v, index: made.index } : null;
+    setCornerBox(newEntry(kind));
+    if (made) flash(`${kind === "fillet" ? "Rounded" : "Cut"} at ${value} mm. Click more corners for the same ${word}, or type a new one.`);
+  }
+
   // ---------------- pulling regions out into a solid ----------------
 
   /** Pick the closed region under a click to pull out (Shift: add it to those picked, or take it away). */
@@ -1243,6 +1401,32 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       // an empty box: Backspace has nothing to take back, and must not delete what is selected
       if (key === "Backspace" || key === "Tab") return true;
     }
+    // fillet and chamfer: the size typed into the box beside the pointer, Enter rounds the corner under it
+    const ck = state.current.cornerKind;
+    const cbox = state.current.cornerBox;
+    if (ck && cbox && key !== "b") {
+      if (key === "Enter") {
+        const c = state.current.corner;
+        if (c) applyCorner(c, ck, cornerSize(c, ck), false);
+        else flash("Point at a corner where two lines meet, then press Enter or click it.");
+        return true;
+      }
+      if (key === "Escape" && Object.keys(cbox.values).length) {
+        setCornerBox(newEntry(ck));
+        return true;
+      }
+      const next = entryKey(cbox, key, e.shiftKey);
+      if (next) {
+        setCornerBox(next);
+        return true;
+      }
+      if (key === "Backspace" || key === "Tab") return true;
+    }
+    // B again swaps rounding corners for cutting them, and back
+    if (key === "b") {
+      setTool(s.tool === "fillet" ? "chamfer" : "fillet");
+      return true;
+    }
     // the polygon tool takes its number of sides as typed, before or after the centre
     if (s.tool === "polygon" && /^[0-9]$/.test(key)) {
       const next = (typed + key).replace(/^0+/, "").slice(-2);
@@ -1386,13 +1570,31 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         {sk.curves.map((c) => {
           const pts = curvePoints(sk, c, P, radii).map(S);
           const cls = ["sk-curve", `st-${c.status}`, c.external ? "external" : c.construction ? "construction" : "", c.derived !== undefined ? "copy" : "", sel.has(c.id) ? "selected" : "", hoverIds.has(c.id) ? "hover" : "", conflictIds.has(c.id) ? "problem" : ""].join(" ");
+          const cut = c.kind === "line" ? tips.get(c.id) : undefined;
+          if (cut) {
+            // ends short of a rounded or cut corner; the sharp tip it measures to, faintly
+            const ends = [P[c.pts[0]], P[c.pts[1]]].map((e) => cut.find((t) => Math.hypot(t.from[0] - e[0], t.from[1] - e[1]) < 1e-6)?.to ?? e);
+            return (
+              <g key={c.id}>
+                <path className={cls} d={path(ends.map(S))} />
+                {cut.map((t, i) => (
+                  <path key={i} className={`sk-curve-tip st-${c.status}`} d={path([S(t.from), S(t.to)])} />
+                ))}
+              </g>
+            );
+          }
           return <path key={c.id} className={cls} d={path(pts)} />;
         })}
         {/* rounded corners from fillet / chamfer statements */}
         {sk.profile.corners.map((k, i) => {
           const seg = k.seg;
           const pts = seg.k === "a" ? arcPoints(circleThrough(seg.a, seg.b, seg.m) ?? seg.m, ...(ccwThrough(circleThrough(seg.a, seg.b, seg.m) ?? seg.m, seg.a, seg.b, seg.m) ? [seg.a, seg.b] : [seg.b, seg.a]) as [V2, V2]) : seg.k === "l" ? [seg.a, seg.b] : [];
-          return <path key={`k${i}`} className="sk-corner" d={path(pts.map(S))} />;
+          // as fixed as the lines it joins
+          const kat = P[k.at];
+          const lines = allCorners.find((c) => c.by === k.src && (!kat || Math.hypot(kat[0] - c.at[0], kat[1] - c.at[1]) < 1e-6))?.lines ?? [];
+          const st = lines.map((id) => sk.curves.find((q) => q.id === id)?.status);
+          const status = st.includes("conflict") ? "conflict" : st.includes("free") ? "free" : "defined";
+          return <path key={`k${i}`} className={`sk-corner st-${status}`} d={path(pts.map(S))} />;
         })}
         {/* points */}
         {sk.points.map((p) => {
@@ -1421,6 +1623,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         {/* drafting preview */}
         <DraftPreview draft={draft} cursor={cursor} entry={entry} proj={proj} sk={sk} lineEnd={lineEnd} ellipseNow={ellipseNow} circleR={circleR} />
         {MODIFY.has(s.tool) && <ModifyPreview sk={sk} P={P} proj={proj} tool={s.tool} hover={s.hover} cursor={cursor} draft={draft} typed={typed} selection={s.selection} />}
+        {cornerKind && <CornerPreview corners={corners} at={cornerNow?.c ?? null} kind={cornerKind} v={cornerNow?.v ?? 0} proj={proj} />}
       </svg>
       {s.editDim !== null && <DimEditor sk={sk} index={s.editDim} dims={dims} />}
       {s.region && picked.length > 0 && !picked.some((i) => i < 0) && (
@@ -1437,6 +1640,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         />
       )}
       {entry && draft && cursor?.snap && <EntryBox entry={entry} {...boxValues(draft, cursor.snap, entry)} at={cursor.px} w={W} h={H} layer={root.current?.getBoundingClientRect()} />}
+      {cornerKind && cornerBox && cornerNow && cursor && <EntryBox entry={cornerBox} values={{ [cornerKind === "fillet" ? "r" : "dist"]: cornerNow.v }} label={cornerNow.label} at={cursor.px} w={W} h={H} layer={root.current?.getBoundingClientRect()} />}
       {draft?.t === "box" && <div className="sk-box" style={{ left: Math.min(draft.from.x, draft.to.x), top: Math.min(draft.from.y, draft.to.y), width: Math.abs(draft.to.x - draft.from.x), height: Math.abs(draft.to.y - draft.from.y) }} />}
     </div>
   );
@@ -1668,6 +1872,32 @@ const BOX_W = 196;
 /**
  * The box beside the pointer: each size of the shape being drawn, what is typed holding, the field taking keys lit.
  */
+/**
+ * The fillet and chamfer tools: a ring on each corner they can take, and on the one under the pointer the round (or
+ * cut) it would get, with the sharp corner it takes away dashed.
+ */
+function CornerPreview({ corners, at, kind, v, proj }: { corners: Corner[]; at: Corner | null; kind: CornerKind; v: number; proj: Projector }) {
+  const S = proj.S;
+  const path = (pts: V2[]) => pts.map((p, i) => `${i ? "L" : "M"}${S(p).x.toFixed(1)},${S(p).y.toFixed(1)}`).join("");
+  const shape = at && v > 0 ? cornerShape(at, kind, v) : null;
+  return (
+    <g className="sk-corners">
+      {corners.map((c) => {
+        const q = S(c.at);
+        const on = c.pt === at?.pt;
+        return <circle key={c.pt} className={`sk-corner-spot ${on ? "on" : ""} ${c.by !== undefined ? "done" : ""}`} cx={q.x} cy={q.y} r={on ? 9 : 6} />;
+      })}
+      {at && shape && (
+        <>
+          <path className="sk-corner-cut" d={path([shape.t1, at.at, shape.t2, ...[...shape.pts].reverse()]) + "Z"} />
+          <path className="sk-guide" d={path([shape.t1, at.at, shape.t2])} />
+          <path className={`sk-draft ${shape.fits ? "" : "bad"}`} d={path(shape.pts)} />
+        </>
+      )}
+    </g>
+  );
+}
+
 function EntryBox({ entry, values, label, at, w, h, layer }: { entry: Entry; values: Partial<Record<EntryField, number>>; label?: string; at: Px; w: number; h: number; layer?: DOMRect }) {
   const fields = ENTRY_FIELDS[entry.kind];
   const typedAny = Object.keys(entry.values).length > 0;

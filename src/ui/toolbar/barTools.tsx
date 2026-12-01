@@ -277,6 +277,8 @@ export const TOOL_UI: Record<string, ToolUi> = {
   "sk.dimension": sk("dimension", T.Dim),
   "sk.trim": sk("trim", T.Trim),
   "sk.extend": sk("extend", T.Extend),
+  "sk.fillet": sk("fillet", T.Fillet),
+  "sk.chamfer": sk("chamfer", T.Chamfer),
   "sk.offset": sk("offset", T.Offset),
   "sk.mirror": sk("mirror", T.Mirror),
   "sk.pattern": sk("pattern", T.Pattern),

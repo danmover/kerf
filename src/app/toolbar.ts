@@ -85,6 +85,8 @@ export const BAR_TOOLS: readonly BarToolDef[] = [
   SK("sk.dimension", "Dimension", "Size one item, or two against each other; type a value or a formula like w / 2", "D", "draw"),
   SK("sk.trim", "Trim", "Click the piece of a curve to cut away, back to where others cross it", "T", "modify", "cut"),
   SK("sk.extend", "Extend", "Click near a loose end to run it on to the next curve", "E", "modify", "cut"),
+  SK("sk.fillet", "Fillet", "Click corners to round them; drag one to size it, or type the radius first", "B", "modify", "corner"),
+  SK("sk.chamfer", "Chamfer", "Click corners to cut them off; drag one to size it, or type the distance first", "B", "modify", "corner"),
   SK("sk.offset", "Offset", "A copy of a chain a set distance to one side, that keeps its distance", "F", "modify"),
   SK("sk.mirror", "Mirror", "Mirror what is selected across a line or an axis", "M", "modify", "repeat"),
   SK("sk.pattern", "Pattern", "Repeat what is selected in a row or a ring", "K", "modify", "repeat"),

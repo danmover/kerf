@@ -1,12 +1,13 @@
 // The box beside the pointer while drawing: a line's length and angle, a rectangle's width and height, a circle's
-// diameter. Digits go into the field that has the keys and Tab moves on to the next. A field with a value holds it
-// while the pointer gives the rest, and Enter (or a click) puts the shape down. A line drawn close to the direction
-// of another line, or square to it, lines up with it exactly. Nothing here draws, so it is tested without a screen.
+// diameter, a corner's radius or chamfer. Digits go into the field that has the keys and Tab moves on to the next. A
+// field with a value holds it while the pointer gives the rest, and Enter (or a click) puts the shape down. A line
+// drawn close to the direction of another line, or square to it, lines up with it exactly. Nothing here draws, so it
+// is tested without a screen.
 
 import type { V2 } from "../../kernel/recipe";
 
-export type EntryField = "len" | "ang" | "w" | "h" | "d";
-export type EntryKind = "line" | "rect" | "crect" | "circle" | "ellipse";
+export type EntryField = "len" | "ang" | "w" | "h" | "d" | "r" | "dist";
+export type EntryKind = "line" | "rect" | "crect" | "circle" | "ellipse" | "fillet" | "chamfer";
 
 export interface Entry {
   kind: EntryKind;
@@ -22,9 +23,11 @@ export const ENTRY_FIELDS: Record<EntryKind, readonly EntryField[]> = {
   crect: ["w", "h"],
   circle: ["d"],
   ellipse: ["w", "h"],
+  fillet: ["r"],
+  chamfer: ["dist"],
 };
-export const FIELD_LABEL: Record<EntryField, string> = { len: "Length", ang: "Angle", w: "Width", h: "Height", d: "Diameter" };
-export const FIELD_UNIT: Record<EntryField, string> = { len: "mm", ang: "°", w: "mm", h: "mm", d: "mm" };
+export const FIELD_LABEL: Record<EntryField, string> = { len: "Length", ang: "Angle", w: "Width", h: "Height", d: "Diameter", r: "Radius", dist: "Distance" };
+export const FIELD_UNIT: Record<EntryField, string> = { len: "mm", ang: "°", w: "mm", h: "mm", d: "mm", r: "mm", dist: "mm" };
 
 export const isEntryKind = (t: string | undefined): t is EntryKind => !!t && t in ENTRY_FIELDS;
 export const newEntry = (kind: EntryKind): Entry => ({ kind, values: {}, at: 0 });
