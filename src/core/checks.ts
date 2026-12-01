@@ -16,10 +16,10 @@ import { HEAD_TYPES, stockLengths, type HeadType } from "../library/fasteners";
 import { isPrinted } from "../library/materials";
 import { fmtNum } from "../lang/values";
 import { briefChecks, type GeomLookup } from "./briefChecks";
-import { machineChecks } from "../machine/checks";
-import { fastenerChecks } from "./fastenerChecks";
+import { machineChecks, machineSteps } from "../machine/checks";
+import { fastenerSteps } from "./fastenerChecks";
 import { carriedGroups, findHolds, type MeshLookup } from "./holds";
-import { completeChecks } from "./completeChecks";
+import { completeSteps } from "./completeChecks";
 import { holdChecks } from "./holdChecks";
 import { linkChecks } from "./linkChecks";
 import { stashSweep, sweepChecks, type SweepInputs } from "./sweepChecks";
@@ -35,6 +35,7 @@ import type { SettingValue } from "../mfg/types";
 import { hexBody, hexPockets, type Hexagon } from "../mfg/dfa";
 import { moveOutIdeas } from "./fixIdeas";
 import { cylEnd, cylMid, lineDistance, partCylinders } from "../analysis/fits/geometry";
+import { runSteps } from "./slices";
 
 export type CheckCategory =
   | "brief"
@@ -271,21 +272,34 @@ export interface ReportInputs {
  */
 const ALONE = {
   gears: gearChecks,
-  fasteners: fastenerChecks,
+  fasteners: (model: Model) => runSteps(fastenerSteps(model)),
   links: linkChecks,
   sheets: sheetChecks,
   chains: chainChecks,
   machine: (model: Model) => (model.machine ? machineChecks(model.machine, model.options) : []),
 };
 type Alone = keyof typeof ALONE;
+/**
+ * Families worked out a piece at a time: in one go each was a stop on a large assembly (the robot dog's fasteners,
+ * 20 to 40 ms after every drag let go on dan's PC).
+ */
+const STEPPED: Partial<Record<Alone, (model: Model) => Generator<void, CheckItem[]>>> = {
+  fasteners: fastenerSteps,
+  machine: function* (model) {
+    return model.machine ? yield* machineSteps(model.machine, model.options) : [];
+  },
+};
 const ahead = new WeakMap<Model, Partial<Record<Alone, CheckItem[]>>>();
 
-function alone(model: Model, family: Alone): CheckItem[] {
+function* alone(model: Model, family: Alone): Generator<void, CheckItem[]> {
   const kept = ahead.get(model);
   const items = kept?.[family];
-  if (!kept || !items) return ALONE[family](model);
-  delete kept[family];
-  return items;
+  if (kept && items) {
+    delete kept[family];
+    return items;
+  }
+  const stepped = STEPPED[family];
+  return stepped ? yield* stepped(model) : ALONE[family](model);
 }
 
 /**
@@ -298,7 +312,19 @@ export function* reportAhead(model: Model): Generator<void, void> {
   for (const family of Object.keys(ALONE) as Alone[]) {
     if (ahead.get(model) !== kept) return;
     try {
-      kept[family] = ALONE[family](model);
+      const stepped = STEPPED[family];
+      if (!stepped) kept[family] = ALONE[family](model);
+      else
+        for (const work = stepped(model); ; ) {
+          const step = work.next();
+          if (step.done) {
+            kept[family] = step.value;
+            break;
+          }
+          yield;
+          // (the report was put together meanwhile: it worked this family out itself)
+          if (ahead.get(model) !== kept) return;
+        }
     } catch {
       // the report meets the same failure where it always did
     }
@@ -334,6 +360,14 @@ export function* reportSteps(model: Model, inputs: ReportInputs = {}): Generator
     spent += performance.now() - at;
     yield;
     at = performance.now();
+  };
+  /** a family of checks that comes a piece at a time, the page's turns between the pieces not counted as its */
+  const paced = function* <T>(work: Generator<void, T>): Generator<void, T> {
+    for (;;) {
+      const step = work.next();
+      if (step.done) return step.value;
+      yield* breath();
+    }
   };
   const items: CheckItem[] = [];
   const label = (id: string) => partsById.get(id)?.label ?? id;
@@ -629,17 +663,17 @@ export function* reportSteps(model: Model, inputs: ReportInputs = {}): Generator
     }
   }
   yield* breath();
-  items.push(...alone(model, "gears"));
+  items.push(...(yield* paced(alone(model, "gears"))));
   yield* breath();
-  items.push(...alone(model, "fasteners"));
+  items.push(...(yield* paced(alone(model, "fasteners"))));
   yield* breath();
   // a part given its real mass (a hollow frame modelled solid) weighs that, wherever weight matters
   const volumeOf = (p: EvalPart) => massVolume(p, geom(p.hash)?.volume, materialDensity(p.material));
   items.push(...holdChecks(model, holds, kernel, volumeOf));
   yield* breath();
-  items.push(...completeChecks(model, holds, kernel, inputs.mesh));
+  items.push(...(yield* paced(completeSteps(model, holds, kernel, inputs.mesh))));
   yield* breath();
-  items.push(...alone(model, "links"));
+  items.push(...(yield* paced(alone(model, "links"))));
   if (kernel && inputs.mesh) {
     const sweep = { model, holds, kernel, mesh: inputs.mesh, ignore: contactPairs(model) };
     if (typeof inputs.sweepLater === "function") inputs.sweepLater(sweep);
@@ -655,8 +689,8 @@ export function* reportSteps(model: Model, inputs: ReportInputs = {}): Generator
   }
   if (inputs.mesh && model.parts.some((p) => p.oring)) items.push(...oringChecks(model, holds, inputs.mesh));
   if (model.machine?.roundBelts?.length) items.push(...roundBeltChecks(model, holds, kernel && inputs.mesh ? gravityHolds(model, holds, kernel, inputs.mesh, volumeOf).pulls : []));
-  items.push(...alone(model, "sheets"));
-  items.push(...alone(model, "chains"));
+  items.push(...(yield* paced(alone(model, "sheets"))));
+  items.push(...(yield* paced(alone(model, "chains"))));
   yield* breath();
   items.push(
     ...uciChecks(
@@ -669,7 +703,8 @@ export function* reportSteps(model: Model, inputs: ReportInputs = {}): Generator
     ),
   );
   yield* breath();
-  items.push(...alone(model, "machine"));
+  items.push(...(yield* paced(alone(model, "machine"))));
+  yield* breath();
   // (what was worked out ahead and not asked for is not kept for a second report)
   ahead.delete(model);
 

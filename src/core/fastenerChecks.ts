@@ -14,6 +14,7 @@ import { materialRecord } from "../library/materialDb";
 import { isPrinted } from "../library/materials";
 import { fmtNum } from "../lang/values";
 import { holeSizes, optNum } from "./options";
+import { every, runSteps } from "./slices";
 
 const MOTOR_KINDS = new Set(["gearmotor", "stepper", "servo", "bldc"]);
 const instanceOf = (p: EvalPart) => p.id.split(".")[0];
@@ -131,13 +132,25 @@ const what = (p: EvalPart) => p.name;
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 export function fastenerChecks(model: Model): CheckItem[] {
+  return runSteps(fastenerSteps(model));
+}
+
+/**
+ * fastenerChecks a few milliseconds at a time, for a page that draws between them (the report after an edit): every
+ * screw is looked for along every hole, which on the robot dog was 20 to 40 ms in one go on dan's PC.
+ */
+export function* fastenerSteps(model: Model): Generator<void, CheckItem[]> {
+  const due = every(3);
   const out: CheckItem[] = [];
   const screws = model.parts.filter((p) => p.fastener && p.libKind === "screw" && !p.hidden && p.fastener.head !== "set");
   const motorNames = new Set((model.machine?.components ?? []).filter((c) => MOTOR_KINDS.has(c.kind)).map((c) => c.name));
   if (!screws.length && !motorNames.size) return out;
 
   const holes: Cyl[] = [];
-  for (const p of model.parts) if (!p.hidden && !p.fastener) for (const c of partCylinders(p)) if (c.side === "hole") holes.push(c);
+  for (const p of model.parts) {
+    if (!p.hidden && !p.fastener) for (const c of partCylinders(p)) if (c.side === "hole") holes.push(c);
+    if (due()) yield;
+  }
   const allHoles: Holes = { list: holes, mids: holes.map(cylMid), instances: holes.map((h) => instanceOf(h.part)) };
 
   // grouped so a pattern of identical screws gives one line
@@ -160,6 +173,7 @@ export function fastenerChecks(model: Model): CheckItem[] {
   let ok = 0;
 
   for (const s of screws) {
+    if (due()) yield;
     const f = s.fastener!;
     const shank = partCylinders(s).find((c) => c.role === "screw");
     if (!shank?.thread) continue;

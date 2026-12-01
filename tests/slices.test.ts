@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { awaiting, inSlices, pacer, sliceAfter, workWaiting } from "../src/core/slices";
+import { awaiting, breathe, every, inSlices, pacer, runSteps, sliceAfter, workWaiting } from "../src/core/slices";
 
 // Work done a few milliseconds at a time, so the page can draw and answer in between.
 
@@ -97,6 +97,63 @@ describe("a few larger steps, paced", () => {
     setTimeout(() => (turned = true), 0);
     await pace.pause();
     expect(turned).toBe(false);
+  });
+});
+
+describe("the page's own turn", () => {
+  it("is not taken to be slow for another piece of work's slices run in it", async () => {
+    // another job, 30 ms a slice: its next slice runs while this one waits for the page
+    const other = inSlices(count(3, 30), () => true, 1);
+    await breathe();
+    // so ten milliseconds of steps are a stretch to pause after, as on a page that answers at once (taken for the
+    // page's own, the other job's 30 ms let these grow to 15)
+    const pace = pacer(10);
+    pace.step(() => spin(12));
+    let turned = false;
+    setTimeout(() => (turned = true), 0);
+    await pace.pause();
+    expect(turned).toBe(true);
+    expect(await other).toBe(3);
+  });
+
+  it("grows a pacer's stretches no further than it is told", async () => {
+    // a slow turn of the page: something of its own runs 60 ms in it
+    setTimeout(() => spin(60), 0);
+    await breathe();
+    const grown = pacer(10);
+    grown.step(() => spin(14));
+    let turned = false;
+    setTimeout(() => (turned = true), 0);
+    await grown.pause();
+    // (half the page's turn, 30 ms, is the stretch it may take)
+    expect(turned).toBe(false);
+    setTimeout(() => spin(60), 0);
+    await breathe();
+    const capped = pacer(10, 12);
+    capped.step(() => spin(14));
+    turned = false;
+    setTimeout(() => (turned = true), 0);
+    await capped.pause();
+    expect(turned).toBe(true);
+  });
+});
+
+describe("a long loop's yields", () => {
+  it("come once every few milliseconds of the loop's own work, the time it was left for not counted", () => {
+    const due = every(5);
+    expect(due()).toBe(false);
+    spin(6);
+    expect(due()).toBe(true);
+    // left for a while: the count starts again where it is taken up
+    spin(8);
+    expect(due()).toBe(false);
+    expect(due()).toBe(false);
+    spin(6);
+    expect(due()).toBe(true);
+  });
+
+  it("and the work, run to its end at once, gives the same answer", () => {
+    expect(runSteps(count(50))).toBe(50);
   });
 });
 

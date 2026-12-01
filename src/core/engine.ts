@@ -12,7 +12,7 @@ import type { Interference, ChecksResult } from "../kernel/protocol";
 import { hasDetail, stableStringify, type V3 } from "../kernel/recipe";
 import { displayBuilt, hasThreads } from "../kernel/threadMarks";
 import { assembleReport, buildChecksRequest, reportAhead, reportSteps, type CheckItem, type CheckReport } from "./checks";
-import { composeReport, registerReportPass, type ReportContext } from "./reportPasses";
+import { composeReport, composeSteps, registerReportPass, type ReportContext } from "./reportPasses";
 import { during } from "../app/stalls";
 import { prepareFits } from "../analysis/fits/report";
 import { motionOfPart, prepareHolds } from "./holds";
@@ -845,6 +845,10 @@ async function runPipeline(rev: number, src: string, model: Model, parsed: Retur
   }
   if (get().rev !== rev) return;
   const tKernel = performance.now();
+  // the page reads the kernel's answer in a turn of its own (on the robot dog 20 ms and more): the report starts in
+  // the next one, or the two were one stop (60 ms, then the report's first slice)
+  await breathe();
+  if (get().rev !== rev) return;
   lastKernel = result;
   if (probes.length) {
     if (missing().size) {
@@ -870,7 +874,8 @@ async function runPipeline(rev: number, src: string, model: Model, parsed: Retur
   // to draw and answer between them. On a small design they take no time, and follow each other with no pause.
   //
   // The core itself goes in steps too, one family of checks at a time (on the robot dog it took 65-74 ms in one piece).
-  const pace = pacer(16);
+  // (slices of 10 ms, never more than 20: grown on a slow turn of the page, they were stops of their own)
+  const pace = pacer(10, 20);
   const geoModel = pace.step(() => (result && model.geoQueries.length ? evaluate(src, { parsed, geo: result.geo }) : null));
   const steps = reportSteps(model, { geoModel, kernel: result, buildErrors: get().buildErrors, geom: (h) => meshes.get(h), mesh: meshOf, sweepLater: true });
   let base: CheckReport;
@@ -887,7 +892,16 @@ async function runPipeline(rev: number, src: string, model: Model, parsed: Retur
   if (get().rev !== rev) return;
   const ctx: ReportContext = { model, live: true, rev, buildErrors: get().buildErrors, process, machines, src, refresh: () => setTimeout(refreshReport, 0) };
   reportBase = { report: base, ctx };
-  const report = pace.step(() => composeReport(base, ctx));
+  let report: CheckReport;
+  for (const passes = composeSteps(base, ctx); ; ) {
+    const next = pace.step(() => passes.next());
+    if (next.done) {
+      report = next.value;
+      break;
+    }
+    await pace.pause();
+    if (get().rev !== rev) return;
+  }
   await pace.pause();
   if (get().rev !== rev) return;
   set({

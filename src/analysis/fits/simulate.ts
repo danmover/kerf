@@ -13,6 +13,7 @@ import { centerDistance } from "../../library/gears";
 import { materialRecord } from "../../library/materialDb";
 import { axisDistance, fitsOnAxis, type FitDef, type FitInstance, type FoundFits, type GearPair, type ScrewJoint } from "./detect";
 import type { Cyl } from "./geometry";
+import { every } from "../../core/slices";
 import { calledTolerance, describeScatter, diameterScatter, expansion, onItsSide, positionSigma, scaleScatter, shrinkCompensated, sourceOf, type Scatter, type Source } from "./scatter";
 
 export const SAMPLES = 4000;
@@ -898,7 +899,10 @@ export function* fitWork(found: FoundFits, model: Model, opts: FitOptions = {}):
     outcomes.push(o);
     opts.learned?.push([key, o]);
   };
+  // (answers kept from earlier runs are put together a few milliseconds at a time too: the robot dog's, 17 ms in one go)
+  const due = every(3);
   for (let i = 0; i < found.fits.length; i++) {
+    if (due()) yield;
     const f = found.fits[i];
     const had = recall(plan.fits[i]);
     if (had) {

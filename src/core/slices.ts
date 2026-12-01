@@ -9,15 +9,21 @@ let pageMs = 0;
 let pageAt = -Infinity;
 /** pieces of work that have let the page have its turn and not been given theirs back yet */
 let paused = 0;
+/** how long work done a piece at a time (inSlices, pacer) has run in all, ms */
+let slicedMs = 0;
 
 /** Let the page handle what is waiting for it (input, a frame), then carry on. */
 export function breathe(): Promise<void> {
   const asked = performance.now();
+  const workAt = slicedMs;
   paused++;
   const back = (ok: () => void) => () => {
     paused--;
     pageAt = performance.now();
-    pageMs = pageAt - asked;
+    // the page's own turn, without the pieces of other sliced work that ran in it: counted as the page's, each
+    // piece of work grew its slices on the others' (the checks after a drag let go: fits, holds and the report
+    // each taking up to 50 ms a piece, one after another)
+    pageMs = Math.max(0, pageAt - asked - (slicedMs - workAt));
     ok();
   };
   // on a page a message to ourselves comes back after input and drawing, without the 4 ms a repeated timer is held to
@@ -135,15 +141,18 @@ export async function inSlices<T>(work: Generator<void, T>, wanted: () => boolea
   let budget = budgetMs;
   for (;;) {
     const t0 = performance.now();
-    for (;;) {
-      const step = work.next();
-      if (step.done) return step.value;
-      if (performance.now() - t0 >= budget) break;
+    try {
+      for (;;) {
+        const step = work.next();
+        if (step.done) return step.value;
+        if (performance.now() - t0 >= budget) break;
+      }
+    } finally {
+      slicedMs += performance.now() - t0;
     }
-    const paused = performance.now();
     await breathe();
     if (!wanted()) return null;
-    budget = sliceAfter(performance.now() - paused, budgetMs);
+    budget = sliceAfter(pageMs, budgetMs);
   }
 }
 
@@ -158,7 +167,7 @@ export function sliceAfter(pageMs: number, budgetMs = 6): number {
  * slow: see inSlices). Steps that take no time to speak of run one after another with no pause, since every pause
  * costs a frame on a page that is busy drawing.
  */
-export function pacer(budgetMs = 30): { step<T>(work: () => T): T; pause(): Promise<void> } {
+export function pacer(budgetMs = 30, mostMs = LONGEST_SLICE): { step<T>(work: () => T): T; pause(): Promise<void> } {
   let spent = 0;
   return {
     step(work) {
@@ -166,13 +175,44 @@ export function pacer(budgetMs = 30): { step<T>(work: () => T): T; pause(): Prom
       try {
         return work();
       } finally {
-        spent += performance.now() - t0;
+        const ms = performance.now() - t0;
+        spent += ms;
+        slicedMs += ms;
       }
     },
     async pause() {
-      if (spent < sliceAfter(pageTurn(), budgetMs)) return;
+      if (spent < Math.min(mostMs, sliceAfter(pageTurn(), budgetMs))) return;
       spent = 0;
       await breathe();
     },
+  };
+}
+
+/** Work done a piece at a time, run to its end at once: for whoever wants the whole answer now (a test, a worker). */
+export function runSteps<T>(work: Generator<void, T>): T {
+  for (;;) {
+    const step = work.next();
+    if (step.done) return step.value;
+  }
+}
+
+/**
+ * For a long loop in work done a piece at a time: true once `ms` of the loop's own work has gone by since it last
+ * said so, where the loop yields. A loop of many quick items yields every few milliseconds instead of at each one.
+ * (The time the loop was left for is not counted: the first ask after it yielded starts the count again.)
+ */
+export function every(ms = 3): () => boolean {
+  let at = performance.now();
+  let yielded = false;
+  return () => {
+    const now = performance.now();
+    if (yielded) {
+      yielded = false;
+      at = now;
+      return false;
+    }
+    if (now - at < ms) return false;
+    yielded = true;
+    return true;
   };
 }

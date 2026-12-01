@@ -18,6 +18,7 @@ import { CATALOG, catalogPart } from "../machine/catalog";
 import { THREADS, type ThreadSpec } from "../library/standards";
 import type { CatalogKind, CatalogPart } from "../machine/types";
 import { holeSizes, type ResolvedOptions } from "./options";
+import { every, runSteps } from "./slices";
 
 const instanceOf = (p: EvalPart) => p.id.split(".")[0];
 const listOf = (names: string[]) => {
@@ -398,13 +399,16 @@ export function clearanceSize(d: number, o?: ResolvedOptions): ThreadSpec | unde
 const WOOD_SCREWS = /\bwood\s+screws?\b|\bchipboard\s+screws?\b|\bself-?tapping\s+screws?\b/i;
 const WOODY = /wood|ply|mdf|pine|oak|birch|bamboo|timber|chipboard|particle/i;
 
-function emptyHoleItems(model: Model, kernel?: ChecksResult | null, mesh?: MeshLookup): CheckItem[] {
+/** A piece at a time: every plain hole is looked for along every shank and shaft (the robot dog's, 8 to 27 ms in one go). */
+function* emptyHoleItems(model: Model, kernel?: ChecksResult | null, mesh?: MeshLookup): Generator<void, CheckItem[]> {
+  const due = every(3);
   const out: CheckItem[] = [];
   const parts = model.parts.filter((p) => !p.hidden && !(p.imported && p.imported.kind !== "solid"));
   const box = (p: EvalPart) => (kernel?.boxes?.[p.id] as [V3, V3] | undefined) ?? worldBox(p);
   // round things that could be in a hole: shanks, pins, shafts, bosses, studs
   const fillers = parts.flatMap((p) => cylsOf(p).filter((c) => c.side === "shaft" || c.role === "screw").map((c) => ({ p, c })));
   for (const p of parts) {
+    if (due()) yield;
     if (p.kind !== "part" || p.processNone) continue;
     const empty: { d: number; t: ThreadSpec }[] = [];
     for (const h of cylsOf(p)) {
@@ -528,7 +532,16 @@ function jointItems(model: Model, holds: Holds, kernel?: ChecksResult | null): C
 
 /** The completeness checks. Contacts and boxes come from the kernel; without them the geometry-only parts are skipped. */
 export function completeChecks(model: Model, holds: Holds, kernel?: ChecksResult | null, mesh?: MeshLookup): CheckItem[] {
-  const items = [...undrawnItems(model, holds), ...standInItems(model), ...runItems(model), ...(kernel ? [...emptyHoleItems(model, kernel, mesh), ...jointItems(model, holds, kernel)] : [])];
+  return runSteps(completeSteps(model, holds, kernel, mesh));
+}
+
+/** completeChecks a few milliseconds at a time, for a page that draws between them (the report after an edit). */
+export function* completeSteps(model: Model, holds: Holds, kernel?: ChecksResult | null, mesh?: MeshLookup): Generator<void, CheckItem[]> {
+  const items = [...undrawnItems(model, holds), ...standInItems(model), ...runItems(model)];
+  if (kernel) {
+    yield;
+    items.push(...(yield* emptyHoleItems(model, kernel, mesh)), ...jointItems(model, holds, kernel));
+  }
   const bad = items.filter((i) => i.status === "fail");
   if (!bad.length && model.parts.length > 1)
     items.push({ id: "complete:ok", category: "assembly", status: "pass", title: "Complete: hardware drawn, real parts", detail: "Every joint a held: note names has its hardware drawn, no bought electronics, motors or batteries are stand-in blocks, and the electronics are wired.", basis: "geometry" });

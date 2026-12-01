@@ -10,6 +10,7 @@ import { electricalChecks, motorSupplies } from "./erc";
 import type { MachineData } from "./types";
 import { beltChecks } from "./belts";
 import type { ResolvedOptions } from "../core/options";
+import { runSteps } from "../core/slices";
 
 /** How far a DC gearmotor's stall torque and current scale on its driver's supply (1 for its rated voltage or unknown). */
 function supplyScale(supplies: Map<string, number>, comp: string, specs: Record<string, unknown>): number {
@@ -41,11 +42,18 @@ export function motorStallFor(m: MachineData, supplies = motorSupplies(m)): (com
 }
 
 export function machineChecks(m: MachineData, options?: ResolvedOptions): CheckItem[] {
+  return runSteps(machineSteps(m, options));
+}
+
+/** machineChecks a family at a time, for a page that draws between them (the report after an edit). */
+export function* machineSteps(m: MachineData, options?: ResolvedOptions): Generator<void, CheckItem[]> {
   const out: CheckItem[] = [];
   const supplies = motorSupplies(m);
   const current = motorCurrentFor(m, supplies);
   out.push(...electricalChecks(m, { motorCurrent: current, motorStall: motorStallFor(m, supplies), options }));
+  yield;
   out.push(...circuitChecks(m));
+  yield;
   out.push(...placementItems(m));
   for (const b of m.belts) out.push(...beltChecks(b));
 

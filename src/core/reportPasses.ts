@@ -16,6 +16,7 @@ import { splitItems } from "./splitChecks";
 import { configItems } from "./configs";
 import type { ProcessResult } from "../mfg/types";
 import { during } from "../app/stalls";
+import { runSteps } from "./slices";
 
 export interface ReportContext {
   /** the model the core report was built from */
@@ -65,9 +66,17 @@ export function registerReportPass(id: string, run: ReportPass, order = 0): () =
 
 /** The core report with every pass applied. Fields other than the items and counts are kept. */
 export function composeReport(base: CheckReport, ctx: ReportContext): CheckReport {
+  return runSteps(composeSteps(base, ctx));
+}
+
+/** composeReport a pass at a time, for a page that draws between them (the robot dog's: 18 ms in one go). */
+export function* composeSteps(base: CheckReport, ctx: ReportContext): Generator<void, CheckReport> {
   let items = [...base.items];
   // each pass under its name, so a freeze of the page says which check it was
-  for (const p of passes) items = during(`checks: ${p.id}`, () => p.run(items, ctx));
+  for (const p of passes) {
+    items = during(`checks: ${p.id}`, () => p.run(items, ctx));
+    yield;
+  }
   return { ...base, ...finishReport(items, base.ms) };
 }
 
