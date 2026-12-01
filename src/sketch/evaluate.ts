@@ -11,6 +11,7 @@ import { stableStringify, vscale, vadd } from "../kernel/recipe";
 import { buildProfile, sampleSeg, type CornerSpec } from "./regions";
 import { MAX_UNKNOWNS, SOLVE_MS, budgetMs, firstConflict, solveSketch, type Budget, type ConsKind, type DefConstraint, type SketchDef, type SolveResult } from "./solver";
 import { PLANES, frameOf, isPlane, planeValue, toLocal, toWorld } from "./planes";
+import { MAX_TEXT, MIN_TEXT_SIZE, TEXT_ALIGNS, TEXT_FONTS, missingChars, textExtent, textSegs, textSpec, type TextAlign, type TextFont } from "./text";
 import type { EvalSketch, Frame, SkConstraint, SkCurve, SkPoint, SkStatus } from "./types";
 
 export interface SketchHost {
@@ -75,7 +76,8 @@ type Ent =
   | { kind: "circle"; id: string; c: string }
   | { kind: "arc"; id: string; c: string; a: string; b: string }
   | { kind: "spline"; id: string; pts: string[]; closed: boolean }
-  | { kind: "ellipse"; id: string; c: string };
+  | { kind: "ellipse"; id: string; c: string }
+  | { kind: "text"; id: string; c: string };
 
 const solveCache = new Map<string, { res: SolveResult; culprit: number | null }>();
 /**
@@ -387,6 +389,48 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
           });
           break;
         }
+        if (it.kind === "text") {
+          const o = entityOpts(it, ["size", "font", "align", "angle"]);
+          const words = host.expr(it.args[1], scope);
+          if (typeof words !== "string") host.fail(`text ${it.name} needs its words in quotes, like text ${it.name} = (0, 0), "KERF"; got ${typeName(words)}`, it.args[1].span);
+          const text = words as string;
+          if (!text.trim()) host.fail(`text ${it.name} has no words to draw`, it.args[1].span);
+          if ([...text].length > MAX_TEXT) host.fail(`text ${it.name} is ${[...text].length} characters long; one text draws at most ${MAX_TEXT}`, it.args[1].span);
+          const size = o.size ? num(o.size.value, `text ${it.name}'s size`) : 5;
+          if (!(size >= MIN_TEXT_SIZE)) host.fail(`text ${it.name}'s size is the height of its capital letters, at least ${MIN_TEXT_SIZE} mm; got ${fmtNum(size, 3)}`, o.size!.value.span);
+          const pick = <T extends string>(k: "font" | "align", allowed: readonly T[], dflt: T): T => {
+            if (!o[k]) return dflt;
+            const v = host.expr(o[k].value, scope);
+            if (typeof v !== "string" || !allowed.includes(v as T)) host.fail(`text ${it.name}'s ${k}: should be ${allowed.map((a) => `"${a}"`).join(" or ")}`, o[k].value.span);
+            return v as T;
+          };
+          const font = pick("font", TEXT_FONTS, "sans");
+          const align = pick("align", TEXT_ALIGNS, "center");
+          const angle = o.angle ? num(o.angle.value, `text ${it.name}'s angle`) : 0;
+          const missing = missingChars(text, font);
+          if (missing.length)
+            host.diag(`The ${font} font has no letter for ${missing.map((m) => (m === "\n" ? "a new line (one text is one line)" : `"${m}"`)).join(", ")}; text ${it.name} leaves ${missing.length > 1 ? "them" : "it"} out`, it.args[1].span, "warning");
+          if (![...text].some((ch) => !missing.includes(ch) && ch.trim())) host.fail(`text ${it.name} has no letters the ${font} font can draw`, it.args[1].span);
+          const c = pointArg(it.args[0], it.name, "at");
+          ents.set(it.name, { kind: "text", id: it.name, c });
+          curves.push({
+            id: it.name,
+            kind: "text",
+            construction: it.construction,
+            pts: [c],
+            text,
+            size,
+            font,
+            align,
+            angle,
+            status: "free",
+            span: it.span,
+            argSpans: [it.args[0].span],
+            optSpans: { text: it.args[1].span, ...Object.fromEntries((["size", "font", "align", "angle"] as const).filter((k) => o[k]).map((k) => [k, o[k].value.span])) },
+            optLiteral: { size: o.size ? isLiteral(o.size.value) : true, angle: o.angle ? isLiteral(o.angle.value) : true, text: it.args[1].k === "str" },
+          });
+          break;
+        }
         const a = pointArg(it.args[0], it.name, "start");
         const b = pointArg(it.args[1], it.name, "end");
         const c = pointArg(it.args[2], it.name, "center");
@@ -459,7 +503,7 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
       return n;
     };
     const tie = (k: ConsKind, refs: string[], v?: number) => plan.cons.push({ k, refs, v });
-    const ROLES = { line: ["start", "end"], circle: ["center"], arc: ["start", "end", "center"], ellipse: ["center"] } as const;
+    const ROLES = { line: ["start", "end"], circle: ["center"], arc: ["start", "end", "center"], ellipse: ["center"], text: ["at"] } as const;
     const role = (kind: Exclude<Ent["kind"], "point">, k: number) => (kind === "spline" ? `p${k + 1}` : ROLES[kind][k]);
     const curveOf = (id: string) => curves.find((c) => c.id === id);
 
@@ -479,7 +523,7 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
       for (const e of E) {
         if (e.kind === "point") continue;
         const cid = name(e.id);
-        const src = e.kind === "line" ? [e.a, e.b] : e.kind === "circle" || e.kind === "ellipse" ? [e.c] : e.kind === "spline" ? e.pts : flip ? [e.b, e.a, e.c] : [e.a, e.b, e.c];
+        const src = e.kind === "line" ? [e.a, e.b] : e.kind === "circle" || e.kind === "ellipse" || e.kind === "text" ? [e.c] : e.kind === "spline" ? e.pts : flip ? [e.b, e.a, e.c] : [e.a, e.b, e.c];
         const pts = src.map((pid, k) => {
           const r = role(e.kind, k);
           const hit = map.get(pid);
@@ -505,6 +549,7 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
           from: e.id,
           closed: e.kind === "spline" ? e.closed : undefined,
           ...(e.kind === "ellipse" && orig ? { rx: orig.rx, ry: orig.ry, angle: turn(orig.angle ?? 0) } : {}),
+          ...(e.kind === "text" && orig ? { text: orig.text, size: orig.size, font: orig.font, align: orig.align, angle: turn(orig.angle ?? 0) } : {}),
         });
         if (e.kind === "circle") tie("equal_radius", [e.id, cid]);
       }
@@ -522,6 +567,8 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
       if (axis.kind !== "line") bad(`about: should be a line, got ${axis.kind} ${axis.id}`, o.value.span);
       const ax = axis as Extract<Ent, { kind: "line" }>;
       if (E.some((e) => e.id === ax.id)) bad(`${ax.id} is the line it mirrors across, so it can't be one of the copies`);
+      const words = E.find((e) => e.kind === "text");
+      if (words) bad(`${words.id} is text, and mirrored letters read backwards; copy it with pattern, or add another text`);
       optIds.about = [ax.id];
       const a = xy(ax.a);
       const b = xy(ax.b);
@@ -543,7 +590,7 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
       if (around) {
         for (const o of ["count2", "step2"]) if (opt.has(o)) bad(`${o}: makes a grid, so it goes with step:, not around:`, opt.get(o)!.nameSpan);
         const c = entOf(around.value);
-        const cp = c.kind === "point" ? c.id : c.kind === "circle" || c.kind === "arc" || c.kind === "ellipse" ? c.c : bad(`around: should be a point (or a circle, for its centre), got ${c.kind} ${c.id}`, around.value.span);
+        const cp = c.kind === "point" ? c.id : c.kind === "circle" || c.kind === "arc" || c.kind === "ellipse" || c.kind === "text" ? c.c : bad(`around: should be a point (or a circle, for its centre), got ${c.kind} ${c.id}`, around.value.span);
         optIds.around = [c.id];
         const total = opt.has("angle") ? numOpt(opt.get("angle")!, "angle:") : 360;
         if (!(Math.abs(total) > 1e-9 && Math.abs(total) <= 360 + 1e-9)) bad("angle: is how far round the copies spread, between -360 and 360 degrees, and not 0", opt.get("angle")!.value.span);
@@ -603,7 +650,7 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
         c.id,
         c.kind === "line"
           ? { kind: "line", id: c.id, a: c.pts[0], b: c.pts[1] }
-          : c.kind === "circle" || c.kind === "ellipse"
+          : c.kind === "circle" || c.kind === "ellipse" || c.kind === "text"
             ? { kind: c.kind, id: c.id, c: c.pts[0] }
             : c.kind === "spline"
               ? { kind: "spline", id: c.id, pts: c.pts, closed: !!c.closed }
@@ -611,7 +658,22 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
       );
       if (c.kind === "circle") radii.set(c.id, c.r!);
       if (c.rigid) rigidArcs.add(c.id);
-      curves.push({ id: c.id, kind: c.kind, construction: c.construction, pts: c.pts, r: c.r, closed: c.closed, rx: c.rx, ry: c.ry, angle: c.angle, status: "free", span: it.span, argSpans: [], derived: index });
+      curves.push({
+        id: c.id,
+        kind: c.kind,
+        construction: c.construction,
+        pts: c.pts,
+        r: c.r,
+        closed: c.closed,
+        rx: c.rx,
+        ry: c.ry,
+        angle: c.angle,
+        ...(c.kind === "text" ? { text: c.text, size: c.size, font: c.font, align: c.align } : {}),
+        status: "free",
+        span: it.span,
+        argSpans: [],
+        derived: index,
+      });
       made.push(c.id);
     }
     for (const c of plan.cons) defCons.push({ kind: c.k, refs: c.refs, value: c.v, src: index });
@@ -632,7 +694,23 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
 
   type Plan = {
     points: { id: string; xy: V2; owner?: string; named?: boolean }[];
-    curves: { id: string; kind: SkCurve["kind"]; pts: string[]; construction: boolean; r?: number; rigid?: boolean; from: string; closed?: boolean; rx?: number; ry?: number; angle?: number }[];
+    curves: {
+      id: string;
+      kind: SkCurve["kind"];
+      pts: string[];
+      construction: boolean;
+      r?: number;
+      rigid?: boolean;
+      from: string;
+      closed?: boolean;
+      rx?: number;
+      ry?: number;
+      angle?: number;
+      text?: string;
+      size?: number;
+      font?: TextFont;
+      align?: TextAlign;
+    }[];
     aliases: [string, string][];
     cons: { k: ConsKind; refs: string[]; v?: number }[];
   };
@@ -659,8 +737,8 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
     const { bad, xy, construction, unique, tie, plan } = K;
     if (!(Math.abs(d) > 1e-9)) bad("by: can't be 0", by.value.span);
     if (E.some((e) => e.kind === "point")) bad("offsets lines, arcs and circles, not points");
-    const curved = E.find((e) => e.kind === "spline" || e.kind === "ellipse");
-    if (curved) bad(`offsets lines, arcs and circles; ${curved.id} is a${curved.kind === "ellipse" ? "n" : ""} ${curved.kind}, which can't be offset yet`);
+    const curved = E.find((e) => e.kind === "spline" || e.kind === "ellipse" || e.kind === "text");
+    if (curved) bad(`offsets lines, arcs and circles; ${curved.id} is ${curved.kind === "ellipse" ? "an ellipse" : curved.kind === "text" ? "text" : "a spline"}, which can't be offset yet`);
     if (E.some((e) => e.kind === "circle")) {
       if (E.length > 1) bad("offsets one circle on its own, or one chain of lines and arcs");
       const c = E[0] as Extract<Ent, { kind: "circle" }>;
@@ -958,7 +1036,7 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
           const c = p === a ? b : a;
           if (c.kind === "line") add("on_line", [p.id, c.id]);
           else if (isCirc(c)) add("on_circle", [p.id, c.id]);
-          else bad(`puts a point on a line, circle or arc; to join ${c.id}, name one of its points (${c.kind === "spline" ? `${c.id}.start, ${c.id}.end or ${c.id}.p2` : `${c.id}.center`})`);
+          else bad(`puts a point on a line, circle or arc; to join ${c.id}, name one of its points (${c.kind === "spline" ? `${c.id}.start, ${c.id}.end or ${c.id}.p2` : c.kind === "text" ? `${c.id}.at` : `${c.id}.center`})`);
         }
         break;
       }
@@ -999,6 +1077,7 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
         const [a, b] = E;
         if (a.kind === "point" || b.kind === "point") bad("takes curves, not points");
         if (a.kind === "line" && b.kind === "line") bad("needs a circle or arc; two lines cannot be tangent");
+        if (a.kind === "text" || b.kind === "text") bad("works between lines, circles and arcs, not text");
         if (a.kind === "spline" || b.kind === "spline" || a.kind === "ellipse" || b.kind === "ellipse") bad(`works between lines, circles and arcs; a spline already runs smoothly through its points`);
         add("tangent", [a.id, b.id]);
         break;
@@ -1039,9 +1118,9 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
         else if (isCirc(a) && isCirc(b)) add("distance", [centerOf(a), centerOf(b)], value);
         else if (isCirc(a) && b.kind === "line") add("distance_pl", [centerOf(a), b.id], value);
         else if (a.kind === "line" && isCirc(b)) add("distance_pl", [centerOf(b), a.id], value);
-        else if (a.kind === "ellipse" || b.kind === "ellipse") {
-          // from an ellipse's centre
-          const pid = (e: Ent) => (e.kind === "ellipse" || isCirc(e) ? e.c : e.kind === "point" ? e.id : null);
+        else if (a.kind === "ellipse" || b.kind === "ellipse" || a.kind === "text" || b.kind === "text") {
+          // from an ellipse's centre, or the point a text stands at
+          const pid = (e: Ent) => (e.kind === "ellipse" || e.kind === "text" || isCirc(e) ? e.c : e.kind === "point" ? e.id : null);
           const [pa, pb] = [pid(a), pid(b)];
           if (pa && pb) add("distance", [pa, pb], value);
           else if (pa && b.kind === "line") add("distance_pl", [pa, b.id], value);
@@ -1060,7 +1139,7 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
           pb = l.b;
         } else {
           need(2);
-          const ids = E.map((e) => (e.kind === "point" ? e.id : isCirc(e) || e.kind === "ellipse" ? e.c : bad("measures between points (or circle and ellipse centres)")));
+          const ids = E.map((e) => (e.kind === "point" ? e.id : isCirc(e) || e.kind === "ellipse" || e.kind === "text" ? e.c : bad("measures between points (or circle and ellipse centres)")));
           pa = ids[0];
           pb = ids[1];
         }
@@ -1209,6 +1288,7 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
     {
       splines: solid.filter((c) => c.kind === "spline").map((c) => ({ id: c.id, pts: c.pts, closed: !!c.closed })),
       ellipses: solid.filter((c) => c.kind === "ellipse").map((c) => ({ id: c.id, c: c.pts[0], rx: c.rx!, ry: c.ry!, rot: c.angle ?? 0 })),
+      texts: solid.filter((c) => c.kind === "text").map((c) => ({ id: c.id, loops: textSegs(textSpec(c), P(c.pts[0])) })),
     },
   );
   for (const issue of profile.cornerIssues) host.diag(issue.message, cons[issue.src].span, "error");
@@ -1250,6 +1330,9 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
       fields[c.id] = new Obj({ center: W(P(c.pts[0])), r: c.r!, d: 2 * c.r! }, "sketch circle", `${s.name}.${c.id}`);
     } else if (c.kind === "ellipse") {
       fields[c.id] = new Obj({ center: W(P(c.pts[0])), rx: c.rx!, ry: c.ry!, angle: c.angle ?? 0 }, "sketch ellipse", `${s.name}.${c.id}`);
+    } else if (c.kind === "text") {
+      const ext = textExtent(textSpec(c));
+      fields[c.id] = new Obj({ at: W(P(c.pts[0])), text: c.text!, size: c.size!, width: ext.width, height: ext.height, angle: c.angle ?? 0 }, "sketch text", `${s.name}.${c.id}`);
     } else if (c.kind === "spline") {
       const ps = c.pts.map(P);
       fields[c.id] = new Obj(
@@ -1268,6 +1351,8 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
     frame,
     regions: profile.regions,
     regionCurves: profile.fills.map((f) => f.curves ?? []),
+    holeRegions: profile.holeRegions,
+    holeRegionCurves: profile.holeFills.map((f) => f.curves ?? []),
     profileError: profile.error?.message,
     solved: res.ok,
     message,

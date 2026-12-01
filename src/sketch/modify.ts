@@ -8,6 +8,7 @@
 
 import type { V2 } from "../kernel/recipe";
 import { sampleEllipse, splinePolyline } from "./curves";
+import { textOutlines, textSpec } from "./text";
 import { applyChanges, bodyInsertAt, deleteSelection, fmt, fmtPt, lineEnd, lineSpan, nextName, PREFIX, takenNames, type Change } from "./edits";
 import type { EvalSketch, SkConstraint, SkCurve } from "./types";
 
@@ -22,11 +23,16 @@ const pos = (sk: EvalSketch, id: string): V2 => {
   return p ? [p.x, p.y] : [0, 0];
 };
 
-/** Splines and ellipses: drawn through their points or round their axes, not trimmed, extended or offset. */
-export const smoothCurve = (c: SkCurve) => c.kind === "spline" || c.kind === "ellipse";
+/**
+ * Splines, ellipses and text: drawn through their points, round their axes or as letters; not trimmed, extended or
+ * offset.
+ */
+export const smoothCurve = (c: SkCurve) => c.kind === "spline" || c.kind === "ellipse" || c.kind === "text";
 
-/** A spline's or an ellipse's outline as short straight pieces, for finding where other curves cross it. */
+/** A spline's, an ellipse's or a text's outline as short straight pieces, for finding where other curves cross it. */
 function outlineSegments(sk: EvalSketch, c: SkCurve): Geo[] {
+  if (c.kind === "text")
+    return textOutlines(textSpec(c), pos(sk, c.pts[0])).flatMap((loop) => loop.slice(1).map((b, i): Geo => ({ kind: "line", a: loop[i], b })));
   const poly =
     c.kind === "spline" ? splinePolyline(c.pts.map((id) => pos(sk, id)), !!c.closed) : [...sampleEllipse({ c: pos(sk, c.pts[0]), rx: c.rx ?? 1, ry: c.ry ?? 1, rot: c.angle ?? 0 }, 180)];
   const loop = c.kind === "ellipse" || !!c.closed;
@@ -157,7 +163,7 @@ export function cutsOn(sk: EvalSketch, id: string): Cut[] {
       let t = paramOf(g, p);
       // arcs: before the start reads as a large parameter; the editor wants the nearer way round
       if (g.kind === "arc" && t > 1 && t - 1 > TAU / g.sweep - t) t -= TAU / g.sweep;
-      const ends = o.kind === "circle" || o.kind === "ellipse" || (o.kind === "spline" && o.closed) ? [] : [0, 1].map((k) => ({ name: `${o.id}.${k ? "end" : "start"}`, at: pos(sk, o.kind === "spline" ? o.pts[k ? o.pts.length - 1 : 0] : o.pts[k]) }));
+      const ends = o.kind === "circle" || o.kind === "ellipse" || o.kind === "text" || (o.kind === "spline" && o.closed) ? [] : [0, 1].map((k) => ({ name: `${o.id}.${k ? "end" : "start"}`, at: pos(sk, o.kind === "spline" ? o.pts[k ? o.pts.length - 1 : 0] : o.pts[k]) }));
       const land = ends.find((e) => Math.hypot(e.at[0] - p[0], e.at[1] - p[1]) < 1e-6 * size);
       out.push({ t, p, with: o.id, at: land?.name });
     }
@@ -313,7 +319,9 @@ const editable = (c: SkCurve | undefined): string | null =>
       : c.derived !== undefined
         ? `${c.id} is a copy made by a mirror, pattern or offset; trim the original, or delete the copy`
         : smoothCurve(c)
-          ? `${c.id} is a${c.kind === "ellipse" ? "n" : ""} ${c.kind}; trim and extend work on lines, arcs and circles (move its points to reshape it)`
+          ? c.kind === "text"
+            ? `${c.id} is text; trim and extend work on lines, arcs and circles (change its words or size in the panel)`
+            : `${c.id} is a${c.kind === "ellipse" ? "n" : ""} ${c.kind}; trim and extend work on lines, arcs and circles (move its points to reshape it)`
           : null;
 
 /** Trim the piece of curve `id` a click at p is on, back to the crossings either side of it (the whole curve when nothing crosses it). */

@@ -49,6 +49,9 @@ export function fillAt(fills: readonly Fill[], p: V2): number {
 /** The region with this curve along its outline. */
 export const fillOf = (fills: readonly Fill[], curve: string) => fills.findIndex((f) => f.curves?.includes(curve));
 
+/** Every closed face of a profile: its regions, then the faces in their holes, which are named and picked alike. */
+export const facesOf = (p: { fills: readonly Fill[]; holeFills?: readonly Fill[] }): Fill[] => [...p.fills, ...(p.holeFills ?? [])];
+
 /**
  * Where a region's arrow stands: the middle of its area when that is inside it, else `fallback` (where it was
  * clicked).

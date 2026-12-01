@@ -28,7 +28,7 @@ function profileOf(v: Value | undefined, ctx: CallCtx, fname: string): SketchGeo
 
 /**
  * The regions `region:` names, by a curve along each one's outline (`s1.l1`, a list of them, or a curve's name as
- * text); all of them when it is not given.
+ * text); all of them when it is not given. A face in a hole (a circle inside an outline) is named the same way.
  */
 function pickRegions(a: Args, g: SketchGeom, fname: string): SketchGeom {
   if (!a.has("region")) return g;
@@ -42,13 +42,14 @@ function pickRegions(a: Args, g: SketchGeom, fname: string): SketchGeom {
     if (label?.startsWith(`${g.name}.`)) return label.slice(g.name.length + 1);
     return ctx.error(`${fname}(): region: should be a curve of sketch ${g.name} along the outline to use, like ${g.name}.l1 (got ${label ?? typeName(x as Value)})`);
   });
-  const curves = g.regionCurves ?? [];
+  const regions = [...g.regions, ...(g.holeRegions ?? [])];
+  const curves = [...(g.regionCurves ?? g.regions.map(() => [])), ...(g.holeRegionCurves ?? [])];
   for (const id of ids)
     if (!curves.some((cs) => cs.includes(id)))
-      ctx.error(`${fname}(): ${g.name}.${id} is not along the outline of a closed region of ${g.name}. Name a curve on the region's outside edge (not a hole's), of a loop that closes.`);
-  const keep = g.regions.filter((_, i) => ids.some((id) => curves[i]?.includes(id)));
+      ctx.error(`${fname}(): ${g.name}.${id} is not along the outline of a closed region of ${g.name}. Name a curve on the region's outside edge, of a loop that closes.`);
+  const keep = regions.filter((_, i) => ids.some((id) => curves[i]?.includes(id)));
   const extent = keep.flatMap((r) => [...r.outer, ...r.holes.flat()]).flatMap((sg) => sampleSeg(sg, 10));
-  return { ...g, regions: keep, regionCurves: curves.filter((cs) => ids.some((id) => cs.includes(id))), extent };
+  return { ...g, regions: keep, regionCurves: curves.filter((cs) => ids.some((id) => cs.includes(id))), holeRegions: [], holeRegionCurves: [], extent };
 }
 
 const isSketchCall = (pos: Value[], named: Record<string, Value>) => pos[0] instanceof SketchObj || named.profile instanceof SketchObj;
@@ -75,7 +76,7 @@ const extrudeOf = (before: Fn | undefined) =>
     },
     joinDocs(
       before,
-      'extrude(sketch, h, start: 0, symmetric: false, reverse: false, through: false, taper: 0, thin: 0, thin_side: "inside", until: "next", region: sketch.l1) — pushes the sketch\'s closed profile h along the plane\'s normal (negative h or reverse: true goes the other way). symmetric centres it on the plane; through: true makes a cutting tool through everything. taper, thin and until work as in extrude() of a profile: draft on the sides, only a wall along the outline, or up to the next face of the part it is added to or cut from. region: takes only the closed regions with that curve (or any of a list of curves) along their outline; without it every region goes.',
+      'extrude(sketch, h, start: 0, symmetric: false, reverse: false, through: false, taper: 0, thin: 0, thin_side: "inside", until: "next", region: sketch.l1) — pushes the sketch\'s closed profile h along the plane\'s normal (negative h or reverse: true goes the other way). symmetric centres it on the plane; through: true makes a cutting tool through everything. taper, thin and until work as in extrude() of a profile: draft on the sides, only a wall along the outline, or up to the next face of the part it is added to or cut from. region: takes only the closed regions with that curve (or any of a list of curves) along their outline, a circle inside an outline (the plug for its hole) too; without it every region goes, holes left open.',
 
     ),
   );

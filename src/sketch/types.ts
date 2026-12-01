@@ -5,6 +5,7 @@ import type { Span } from "../lang/ast";
 import type { ProfileRegion, V2, V3 } from "../kernel/recipe";
 import type { PointFreedom, SketchDef } from "./solver";
 import type { Profile } from "./regions";
+import type { TextAlign, TextFont } from "./text";
 
 /** A sketch plane: origin and right-handed axes (u across, v up, n out of the plane). */
 export interface Frame {
@@ -42,19 +43,30 @@ export interface SkPoint {
 
 export interface SkCurve {
   id: string;
-  kind: "line" | "circle" | "arc" | "spline" | "ellipse";
+  kind: "line" | "circle" | "arc" | "spline" | "ellipse" | "text";
   construction: boolean;
-  /** line: [start, end]; circle: [center]; arc: [start, end, center]; spline: the points it passes through, in order; ellipse: [center] */
+  /**
+   * line: [start, end]; circle: [center]; arc: [start, end, center]; spline: the points it passes through, in order;
+   * ellipse: [center]; text: [at]
+   */
   pts: string[];
   /** a spline that runs back round to its first point */
   closed?: boolean;
-  /** ellipse: its radii along its own axes and the turn of the rx axis (degrees counter-clockwise) */
+  /** ellipse: its radii along its own axes and the turn of the rx axis (degrees counter-clockwise); text: its turn */
   rx?: number;
   ry?: number;
   angle?: number;
-  /** ellipse: where rx:, ry: and angle: are written, and whether each is a plain number the editor may rewrite */
-  optSpans?: Partial<Record<"rx" | "ry" | "angle" | "closed", Span>>;
-  optLiteral?: Partial<Record<"rx" | "ry" | "angle", boolean>>;
+  /** text: what it says, the height of its capitals (mm), its font and which end of it stands at its point */
+  text?: string;
+  size?: number;
+  font?: TextFont;
+  align?: TextAlign;
+  /**
+   * ellipse and text: where each option (and a text's words) is written, and whether each is a plain number the
+   * editor may rewrite
+   */
+  optSpans?: Partial<Record<"rx" | "ry" | "angle" | "closed" | "size" | "font" | "align" | "text", Span>>;
+  optLiteral?: Partial<Record<"rx" | "ry" | "angle" | "size" | "text", boolean>>;
   /** circle radius (solved) */
   r?: number;
   status: SkStatus;
@@ -136,6 +148,9 @@ export interface SketchGeom {
   regions: ProfileRegion[];
   /** the curves along each region's outline (not its holes), to pick regions by */
   regionCurves?: string[][];
+  /** the faces in the regions' holes, left out unless picked (region: s.c1), and the curves along their outlines */
+  holeRegions?: ProfileRegion[];
+  holeRegionCurves?: string[][];
   profileError?: string;
   solved: boolean;
   message?: string;

@@ -5,6 +5,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { reduceMotionNow } from "../../app/motion";
+import { textOutlines } from "../../sketch/text";
 
 type V = [number, number, number];
 
@@ -551,6 +552,14 @@ Object.assign(SCENES, {
   "sk.slot": sketch((t, c) => [drawn("M56 38 H 112 A 14 14 0 0 1 112 66 H 56 A 14 14 0 0 1 56 38 Z", t, c), dots([[56, 52], [112, 52]], c)]),
   "sk.polygon": sketch((t, c) => [drawn(Array.from({ length: 7 }, (_, i) => `${i ? "L" : "M"}${(84 + 32 * Math.cos((i * Math.PI) / 3)).toFixed(1)} ${(52 + 32 * Math.sin((i * Math.PI) / 3)).toFixed(1)}`).join(" "), t, c), dots([[84, 52]], c)]),
   "sk.point": sketch((t, c) => [dots([[50, 40], [84, 62], [118, 34]].slice(0, Math.max(1, Math.ceil(act(t) * 3))) as [number, number][], c)]),
+  "sk.text": sketch((t, c) => {
+    // the letters typed one by one, from where the click was
+    const words = "KERF".slice(0, Math.max(1, Math.ceil(act(t) * 4)));
+    const loops = textOutlines({ text: words, size: 30, font: "sans", align: "left", angle: 0 }, [34, 0], 4);
+    const d = loops.map((l) => l.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(1)} ${(52 - p[1]).toFixed(1)}`).join(" ") + " Z").join(" ");
+    const end = Math.max(...loops.flat().map((p) => p[0])) + 5;
+    return [{ k: "path", d, stroke: c.line, width: 1.4 }, { k: "path", d: `M${end.toFixed(1)} 34 V 70`, stroke: c.accent, width: 1.4, alpha: act(t) < 1 ? 1 : 0.4 }, dots([[34, 52]], c)];
+  }),
   "sk.dimension": sketch((t, c) => [drawn("M40 60 H 128", 1, c, { part: 1 }), drawn("M40 42 V 56 M128 42 V 56 M44 46 H 124 M44 46 l5 -3 M44 46 l5 3 M124 46 l-5 -3 M124 46 l-5 3", t, c, { stroke: c.accent, width: 1.2 })]),
   "sk.trim": sketch((t, c) => [drawn("M30 52 H 140", 1, c, { part: 1 }), drawn("M84 20 V 52", 1, c, { part: 1 }), { k: "path", d: "M84 52 V 88", stroke: c.cut, width: 1.8, alpha: 1 - act(t) }]),
   "sk.extend": sketch((t, c) => [drawn("M130 20 V 88", 1, c, { part: 1 }), { k: "path", d: `M30 52 H ${lerp(90, 130, act(t))}`, stroke: c.line, width: 1.8 }]),

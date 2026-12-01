@@ -355,8 +355,9 @@ export function layoutGlyphs(sk: EvalSketch, P: Positions, proj: Projector, cent
       return { at: m, n };
     }
     if (curve) {
-      const C = S(P[curve.kind === "circle" ? curve.pts[0] : curve.pts[2]]);
-      return { at: C, n: { x: 0.7, y: -0.7 } };
+      // an arc's centre; the centre of a circle or ellipse, a text's point, a spline's first point
+      const at = P[curve.kind === "arc" ? curve.pts[2] : curve.pts[0]];
+      return at ? { at: S(at), n: { x: 0.7, y: -0.7 } } : null;
     }
     if (P[id]) return { at: S(P[id]), n: { x: 0.7, y: -0.7 } };
     return null;

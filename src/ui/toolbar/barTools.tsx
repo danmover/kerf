@@ -274,6 +274,7 @@ export const TOOL_UI: Record<string, ToolUi> = {
   "sk.slot": sk("slot", T.Slot),
   "sk.polygon": sk("polygon", T.Polygon),
   "sk.point": sk("point", T.Point),
+  "sk.text": sk("text", T.Text),
   "sk.dimension": sk("dimension", T.Dim),
   "sk.trim": sk("trim", T.Trim),
   "sk.extend": sk("extend", T.Extend),

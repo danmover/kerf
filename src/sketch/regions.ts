@@ -28,6 +28,11 @@ export interface ProfileSpline {
   pts: string[];
   closed: boolean;
 }
+/** A text's letters: closed loops already placed, which never cross or touch each other. */
+export interface ProfileText {
+  id: string;
+  loops: Seg2[][];
+}
 export interface ProfileEllipse {
   id: string;
   c: string;
@@ -44,6 +49,8 @@ export interface Loop {
   area: number;
   /** polyline approximation, for containment tests and display */
   poly: V2[];
+  /** the text a letter's loop belongs to: loops of one text are known not to cross or touch */
+  group?: string;
 }
 
 /** A rounded (fillet) or cut (chamfer) corner where two profile lines meet. */
@@ -57,8 +64,17 @@ export interface CornerSpec {
 
 export interface Profile {
   regions: ProfileRegion[];
-  /** loops as polygons, outer boundaries first, for display; with the curves along each outline (as in regions) */
+  /**
+   * loops as polygons, outer boundaries first, for display; with the curves along each outline (as in regions), by
+   * which a region is named. The inside of a text's letter (of an O) has none: the text's name picks its letters.
+   */
   fills: { outer: V2[]; holes: V2[][]; curves?: string[] }[];
+  /**
+   * The faces in the holes (a circle inside an outline, letters cut into a plate): each loop at odd depth less the
+   * loops just inside it. Left out of a whole sketch's profile; extruded when named (region: s.c1).
+   */
+  holeRegions: ProfileRegion[];
+  holeFills: Profile["fills"];
   area: number;
   loops: number;
   error?: { message: string; refs: string[] };
@@ -78,12 +94,13 @@ export function buildProfile(
   arcs: ProfileArc[],
   circles: ProfileCircle[],
   cornerSpecs: CornerSpec[] = [],
-  more: { splines?: ProfileSpline[]; ellipses?: ProfileEllipse[] } = {},
+  more: { splines?: ProfileSpline[]; ellipses?: ProfileEllipse[]; texts?: ProfileText[] } = {},
 ): Profile {
   const splines = more.splines ?? [];
   const ellipses = more.ellipses ?? [];
+  const texts = more.texts ?? [];
   const openSplines = splines.filter((q) => !q.closed);
-  const empty: Profile = { regions: [], fills: [], area: 0, loops: 0, corners: [], cornerIssues: [] };
+  const empty: Profile = { regions: [], fills: [], holeRegions: [], holeFills: [], area: 0, loops: 0, corners: [], cornerIssues: [] };
   // merge points that sit on top of each other into one node
   const ids = Object.keys(points);
   const node = new Map<string, string>();
@@ -156,7 +173,7 @@ export function buildProfile(
   if (firstOpen) {
     const [n, list] = firstOpen;
     const msg = `The profile is open at ${n}: only ${list[0].id} ends there. Close the loop, or make the curve construction geometry.`;
-    if (!edges.length && !circles.length && !ellipses.length && !splines.some((q) => q.closed)) return { ...empty, error: { message: msg, refs: [n, list[0].id] } };
+    if (!edges.length && !circles.length && !ellipses.length && !texts.length && !splines.some((q) => q.closed)) return { ...empty, error: { message: msg, refs: [n, list[0].id] } };
     open = { message: `${openIds.join(", ")} ${openIds.length > 1 ? "are" : "is"} not part of a closed loop and ${openIds.length > 1 ? "are" : "is"} left out of the profile.`, refs: openIds };
   }
   for (const [n, list] of at) {
@@ -234,15 +251,29 @@ export function buildProfile(
       ),
     );
   }
+  for (const t of texts)
+    for (const segs of t.loops) {
+      const L = makeLoop(segs, segs.map(() => t.id));
+      L.group = t.id;
+      loops.push(L);
+    }
   if (!loops.length) return empty;
 
   // crossings, and loops that touch (a solid there would be zero thickness)
   const tol = loops.map((L) => Math.max(1e-4, sag(L)));
+  const boxes = loops.map((L) => bbox(L.poly));
+  const apart = (i: number, j: number, pad: number) => {
+    const a = boxes[i];
+    const b = boxes[j];
+    return a.x1 + pad < b.x0 || b.x1 + pad < a.x0 || a.y1 + pad < b.y0 || b.y1 + pad < a.y0;
+  };
   for (let i = 0; i < loops.length; i++) {
-    const self = selfCrossing(loops[i]);
+    // a text's letters are checked when the font is built in
+    const self = loops[i].group ? null : selfCrossing(loops[i]);
     if (self) return { ...empty, loops: loops.length, error: { message: `The loop through ${loops[i].curves.join(", ")} crosses itself near ${fmt(self)}`, refs: loops[i].curves } };
     if (Math.abs(loops[i].area) < 1e-6) return { ...empty, loops: loops.length, error: { message: `The loop through ${loops[i].curves.join(", ")} encloses no area: its curves lie on top of each other`, refs: loops[i].curves } };
     for (let j = 0; j < i; j++) {
+      if ((loops[i].group && loops[i].group === loops[j].group) || apart(i, j, Math.max(tol[i], tol[j]))) continue;
       const hit = loopsCross(loops[i], loops[j]);
       if (hit) {
         const a = nearestCurve(loops[i], hit);
@@ -258,33 +289,48 @@ export function buildProfile(
     }
   }
 
-  // nesting: depth = number of loops around a loop
+  // nesting: depth = number of loops around a loop; and for a letter's loop, how many of its own text's are round it
   const parent: number[] = loops.map(() => -1);
   const depth: number[] = loops.map(() => 0);
+  const ownDepth: number[] = loops.map(() => 0);
   loops.forEach((L, i) => {
     let best = -1;
+    const [x, y] = L.poly[0];
     loops.forEach((M, j) => {
       if (i === j || Math.abs(M.area) <= Math.abs(L.area)) return;
+      const b = boxes[j];
+      if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) return;
       if (inside(L.poly[0], M.poly)) {
         depth[i]++;
+        if (L.group && M.group === L.group) ownDepth[i]++;
         if (best < 0 || Math.abs(M.area) < Math.abs(loops[best].area)) best = j;
       }
     });
     parent[i] = best;
   });
+  // every loop is a face: less the loops just inside it, by even-odd depth a region or a face in a hole
   const regions: ProfileRegion[] = [];
   const fills: Profile["fills"] = [];
+  const holeRegions: ProfileRegion[] = [];
+  const holeFills: Profile["fills"] = [];
   let area = 0;
   loops.forEach((L, i) => {
-    if (depth[i] % 2) return;
     const holes = loops.filter((_, j) => parent[j] === i && depth[j] === depth[i] + 1);
     const outer = L.area < 0 ? reverseLoop(L) : L;
     const hs = holes.map((h) => (h.area > 0 ? reverseLoop(h) : h));
-    regions.push({ outer: outer.segs, holes: hs.map((h) => h.segs) });
-    fills.push({ outer: outer.poly, holes: hs.map((h) => h.poly), curves: [...new Set(outer.curves)] });
+    const region = { outer: outer.segs, holes: hs.map((h) => h.segs) };
+    // the inside of a letter (of an O) is not named by its text, which names the letters
+    const fill = { outer: outer.poly, holes: hs.map((h) => h.poly), curves: L.group && ownDepth[i] % 2 ? [] : [...new Set(outer.curves)] };
+    if (depth[i] % 2) {
+      holeRegions.push(region);
+      holeFills.push(fill);
+      return;
+    }
+    regions.push(region);
+    fills.push(fill);
     area += Math.abs(L.area) - holes.reduce((s, h) => s + Math.abs(h.area), 0);
   });
-  return { regions, fills, area, loops: loops.length, corners, cornerIssues, open };
+  return { regions, fills, holeRegions, holeFills, area, loops: loops.length, corners, cornerIssues, open };
 }
 
 /** Round or cut the corners of one loop. Consumes the specs it uses from `pending`. */

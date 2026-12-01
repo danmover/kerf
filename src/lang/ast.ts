@@ -177,8 +177,8 @@ export interface ConfigRowNode {
   setsStart: number;
 }
 
-/** Geometry declared in a sketch: points, lines, circles, arcs, splines and ellipses. */
-export type SketchEntityKind = "point" | "line" | "circle" | "arc" | "spline" | "ellipse";
+/** Geometry declared in a sketch: points, lines, circles, arcs, splines, ellipses and text. */
+export type SketchEntityKind = "point" | "line" | "circle" | "arc" | "spline" | "ellipse" | "text";
 
 /** Statements inside a sketch block. */
 export type SketchItem =
@@ -190,11 +190,16 @@ export type SketchItem =
       kind: SketchEntityKind;
       name: string;
       construction: boolean;
-      /** point: [position]; line: [start, end]; circle: [center]; arc: [start, end, center]; spline: its points in order; ellipse: [center] */
+      /**
+       * point: [position]; line: [start, end]; circle: [center]; arc: [start, end, center]; spline: its points in
+       * order; ellipse: [center]; text: [at, the text]
+       */
       args: Expr[];
       /** circle size as written: r: or d: */
       size?: { which: "r" | "d"; value: Expr };
-      /** named options after the points: spline closed:, ellipse rx:, ry:, angle: */
+      /**
+       * named options after the points: spline closed:, ellipse rx:, ry:, angle:, text size:, font:, align:, angle:
+       */
       opts?: { name: string; value: Expr; span: Span; nameSpan: Span }[];
       span: Span;
       nameSpan: Span;

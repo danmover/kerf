@@ -9,7 +9,8 @@ import { useDesign } from "../../core/engine";
 import { commitSource } from "../../app/project";
 import { select } from "../../app/view";
 import { toast } from "../../app/ui";
-import { addFeature, addStatements, deleteSelection, entitiesOf, extrudeExpr, regionRef, setCurveOption, suggestionsFor, toggleConstruction, fmt, type FeatureSpec } from "../../sketch/edits";
+import { addFeature, addStatements, deleteSelection, entitiesOf, extrudeExpr, regionRef, setCurveOption, setTextOptions, suggestionsFor, toggleConstruction, fmt, type FeatureSpec } from "../../sketch/edits";
+import { MIN_TEXT_SIZE, TEXT_ALIGNS, TEXT_FONTS, quoteText } from "../../sketch/text";
 import { MAX_PATTERN, sketchStatusText } from "../../sketch/evaluate";
 import { copyable } from "../../sketch/modify";
 import type { EvalSketch, SkConstraint, SkCurve } from "../../sketch/types";
@@ -125,6 +126,7 @@ const TOOLS: { id: SketchTool; label: string; key: string; icon: ReactNode; help
   { id: "slot", label: "Slot", key: "O", icon: <T.Slot />, help: "Click the two centres, then the width." },
   { id: "polygon", label: "Polygon", key: "H", icon: <T.Polygon />, help: "Click the centre, then a corner. Type the number of sides (3 to 32) first; 6 makes a hexagon. The sides stay equal and the corners on a construction circle, so dimension the circle for the size across the corners." },
   { id: "point", label: "Point", key: "P", icon: <T.Point />, help: "Click to place a reference point." },
+  { id: "text", label: "Text", key: "X", icon: <T.Text />, help: "Click where the words go and type them; Enter puts them down. The point you clicked is the middle of the line of capitals. Click a text already there to change its words. Letters are closed outlines: click inside one (with Select) and pull the arrow to raise them, or push it to cut them in." },
   { id: "dimension", label: "Dimension", key: "D", icon: <T.Dim />, help: "Click one item to size it, or two to measure between them. Type the value, or a formula like w / 2." },
   { id: "trim", label: "Trim", key: "T", icon: <T.Trim />, help: "Click the piece of a curve to cut away, back to where other curves cross it. A curve nothing crosses is deleted. Press T again (or E) to extend instead." },
   { id: "extend", label: "Extend", key: "E", icon: <T.Extend />, help: "Click near a loose end of a line or arc to run it on to the next curve it meets." },
@@ -252,6 +254,7 @@ function describe(sk: EvalSketch, id: string): string {
   if (c?.kind === "circle") return `circle · ⌀${fmt(2 * c.r!)}`;
   if (c?.kind === "ellipse") return `ellipse · ${fmt(2 * (c.rx ?? 0))} × ${fmt(2 * (c.ry ?? 0))}${c.angle ? ` · turned ${fmt(c.angle)}°` : ""}`;
   if (c?.kind === "spline") return `spline · through ${c.pts.length} points${c.closed ? ", closed" : ""}`;
+  if (c?.kind === "text") return `text · “${(c.text ?? "").length > 24 ? `${c.text!.slice(0, 23)}…` : c.text}” · ${fmt(c.size ?? 5)} mm${c.angle ? ` · turned ${fmt(c.angle)}°` : ""}`;
   if (c?.kind === "arc") {
     const a = P(c.pts[0]);
     const m = P(c.pts[2]);
@@ -298,6 +301,7 @@ function SelectionPanel({ sk, selection }: { sk: EvalSketch; selection: string[]
         {status && <div className={`sk-st st-${status}`}>{STATUS_WORD[status]}</div>}
       </div>
       {curves.length === 1 && (curves[0].c!.kind === "ellipse" || curves[0].c!.kind === "spline") && !curves[0].c!.derived && <CurveShape c={curves[0].c!} />}
+      {curves.length === 1 && curves[0].c!.kind === "text" && !curves[0].c!.derived && !curves[0].c!.external && <TextShape c={curves[0].c!} />}
       {relations.length > 0 && (
         <Group title="Relations">
           {relations.map((s) => (
@@ -400,6 +404,61 @@ function CurveShape({ c }: { c: SkCurve }) {
       {field("rx", "rx", c.rx ?? 0, "Radius along its first axis, in mm")}
       {field("ry", "ry", c.ry ?? 0, "Radius along its second axis, in mm")}
       {field("angle", "turn °", c.angle ?? 0, "How far the first axis turns from the sketch's x axis, counter-clockwise")}
+    </Group>
+  );
+}
+
+/**
+ * A text's words, letter height, turn, font and which end stands at its point, written straight into its statement.
+ */
+function TextShape({ c }: { c: SkCurve }) {
+  const set = (o: Parameters<typeof setTextOptions>[2], what: string) =>
+    editSketch((src, cur) => {
+      const cc = cur.curves.find((q) => q.id === c.id);
+      return cc ? setTextOptions(src, cc, o) : src;
+    }, `text ${c.id}: ${what}`);
+  const num = (k: "size" | "angle", label: string, value: number, tip: string, ok: (v: number) => boolean) => {
+    const literal = c.optLiteral?.[k] !== false;
+    const commit = (text: string) => {
+      const v = Number(text);
+      if (!Number.isFinite(v) || Math.abs(v - value) < 1e-9 || !ok(v)) return;
+      set({ [k]: fmt(v) }, `${k} ${fmt(v)}`);
+    };
+    return (
+      <label className="row" style={{ gap: 4 }} data-tip={literal ? tip : `${tip}; it is written as a formula, so change it in the code`}>
+        <span className="muted">{label}</span>
+        <input className="input mono" style={{ width: 52 }} disabled={!literal} defaultValue={fmt(value)} key={`${k}${value}`} onBlur={(e) => commit(e.target.value)} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} aria-label={`${c.id} ${k}`} />
+      </label>
+    );
+  };
+  const words = c.text ?? "";
+  const literalWords = c.optLiteral?.text !== false;
+  return (
+    <Group title="Text">
+      <input
+        className="input sk-text-words"
+        defaultValue={words}
+        key={words}
+        aria-label={`${c.id} words`}
+        disabled={!literalWords}
+        data-tip={literalWords ? "What it says" : "Its words are worked out by a formula, so change them in the code"}
+        onBlur={(e) => e.target.value.trim() && e.target.value !== words && set({ text: quoteText(e.target.value) }, "new words")}
+        onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
+      />
+      {num("size", "height", c.size ?? 5, "The height of its capital letters, in mm", (v) => v >= MIN_TEXT_SIZE)}
+      {num("angle", "turn °", c.angle ?? 0, "How far the line of letters turns from the sketch's x axis, counter-clockwise", () => true)}
+      <Segmented
+        id={`font-${c.id}`}
+        value={c.font ?? "sans"}
+        options={TEXT_FONTS.map((f) => ({ value: f, label: f === "sans" ? "Sans" : "Mono", title: f === "sans" ? "IBM Plex Sans, semibold" : "IBM Plex Mono: every letter the same width" }))}
+        onChange={(f) => f !== (c.font ?? "sans") && set({ font: `"${f}"` }, `font ${f}`)}
+      />
+      <Segmented
+        id={`align-${c.id}`}
+        value={c.align ?? "center"}
+        options={TEXT_ALIGNS.map((a) => ({ value: a, label: a === "left" ? "Start" : a === "center" ? "Middle" : "End", title: `Its point is at the ${a === "center" ? "middle" : a === "left" ? "start" : "end"} of the line` }))}
+        onChange={(a) => a !== (c.align ?? "center") && set({ align: `"${a}"` }, a === "center" ? "middle on its point" : `${a === "left" ? "start" : "end"} on its point`)}
+      />
     </Group>
   );
 }

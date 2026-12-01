@@ -82,6 +82,7 @@ export const BAR_TOOLS: readonly BarToolDef[] = [
   SK("sk.slot", "Slot", "Click the two centres, then the width", "O", "draw", "shape"),
   SK("sk.polygon", "Polygon", "Click the centre, then a corner; type the number of sides first", "H", "draw", "shape"),
   SK("sk.point", "Point", "Click to place a reference point", "P", "draw", "shape"),
+  SK("sk.text", "Text", "Click where the words go and type them: letters you can extrude or cut", "X", "draw", "shape"),
   SK("sk.dimension", "Dimension", "Size one item, or two against each other; type a value or a formula like w / 2", "D", "draw"),
   SK("sk.trim", "Trim", "Click the piece of a curve to cut away, back to where others cross it", "T", "modify", "cut"),
   SK("sk.extend", "Extend", "Click near a loose end to run it on to the next curve", "E", "modify", "cut"),

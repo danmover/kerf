@@ -78,7 +78,7 @@ export function nextName(taken: Set<string>, prefix: string): string {
   }
 }
 
-export const PREFIX: Record<SkCurve["kind"] | "point", string> = { line: "l", circle: "c", arc: "a", spline: "s", ellipse: "e", point: "p" };
+export const PREFIX: Record<SkCurve["kind"] | "point", string> = { line: "l", circle: "c", arc: "a", spline: "s", ellipse: "e", text: "t", point: "p" };
 
 // ---------------- creating sketches ----------------
 
@@ -161,7 +161,7 @@ export function writePositions(src: string, sk: EvalSketch, positions: Record<st
 /** Selection ids: geometry ids (l1, c2, p1, l1.end) and constraint indices as "#3". */
 export const consId = (c: SkConstraint) => `#${c.index}`;
 
-const END_NAMES: Record<Exclude<SkCurve["kind"], "spline">, string[]> = { line: ["start", "end"], arc: ["start", "end", "center"], circle: ["center"], ellipse: ["center"] };
+const END_NAMES: Record<Exclude<SkCurve["kind"], "spline">, string[]> = { line: ["start", "end"], arc: ["start", "end", "center"], circle: ["center"], ellipse: ["center"], text: ["at"] };
 /** The name a curve gives its k-th point: a spline's are p1, p2, … in order. */
 const pointRole = (c: SkCurve, k: number) => (c.kind === "spline" ? `p${k + 1}` : END_NAMES[c.kind][k]);
 
@@ -475,8 +475,8 @@ export function suggestionsFor(sk: EvalSketch, ids: string[]): Suggestion[] {
     g("Tangent", "tangent", `tangent ${l.id}, ${c.id}`, "t");
     d("Distance", "distance", `${c.id}, ${l.id}`, pointLineDist(centerOf(sk, c), lineEnds(sk, l.id)), "d");
   }
-  if (E.length === 1 && (T[0] === "spline" || T[0] === "ellipse") && !E[0].c?.external) {
-    g(T[0] === "ellipse" ? "Fix centre" : "Fix points", "fix", `fix ${E[0].id}`, "f");
+  if (E.length === 1 && (T[0] === "spline" || T[0] === "ellipse" || T[0] === "text") && !E[0].c?.external) {
+    g(T[0] === "ellipse" ? "Fix centre" : T[0] === "text" ? "Fix in place" : "Fix points", "fix", `fix ${E[0].id}`, "f");
   }
   const rounds = E.filter((e) => e.type === "circle" || e.type === "arc" || e.type === "ellipse");
   if (E.length === 2 && rounds.length === 2 && count("ellipse") >= 1) {
@@ -501,13 +501,28 @@ export function suggestionsFor(sk: EvalSketch, ids: string[]): Suggestion[] {
 }
 
 /**
- * Set an ellipse's rx:, ry: or angle:, or a spline's closed:, where its
- * statement writes it (added on the end when it is not written yet).
+ * Set an ellipse's rx:, ry: or angle:, a spline's closed:, or a text's words, size:, font:, align: or angle:, where
+ * its statement writes it (added on the end when it is not written yet).
  */
-export function setCurveOption(src: string, c: SkCurve, name: "rx" | "ry" | "angle" | "closed", text: string): string {
+export function setCurveOption(src: string, c: SkCurve, name: "rx" | "ry" | "angle" | "closed" | "size" | "font" | "align" | "text", text: string): string {
   const sp = c.optSpans?.[name];
   if (sp) return src.slice(0, sp.start) + text + src.slice(sp.end);
   return src.slice(0, c.span.end) + `, ${name}: ${text}` + src.slice(c.span.end);
+}
+
+/** Change a text's words, size:, font:, align: or angle: together (options not written yet go on the end). */
+export function setTextOptions(src: string, c: SkCurve, o: Partial<Record<"text" | "size" | "font" | "align" | "angle", string>>): string {
+  const changes: Change[] = [];
+  let tail = "";
+  for (const k of ["text", "size", "font", "align", "angle"] as const) {
+    const v = o[k];
+    if (v === undefined) continue;
+    const sp = c.optSpans?.[k];
+    if (sp) changes.push({ from: sp.start, to: sp.end, insert: v });
+    else if (k !== "text") tail += `, ${k}: ${v}`;
+  }
+  if (tail) changes.push({ from: c.span.end, to: c.span.end, insert: tail });
+  return changes.length ? applyChanges(src, changes) : src;
 }
 
 /** The single best dimension for a selection, used by the dimension tool. */

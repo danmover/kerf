@@ -907,6 +907,8 @@ export function sketchDetail(sk: EvalSketch): string {
             ? ` length ${f(Math.hypot(at(c.pts[1]).x - at(c.pts[0]).x, at(c.pts[1]).y - at(c.pts[0]).y))}`
             : c.kind === "ellipse"
               ? ` rx ${f(c.rx ?? 0)} ry ${f(c.ry ?? 0)} angle ${f(c.angle ?? 0)}`
+              : c.kind === "text"
+                ? ` ${JSON.stringify(c.text ?? "")} size ${f(c.size ?? 5)}${c.font === "mono" ? " mono" : ""}${c.align && c.align !== "center" ? ` ${c.align}` : ""}${c.angle ? ` angle ${f(c.angle)}` : ""}`
               : c.kind === "spline" && c.closed
                 ? " closed"
                 : "";

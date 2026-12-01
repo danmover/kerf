@@ -14,13 +14,14 @@ import { setSource, useDesign } from "../../core/engine";
 import type { V2, V3 } from "../../kernel/recipe";
 import { budgetMs, solveSketch } from "../../sketch/solver";
 import { buildProfile } from "../../sketch/regions";
-import { addFeature, addStatements, applyChanges, consId, deleteSelection, dimensionFor, fmt, fmtPt, nextName, regionRef, setConstraintValue, suggestionsFor, takenNames, toggleConstruction, writePositions, type FeatureSpec } from "../../sketch/edits";
+import { addFeature, addStatements, applyChanges, consId, deleteSelection, dimensionFor, fmt, fmtPt, nextName, regionRef, setConstraintValue, setTextOptions, suggestionsFor, takenNames, toggleConstruction, writePositions, type FeatureSpec } from "../../sketch/edits";
+import { quoteText, textBox, textOutlines, textSegs, textSizeFor, textSpec, MIN_TEXT_SIZE, type TextAlign, type TextFont } from "../../sketch/text";
 import { toWorld } from "../../sketch/planes";
 import { toast } from "../../app/ui";
-import { RegionPull, fillAt, fillOf, firstDepth, frameToPull, regionMiddle, type Room } from "./regionPull";
+import { RegionPull, facesOf, fillAt, fillOf, firstDepth, frameToPull, regionMiddle, type Fill, type Room } from "./regionPull";
 import { cornerDefault, cornerFromPointer, cornerShape, cornerStatement, cornersOf, type Corner, type CornerKind } from "./corner";
 import { Icon } from "../icons";
-import type { EvalSketch, SkConstraint } from "../../sketch/types";
+import type { EvalSketch, SkConstraint, SkCurve } from "../../sketch/types";
 import { MAX_POLYGON_SIDES, activeSketch, editSketch, exitSketch, flash, makePattern, patternSpec, setSelection, setTool, useSketch, type LiveSolve, type SketchTool } from "./session";
 import { chainFrom, copyable, extendAt, extensionAt, mirrorStatement, offsetFor, offsetStatement, patternMoves, pieceAt, reflectAcross, trimAt } from "../../sketch/modify";
 import { projectEdges } from "../../sketch/project";
@@ -28,7 +29,7 @@ import { insertDxfIntoSketch, pickDxf } from "../../app/dxf";
 import { sampleEllipse, splinePolyline } from "../../sketch/curves";
 import { kernel } from "../../kernel/client";
 import { applyXforms } from "../../kernel/recipe";
-import { Projector, add, arcPoints, ccwThrough, circlePoints, circleThrough, closestOnSeg, curvePoints, dist, len, mul, niceStep, positionsOf, pxDist, radiusOf, roundTo, snapAt, sub, type Positions, type Px, type Snap } from "./geom";
+import { Projector, add, arcPoints, ccwThrough, circlePoints, circleThrough, closestOnSeg, curveLoops, curvePoints, dist, len, mul, niceStep, positionsOf, pxDist, radiusOf, roundTo, snapAt, sub, type Positions, type Px, type Snap } from "./geom";
 import { describeRelation, labelWidth, layoutDims, layoutGlyphs, type DimGfx } from "./dims";
 import { commitSource } from "../../app/project";
 import { useView } from "../../app/view";
@@ -49,7 +50,8 @@ type Draft =
   | { t: "spline"; pts: Snap[] }
   | { t: "slot"; a: Snap; b?: Snap }
   | { t: "dim"; first: string }
-  | { t: "box"; from: Px; to: Px; additive: boolean }
+  /** a press on empty sketch, or on a text's letter (`text`): a click picks the region, a drag boxes (or moves it) */
+  | { t: "box"; from: Px; to: Px; additive: boolean; text?: string }
   | { t: "drag"; ids: string[]; circle?: string; from: V2; base: Positions; moved: boolean }
   | { t: "scrub"; index: number; fromX: number; start: number; moved: boolean; step: number; angle: boolean; base: string }
   /** offset: the chain picked, waiting for the side and distance */
@@ -59,7 +61,9 @@ type Draft =
   /** pulling a picked region's arrow: along the normal `n` from `A`, from depth h0 */
   | { t: "pull"; A: V3; n: V3; s0: number; h0: number; moved: boolean }
   /** a corner pressed on with the fillet or chamfer tool: dragged away from, its size is `v` */
-  | { t: "corner"; c: Corner; kind: CornerKind; from: Px; v: number; moved: boolean };
+  | { t: "corner"; c: Corner; kind: CornerKind; from: Px; v: number; moved: boolean }
+  /** text being typed where it was clicked (or a text being changed: `editing` names it) */
+  | { t: "text"; at: Snap; words: string; size: number; font: TextFont; align: TextAlign; angle: number; editing?: string };
 
 /**
  * Where a line being drawn ends, and what it holds to: level or upright, a line or arc it lines up with, typed sizes.
@@ -81,6 +85,8 @@ const entryKeyOf = (d: Draft | null): string => {
 };
 
 const HIDDEN_POINTS = new Set(["x_axis.end", "y_axis.end"]);
+/** The point a text stands at, when it is the text's own: picked and dragged with the text, not on its own. */
+const textAt = (sk: EvalSketch, p: { implicit: boolean; owner?: string }) => p.implicit && !!p.owner && sk.curves.some((c) => c.id === p.owner && c.kind === "text");
 /** tools that change geometry already drawn: no snapping, the cursor picks curves */
 const MODIFY = new Set<SketchTool>(["trim", "extend", "offset", "mirror", "pattern", "project"]);
 
@@ -120,6 +126,11 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
   const cornerBox = cornerKind ? (cornerBoxState?.kind === cornerKind ? cornerBoxState : newEntry(cornerKind)) : null;
   const cornerSizes = useRef<Partial<Record<CornerKind, number>>>({});
   const lastCorner = useRef<{ kind: CornerKind; v: number; index: number } | null>(null);
+  /** the last text's height and font, for the next */
+  const lastText = useRef<{ size: number; font: TextFont } | null>(null);
+  // a click on a letter waits a moment before it picks its text's letters, as a second click opens its words instead
+  const letterClick = useRef<{ px: Px; additive: boolean; text: string; timer: number } | null>(null);
+  useEffect(() => () => window.clearTimeout(letterClick.current?.timer), []);
   useEffect(() => {
     if (!s.active) return;
     const r = new RegionPull(ctl);
@@ -241,16 +252,19 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
   // ---------------- pointer and keyboard handling ----------------
 
   // the regions picked, as they now stand: dropped when one is no longer a closed region
-  const picked = sk && s.region ? s.region.curves.map((id) => fillOf(sk.profile.fills, id)) : [];
+  // (a text's letters are as many regions along the one curve, so a curve picks every region along it)
+  const faces = sk ? facesOf(sk.profile) : [];
+  const picked = sk && s.region ? faces.flatMap((f, i) => (f.curves?.some((c) => s.region!.curves.includes(c)) ? [i] : [])) : [];
+  const lost = !!sk && !!s.region && s.region.curves.some((id) => fillOf(faces, id) < 0);
   useEffect(() => {
-    if (s.region && picked.some((i) => i < 0)) useSketch.setState({ region: null });
+    if (lost) useSketch.setState({ region: null });
   });
   const pullDepth = pullTyped ? Number(pullTyped) || 0 : pullH;
   useEffect(() => {
     const r = pull.current;
     if (!r) return;
-    if (!sk || !s.region || picked.some((i) => i < 0)) return r.clear();
-    r.show(sk.frame, picked.map((i) => sk.profile.fills[i]), s.region.at, pullDepth);
+    if (!sk || !s.region || lost) return r.clear();
+    r.show(sk.frame, picked.map((i) => faces[i]), s.region.at, pullDepth);
   }, [sk, s.region, pullDepth, picked.join()]);
 
   const state = useRef({ sk, s, draft, typed, P, proj, cursor, entry, pullDepth, pullOp, pullTyped, corner, corners, cornerKind, cornerBox });
@@ -266,13 +280,26 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     if (!sk || !proj) return null;
     let best: { d: number; id: string } | null = null;
     for (const p of sk.points) {
-      if (curvesOnly || HIDDEN_POINTS.has(p.id)) continue;
+      if (curvesOnly || HIDDEN_POINTS.has(p.id) || textAt(sk, p)) continue;
       const d = pxDist(proj.S(P[p.id]), px);
       if (d < 9 && (!best || d < best.d)) best = { d, id: p.id };
     }
     if (best) return best.id;
     for (const c of sk.curves) {
       const pts = curvePoints(sk, c, P, state.current.s.live?.radii).map(proj.S);
+      if (c.kind === "text") {
+        // anywhere in the box round its letters picks a text, but inside a letter that is a region of the profile,
+        // where a click picks the letters to pull out
+        let d = insidePx(px, pts) ? 4 : Infinity;
+        for (let i = 0; i + 1 < pts.length && d > 4; i++) d = Math.min(d, segDist(px, pts[i], pts[i + 1]));
+        if (d > 7 || (best && best.d <= d)) continue;
+        const raw = proj.toSketch(px.x, px.y);
+        const fills = facesOf(sk.profile);
+        const k = raw ? fillAt(fills, raw) : -1;
+        if (k >= 0 && fills[k].curves?.includes(c.id)) continue;
+        best = { d, id: c.id };
+        continue;
+      }
       for (let i = 0; i + 1 < pts.length; i++) {
         const d = segDist(px, pts[i], pts[i + 1]);
         if (d < 7 && (!best || d < best.d)) best = { d, id: c.id };
@@ -308,9 +335,15 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       const t = e.target as HTMLElement;
       if (t.closest(".sk-ui, .kb, .kb-card, .vp-float")) return;
       e.stopPropagation();
-      const { draft } = state.current;
+      const { draft, sk, s } = state.current;
       if (draft?.t === "line") setDraft(null);
       if (draft?.t === "spline") finishSpline(draft.pts, false);
+      // a double-click on text opens its words to change
+      if (sk && s.tool === "select" && (!draft || draft.t === "drag")) {
+        const id = hitTest(local(e), true);
+        const c = id ? sk.curves.find((q) => q.id === id && q.kind === "text") : undefined;
+        if (c) editText(c);
+      }
     };
     host.addEventListener("pointerdown", onDown, true);
     host.addEventListener("pointermove", onMove, true);
@@ -366,6 +399,22 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     if (!sk) return;
     const px = local(e);
     const tool = s.tool;
+    // a click away puts down the text being typed (with the text tool, a click while nothing is typed moves it)
+    if (draft?.t === "text") {
+      const had = !!draft.words.trim();
+      if (had) commitText(draft);
+      setDraft(null);
+      if (had || tool !== "text") return;
+    }
+    // a second click on a letter: its words open to change, and the first picks nothing
+    const lc = letterClick.current;
+    if (lc && tool === "select" && pxDist(lc.px, px) < 6) {
+      window.clearTimeout(lc.timer);
+      letterClick.current = null;
+      const c = sk.curves.find((q) => q.id === lc.text);
+      if (c) editText(c);
+      return;
+    }
     // a picked region's arrow: pull it out
     if (s.region && pull.current?.hit(px.x, px.y)) {
       const A = toWorld(sk.frame, s.region.at[0], s.region.at[1]);
@@ -408,7 +457,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         else setDraft({ t: "drag", ids: curve ? [...new Set(curve.pts)] : [hit], from: raw, base: state.current.P, moved: false });
         return;
       }
-      setDraft({ t: "box", from: px, to: px, additive: e.shiftKey });
+      setDraft({ t: "box", from: px, to: px, additive: e.shiftKey, text: e.shiftKey ? undefined : lettersAt(px) });
       return;
     }
     if (tool === "dimension") {
@@ -492,7 +541,50 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
           setTyped("");
         } else setDraft({ t: "polygon", c: snap });
         return;
+      case "text": {
+        // on a text already there: change its words; anywhere else: start typing there
+        const hit = hitTest(px, true);
+        const c = hit ? sk.curves.find((q) => q.id === hit && q.kind === "text") : undefined;
+        if (c) return editText(c);
+        const size = lastText.current?.size ?? textSizeFor(state.current.proj!.scale(snap.p));
+        setDraft({ t: "text", at: snap, words: "", size, font: lastText.current?.font ?? "sans", align: "center", angle: 0 });
+        return;
+      }
     }
+  }
+
+  /** Open a text's words to change, where it stands. */
+  function editText(c: SkCurve) {
+    const P = state.current.P;
+    if (c.external || c.derived !== undefined) return flash(`${c.id} is a copy; change the words of the text it was copied from`);
+    const at = P[c.pts[0]];
+    if (!at) return;
+    setSelection([c.id]);
+    setDraft({ t: "text", at: { p: at, guides: [] }, words: c.text ?? "", size: c.size ?? 5, font: c.font ?? "sans", align: c.align ?? "center", angle: c.angle ?? 0, editing: c.id });
+  }
+
+  /** Put down the text being typed, or the changes to one. */
+  function commitText(d: Extract<Draft, { t: "text" }>) {
+    const cur = activeSketch();
+    if (!cur || !d.words.trim()) return;
+    lastText.current = { size: d.size, font: d.font };
+    if (d.editing) {
+      const id = d.editing;
+      editSketch(
+        (src, s2) => {
+          const c = s2.curves.find((q) => q.id === id);
+          if (!c) return src;
+          const changed = <T,>(now: T, was: T, text: string) => (now === was ? undefined : text);
+          return setTextOptions(src, c, { text: changed(d.words, c.text, quoteText(d.words)), size: changed(d.size, c.size, fmt(d.size)), font: changed(d.font, c.font ?? "sans", `"${d.font}"`) });
+        },
+        `changed text ${id}`,
+      );
+      return;
+    }
+    const n = nextName(takenNames(cur), "t");
+    const opts = [`size: ${fmt(d.size)}`, ...(d.font === "mono" ? ['font: "mono"'] : [])];
+    editSketch((src, s2) => addStatements(src, s2, { geometry: [`${consPrefix()}text ${n} = ${arg(d.at)}, ${quoteText(d.words)}, ${opts.join(", ")}`], constraints: extras(d.at, `${n}.at`) }), `added text ${n}`);
+    flash(`Added text ${n}. Drag it to move it, double-click it to change the words; its size and turn are in the panel.`);
   }
 
   /** Snap for drawing tools, with horizontal/vertical inference for lines. */
@@ -528,6 +620,15 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     const { draft, sk, s } = state.current;
     if (!sk) return;
     if (draft?.t === "box") {
+      // pressed on a letter and dragged: the text moves
+      const c = draft.text && pxDist(draft.from, px) > 4 ? sk.curves.find((q) => q.id === draft.text) : undefined;
+      const from = c && sketchAt(draft.from);
+      if (c && from) {
+        setSelection([c.id]);
+        if (s.region) useSketch.setState({ region: null });
+        setDraft({ t: "drag", ids: [...new Set(c.pts)], from, base: state.current.P, moved: false });
+        return;
+      }
       setDraft({ ...draft, to: px });
       return;
     }
@@ -591,9 +692,11 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     }
     const hover = s.tool === "select" || s.tool === "dimension" ? hitTest(px) : modify ? modifyHover(px) : null;
     if (hover !== s.hover) useSketch.setState({ hover });
-    // a closed region under the pointer shades, to say a click picks it
+    // a closed region under the pointer shades, to say a click picks it (not the inside of a letter, which it won't)
     const raw = s.tool === "select" && !hover && !pull.current?.hit(px.x, px.y) ? sketchAt(px) : null;
-    setHoverFill(raw ? fillAt(sk.profile.fills, raw) : -1);
+    const faces = facesOf(sk.profile);
+    const k = raw ? fillAt(faces, raw) : -1;
+    setHoverFill(k >= 0 && faces[k].curves?.length ? k : -1);
     const snap = s.tool === "select" || modify ? null : draftSnap(px);
     setCursor({ px, snap });
   }
@@ -616,6 +719,17 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       const sel = boxSelect(sk, state.current.P, state.current.proj!, draft.from, draft.to);
       const moved = pxDist(draft.from, draft.to) > 4;
       // a click (not a drag) in a closed region picks it to pull out; Shift adds or takes one away
+      if (!moved && state.current.s.tool === "select" && draft.text) {
+        const { from, additive, text } = draft;
+        setDraft(null);
+        window.clearTimeout(letterClick.current?.timer);
+        const timer = window.setTimeout(() => {
+          letterClick.current = null;
+          if (root.current) pickRegion(from, additive);
+        }, 260);
+        letterClick.current = { px: from, additive, text, timer };
+        return;
+      }
       if (!moved && state.current.s.tool === "select" && pickRegion(draft.from, draft.additive)) {
         setDraft(null);
         return;
@@ -1110,12 +1224,22 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
 
   // ---------------- pulling regions out into a solid ----------------
 
+  /** The text whose letter is under the pointer (a click there picks its letters to pull out, a drag moves it). */
+  function lettersAt(px: Px): string | undefined {
+    const { sk } = state.current;
+    const raw = sketchAt(px);
+    if (!sk || !raw) return undefined;
+    const faces = facesOf(sk.profile);
+    const k = fillAt(faces, raw);
+    return k < 0 ? undefined : faces[k].curves?.find((id) => sk.curves.some((c) => c.id === id && c.kind === "text"));
+  }
+
   /** Pick the closed region under a click to pull out (Shift: add it to those picked, or take it away). */
   function pickRegion(px: Px, additive: boolean): boolean {
     const { sk, s } = state.current;
     const raw = sketchAt(px);
     if (!sk || !raw) return false;
-    const fills = sk.profile.fills;
+    const fills = facesOf(sk.profile);
     const i = fillAt(fills, raw);
     if (i < 0) return false;
     const f = fills[i];
@@ -1123,7 +1247,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     if (!id) return false;
     const cur = s.region;
     if (additive && cur) {
-      const had = cur.curves.findIndex((c) => fillOf(fills, c) === i);
+      const had = cur.curves.findIndex((c) => f.curves?.includes(c));
       const curves = had >= 0 ? cur.curves.filter((_, k) => k !== had) : [...cur.curves, id];
       useSketch.setState({ region: curves.length ? { ...cur, curves } : null });
       return true;
@@ -1515,7 +1639,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       return true;
     }
     // M is mirror here, so the view's markup shortcut stays off while sketching
-    const tools: Record<string, typeof s.tool> = { l: "line", r: "rect", c: "circle", a: "arc", s: "spline", o: "slot", h: "polygon", p: "point", d: "dimension", v: "select", t: "trim", e: "extend", f: "offset", m: "mirror", k: "pattern", j: "project" };
+    const tools: Record<string, typeof s.tool> = { l: "line", r: "rect", c: "circle", a: "arc", s: "spline", o: "slot", h: "polygon", p: "point", x: "text", d: "dimension", v: "select", t: "trim", e: "extend", f: "offset", m: "mirror", k: "pattern", j: "project" };
     if (tools[key]) {
       setTool(tools[key]);
       return true;
@@ -1565,9 +1689,17 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
   }
 
   const path = (pts: Px[]) => pts.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join("");
-  const fills = liveFills(sk, P, s.live);
+  // every closed face: the regions, then the faces in their holes, shaded only when pointed at or picked
+  const { faces: fills, regions: shown } = liveFaces(sk, P, s.live);
   const dims = layoutDims(sk, P, radii, proj, center);
   const glyphs = layoutGlyphs(sk, P, proj, center);
+  // the region under the pointer lights up; a text's letters light up together, as a click picks them together
+  const hoverLit = new Set<number>();
+  if (hoverFill >= 0 && fills[hoverFill]) {
+    const words = fills[hoverFill].curves?.filter((id) => sk.curves.some((c) => c.id === id && c.kind === "text")) ?? [];
+    if (words.length) fills.forEach((f, i) => f.curves?.some((c) => words.includes(c)) && hoverLit.add(i));
+    else hoverLit.add(hoverFill);
+  }
   const W = root.current?.clientWidth ?? 800;
   const H = root.current?.clientHeight ?? 600;
 
@@ -1582,7 +1714,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         <SketchGrid proj={proj} w={W} h={H} frame={workArea} />
         {/* profile fill */}
         {fills.map((f, i) => (
-          <path key={i} className={`sk-fill ${picked.includes(i) ? "picked" : i === hoverFill && !draft ? "hover" : ""}`} d={[f.outer, ...f.holes].map((loop) => path(loop.map(S)) + "Z").join("")} fillRule="evenodd" />
+          <path key={i} className={`sk-fill ${i >= shown ? "hole" : ""} ${picked.includes(i) ? "picked" : !draft && hoverLit.has(i) ? "hover" : ""}`} d={[f.outer, ...f.holes].map((loop) => path(loop.map(S)) + "Z").join("")} fillRule="evenodd" />
         ))}
         {/* curves */}
         {sk.curves.map((c) => {
@@ -1598,6 +1730,16 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
                 {cut.map((t, i) => (
                   <path key={i} className={`sk-curve-tip st-${c.status}`} d={path([S(t.from), S(t.to)])} />
                 ))}
+              </g>
+            );
+          }
+          if (c.kind === "text") {
+            // the letters, and the box round them while it is pointed at or picked; hidden while its words are open
+            if (draft?.t === "text" && draft.editing === c.id) return null;
+            return (
+              <g key={c.id}>
+                <path className={`${cls} text`} d={curveLoops(sk, c, P).map((l) => path(l.map(S))).join("")} />
+                {(sel.has(c.id) || hoverIds.has(c.id)) && <path className="sk-text-box" d={path(pts)} />}
               </g>
             );
           }
@@ -1617,6 +1759,8 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         {/* points */}
         {sk.points.map((p) => {
           if (HIDDEN_POINTS.has(p.id)) return null;
+          // a text's own point shows while the text is pointed at or picked
+          if (textAt(sk, p) && !sel.has(p.owner!) && !hoverIds.has(p.owner!) && !sel.has(p.id)) return null;
           const q = S(P[p.id]);
           const cls = ["sk-point", `st-${p.status}`, p.id === "origin" ? "origin" : "", p.external ? "external" : "", sel.has(p.id) ? "selected" : "", hoverIds.has(p.id) ? "hover" : "", issueIds.has(p.id) ? "issue" : ""].join(" ");
           const fr = p.freedom;
@@ -1659,10 +1803,11 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         <DraftPreview draft={draft} cursor={cursor} entry={entry} proj={proj} sk={sk} lineEnd={lineEnd} ellipseNow={ellipseNow} circleR={circleR} />
         {MODIFY.has(s.tool) && <ModifyPreview sk={sk} P={P} proj={proj} tool={s.tool} hover={s.hover} cursor={cursor} draft={draft} typed={typed} selection={s.selection} />}
         {cornerKind && <CornerPreview corners={corners} at={cornerNow?.c ?? null} kind={cornerKind} v={cornerNow?.v ?? 0} proj={proj} />}
+        {draft?.t === "text" && <TextDraft d={draft} proj={proj} />}
       </svg>
       {s.editDim !== null && <DimEditor sk={sk} index={s.editDim} dims={dims} />}
       {glyphTip && <GlyphTip c={sk.constraints.find((q) => q.index === glyphTip.index)} at={glyphTip.at} removable={s.tool === "select"} />}
-      {s.region && picked.length > 0 && !picked.some((i) => i < 0) && (
+      {s.region && picked.length > 0 && !lost && (
         <PullPill
           at={pullAt(sk, s.region.at, pullDepth)}
           w={W}
@@ -1677,6 +1822,20 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       )}
       {entry && draft && cursor?.snap && <EntryBox entry={entry} {...boxValues(draft, cursor.snap, entry)} at={cursor.px} w={W} h={H} layer={root.current?.getBoundingClientRect()} />}
       {cornerKind && cornerBox && cornerNow && cursor && <EntryBox entry={cornerBox} values={{ [cornerKind === "fillet" ? "r" : "dist"]: cornerNow.v }} label={cornerNow.label} at={cursor.px} w={W} h={H} layer={root.current?.getBoundingClientRect()} />}
+      {draft?.t === "text" && (
+        <TextEntry
+          key={`${draft.editing ?? ""}:${draft.at.p.join(",")}`}
+          d={draft}
+          proj={proj}
+          layer={root.current?.getBoundingClientRect()}
+          onChange={(o) => setDraft({ ...draft, ...o })}
+          onDone={() => {
+            commitText(draft);
+            setDraft(null);
+          }}
+          onCancel={() => setDraft(null)}
+        />
+      )}
       {draft?.t === "box" && <div className="sk-box" style={{ left: Math.min(draft.from.x, draft.to.x), top: Math.min(draft.from.y, draft.to.y), width: Math.abs(draft.to.x - draft.from.x), height: Math.abs(draft.to.y - draft.from.y) }} />}
     </div>
   );
@@ -2127,7 +2286,7 @@ function ModifyPreview({ sk, P, proj, tool, hover, cursor, draft, typed, selecti
     moves.forEach((mv, k) => {
       for (const id of ids) {
         const c = sk.curves.find((q) => q.id === id);
-        if (c) out.push(<path key={`g${k}-${id}`} className="sk-ghost" d={path(curvePoints(sk, c, P).map(mv))} />);
+        if (c) out.push(<path key={`g${k}-${id}`} className="sk-ghost" d={curveLoops(sk, c, P).map((l) => path(l.map(mv))).join("")} />);
         else if (P[id]) {
           const q = S(mv(P[id]));
           out.push(<circle key={`g${k}-${id}`} className="sk-ghost" cx={q.x} cy={q.y} r={3.2} />);
@@ -2191,6 +2350,10 @@ export function planeFrame(sk: EvalSketch, P: Positions): { lo: V2; hi: V2 } {
   const pts: V2[] = sk.points.filter((p) => !HIDDEN_POINTS.has(p.id) && !p.external && P[p.id]).map((p) => P[p.id]);
   for (const c of sk.curves) {
     if (c.external) continue;
+    if (c.kind === "text") {
+      if (P[c.pts[0]]) pts.push(...textBox(textSpec(c), P[c.pts[0]]));
+      continue;
+    }
     // round curves reach out past their points
     const ctr = P[c.kind === "arc" ? c.pts[2] : c.pts[0]];
     const r = c.kind === "circle" ? (c.r ?? 0) : c.kind === "ellipse" ? Math.max(c.rx ?? 0, c.ry ?? 0) : c.kind === "arc" && ctr && P[c.pts[0]] ? dist(ctr, P[c.pts[0]]) : 0;
@@ -2330,7 +2493,7 @@ export function faceSketch(ctl: SceneController, sk: EvalSketch) {
     const ctr = P[c.pts[0]];
     const r = c.kind === "circle" ? c.r! : Math.max(c.rx ?? 0, c.ry ?? 0);
     pts.push([ctr[0] - r, ctr[1] - r], [ctr[0] + r, ctr[1] + r]);
-  }
+  } else if (c.kind === "text") pts.push(...textBox(textSpec(c), P[c.pts[0]]));
   const xs = pts.map((p) => p[0]);
   const ys = pts.map((p) => p[1]);
   const c: V2 = [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2];
@@ -2373,8 +2536,9 @@ function ellipseThrough(c: V2, a: V2, m: V2 | null, step: number): { rx: number;
   return { rx, ry, angle: ang === 0 ? 0 : ang };
 }
 
-function liveFills(sk: EvalSketch, P: Positions, live: LiveSolve | null): { outer: V2[]; holes: V2[][] }[] {
-  if (!live) return sk.profile.fills;
+/** The closed faces as they stand while dragging: the regions, then the faces in their holes (as facesOf). */
+function liveFaces(sk: EvalSketch, P: Positions, live: LiveSolve | null): { faces: Fill[]; regions: number } {
+  if (!live) return { faces: facesOf(sk.profile), regions: sk.profile.fills.length };
   const solid = sk.curves.filter((c) => !c.construction);
   const corners = sk.profile.corners.map((k) => {
     const c = sk.constraints.find((q) => q.index === k.src);
@@ -2389,9 +2553,10 @@ function liveFills(sk: EvalSketch, P: Positions, live: LiveSolve | null): { oute
     {
       splines: solid.filter((c) => c.kind === "spline").map((c) => ({ id: c.id, pts: c.pts, closed: !!c.closed })),
       ellipses: solid.filter((c) => c.kind === "ellipse").map((c) => ({ id: c.id, c: c.pts[0], rx: c.rx!, ry: c.ry!, rot: c.angle ?? 0 })),
+      texts: solid.filter((c) => c.kind === "text" && P[c.pts[0]]).map((c) => ({ id: c.id, loops: textSegs(textSpec(c), P[c.pts[0]]) })),
     },
   );
-  return pr.fills;
+  return { faces: facesOf(pr), regions: pr.fills.length };
 }
 
 function boxSelect(sk: EvalSketch, P: Positions, proj: Projector, a: Px, b: Px): string[] {
@@ -2408,6 +2573,83 @@ function boxSelect(sk: EvalSketch, P: Positions, proj: Projector, a: Px, b: Px):
   for (const p of sk.points) if (!HIDDEN_POINTS.has(p.id) && p.id !== "origin" && !p.implicit && inside(P[p.id])) out.push(p.id);
   return out;
 }
+
+/** Is a pixel inside a closed outline of pixels? */
+function insidePx(p: Px, poly: Px[]): boolean {
+  let c = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i];
+    const b = poly[j];
+    if (a.y > p.y !== b.y > p.y && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) c = !c;
+  }
+  return c;
+}
+
+/** Text being typed: its letters as they will go down, or a caret where they start. */
+function TextDraft({ d, proj }: { d: Extract<Draft, { t: "text" }>; proj: Projector }) {
+  const S = proj.S;
+  const path = (pts: V2[]) => pts.map((p, i) => `${i ? "L" : "M"}${S(p).x.toFixed(1)},${S(p).y.toFixed(1)}`).join("");
+  const spec = { text: d.words, size: d.size, font: d.font, align: d.align, angle: d.angle };
+  const has = !!d.words.trim();
+  const box = textBox(has ? spec : { ...spec, text: "M" }, d.at.p);
+  // the caret: at the end the letters grow from
+  const end = d.align === "right" ? [box[1], box[2]] : d.align === "left" || !has ? [box[0], box[3]] : [box[1], box[2]];
+  return (
+    <g className="sk-text-draft">
+      {has && <path className="sk-draft text" d={textOutlines(spec, d.at.p).map(path).join("")} />}
+      <path className="sk-text-caret" d={path(end)} />
+      <circle className="sk-text-at" cx={S(d.at.p).x} cy={S(d.at.p).y} r={3} />
+    </g>
+  );
+}
+
+/** The card under text being typed: its words, its height and its font; Enter puts it down, Escape drops it. */
+function TextEntry({ d, proj, layer, onChange, onDone, onCancel }: { d: Extract<Draft, { t: "text" }>; proj: Projector; layer?: DOMRect; onChange: (o: Partial<Extract<Draft, { t: "text" }>>) => void; onDone: () => void; onCancel: () => void }) {
+  const [sizeText, setSizeText] = useState(fmt(d.size));
+  const box = textBox({ text: d.words.trim() ? d.words : "M", size: d.size, font: d.font, align: d.align, angle: d.angle }, d.at.p).map(proj.S);
+  const below = Math.max(...box.map((q) => q.y));
+  const mid = proj.S(d.at.p).x;
+  const pos = clearOfPanels(layer, mid - TEXT_CARD_W / 2, below + 12, TEXT_CARD_W, 74);
+  const keys = (e: React.KeyboardEvent) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      onDone();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onCancel();
+    }
+  };
+  const setSize = (t: string) => {
+    setSizeText(t);
+    const v = Number(t);
+    if (Number.isFinite(v) && v >= MIN_TEXT_SIZE) onChange({ size: v });
+  };
+  return (
+    <div className="sk-ui sk-text-entry" style={{ ...pos, width: TEXT_CARD_W }}>
+      <input className="words" autoFocus value={d.words} placeholder="Type the words" aria-label="Text" spellCheck={false} onChange={(e) => onChange({ words: e.target.value })} onKeyDown={keys} />
+      <div className="row">
+        <label title="The height of capital letters">
+          Height
+          <input className="size" value={sizeText} inputMode="decimal" aria-label="Letter height" onChange={(e) => setSize(e.target.value)} onKeyDown={keys} />
+          mm
+        </label>
+        <div className="seg" role="group" aria-label="Font">
+          {(["sans", "mono"] as const).map((f) => (
+            <button key={f} className={d.font === f ? "on" : ""} aria-pressed={d.font === f} onClick={() => onChange({ font: f })}>
+              {f === "sans" ? "Sans" : "Mono"}
+            </button>
+          ))}
+        </div>
+        <button className="done" disabled={!d.words.trim()} onClick={onDone} title="Enter">
+          {d.editing ? "Change" : "Add"}
+        </button>
+      </div>
+    </div>
+  );
+}
+const TEXT_CARD_W = 268;
 
 export type { SkConstraint };
 export { consId, radiusOf };

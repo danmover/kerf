@@ -33,7 +33,7 @@ const DEF_WORDS = new Set(["fn", "function", "feature"]);
 
 /** Entries inside `brief { ... }` that are not `field: value` pairs. Not keywords, so they stay usable as names elsewhere. */
 const BRIEF_ENTRIES = new Set(["use", "given", "reference", "assume"]);
-const SKETCH_ENTITIES = new Set<SketchEntityKind>(["point", "line", "circle", "arc", "spline", "ellipse"]);
+const SKETCH_ENTITIES = new Set<SketchEntityKind>(["point", "line", "circle", "arc", "spline", "ellipse", "text"]);
 
 export function parse(src: string): { program: Program; diagnostics: Diagnostic[] } {
   let tokens: Token[];
@@ -934,7 +934,7 @@ class Parser {
    * One statement inside a sketch block:
    *   plane: XY                         property
    *   let r = 4                         local value
-   *   [construction] point|line|circle|arc name = ...
+   *   [construction] point|line|circle|arc|spline|ellipse|text name = ...
    *   horizontal l1, l3                 constraint (names are checked by the evaluator)
    *   length l1 = width                 dimension
    */
@@ -954,7 +954,7 @@ class Parser {
     }
     if (tk.kind !== "ident") {
       throw new ParseError(
-        `Unexpected "${tk.value || "end of file"}" inside sketch. Use point, line, circle, arc, spline or ellipse to add geometry, a constraint like horizontal l1, a dimension like length l1 = 20, or a property like plane: XY.`,
+        `Unexpected "${tk.value || "end of file"}" inside sketch. Use point, line, circle, arc, spline, ellipse or text to add geometry, a constraint like horizontal l1, a dimension like length l1 = 20, or a property like plane: XY.`,
         tk.start,
         Math.max(tk.end, tk.start + 1),
       );
@@ -985,7 +985,7 @@ class Parser {
         const out: { name: string; value: Expr; span: Span; nameSpan: Span }[] = [];
         do {
           const at = this.peek();
-          if (!(at.kind === "ident" && this.isOp(":", 1))) throw new ParseError(`Expected a named option like ${kind === "ellipse" ? "rx: 20" : "closed: true"}`, at.start, Math.max(at.end, at.start + 1));
+          if (!(at.kind === "ident" && this.isOp(":", 1))) throw new ParseError(`Expected a named option like ${kind === "ellipse" ? "rx: 20" : kind === "text" ? "size: 5" : "closed: true"}`, at.start, Math.max(at.end, at.start + 1));
           this.next();
           this.next();
           const value = this.expr();
@@ -1008,6 +1008,12 @@ class Parser {
         args.push(this.expr());
         this.expect("op", ",", '", rx: ..., ry: ..." after the ellipse\'s center');
         opts = namedOpts();
+      } else if (kind === "text") {
+        // where it stands, what it says, then options: text t1 = (0, 0), "KERF", size: 5
+        args.push(this.expr());
+        this.expect("op", ",", `", " and then the words in quotes (text t1 = (0, 0), "KERF")`);
+        args.push(this.expr());
+        if (this.eat("op", ",")) opts = namedOpts();
       } else if (kind === "line" || kind === "arc") {
         args.push(this.expr());
         this.expect("op", "->", `"->" between the ${kind}'s start and end`);
@@ -1029,7 +1035,7 @@ class Parser {
       }
       return { k: "entity", kind, name: nameTk.value, construction, args, size, opts, span: { start, end: this.prevEnd() }, nameSpan: { start: nameTk.start, end: nameTk.end } };
     }
-    if (construction) throw new ParseError('"construction" must be followed by point, line, circle, arc, spline or ellipse', tk.start, tk.end);
+    if (construction) throw new ParseError('"construction" must be followed by point, line, circle, arc, spline, ellipse or text', tk.start, tk.end);
     // constraint or dimension: name ref, ref [, key: value …] [= value]
     this.next();
     const refs: Expr[] = [];

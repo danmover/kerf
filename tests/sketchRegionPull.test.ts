@@ -37,8 +37,20 @@ describe("extruding some regions of a sketch", () => {
     expect(errors(evaluate(SK + "part a { body revolve(s1, axis: s1.x_axis, angle: 90, region: s1.c2) }"))).toEqual([]);
   });
 
+  it("takes the face in a hole when its outline is named", () => {
+    const plug = evaluate(SK + "part a { body extrude(s1, 5, region: s1.c1) }");
+    expect(errors(plug)).toEqual([]);
+    const r = regionsOf(plug);
+    expect(r).toHaveLength(1);
+    expect(r[0].outer[0].c).toEqual([20, 12.5]);
+    expect(r[0].holes).toHaveLength(0);
+    // a whole sketch leaves it out: the plate keeps its hole
+    expect(evaluate(SK).sketches[0].profile.holeFills.map((f) => f.curves)).toEqual([["c1"]]);
+  });
+
   it("says why a curve does not name a region", () => {
-    expect(errors(evaluate(SK + "part a { body extrude(s1, 5, region: s1.c1) }"))[0]).toMatch(/s1\.c1 is not along the outline of a closed region/);
+    const loose = SK.replace("  circle c2", "  line l9 = (100, 0) -> (110, 0)\n  circle c2");
+    expect(errors(evaluate(loose + "part a { body extrude(s1, 5, region: s1.l9) }"))[0]).toMatch(/s1\.l9 is not along the outline of a closed region/);
     expect(errors(evaluate(SK + "part a { body extrude(s1, 5, region: 3) }"))[0]).toMatch(/region: should be a curve of sketch s1/);
     // a revolve that would cross its axis with every region is fine with the one that does not
     const across = SK.replace("  circle c2", "  circle c3 = (0, 50), d: 10\n  circle c2");

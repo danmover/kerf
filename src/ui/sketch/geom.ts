@@ -5,6 +5,7 @@ import type { V2, V3 } from "../../kernel/recipe";
 import { sampleEllipse, splinePolyline } from "../../sketch/curves";
 import { meets, type Geo } from "../../sketch/modify";
 import { toLocal, toWorld } from "../../sketch/planes";
+import { textBox, textOutlines, textSpec } from "../../sketch/text";
 import type { EvalSketch, Frame, SkCurve } from "../../sketch/types";
 
 export interface Px {
@@ -127,11 +128,22 @@ export function curvePoints(sk: EvalSketch, c: SkCurve, P: Positions, radii?: Re
     const pts = sampleEllipse({ c: P[c.pts[0]], rx: c.rx ?? 0, ry: c.ry ?? 0, rot: c.angle ?? 0 }, 120);
     return [...pts, pts[0]];
   }
+  if (c.kind === "text") {
+    // the box round its letters (curveLoops gives the letters themselves)
+    const b = textBox(textSpec(c), P[c.pts[0]]);
+    return [...b, b[0]];
+  }
   return arcPoints(P[c.pts[2]], P[c.pts[0]], P[c.pts[1]]);
 }
 
-/** Splines and ellipses: drawn and picked by their outline, but not cut, extended, offset or snapped onto. */
-export const smoothKind = (c: SkCurve) => c.kind === "spline" || c.kind === "ellipse";
+/** A curve's outline as polylines: the one curvePoints gives, or for text each letter's outlines. */
+export function curveLoops(sk: EvalSketch, c: SkCurve, P: Positions, radii?: Record<string, number>): V2[][] {
+  if (c.kind === "text") return P[c.pts[0]] ? textOutlines(textSpec(c), P[c.pts[0]]) : [];
+  return [curvePoints(sk, c, P, radii)];
+}
+
+/** Splines, ellipses and text: drawn and picked by their outline, but not cut, extended, offset or snapped onto. */
+export const smoothKind = (c: SkCurve) => c.kind === "spline" || c.kind === "ellipse" || c.kind === "text";
 
 // ---------------- snapping ----------------
 

@@ -128,6 +128,13 @@ export const T = {
       <path d="M4 13V5h8" strokeDasharray="2 2.6" opacity="0.55" />
     </I>
   ),
+  /** a letter T with its outline's width, and a text caret */
+  Text: (p: P) => (
+    <I {...p}>
+      <path d="M4 5h12v3.5h-4.2V20H8.2V8.5H4z" />
+      <path d="M19 9v11" opacity="0.7" />
+    </I>
+  ),
   /** a corner cut off straight, the sharp corner it had dashed */
   Chamfer: (p: P) => (
     <I {...p}>
