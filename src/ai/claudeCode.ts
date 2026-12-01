@@ -21,6 +21,7 @@ import { appDeps, reviewMaterials } from "./review";
 import { reviewerPrompt } from "./review/prompt";
 import { desktop } from "../app/desktop";
 import { toast } from "../app/ui";
+import { forget, newShown, type Shown } from "./shown";
 
 /**
  * Tools that need Kerf's own chat: questions and follow-up chips show there, and parallel agents call the API with
@@ -113,6 +114,14 @@ function designPart(args: unknown): McpToolResult {
 
 /** The source as Claude Code last read or wrote it, by project: a change since was the person's (or Kerf's chat's). */
 const seenSource = new Map<string, string>();
+
+/**
+ * What Claude Code was last shown of the design summary and the checks, by project: an edit's answer gives what
+ * changed since. Its subagents call the same tools, so the answers are numbered for it to tell when it missed some;
+ * reading the design or the guide (as a new conversation does first) starts again from a full answer.
+ */
+const shownTo = new Map<string, Shown>();
+const shownFor = (project: string) => shownTo.get(project) ?? shownTo.set(project, newShown(true)).get(project)!;
 
 /** What the person has chosen in Kerf's window, with get_design: the chat has it in its context note at every turn. */
 function inKerf(): string {
@@ -234,7 +243,10 @@ let queue: Promise<unknown> = Promise.resolve();
 
 export async function callTool(params: { name?: unknown; arguments?: unknown }, signal: AbortSignal, clientName = "Claude Code"): Promise<McpToolResult> {
   const name = String(params.name ?? "");
-  if (name === GUIDE_TOOL) return guidePart(params.arguments, clientName);
+  if (name === GUIDE_TOOL) {
+    for (const s of shownTo.values()) forget(s);
+    return guidePart(params.arguments, clientName);
+  }
   if (name === REFERENCE_TOOL.name) return referencePart(params.arguments);
   if (!mcpTools().some((t) => t.name === name)) return refuse(`Kerf has no tool called ${name}.`);
   const run = async (): Promise<McpToolResult> => {
@@ -254,13 +266,14 @@ export async function callTool(params: { name?: unknown; arguments?: unknown }, 
     if (name === DESIGN_MCP.name) {
       const r = designPart(params.arguments);
       if (!r.isError) seenSource.set(project, useDesign.getState().source);
+      forget(shownFor(project));
       return r;
     }
     // the work a review looks at starts with its first change
     const before = useDesign.getState().source;
     if (DESIGN_CHANGES.has(name) && !reviewFrom.has(project)) reviewFrom.set(project, before);
     const seen = seenSource.get(project);
-    const out = await runTool(name, params.arguments ?? {}, { signal, check: true });
+    const out = await runTool(name, params.arguments ?? {}, { signal, check: true, shown: shownFor(project) });
     if (!out.isError && DESIGN_CHANGES.has(name)) toast({ kind: "info", title: `${clientName} changed the design`, detail: out.card.title });
     const content = toMcp(out.content);
     if (seen !== undefined && seen !== before) content.push({ type: "text", text: "The person changed the design in Kerf's window since you last read it: call get_design before your next edit." });

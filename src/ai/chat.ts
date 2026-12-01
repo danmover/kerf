@@ -14,7 +14,8 @@ import { picksSummary } from "../app/picks";
 import { drawingContext } from "../drawing/engine";
 import { commitSource, useProject, endPreview } from "../app/project";
 import { systemPrompt } from "./prompt";
-import { TOOL_DEFS, TOOL_TITLES, runTool, kernelGeo, modelSummary, reportSummary, briefSummary, type AskOption, type ToolOutcome } from "./tools";
+import { TOOL_DEFS, TOOL_TITLES, runTool, kernelGeo, modelSummary, reportSummary, briefSummary, summaryEntries, type AskOption, type ToolOutcome } from "./tools";
+import { forget, newShown, reportChanges, summaryChanges } from "./shown";
 import { checksOf, noteChecksSeen, type StepChecks } from "../core/checkDelta";
 import { proposeChange } from "../app/proposal";
 import { paramEdits, upsertDecision, applySpanEdits, type SetMap } from "../core/decisions";
@@ -143,6 +144,17 @@ const get = useChat.getState;
 const set = useChat.setState;
 
 let history: BetaMessageParam[] = [];
+
+/** What Claude was last shown of the design summary and the checks here: later answers give what changed since. */
+const shown = newShown();
+
+/** The record, while the first answer it builds on is still in the conversation: a summary or redo can drop it. */
+function liveShown() {
+  const ref = shown.ref;
+  if (ref && !history.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === "tool_result" && b.tool_use_id === ref))) forget(shown);
+  return shown;
+}
+
 /**
  * What the last request sent: the system prompt and tools, and a fingerprint
  * of each message. The next request must only append to it, or the thinking
@@ -292,6 +304,7 @@ export async function loadChat(projectId: string) {
     it.kind === "assistant" ? { ...it, streaming: false } : (it.kind === "tool" || it.kind === "review") && it.status === "running" ? { ...it, status: "error" as const, detail: "Interrupted", error: "Interrupted" } : it,
   );
   lastEditedSource = sourceSeen = null;
+  forget(shown);
   quickLog = [];
   clearAsks();
   asksCard = "";
@@ -402,6 +415,7 @@ export async function clearChat() {
   sent = null;
   flatServer = false;
   lastEditedSource = sourceSeen = null;
+  forget(shown);
   quickLog = [];
   clearAsks();
   asksCard = "";
@@ -420,6 +434,7 @@ export function resetChat() {
   sent = null;
   flatServer = false;
   lastEditedSource = sourceSeen = null;
+  forget(shown);
   quickLog = [];
   clearAsks();
   asksCard = "";
@@ -585,13 +600,15 @@ function contextNote(): string {
     const list = briefChanges(seen ? (JSON.parse(seen) as BriefData) : null, now);
     if (list.length) changed = `The user edited the brief since your last turn: ${list.join("; ")}. Check the design still serves the brief and update it where it no longer does.`;
   }
+  // what changed since the last results in this conversation, when they are still in it
+  const sh = liveShown();
   const lines = [
     `<context>`,
-    modelSummary(model),
+    summaryChanges(summaryEntries(model), sh, "peek"),
     briefSummary(),
     changed,
     takeQuickNote(),
-    reportSummary(report, 12),
+    report ? reportChanges(report, sh, (r) => reportSummary(r, 12), "peek") : reportSummary(report, 12),
     selected.length ? `The user has selected: ${selected.slice(0, 20).join(", ")}` : "",
     picksSummary(model),
     drawingContext(),
@@ -1682,6 +1699,8 @@ async function runLoop(opts: LoopOptions = {}) {
       const failingBefore = reviewAfterChange ? failingChecks() : null;
       let changed = false;
       let changeFailed = false;
+      // (checked once, before this response's own answers, which are not in the conversation until all have run)
+      liveShown();
       for (const [i, u] of uses.entries()) {
         if (ac.signal.aborted) break;
         if (pausedAfter) {
@@ -1704,7 +1723,7 @@ async function runLoop(opts: LoopOptions = {}) {
         let outcome: ToolOutcome;
         try {
           const held = u.name === "review_design" && failingBefore && (changed || changeFailed) ? await reviewHold(failingBefore, changeFailed) : null;
-          outcome = held ?? (u.name === "review_design" ? await reviewTool(u.input, itemId, session, reviewItems, startSource) : await runTool(u.name, u.input, { signal: ac.signal, toolUseId: u.id, check: CHECKED_TOOLS.has(u.name) ? i === checkAt : undefined }));
+          outcome = held ?? (u.name === "review_design" ? await reviewTool(u.input, itemId, session, reviewItems, startSource) : await runTool(u.name, u.input, { signal: ac.signal, toolUseId: u.id, check: CHECKED_TOOLS.has(u.name) ? i === checkAt : undefined, shown }));
         } catch (e) {
           outcome = { isError: true, content: `Tool failed: ${e instanceof Error ? e.message : String(e)}`, card: { title: "Tool failed", detail: e instanceof Error ? e.message : String(e), status: "error" } };
         }

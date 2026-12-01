@@ -12,6 +12,7 @@ import { applyTextEdits, diffStats } from "../core/sourceEdit";
 import { decisionsSummary } from "../core/decisions";
 import type { Model } from "../core/model";
 import { stepChecksNow, type StepChecks } from "../core/checkDelta";
+import { checkLine, reportChanges, resultsLabel, summaryChanges, type Shown, type ShowHow, type SummaryEntry } from "./shown";
 import { updateSettings, useSettings } from "../app/settings";
 import { projectAccess } from "../mfg/plan";
 import { availabilityText } from "../mfg/availability";
@@ -746,13 +747,24 @@ export interface ToolOutcome {
 const show = (v: number | string | boolean) => (typeof v === "number" ? fmtNum(v, 3) : JSON.stringify(v));
 
 export function modelSummary(m: Model | null): string {
-  if (!m) return "No design is loaded.";
+  return summaryEntries(m)
+    .map((e) => e.text)
+    .join("\n");
+}
+
+/** The design summary entry by entry, each with the things it lists, for an edit's answer to say which changed. */
+export function summaryEntries(m: Model | null): SummaryEntry[] {
+  if (!m) return [{ key: "Design", text: "No design is loaded.", always: true }];
+  const out: SummaryEntry[] = [];
+  const list = (key: string, items: { name: string; text: string }[], more = "") => out.push({ key, text: `${key}:\n${items.map((i) => i.text).join("\n")}${more}`, items, block: true });
   const unique = new Set(m.parts.map((p) => p.hash)).size;
-  const lines: string[] = [];
-  lines.push(`Design "${m.name}": ${m.parts.length} solids (${unique} unique geometries).`);
-  if (m.params.length) lines.push("Parameters: " + m.params.map((p) => `${p.name}=${show(p.value)}${p.locked ? " (locked)" : ""}`).join(", "));
+  out.push({ key: "Design", text: `Design "${m.name}": ${m.parts.length} solids (${unique} unique geometries).`, always: true });
+  if (m.params.length) {
+    const items = m.params.map((p) => ({ name: p.name, text: `${p.name}=${show(p.value)}${p.locked ? " (locked)" : ""}` }));
+    out.push({ key: "Parameters", text: "Parameters: " + items.map((i) => i.text).join(", "), items });
+  }
   const locked = m.blocks.filter((b) => b.locked && b.kind !== "param").map((b) => b.name);
-  if (locked.length) lines.push("Locked components/parts: " + locked.join(", "));
+  if (locked.length) out.push({ key: "Locked components/parts", text: "Locked components/parts: " + locked.join(", "), items: locked.map((n) => ({ name: n, text: n })) });
   const groups = new Map<string, string[]>();
   for (const p of m.parts) {
     const k = p.group || "Other";
@@ -761,50 +773,63 @@ export function modelSummary(m: Model | null): string {
     if (!arr.includes(name)) arr.push(name);
     groups.set(k, arr);
   }
-  lines.push("Parts by group: " + [...groups].map(([g, ns]) => `${g}: ${ns.join(", ")}`).join("; "));
+  out.push({
+    key: "Parts by group",
+    text: "Parts by group: " + [...groups].map(([g, ns]) => `${g}: ${ns.join(", ")}`).join("; "),
+    items: [...groups].flatMap(([g, ns]) => ns.map((n) => ({ name: n, text: `${n} (${g})` }))),
+  });
   const machine = machineSummary(m);
-  if (machine) lines.push(machine);
+  if (machine) out.push({ key: "Machine", text: machine });
   const made = m.parts.filter((p) => p.kind === "part");
   if (made.length) {
-    const how = made.filter((p) => p.process).map((p) => `${p.name}: ${PROCESSES[p.process!.id].short} in ${p.material}${p.processInherited ? " (from the brief)" : ""}`);
+    const how = made.filter((p) => p.process).map((p) => ({ name: p.name, text: `${p.name}: ${PROCESSES[p.process!.id].short} in ${p.material}${p.processInherited ? " (from the brief)" : ""}` }));
     const unset = made.filter((p) => !p.process).map((p) => p.name);
-    lines.push(`How parts are made: ${[...how, unset.length ? `no process set: ${unset.join(", ")}` : ""].filter(Boolean).join("; ")}`);
+    out.push({
+      key: "How parts are made",
+      text: `How parts are made: ${[...how.map((h) => h.text), unset.length ? `no process set: ${unset.join(", ")}` : ""].filter(Boolean).join("; ")}`,
+      items: [...how, ...unset.map((n) => ({ name: n, text: `${n}: no process set` }))],
+    });
   }
   const imports = importsSummary(m);
-  if (imports) lines.push(imports);
+  if (imports) out.push({ key: "Imported files", text: imports });
   if (m.requirements.length) {
     // geometry-based requirements are only resolved once the kernel has measured them
     const report = useDesign.getState().report;
     const fromReport = (label: string) => report?.items.find((i) => i.id === `req:${label}`);
-    lines.push(
-      "Requirements:\n" +
-        m.requirements
-          .map((r) => {
-            const done = r.status === "pending" ? fromReport(r.label) : undefined;
-            return `  - [${done?.status ?? r.status}${r.level === "soft" ? ", soft" : ""}] ${r.label}: ${done?.detail ?? r.detail}`;
-          })
-          .join("\n"),
+    list(
+      "Requirements",
+      m.requirements.map((r) => {
+        const done = r.status === "pending" ? fromReport(r.label) : undefined;
+        return { name: r.label, text: `  - [${done?.status ?? r.status}${r.level === "soft" ? ", soft" : ""}] ${r.label}: ${done?.detail ?? r.detail}` };
+      }),
     );
   }
   const decisions = decisionsSummary(m);
-  if (decisions) lines.push(decisions);
-  if (m.sketches.length) lines.push("Sketches:\n" + m.sketches.map((sk) => `  - ${sk.name} on ${sk.planeText}: ${sketchStatusText(sk)}${sk.usedBy.length ? `; shapes ${sk.usedBy.join(", ")}` : "; not used by a part yet"}`).join("\n"));
+  if (decisions) out.push({ key: "Decisions", text: decisions });
+  if (m.sketches.length) {
+    const uses = (sk: EvalSketch) => (sk.usedBy.length ? `; shapes ${sk.usedBy.join(", ")}` : "; not used by a part yet");
+    list("Sketches", m.sketches.map((sk) => ({ name: sk.name, text: `  - ${sk.name} on ${sk.planeText}: ${sketchStatusText(sk)}${uses(sk)}` })));
+  }
   if (m.analyses.length) {
     const a = useAnalysis.getState();
     const air = useAirflow.getState();
-    lines.push("Analyses:\n" + m.analyses.map((x) => `  - ${analysisLine(x, a.runs.get(x.label), a.drivetrain.get(x.label), useDesign.getState().report?.items, air.runs.get(x.label), x.kind === "study" ? studyStatus(x) : undefined)}`).join("\n"));
+    const items = useDesign.getState().report?.items;
+    const line = (x: Model["analyses"][number]) => analysisLine(x, a.runs.get(x.label), a.drivetrain.get(x.label), items, air.runs.get(x.label), x.kind === "study" ? studyStatus(x) : undefined);
+    list("Analyses", m.analyses.map((x) => ({ name: x.label, text: `  - ${line(x)}` })));
   }
   if (m.mates?.list.length) {
     const how = (x: NonNullable<Model["mates"]>["list"][number]) =>
       x.status === "ok" ? "holds" : x.status === "limit" ? `held at its limit${x.message ? `: ${x.message}` : ""}` : x.status === "waiting" ? "waiting for the kernel to list the parts' faces" : `cannot hold, left out: ${x.message ?? ""}`;
     const free = m.mates.free.map((f) => `${f.body} ${f.words}`);
-    lines.push("Mates:\n" + m.mates.list.map((x) => `  - ${x.name}: ${x.kind}(${x.a}, ${x.b}) ${how(x)}`).join("\n") + (free.length ? `\n  What the mated parts can still do: ${free.join("; ")}` : ""));
+    const mates = m.mates.list.map((x) => ({ name: x.name, text: `  - ${x.name}: ${x.kind}(${x.a}, ${x.b}) ${how(x)}` }));
+    list("Mates", [...mates, ...(free.length ? [{ name: "", text: `  What the mated parts can still do: ${free.join("; ")}` }] : [])]);
   }
   const errs = m.diagnostics.filter((d) => d.severity === "error");
-  if (errs.length) lines.push("Source errors:\n" + errs.map((d) => `  - line ${lineCol(useDesign.getState().source, d.start).line}: ${d.message}`).join("\n"));
+  const source = useDesign.getState().source;
+  if (errs.length) out.push({ key: "Source errors", text: "Source errors:\n" + errs.map((d) => `  - line ${lineCol(source, d.start).line}: ${d.message}`).join("\n"), always: true });
   const warns = m.diagnostics.filter((d) => d.severity === "warning");
-  if (warns.length) lines.push("Warnings:\n" + warns.map((d) => `  - ${d.message}`).join("\n"));
-  return lines.join("\n");
+  if (warns.length) list("Warnings", warns.map((d) => ({ name: d.message, text: `  - ${d.message}` })));
+  return out;
 }
 
 /** The brief as Claude reads it, with each use's check status from the latest report. */
@@ -903,11 +928,7 @@ export function reportSummary(r: CheckReport | null, limit = 60): string {
   const c = r.counts;
   const head = `Checks: ${c.pass} pass, ${c.fail} fail, ${c.warn} warn, ${c.pending} pending, ${c.info} info.`;
   const notable = r.items.filter((i) => i.status !== "pass");
-  // machine checks say how they were established: rules, calculation or a physical test still to do
-  const basis = (i: CheckReport["items"][number]) => (i.basis === "electrical rules" || i.basis === "calculation" || i.basis === "physical test" || i.basis === "virtual test" ? `; ${i.basis}` : "");
-  const body = notable
-    .slice(0, limit)
-    .map((i) => `  - [${i.status}] (${i.category}${basis(i)}) ${i.title}: ${i.detail}${i.fix ? ` Fix: ${i.fix}` : ""}${i.action ? ` One-click option: ${i.action.label} (${i.action.setting} on the part's process).` : ""}${i.parts?.length ? ` [parts: ${i.parts.join(", ")}]` : ""}`);
+  const body = notable.slice(0, limit).map(checkLine);
   if (notable.length > limit) body.push(`  - … and ${notable.length - limit} more not shown (fix the ones above, then check again)`);
   const passed = r.items.filter((i) => i.status === "pass").map((i) => i.title);
   return [head, ...body, passed.length ? `Passing: ${passed.slice(0, 60).join("; ")}${passed.length > 60 ? `; … (${passed.length - 60} more)` : ""}` : ""].filter(Boolean).join("\n");
@@ -988,8 +1009,8 @@ function lockedChanges(before: string, after: string): string[] {
  */
 type CheckMode = "now" | "later" | undefined;
 
-function evalFeedback(m: Model, before: Model | null, mode: CheckMode): string {
-  const lines = mode === "now" ? [] : [modelSummary(m)];
+function evalFeedback(m: Model, before: Model | null, mode: CheckMode, shown?: Shown): string {
+  const lines = mode === "now" ? [] : [shown ? summaryChanges(summaryEntries(m), shown) : modelSummary(m)];
   if (before) {
     const changed = m.parts.filter((p) => {
       const q = before.parts.find((x) => x.id === p.id);
@@ -1003,7 +1024,7 @@ function evalFeedback(m: Model, before: Model | null, mode: CheckMode): string {
   return lines.join("\n");
 }
 
-function applySource(next: string, summary: string, unlockOk: boolean | undefined, mode: CheckMode): ToolOutcome {
+function applySource(next: string, summary: string, unlockOk: boolean | undefined, mode: CheckMode, shown?: Shown): ToolOutcome {
   const before = useDesign.getState().source;
   const beforeModel = useDesign.getState().model;
   if (next === before) return { content: "No change: the new source is identical to the current one.", card: { title: "No change needed" } };
@@ -1021,7 +1042,7 @@ function applySource(next: string, summary: string, unlockOk: boolean | undefine
   const stats = diffStats(before, next);
   const errors = model.diagnostics.filter((d) => d.severity === "error").length;
   return {
-    content: evalFeedback(model, beforeModel, mode),
+    content: evalFeedback(model, beforeModel, mode, shown),
     card: {
       title: summary,
       detail: `+${stats.added} −${stats.removed} lines${errors ? ` · ${errors} source error${errors > 1 ? "s" : ""}` : ""}`,
@@ -1056,13 +1077,31 @@ interface ToolContext {
    * Claude needs no run_checks step; false says a later change in the same response carries them.
    */
   check?: boolean;
+  /**
+   * What the reader was last shown in an edit's answer: given, the answers of the tools that change the source give
+   * only what changed since (run_checks and get_design still give everything).
+   */
+  shown?: Shown;
 }
 
 export async function runTool(name: string, input: unknown, ctx: ToolContext = {}): Promise<ToolOutcome> {
+  const shown = ctx.shown;
+  const was = shown && [shown.summary, shown.checks];
+  if (shown) shown.partial = false;
+  const out = await runChecked(name, input, ctx);
+  if (!shown || !was || (shown.summary === was[0] && shown.checks === was[1])) return out;
+  // the first answer the reader's last results build on: the chat forgets them once it leaves the conversation
+  shown.ref ??= ctx.toolUseId;
+  const label = resultsLabel(shown);
+  if (!label) return out;
+  return { ...out, content: typeof out.content === "string" ? `${label}\n${out.content}` : [{ type: "text", text: label }, ...out.content] };
+}
+
+async function runChecked(name: string, input: unknown, ctx: ToolContext): Promise<ToolOutcome> {
   const before = useDesign.getState().source;
   const out = await runOne(name, input, ctx);
   if (!ctx.check || !SOURCE_TOOLS.has(name) || out.isError || useDesign.getState().source === before) return out;
-  const c = await checkResults(ctx.signal);
+  const c = await checkResults(ctx.signal, ctx.shown);
   const asks = await measuredAsks(ctx.signal);
   const text = `Built and checked:\n${c.text}${asks ? `\n\nThe user's asks, measured after this change:\n${asks}` : ""}`;
   return {
@@ -1093,8 +1132,10 @@ async function measuredAsks(signal?: AbortSignal): Promise<string> {
 const orAbort = (p: Promise<unknown>, signal?: AbortSignal) =>
   signal ? Promise.race([p, new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener("abort", () => r(), { once: true })))]) : p;
 
+type CheckResults = { text: string; title: string; detail?: string; ok: boolean; kernelDown?: boolean; checks?: StepChecks };
+
 /** Wait for the current source's build and checks (and briefly for its detailed geometry), then report them. */
-async function checkResults(signal?: AbortSignal): Promise<{ text: string; title: string; detail?: string; ok: boolean; kernelDown?: boolean; checks?: StepChecks }> {
+async function checkResults(signal?: AbortSignal, shown?: Shown, how: ShowHow = "changes"): Promise<CheckResults> {
   await orAbort(whenChecked(), signal);
   let s = useDesign.getState();
   // detailed geometry (threads, knurls, cosmetic steps) builds after the checks; wait a little for it so its problems are seen
@@ -1117,7 +1158,7 @@ async function checkResults(signal?: AbortSignal): Promise<{ text: string; title
   const fw = firmwareSummary(s.model);
   const checks = r ? stepChecksNow(r) : undefined;
   return {
-    text: `${modelSummary(s.model)}\n\n${reportSummary(r)}${fw.text ? `\n${fw.text}` : ""}\nBuild: ${s.timings.built} solid(s) built, ${s.timings.reused} reused, ${Math.round(s.timings.buildMs)} ms; checks ${Math.round(s.timings.checksMs)} ms.${refining ? "\nThe detailed geometry (threads, knurls, cosmetic steps) is still building; its problems, if any, show in a later run_checks." : ""}${s.checksError ? `\nChecks error: ${s.checksError}` : ""}`,
+    text: `${shown ? summaryChanges(summaryEntries(s.model), shown, how) : modelSummary(s.model)}\n\n${shown && r ? reportChanges(r, shown, (x) => reportSummary(x), how) : reportSummary(r)}${fw.text ? `\n${fw.text}` : ""}\nBuild: ${s.timings.built} solid(s) built, ${s.timings.reused} reused, ${Math.round(s.timings.buildMs)} ms; checks ${Math.round(s.timings.checksMs)} ms.${refining ? "\nThe detailed geometry (threads, knurls, cosmetic steps) is still building; its problems, if any, show in a later run_checks." : ""}${s.checksError ? `\nChecks error: ${s.checksError}` : ""}`,
     title: c ? (c.fail ? `${c.fail} check${c.fail > 1 ? "s" : ""} failing` : `All ${c.pass} checks pass`) : "Checks unavailable",
     detail: c ? `${c.pass} pass · ${c.fail} fail · ${c.warn} warn${fw.warnings ? ` · ${fw.warnings} firmware warning${fw.warnings > 1 ? "s" : ""}` : ""}` : undefined,
     ok: !!c && c.fail === 0,
@@ -1178,20 +1219,20 @@ async function runOne(name: string, input: unknown, ctx: ToolContext): Promise<T
       if (p.data.alternative) {
         const alt = alternativeSource(p.data.alternative, before);
         if (alt.error) return { isError: true, content: alt.error, card: { title: "Alternative not applied", detail: alt.error, status: "error" } };
-        return applySource(alt.src!, p.data.summary, p.data.unlock_ok, mode);
+        return applySource(alt.src!, p.data.summary, p.data.unlock_ok, mode, ctx.shown);
       }
       const { src, errors } = applyTextEdits(before, p.data.edits!);
       if (errors.length) {
         return { isError: true, content: `No edits were applied.\n${errors.join("\n")}`, card: { title: "Edit could not be applied", detail: errors[0], status: "error" } };
       }
       if (src.length > MAX_SOURCE_CHARS) return { isError: true, content: "The design would exceed the 300,000 character limit.", card: { title: "Edit too large", status: "error" } };
-      return applySource(src, p.data.summary, p.data.unlock_ok, mode);
+      return applySource(src, p.data.summary, p.data.unlock_ok, mode, ctx.shown);
     }
     case "write_design": {
       const p = WriteInput.safeParse(input);
       if (!p.success) return invalid(p.error);
       const { source, model } = useDesign.getState();
-      return applySource(keepBrief(p.data.source.replace(/\r\n/g, "\n"), source, model), p.data.summary, p.data.unlock_ok, mode);
+      return applySource(keepBrief(p.data.source.replace(/\r\n/g, "\n"), source, model), p.data.summary, p.data.unlock_ok, mode, ctx.shown);
     }
     case "get_sketch": {
       const parsed = z.object({ name: z.string().min(1).max(200) }).strict().safeParse(input);
@@ -1202,7 +1243,7 @@ async function runOne(name: string, input: unknown, ctx: ToolContext): Promise<T
       return { content: sketchDetail(sk), card: { title: `Read sketch ${sk.name}`, detail: sketchStatusText(sk), status: "done" } };
     }
     case "run_checks": {
-      const c = await checkResults(ctx.signal);
+      const c = await checkResults(ctx.signal, ctx.shown, "full");
       if (c.kernelDown) return { isError: true, content: c.text, card: { title: c.title, status: "error" } };
       return { content: c.text, card: { title: c.title, detail: c.checks ? undefined : c.detail, status: c.ok ? "done" : "error", checks: c.checks } };
     }
@@ -1499,7 +1540,7 @@ async function runOne(name: string, input: unknown, ctx: ToolContext): Promise<T
       if (errors.length) return { isError: true, content: `The brief was not changed.\n${errors.join("\n")}`, card: { title: "Brief update rejected", detail: errors[0], status: "error" } };
       const next = writeBrief(source, model, data);
       if (next.length > MAX_SOURCE_CHARS) return { isError: true, content: "The design would exceed the 300,000 character limit.", card: { title: "Brief too large", status: "error" } };
-      const out = applySource(next, p.data.summary, p.data.user_asked, mode);
+      const out = applySource(next, p.data.summary, p.data.user_asked, mode, ctx.shown);
       if (out.isError || typeof out.content !== "string") return out;
       const m = useDesign.getState().model;
       const open = openAssumptions(briefData(m?.brief));
@@ -1607,14 +1648,14 @@ async function runOne(name: string, input: unknown, ctx: ToolContext): Promise<T
       const r = planSetOption(p.data, s.source, useSettings.getState().options, !!s.source.trim());
       if ("error" in r) return { isError: true, content: r.error, card: { title: "Option not set", detail: r.error, status: "error" } };
       if (r.scope === "design") {
-        const out = applySource(r.next, r.summary, true, mode);
+        const out = applySource(r.next, r.summary, true, mode, ctx.shown);
         return out.isError ? out : { ...out, content: `${r.summary}, in the design's options block.\n${out.content}` };
       }
       // the person's own default: the engine builds the open design again under it
       updateSettings({ options: r.table });
       const said = `${r.summary}: every design that does not set its own uses it.`;
       if (mode !== "now") return { content: `${said}${mode === "later" ? "\nThe build and check results come after your last change in this response." : "\nNext: call run_checks to build and check the geometry."}`, card: { title: r.summary } };
-      const c = await checkResults(ctx.signal);
+      const c = await checkResults(ctx.signal, ctx.shown);
       return { content: `${said}\n\nBuilt and checked:\n${c.text}`, card: { title: r.summary, detail: c.checks ? undefined : c.title, checks: c.checks } };
     }
   }

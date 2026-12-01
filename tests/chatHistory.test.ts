@@ -37,6 +37,7 @@ vi.mock("../src/ai/tools", () => ({
   TOOL_DEFS: mem.tools,
   TOOL_TITLES: {},
   modelSummary: () => "Design t: 1 part",
+  summaryEntries: () => [{ key: "Design", text: "Design t: 1 part", always: true }],
   briefSummary: () => "",
   reportSummary: () => "All checks pass",
   runTool: async (name: string) => {
