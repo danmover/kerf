@@ -637,6 +637,22 @@ describe("a frame drawn while the card may still be building", () => {
     expect(waited).toEqual([]);
   });
 
+  it("has the card build for the screen only what a camera sees by its layers, when told to", () => {
+    const { gate, scene, asked } = builtScene();
+    // drawn again over a picture onto the screen, alone (the photoreal view's process marks)
+    const marks = part("marks");
+    marks.layers.enable(4);
+    scene.add(marks);
+    const alone = new THREE.PerspectiveCamera();
+    alone.layers.set(4);
+    gate.too(scene, alone, null, true);
+    expect(asked).toEqual([{ objects: ["marks"], planes: 0, cross: false, target: "canvas" }]);
+    // not told to: the rest of the scene as well (the renderer builds for whatever it is handed, whatever the
+    // camera's layers; the marks are handed over already)
+    gate.too(scene, alone, rt("picture"));
+    expect(asked[1].objects).toEqual(["a"]);
+  });
+
   it("goes through work that can be put off without drawing it, and says when the card has built what it draws with", () => {
     const { gate, r, drawn, waited, cleared, asked, finish } = builtScene();
     const into = rt("map");

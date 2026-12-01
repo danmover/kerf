@@ -540,11 +540,12 @@ export class ShaderGate {
   /**
    * Has the card build what `scene` is drawn with into `target` as well as where `ready` was told: a picture for a
    * file draws the view's marks into a buffer, where the live view draws them on the screen. Nothing waits for
-   * these. The picture finds them built, or waits at its draw as it always did.
+   * these. The picture finds them built, or waits at its draw as it always did. `seen`: only what `camera` sees by
+   * its layers (the renderer builds for everything it is handed, whatever the camera's layers).
    */
-  too(scene: THREE.Object3D, camera: THREE.Camera, target: THREE.WebGLRenderTarget | null) {
+  too(scene: THREE.Object3D, camera: THREE.Camera, target: THREE.WebGLRenderTarget | null, seen = false) {
     if (!this.parallel) return;
-    const fresh = this.fresh(scene, camera, this.builtToo, this.litToo);
+    const fresh = this.fresh(scene, camera, this.builtToo, this.litToo, seen);
     if (!fresh.length) return;
     const r = this.r;
     const prev = r.getRenderTarget();
@@ -788,12 +789,12 @@ export class ShaderGate {
   }
 
   /** The drawn things in the scene whose shaders have not been built for what they are now. */
-  private fresh(scene: THREE.Object3D, camera: THREE.Camera, built = this.built, lit = this.lit): Drawn[] {
+  private fresh(scene: THREE.Object3D, camera: THREE.Camera, built = this.built, lit = this.lit, seen = false): Drawn[] {
     const all: Drawn[] = [];
     const fresh: Drawn[] = [];
     scene.traverseVisible((o) => {
       const d = o as Drawn;
-      if (!d.material || !(d.isMesh || d.isLine || d.isPoints || d.isSprite)) return;
+      if (!d.material || !(d.isMesh || d.isLine || d.isPoints || d.isSprite) || (seen && !d.layers.test(camera.layers))) return;
       all.push(d);
       if (built.get(d) !== variantOf(d)) fresh.push(d);
     });

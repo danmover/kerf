@@ -1107,6 +1107,14 @@ export class RenderPipeline {
   }
 
   /**
+   * Has the card build what `camera` sees of `scene` (by its layers) drawn with onto the screen, with nothing waiting
+   * on it: for what is drawn there only now and then (see ShaderGate.too).
+   */
+  readyOnScreen(scene: THREE.Object3D, camera: THREE.Camera) {
+    this.shaderGate().too(scene, camera, null, true);
+  }
+
+  /**
    * Goes through `work`, something drawn with shaders of its own outside a frame, without drawing any of it, so that
    * the card builds those first with the page live (see ShaderGate.rehearse). Null: nothing to build, do the work
    * now. Otherwise do it once what is returned says true.

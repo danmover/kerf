@@ -539,6 +539,8 @@ export class SceneController {
   private sketching = false;
   /** process issues are marked on the parts; the traced image has no marks of its own */
   private processMarks = false;
+  /** the view's camera seeing the process marks alone (see marksAhead) */
+  private marksCam: THREE.PerspectiveCamera | null = null;
   /** when the model started building again (ms), or null once it has settled */
   private settlingSince: number | null = null;
   private photoHeld = false;
@@ -1168,7 +1170,10 @@ export class SceneController {
         this.photoOffAt = performance.now();
         // switched on while it loaded
         if (this.render$.photoreal) this.changed = true;
-        else if (this.photoUsed && this.asleep && !this.photoWarm) this.photoWarm = window.setTimeout(() => this.preparePhoto(), PHOTO_PREPARE_POLL);
+        else {
+          this.marksAhead();
+          if (this.photoUsed && this.asleep && !this.photoWarm) this.photoWarm = window.setTimeout(() => this.preparePhoto(), PHOTO_PREPARE_POLL);
+        }
       })
       // switching photoreal on tries again, and says what went wrong
       .catch(() => {})
@@ -1193,9 +1198,23 @@ export class SceneController {
     if (!poll) {
       const parts = this.photoParts();
       p.sync(parts, this.photoStage(parts), performance.now());
+      this.marksAhead();
     }
     // the BVH comes back from the workers a while later: look again
     if (!p.prepare()) this.photoWarm = window.setTimeout(() => this.preparePhoto(true), PHOTO_PREPARE_POLL);
+  }
+
+  /**
+   * What showing the traced picture draws besides it, built ahead with the tracer: the process marks, drawn again
+   * over it onto the screen (see present). Built when the picture first showed, their shaders held the robot dog's
+   * first traced frames up by 115 ms on dan's PC.
+   */
+  private marksAhead() {
+    if (!this.processMarks) return;
+    const cam = (this.marksCam ??= new THREE.PerspectiveCamera());
+    cam.copy(this.camera);
+    cam.layers.set(L_MARKS);
+    this.pipe.readyOnScreen(this.scene, cam);
   }
 
   /** Frames again after a sleep. `look`: one frame to look for anything to do, and asleep again if there is none. */
