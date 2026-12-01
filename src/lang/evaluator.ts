@@ -12,7 +12,7 @@ import { BLOCK_FNS } from "./blocks";
 import { SheetV, type SheetInfo } from "./sheet";
 import { TubeV, type AeroTube } from "./aero";
 import { Args, toThread, toV3 } from "./args";
-import { LIBRARY, type CompDef, type LibArgs } from "../library/components";
+import { LIBRARY, type CompDef, type LibArgs, type LibEntry } from "../library/components";
 import { ImportFn, STEP_FN, evalImports, findImport, importDef, importFields, missingImportMessage, type ImportOrigin } from "./imports";
 import { NO_OPTIONS, optionProblem, resolveOptions, userOptions, type OptionValues, type ResolvedOptions } from "../core/options";
 import { DESIGN_FN, DesignFn, evalDesigns, findDesign, missingDesignMessage, placeDesign, placementMove, type DesignEntry, type DesignTable } from "./designs";
@@ -338,6 +338,102 @@ export function evaluate(src: string, opts: EvalOptions = {}): Model {
   const model = ev.toModel(parsed.diagnostics);
   model.evalMs = performance.now() - t0;
   return model;
+}
+
+/**
+ * Library components made before, by entry and by what they were made from (madeKey): every edit (a part dragged and
+ * let go) made each of the design's components again and hashed their solids again (the robot dog's 41 makes, for
+ * its 560 parts, about a fifth of reading it). A library entry's make reads only its arguments and the gear phase,
+ * and what it returns is never changed afterwards, so one made before serves as it is.
+ */
+const madeBefore = new WeakMap<LibEntry, Map<string, CompDef>>();
+/** at most this many kept for an entry, the one used longest ago let go first */
+const MADE_KEEP = 64;
+
+function madeAlready(entry: LibEntry, key: string): CompDef | undefined {
+  const m = madeBefore.get(entry);
+  const def = m?.get(key);
+  if (def) {
+    m!.delete(key);
+    m!.set(key, def);
+  }
+  return def;
+}
+
+function keepMade(entry: LibEntry, key: string, def: CompDef) {
+  let m = madeBefore.get(entry);
+  if (!m) madeBefore.set(entry, (m = new Map()));
+  m.set(key, def);
+  if (m.size > MADE_KEEP) m.delete(m.keys().next().value!);
+}
+
+/**
+ * What a library component is made from, as text: its arguments and the gear phase. Null when an argument is anything
+ * but plain values (a shape, a function, a reference to a part), which its text cannot tell apart.
+ */
+function madeKey(pos: readonly Value[], named: Readonly<Record<string, Value>>, phase: number): string | null {
+  let out = `${phase}|`;
+  const put = (v: Value): boolean => {
+    if (v === null) {
+      out += "~";
+      return true;
+    }
+    if (typeof v === "number") {
+      out += Object.is(v, -0) ? "#-0" : `#${v}`;
+      return true;
+    }
+    if (typeof v === "string") {
+      out += JSON.stringify(v);
+      return true;
+    }
+    if (typeof v === "boolean") {
+      out += v ? "T" : "F";
+      return true;
+    }
+    if (Array.isArray(v)) {
+      out += "[";
+      for (const x of v) {
+        if (!put(x)) return false;
+        out += ",";
+      }
+      out += "]";
+      return true;
+    }
+    if (v instanceof Vec && v.constructor === Vec) {
+      out += `<${v.v.map((x) => (Object.is(x, -0) ? "-0" : x)).join(",")}>`;
+      return true;
+    }
+    if (v instanceof Obj && v.constructor === Obj) {
+      out += `{${JSON.stringify(v.kind)}${v.label === undefined ? "" : JSON.stringify(v.label)}`;
+      for (const k of Object.keys(v.fields).sort()) {
+        out += `${JSON.stringify(k)}:`;
+        if (!put(v.fields[k])) return false;
+        out += ",";
+      }
+      out += "}";
+      return true;
+    }
+    return false;
+  };
+  for (const v of pos) {
+    if (!put(v)) return null;
+    out += ";";
+  }
+  out += "|";
+  for (const k of Object.keys(named).sort()) {
+    out += `${JSON.stringify(k)}=`;
+    if (!put(named[k])) return null;
+    out += ";";
+  }
+  return out;
+}
+
+/** each solid's recipe hash, kept with the recipe (a component made before brings back its solids' recipes) */
+const solidHashes = new WeakMap<object, string>();
+function solidHash(recipe: object): string {
+  let h = solidHashes.get(recipe);
+  if (h === undefined) solidHashes.set(recipe, (h = recipeHash(recipe)));
+  return h;
 }
 
 class Evaluator {
@@ -1757,7 +1853,11 @@ class Evaluator {
       band = made.band;
     } else {
       try {
-        def = entry!.make(libArgs, phase);
+        // made before from the same arguments: the same component (a library entry's make reads nothing else)
+        const k = madeKey(pos, named, phase);
+        const before = k === null ? undefined : madeAlready(entry!, k);
+        def = before ?? entry!.make(libArgs, phase);
+        if (!before && k !== null) keepMade(entry!, k, def);
       } catch (e) {
         if (e instanceof EvalError) throw e;
         throw new EvalError((e as Error).message, s.call.span);
@@ -1942,8 +2042,8 @@ class Evaluator {
     const decals = decalsProp(props.decal, { error: (m: string) => { throw new EvalError(m, propSpans.decal ?? s.span); } });
     const color = typeof props.color === "string" ? props.color : undefined;
     const group = typeof props.group === "string" ? props.group : def.catalog ? (groupForCatalog(def.catalog.id) ?? entry?.group ?? "Components") : (entry?.group ?? groupFor(key));
-    // one hash for each solid, however many places the component is put in
-    const hashes = def.solids.map((sd) => recipeHash(sd.recipe));
+    // one hash for each solid, however many places the component is put in (and kept with a solid made before)
+    const hashes = def.solids.map((sd) => solidHash(sd.recipe));
     xfs.forEach((xf, idx) => {
       def.solids.forEach((sd, sdIdx) => {
         const base = multi ? `${s.name}#${idx + 1}` : s.name;

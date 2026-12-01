@@ -240,6 +240,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     // 2. a part near the middle of the view picked: its move arrows and turn rings
     const part = await page.evaluate(([x, y]) => window.__kerfViewport.rayHit(x, y)?.object.userData.partId ?? null, [view.x + view.w / 2, view.y + view.h / 2]);
     if (!part) { out.phases['move drag'] = { error: 'no part at the middle of the view' }; return; }
+    // picking it, and what follows (its handles made and shown) has a phase of its own
+    await phase('select');
     await page.evaluate((id) => window.__kerfDbg.View.useView.setState({ selected: [id] }), part);
     await page.waitForTimeout(3000);
     await page.evaluate(() => {
@@ -309,11 +311,11 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
             await page.waitForTimeout(8);
           }
           during = await page.evaluate(() => ({ sources: window.__drag.sources, models: window.__drag.models }));
-          await page.mouse.up();
           work = await workIn(name);
-          // what the page does once the drag is let go has a phase of its own (its stops are listed under it; no
-          // comma in its name, so CPUPROFILE can name it)
+          // what the page does once the drag is let go, from the pointer's release on, has a phase of its own (its
+          // stops are listed under it; no comma in its name, so CPUPROFILE can name it)
           await phase(`${name} let go`);
+          await page.mouse.up();
         });
         // (the edit's build and checks start a moment after the drag is let go)
         await page.waitForTimeout(500);
