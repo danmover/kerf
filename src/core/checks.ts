@@ -306,16 +306,35 @@ export function* reportAhead(model: Model): Generator<void, void> {
   }
 }
 
+const pt = (p: V3) => `(${p.map((x) => fmtNum(x, 1)).join(", ")})`;
+
 /**
  * The core checks. Checks from other modules (manufacturing processes,
  * analyses) are added afterwards by the passes in reportPasses.
  */
-const pt = (p: V3) => `(${p.map((x) => fmtNum(x, 1)).join(", ")})`;
-
 export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckReport {
+  const steps = reportSteps(model, inputs);
+  for (;;) {
+    const s = steps.next();
+    if (s.done) return s.value;
+  }
+}
+
+/**
+ * assembleReport a family of checks at a time, for a page that draws between them: on the robot dog the whole of it
+ * was 65 to 74 ms in one go on dan's PC, a stop felt after every drag let go.
+ */
+export function* reportSteps(model: Model, inputs: ReportInputs = {}): Generator<void, CheckReport> {
   const { geoModel = null, kernel = null, buildErrors = new Map<string, string>(), geom = () => undefined } = inputs;
   const partsById = inputs.partsById ?? new Map(model.parts.map((p) => [p.id, p]));
-  const t0 = performance.now();
+  // the time spent on the checks, not on what the page did between them
+  let spent = 0;
+  let at = performance.now();
+  const breath = function* () {
+    spent += performance.now() - at;
+    yield;
+    at = performance.now();
+  };
   const items: CheckItem[] = [];
   const label = (id: string) => partsById.get(id)?.label ?? id;
 
@@ -344,9 +363,11 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
     items.push({ id: `req:${r.label}`, category: "requirement", status, title: r.label, detail, span: r.span, level: r.level, margin: r.margin, uses: r.uses.length ? r.uses : undefined, basis: r.geo.length ? "geometry" : "parameters" });
   }
   items.push(...briefChecks(model, items.filter((i) => i.category === "requirement"), geom));
+  yield* breath();
 
   const holds = findHolds(model, inputs.mesh);
   const carried = carriedGroups(model, holds);
+  yield* breath();
   if (kernel) {
     let clashes = 0;
     const pocketCache = new Map<string, Hexagon[]>();
@@ -540,6 +561,7 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
         basis: "geometry",
       });
     }
+    yield* breath();
     const solids = model.parts.length;
     if (!clashes) {
       items.push({ id: "int:none", category: "interference", status: "pass", title: "No solid interference", detail: `${solids} solids. Of the ${kernel.pairsTested} pairs close enough to meet, none is drawn into the other deeper than parts that only touch.`, basis: "geometry" });
@@ -590,6 +612,7 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
         basis: "geometry",
       });
     }
+    yield* breath();
     for (const env of kernel.envelopes) {
       const p = partsById.get(env.id);
       items.push({
@@ -605,26 +628,36 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
       });
     }
   }
+  yield* breath();
   items.push(...alone(model, "gears"));
+  yield* breath();
   items.push(...alone(model, "fasteners"));
+  yield* breath();
   // a part given its real mass (a hollow frame modelled solid) weighs that, wherever weight matters
   const volumeOf = (p: EvalPart) => massVolume(p, geom(p.hash)?.volume, materialDensity(p.material));
   items.push(...holdChecks(model, holds, kernel, volumeOf));
+  yield* breath();
   items.push(...completeChecks(model, holds, kernel, inputs.mesh));
+  yield* breath();
   items.push(...alone(model, "links"));
   if (kernel && inputs.mesh) {
     const sweep = { model, holds, kernel, mesh: inputs.mesh, ignore: contactPairs(model) };
     if (typeof inputs.sweepLater === "function") inputs.sweepLater(sweep);
     else if (inputs.sweepLater) stashSweep(sweep);
     else items.push(...sweepChecks(sweep.model, sweep.holds, sweep.kernel, sweep.mesh, sweep.ignore));
+    yield* breath();
     items.push(...stabilityChecks(model, holds, kernel, inputs.mesh, volumeOf));
+    yield* breath();
     items.push(...gravityChecks(model, holds, kernel, inputs.mesh, volumeOf));
+    yield* breath();
     items.push(...ropeChecks(model, holds, kernel, inputs.mesh, volumeOf, gravityLoads(model, holds, kernel, inputs.mesh, volumeOf)));
+    yield* breath();
   }
   if (inputs.mesh && model.parts.some((p) => p.oring)) items.push(...oringChecks(model, holds, inputs.mesh));
   if (model.machine?.roundBelts?.length) items.push(...roundBeltChecks(model, holds, kernel && inputs.mesh ? gravityHolds(model, holds, kernel, inputs.mesh, volumeOf).pulls : []));
   items.push(...alone(model, "sheets"));
   items.push(...alone(model, "chains"));
+  yield* breath();
   items.push(
     ...uciChecks(
       model,
@@ -635,6 +668,7 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
       }),
     ),
   );
+  yield* breath();
   items.push(...alone(model, "machine"));
   // (what was worked out ahead and not asked for is not kept for a second report)
   ahead.delete(model);
@@ -647,7 +681,8 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
     items.push({ id: "analysis:print", category: "info", status: "info", title: "Print tolerances", detail: "Hole and boss fits assume a calibrated printer (±0.15 mm). Print a fit test before a full build.", basis: "needs analysis" });
   }
 
-  return finishReport(items, performance.now() - t0 + (kernel?.ms ?? 0));
+  spent += performance.now() - at;
+  return finishReport(items, spent + (kernel?.ms ?? 0));
 }
 
 /** Order items by status and count them (also used when analysis results are merged in later). */

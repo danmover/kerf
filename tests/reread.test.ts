@@ -29,7 +29,7 @@ function edits(src: string, seed: number, count: number): string[] {
   const r = rng(seed);
   const out: string[] = [];
   const nums = tokens.filter((t) => t.kind === "num");
-  const adds = ["\n    ", " // a note", "(", ")", "}", "{", '"', "/*", ",", "x", "0", ".", ":", " part", "\n\n", "*/", "e"];
+  const adds = ["\n    ", " // a note", "(", ")", "}", "{", '"', "/*", ",", "x", "0", ".", ":", " part", "\n\n", "*/", "e", "\n  rotate: (0, 15, 0)"];
   for (let i = 0; i < count; i++) {
     const kind = i % 4;
     if (kind === 0 && nums.length) {
@@ -77,6 +77,20 @@ describe("reading again only the statement a change is in", () => {
     const next = got.program.stmts[k + 1];
     expect(next).not.toBe(before.program.stmts[k + 1]);
     expect(next.span.start).toBe(before.program.stmts[k + 1].span.start + 3);
+  });
+
+  it("reads the statement before too when the change is among a statement's first tokens (a turn's rotate)", () => {
+    const src = readFileSync("bench/designs/robot-dog.kerf", "utf8");
+    const before = parseShared(src);
+    const top = src.indexOf("part side_l {\n") + "part side_l {\n".length;
+    const edited = src.slice(0, top) + "  rotate: (0, 15, 0)\n" + src.slice(top);
+    const got = parseShared(edited);
+    expect(JSON.stringify(got)).toBe(JSON.stringify(parse(edited)));
+    // read again from the statement before the part; the ones before that shared
+    const k = got.program.stmts.findIndex((s, i) => s !== before.program.stmts[i]);
+    expect(k).toBeGreaterThan(0);
+    expect(got.program.stmts[k + 1].span.start).toBe(src.indexOf("part side_l {"));
+    expect(got.program.stmts[k - 1]).toBe(before.program.stmts[k - 1]);
   });
 
   it("reads the whole text when the change reaches across statements, or the text read before had errors", () => {

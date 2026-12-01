@@ -15,7 +15,7 @@ import { RopeLine } from "./ropeLine";
 import { ropeLineAt } from "../../machine/ropes";
 import type { RopeNode } from "../../machine/types";
 import type { MeshEntry } from "../../core/engine";
-import { inputLately, workWaiting } from "../../core/slices";
+import { inputLately, viewDrew, workWaiting } from "../../core/slices";
 import { shotTurn, type ShotWaiting } from "./shotTurn";
 import { closeEnough, pickMesh, threadPitch } from "./threadLod";
 import { prepareRay, treesAhead } from "./fastPick";
@@ -4734,6 +4734,8 @@ export class SceneController {
       whole = this.drawWatched(now, 0);
     }
     if (!whole) this.shadersHeld ??= now;
+    // (work waiting for the picture of an edit goes on: see afterFrame)
+    else viewDrew();
     // Copies to sort again and the scene not drawn (the picture was finished): sorted now. Only a draw of the scene
     // sorts them (syncBatches), so a sort asked for with the picture finished (a lot left idle that is now to go, the
     // rounded edges of parts drawn alone) waited for a draw that never came, and the view never went to rest. What a

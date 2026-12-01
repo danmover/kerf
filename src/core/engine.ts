@@ -11,7 +11,7 @@ import { keepMesh, keptKey, keptMeshes, type KeptMesh, type KeptQuality } from "
 import type { Interference, ChecksResult } from "../kernel/protocol";
 import { hasDetail, stableStringify, type V3 } from "../kernel/recipe";
 import { displayBuilt, hasThreads } from "../kernel/threadMarks";
-import { assembleReport, buildChecksRequest, reportAhead, type CheckItem, type CheckReport } from "./checks";
+import { assembleReport, buildChecksRequest, reportAhead, reportSteps, type CheckItem, type CheckReport } from "./checks";
 import { composeReport, registerReportPass, type ReportContext } from "./reportPasses";
 import { during } from "../app/stalls";
 import { prepareFits } from "../analysis/fits/report";
@@ -863,9 +863,21 @@ async function runPipeline(rev: number, src: string, model: Model, parsed: Retur
   // The report is put together in three steps (its core, the passes over it, showing it). On a large assembly each
   // takes a few tens of milliseconds, and in one go they were the stop felt when the checks came in: the page gets
   // to draw and answer between them. On a small design they take no time, and follow each other with no pause.
-  const pace = pacer();
+  //
+  // The core itself goes in steps too, one family of checks at a time (on the robot dog it took 65-74 ms in one piece).
+  const pace = pacer(16);
   const geoModel = pace.step(() => (result && model.geoQueries.length ? evaluate(src, { parsed, geo: result.geo }) : null));
-  const base = pace.step(() => during("checks: the core report", () => assembleReport(model, { geoModel, kernel: result, buildErrors: get().buildErrors, geom: (h) => meshes.get(h), mesh: meshOf, sweepLater: true })));
+  const steps = reportSteps(model, { geoModel, kernel: result, buildErrors: get().buildErrors, geom: (h) => meshes.get(h), mesh: meshOf, sweepLater: true });
+  let base: CheckReport;
+  for (;;) {
+    const next = pace.step(() => during("checks: the core report", () => steps.next()));
+    if (next.done) {
+      base = next.value;
+      break;
+    }
+    await pace.pause();
+    if (get().rev !== rev) return;
+  }
   await pace.pause();
   if (get().rev !== rev) return;
   const ctx: ReportContext = { model, live: true, rev, buildErrors: get().buildErrors, process, machines, src, refresh: () => setTimeout(refreshReport, 0) };

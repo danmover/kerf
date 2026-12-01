@@ -82,9 +82,10 @@ export function parseShared(src: string): ReturnType<typeof parse> {
  * `src` read by way of a text read just before it that differs from it inside one top-level statement (a part's
  * handle let go, a value typed in the editor): only that statement is read again. The statements before it are
  * shared with the earlier reading, and the ones after it copied with their positions moved. Reading the whole of the
- * robot dog took 13 to 19 ms on dan's PC and made 12 MB for the collector, at every drag let go. Null when it can't
- * be done (the change reaches outside one statement or near its start, the earlier reading had errors, or the
- * statement now reads as something that ends somewhere else): the whole text is read then.
+ * robot dog took 13 to 19 ms on dan's PC and made 12 MB for the collector, at every drag let go. A change among a
+ * statement's first tokens (a turn writes `rotate:` at the top of the part) has the statement before it read again
+ * too. Null when it can't be done (the change reaches outside one statement, the earlier reading had errors, or the
+ * statements now read as something that ends somewhere else): the whole text is read then.
  */
 function reread(src: string): ReturnType<typeof parse> | null {
   // newest first: the texts read since the one before an edit (the steps a part's handles offer) are tried as well
@@ -123,29 +124,34 @@ function rereadFrom(old: string, before: ReturnType<typeof parse>, src: string):
     } else hi = mid - 1;
   }
   if (k < 0 || oldTo >= stmts[k].span.end) return null;
-  const { start, end } = stmts[k].span;
-  const newEnd = end + shift;
-  // the line it starts on
-  let line = 1;
-  let lineStart = 0;
-  for (let j = src.indexOf("\n"); j >= 0 && j < start; j = src.indexOf("\n", j + 1)) {
-    line++;
-    lineStart = j + 1;
+  const newEnd = stmts[k].span.end + shift;
+  // From the start of that statement, or of one before it when the change is among its first tokens: the statement
+  // before those read again may look at them to see where it ends, so they are to be as they were. Then they read as
+  // the whole text would read them if, read with the tokens that follow, they end where the statement did.
+  for (let j = k; j >= Math.max(0, k - 3); j--) {
+    const start = stmts[j].span.start;
+    // the line it starts on
+    let line = 1;
+    let lineStart = 0;
+    for (let n = src.indexOf("\n"); n >= 0 && n < start; n = src.indexOf("\n", n + 1)) {
+      line++;
+      lineStart = n + 1;
+    }
+    const tokens = lexFrom(src, start, line, lineStart, newEnd, LOOK_AHEAD);
+    let count = 0;
+    while (tokens[count].kind !== "eof" && tokens[count].start < newEnd) count++;
+    if (!count || tokens[count - 1].end !== newEnd) return null;
+    if (count <= LOOK_AHEAD || tokens[LOOK_AHEAD - 1].end + 2 > from) continue;
+    const p = new Parser(tokens);
+    const read: Stmt[] = [];
+    while (p.i < count) read.push(p.stmt());
+    if (p.i !== count || p.diagnostics.length || read[0].span.start !== start || read[read.length - 1].span.end !== newEnd) return null;
+    const out = stmts.slice(0, j);
+    out.push(...read);
+    for (let q = k + 1; q < stmts.length; q++) out.push(shift ? (moved(stmts[q], shift) as Stmt) : stmts[q]);
+    return { program: { stmts: out }, diagnostics: [] };
   }
-  const tokens = lexFrom(src, start, line, lineStart, newEnd, LOOK_AHEAD);
-  let count = 0;
-  while (tokens[count].kind !== "eof" && tokens[count].start < newEnd) count++;
-  // Its first tokens unchanged, so that the statement before it (which may look at them to see where it ends) reads
-  // as it did, and its last ending where it did. Then it reads as the whole text would read it if, read with the
-  // tokens that follow it, it ends where it did.
-  if (count <= LOOK_AHEAD || tokens[LOOK_AHEAD - 1].end + 2 > from || tokens[count - 1].end !== newEnd) return null;
-  const p = new Parser(tokens);
-  const stmt = p.stmt();
-  if (p.i !== count || p.diagnostics.length || stmt.span.start !== start || stmt.span.end !== newEnd) return null;
-  const out = stmts.slice(0, k);
-  out.push(stmt);
-  for (let j = k + 1; j < stmts.length; j++) out.push(shift ? (moved(stmts[j], shift) as Stmt) : stmts[j]);
-  return { program: { stmts: out }, diagnostics: [] };
+  return null;
 }
 
 /** The fields of the tree that are offsets in the text: a span's ends, where some blocks' insides start or end. */

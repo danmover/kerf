@@ -35,11 +35,23 @@ export function breathe(): Promise<void> {
   return new Promise((ok) => setTimeout(back(ok), 0));
 }
 
+/** what waits for the 3D view to show its next frame (afterFrame) */
+let drawWaiters: (() => void)[] = [];
+
+/** The 3D view has drawn a whole frame, one that is shown: what waits for the picture of an edit goes on. */
+export function viewDrew(): void {
+  if (!drawWaiters.length) return;
+  const waiting = drawWaiters;
+  drawWaiters = [];
+  for (const go of waiting) go();
+}
+
 /**
- * Once the page has drawn its next frame (then as breathe): for work that is not to hold up the picture of what
- * was just done. A message to ourselves (breathe) can come back before the frame is drawn: after a drag was let go
- * on the robot dog, the checks begun early ran first, 25 ms and more of the stop. Where no frame is coming (the page
- * hidden, or no page), as breathe; and a frame that takes long holds the work up a tenth of a second at most.
+ * Once the 3D view has shown its next frame (then as breathe): for work that is not to hold up the picture of what
+ * was just done. A message to ourselves (breathe) can come back before the frame is drawn, and so can the next frame
+ * asked for: after a drag was let go on the robot dog, the frame after it waited for the card to build a shader and
+ * drew nothing, and the checks begun early ran first, 35 ms and more of the stop. Where no frame is coming (the
+ * page hidden, or no page), as breathe; and a frame that is long in coming holds the work up 150 ms at most.
  */
 export function afterFrame(): Promise<void> {
   if (typeof document === "undefined" || typeof requestAnimationFrame === "undefined" || document.hidden) return breathe();
@@ -50,8 +62,8 @@ export function afterFrame(): Promise<void> {
       done = true;
       ok();
     };
-    requestAnimationFrame(() => void breathe().then(go));
-    setTimeout(go, 100);
+    drawWaiters.push(() => void breathe().then(go));
+    setTimeout(go, 150);
   });
 }
 
