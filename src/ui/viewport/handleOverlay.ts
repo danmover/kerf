@@ -211,15 +211,18 @@ interface Item {
 
 const UP = new THREE.Vector3(0, 1, 0);
 const OUT = new THREE.Vector3(0, 0, 1);
-/** how long hover and dimming take, and handles growing in, ms */
+/** how long hover and dimming take, handles growing in and shrinking away, ms */
 const FADE_MS = 110;
 const GROW_MS = 160;
+const SHRINK_MS = 100;
 const FLASH_MS = 380;
 
 export class HandleOverlay implements SceneOverlay {
   readonly object = new THREE.Group();
   readonly replaces: ReadonlySet<string> = new Set();
   private items = new Map<string, Item>();
+  /** handles no longer asked for, shrinking away (they can't be picked): how far each had grown, its look then */
+  private leaving: { it: Item; t0: number; from: number; core: number; halo: number }[] = [];
   private hovered: string | null = null;
   private active: string | null = null;
   private eye = new THREE.Vector3();
@@ -255,11 +258,12 @@ export class HandleOverlay implements SceneOverlay {
   /** The handles to show (none: hidden). Handles that stay keep their state; new ones grow in. */
   set(specs: readonly HandleSpec[]) {
     const keep = new Set(specs.map((s) => s.id));
+    const now = performance.now();
     for (const [id, it] of this.items)
       if (!keep.has(id) || it.spec.kind !== specs.find((s) => s.id === id)!.kind) {
-        this.object.remove(it.group);
-        it.coreMat.dispose();
-        it.haloMat.dispose();
+        // it shrinks away from the size and look it has now
+        const from = 1 - Math.pow(1 - it.grow, 3);
+        this.leaving.push({ it, t0: now, from, core: it.coreMat.uniforms.uAlpha.value, halo: it.haloMat.uniforms.uAlpha.value });
         this.items.delete(id);
       }
     for (const s of specs) {
@@ -285,9 +289,22 @@ export class HandleOverlay implements SceneOverlay {
     }
     if (this.hovered && !keep.has(this.hovered)) this.hovered = null;
     if (this.active && !keep.has(this.active)) this.active = null;
-    this.object.visible = specs.length > 0 || this.extras.children.length > 0;
+    this.object.visible = specs.length > 0 || this.extras.children.length > 0 || this.leaving.length > 0;
     this.moving = true;
     this.view.invalidate();
+  }
+
+  private drop(it: Item) {
+    this.object.remove(it.group);
+    it.coreMat.dispose();
+    it.haloMat.dispose();
+  }
+
+  /** For a still image: handles on their way out are gone. */
+  still() {
+    for (const l of this.leaving) this.drop(l.it);
+    this.leaving = [];
+    this.object.visible = this.items.size > 0 || this.extras.children.length > 0;
   }
 
   /** Where pills go: at a handle's tip (by its id) or at a point that may move. */
@@ -541,7 +558,7 @@ export class HandleOverlay implements SceneOverlay {
       (f.mesh.material as THREE.Material).dispose();
     }
     this.flashes = [];
-    this.object.visible = this.items.size > 0;
+    this.object.visible = this.items.size > 0 || this.leaving.length > 0;
     this.view.invalidate();
   }
 
@@ -627,6 +644,21 @@ export class HandleOverlay implements SceneOverlay {
       (f.mesh.material as THREE.MeshBasicMaterial).opacity = 0.9 * (1 - k);
       busy = true;
     }
+    // handles no longer asked for shrink away, faster as they go, and are dropped
+    for (const l of [...this.leaving]) {
+      const k = Math.max(0, (now - l.t0) / SHRINK_MS);
+      if (k >= 1) {
+        this.drop(l.it);
+        this.leaving.splice(this.leaving.indexOf(l), 1);
+        continue;
+      }
+      const f = 1 - k * k;
+      l.it.group.scale.setScalar(this.pxAt(l.it.group.position) * (0.55 + 0.45 * l.from * f));
+      l.it.coreMat.uniforms.uAlpha.value = l.core * f;
+      l.it.haloMat.uniforms.uAlpha.value = l.halo * f;
+      busy = true;
+    }
+    if (!this.items.size && !this.leaving.length && !this.extras.children.length) this.object.visible = false;
     this.placeAnchors();
     const was = this.moving;
     this.moving = busy;
@@ -762,6 +794,7 @@ export class HandleOverlay implements SceneOverlay {
 
   dispose() {
     this.set([]);
+    this.still();
     this.clearDrag();
     this.ghostMat.dispose();
     this.clashMat.dispose();

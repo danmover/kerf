@@ -106,6 +106,14 @@
   stroke: var(--accent);
   stroke-width: 3;
   filter: drop-shadow(0 0 4px var(--accent-glow));
+  animation: sk-picked 0.42s var(--ease) 1;
+}
+/* a curve or point just picked swells once (as a new selection in the 3D view does) */
+@keyframes sk-picked {
+  35% {
+    stroke-width: 5.5;
+    filter: drop-shadow(0 0 9px var(--accent-glow));
+  }
 }
 /* a profile that won't make a solid (an open end, curves crossing): amber, as red is kept for clashing constraints */
 .sk-curve.issue {
@@ -179,6 +187,13 @@
   fill: var(--accent);
   stroke: #fff; /* theme: same, a ring round the point */
   filter: drop-shadow(0 0 4px var(--accent-glow));
+  animation: sk-picked-point 0.42s var(--ease) 1;
+}
+@keyframes sk-picked-point {
+  35% {
+    stroke-width: 3.2;
+    filter: drop-shadow(0 0 9px var(--accent-glow));
+  }
 }
 .sk-point.issue circle {
   stroke: var(--warn);
@@ -977,6 +992,15 @@
 .sk-curve.text.hover,
 .sk-curve.text.selected {
   stroke-width: 1.8;
+}
+.sk-curve.text.selected {
+  animation-name: sk-picked-text;
+}
+@keyframes sk-picked-text {
+  35% {
+    stroke-width: 2.6;
+    filter: drop-shadow(0 0 9px var(--accent-glow));
+  }
 }
 .sk-text-box {
   fill: none;

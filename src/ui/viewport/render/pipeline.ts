@@ -370,6 +370,7 @@ uniform vec3 uHover;
 uniform float uSelAmt;
 uniform float uSelFill;
 uniform float uHoverAmt;
+uniform float uHoverOutAmt;
 uniform float uHalo;
 uniform float uMask;
 uniform float uPx;
@@ -420,17 +421,19 @@ void main() {
   if (uMask > 0.5) {
     vec2 px = uPx / uRes;
     vec4 m = texture2D(tMask, vUv);
-    vec3 ring = vec3(0.0);
-    vec3 ring2 = vec3(0.0);
+    vec4 ring = vec4(0.0);
+    vec4 ring2 = vec4(0.0);
     for (int i = 0; i < 12; i++) {
       float ang = float(i) * 0.5235988;
       vec2 dir = vec2(cos(ang), sin(ang));
-      ring = max(ring, texture2D(tMask, vUv + dir * px * 1.6).rgb);
-      ring2 = max(ring2, texture2D(tMask, vUv + dir * px * 3.2).rgb);
+      ring = max(ring, texture2D(tMask, vUv + dir * px * 1.6));
+      ring2 = max(ring2, texture2D(tMask, vUv + dir * px * 3.2));
     }
     float selEdge = clamp(max(ring.r, ring2.r * 0.55) - m.r, 0.0, 1.0);
     float hidEdge = clamp(ring.b - max(m.b, m.r), 0.0, 1.0);
     float hovEdge = clamp(max(ring.g, ring2.g * 0.4) - m.g, 0.0, 1.0);
+    // the part hovered before (alpha), its outline going
+    float wasEdge = clamp(max(ring.a, ring2.a * 0.4) - m.a, 0.0, 1.0);
     // fill keeps the surface's brightness so dark metals don't turn bright blue
     float lum = dot(outc, vec3(0.2126, 0.7152, 0.0722));
     vec3 tint = uSel * (lum / max(dot(uSel, vec3(0.2126, 0.7152, 0.0722)), 1e-4)) + uSel * 0.015;
@@ -438,9 +441,12 @@ void main() {
     outc = mix(outc, uSel, selEdge * uSelAmt);
     outc = mix(outc, uSel, hidEdge * 0.5 * uSelAmt);
     outc = mix(outc, uHover, (m.g * 0.07 + hovEdge * 0.75) * uHoverAmt * (1.0 - m.r));
+    outc = mix(outc, uHover, (m.a * 0.07 + wasEdge * 0.75) * uHoverOutAmt * (1.0 - m.r));
     // a soft glow round what is selected: three rings further out, turned a different way at each pixel so the glow
     // has no steps, each counting how much of it the selection covers (so it fades with the distance from the part)
     float haloAmt = uHalo * uSelAmt;
+    // how much of this pixel the selection covers, apart from how strongly it shows while it fades in or out
+    float cover = clamp(m.r / max(max(ring.r, m.r), 1e-3), 0.0, 1.0);
     if (haloAmt > 0.003) {
       float halo = 0.0;
       float turn = hash(gl_FragCoord.xy) * 0.5235988;
@@ -449,7 +455,7 @@ void main() {
         vec2 dir = vec2(cos(ang), sin(ang)) * px;
         halo += texture2D(tMask, vUv + dir * 4.5).r * 0.5 + texture2D(tMask, vUv + dir * 9.0).r * 0.32 + texture2D(tMask, vUv + dir * 14.0).r * 0.18;
       }
-      outc = mix(outc, uSel, halo / 12.0 * (1.0 - m.r) * haloAmt);
+      outc = mix(outc, uSel, halo / 12.0 * (1.0 - cover) * haloAmt);
     }
   }
 
@@ -836,6 +842,7 @@ export class RenderPipeline {
     uSelAmt: { value: 0 },
     uSelFill: { value: 1 },
     uHoverAmt: { value: 0 },
+    uHoverOutAmt: { value: 0 },
     uHalo: { value: 0 },
     uMask: { value: 0 },
     uPx: { value: 1 },
@@ -1276,7 +1283,10 @@ export class RenderPipeline {
    * Draw the finished frame into `target` (null: the canvas). `transparent`
    * leaves the background clear (material swatches).
    */
-  composite(target: THREE.WebGLRenderTarget | null, opts: { mask?: boolean; selAmt?: number; selFill?: number; hoverAmt?: number; halo?: number; transparent?: boolean; time?: number } = {}) {
+  composite(
+    target: THREE.WebGLRenderTarget | null,
+    opts: { mask?: boolean; selAmt?: number; selFill?: number; hoverAmt?: number; hoverOutAmt?: number; halo?: number; transparent?: boolean; time?: number } = {},
+  ) {
     const look = this.look;
     const useBloom = look.bloom > 0.001;
     if (useBloom) this.updateBloom();
@@ -1299,6 +1309,7 @@ export class RenderPipeline {
     u.uSelAmt.value = opts.selAmt ?? 0;
     u.uSelFill.value = opts.selFill ?? 1;
     u.uHoverAmt.value = opts.hoverAmt ?? 0;
+    u.uHoverOutAmt.value = opts.hoverOutAmt ?? 0;
     u.uHalo.value = opts.halo ?? 0;
     u.uPx.value = this.pixelRatio;
     u.uTime.value = opts.time ?? 0;

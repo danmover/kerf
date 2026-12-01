@@ -59,6 +59,13 @@ const L_SEL = 2;
 const L_HOVER = 3;
 /** process marks, drawn again over the photoreal image (which has none of its own) */
 const L_MARKS = 4;
+/**
+ * Parts drawn into the selection's mask on their own for a moment, while their outline fades: coming into or going
+ * out of the selection, or hovered just before (set only while the mask is drawn, see renderMask).
+ */
+const L_FADING = 5;
+/** the layers on which a part draws itself into the mask, not with its copies (syncBatches) */
+const ALONE_IN_MASK = (1 << L_HOVER) | (1 << L_FADING);
 /** the layers of a part at rest: drawn, and solid (neither selected nor hovered) */
 const PLAIN_LAYERS = (1 << 0) | (1 << L_OPAQUE);
 /** the layers a part faded back is drawn on: only as itself, on no solid's pass (see applyMaterial) */
@@ -142,6 +149,15 @@ const EDGE_SWEEPS_MAX = 4;
 const PULSE_MS = 950;
 /** How strongly the soft glow round a selected part tints what is next to it (0: none) */
 const SELECT_GLOW = 0.6;
+/**
+ * How long a hover outline and a selection take to come in and go, ms (the plan: 80 to 150), and a new selection's
+ * glow swelling once.
+ */
+const HOVER_IN_MS = 90;
+const HOVER_OUT_MS = 130;
+const SEL_IN_MS = 120;
+const SEL_OUT_MS = 150;
+const SEL_PULSE_MS = 450;
 /** A change the camera goes to see: how long it takes to get there, stays, and comes back, ms */
 const VISIT_GO_MS = 650;
 const VISIT_STAY_MS = 1100;
@@ -655,9 +671,9 @@ export class SceneController {
   private sectionFrame: THREE.LineLoop;
   private sectionFill: THREE.Mesh;
   private depthOnly = new THREE.MeshBasicMaterial({ colorWrite: false });
-  private maskMat = new THREE.MeshBasicMaterial({ blending: THREE.AdditiveBlending, transparent: true, depthWrite: false });
+  private maskMat = maskMaterial();
   /** the selection mask tested against the view's kept depth (see keptMask): no depth pass of every part each frame */
-  private keptMaskU = { tViewDepth: { value: null as THREE.Texture | null }, uRes: { value: new THREE.Vector2(1, 1) }, uHover: { value: 0 } };
+  private keptMaskU = { tViewDepth: { value: null as THREE.Texture | null }, uRes: { value: new THREE.Vector2(1, 1) }, uKind: { value: 0 }, uAmt: { value: 1 } };
   private keptMaskMat = keptMask(this.keptMaskU);
   private changedNow = true;
   /** something in the scene changed: restart the accumulation (and wake the view) */
@@ -741,7 +757,6 @@ export class SceneController {
   private focusCheck: Set<string> | null = null;
   private ro: ResizeObserver;
   private raycaster = new THREE.Raycaster();
-  private selAmt = 0;
   private swatchPipe: RenderPipeline | null = null;
   /** pictures being drawn a sample at a time between the view's frames, the first in the list first (see captureBetweenFrames) */
   private shots: Shot[] = [];
@@ -773,9 +788,22 @@ export class SceneController {
   /** selection fill, faded out while materials are being chosen so parts show their true colour */
   private selFill = 1;
   private materialMode = false;
-  private hoverAmt = 0;
   private selKey = "";
   private hoverKey = "";
+  /**
+   * parts new to the selection, coming in, and parts taken out of it, going (drawn into the mask as strongly as they
+   * show)
+   */
+  private selFresh = new Set<string>();
+  private selIn = new Fade(1);
+  private selOut = new Set<string>();
+  private selGone = new Fade(0);
+  /** the hovered part's outline coming in, and the part hovered before with its outline going */
+  private hoverIn = new Fade(0);
+  private hoverOut: string | null = null;
+  private hoverGone = new Fade(0);
+  /** when a new selection's glow swelled (ms), or -1 */
+  private selPulseAt = -1;
   /**
    * Counts the changes to how parts are shown that the display does not hold (parts coming and going, overlays
    * standing in for parts, the photo look), and the count the whole display was last put on the parts at.
@@ -2537,7 +2565,7 @@ export class SceneController {
     if (o.reveal || o.arrive || o.dissolve || o.flash || o.change || o.pulse || o.ripple) return null;
     if (o.look.transmission > 0) return null;
     const see = o.opacity < 0.999 || o.opacityTarget < 0.999 ? o.opacityTarget : 0;
-    const lm = o.mesh.layers.mask & ~(1 << L_HOVER);
+    const lm = o.mesh.layers.mask & ~ALONE_IN_MASK;
     // (a solid one is on the solids' layers and casts its shadow; a faded one draws only as itself, see applyMaterial)
     if (see ? !o.mat.transparent || (lm !== PLAIN_LAYERS && lm !== SEE_LAYERS) : lm !== PLAIN_LAYERS || !o.mesh.castShadow || o.mat.transparent) return null;
     if (o.u.uTrace.value.y !== 0 || o.links?.object.visible || o.line?.mesh.visible) return null;
@@ -2571,7 +2599,7 @@ export class SceneController {
     // the selection's mask draws a hovered part alone, decoration and all (its lot is not on the hover's layer)
     const masking = this.masking;
     for (const o of this.members) {
-      if (masking && o.mesh.layers.isEnabled(L_HOVER)) continue;
+      if (masking && o.mesh.layers.mask & ALONE_IN_MASK) continue;
       // drawn all by others: its solid, outline and rounded edges by its lot, its decoration with the others' (and
       // nothing else hangs from it, a finding's marks or a chain's links, and it shows no section's cap)
       if (!o.cap.visible && o.group.children.length === (o.decor ? 4 : 3) && (!o.decor || together.has(o))) this.hideNow(o.group);
@@ -2581,7 +2609,7 @@ export class SceneController {
       }
     }
     // decorations drawn together: their own meshes draw nothing meanwhile
-    for (const m of this.decorTogether.sources) if (!masking || !m.layers.isEnabled(L_HOVER)) this.hideNow(m);
+    for (const m of this.decorTogether.sources) if (!masking || !(m.layers.mask & ALONE_IN_MASK)) this.hideNow(m);
     if (this.mirroring) this.hideFromMirror();
   }
 
@@ -3206,20 +3234,76 @@ export class SceneController {
     if (this.grid.visible !== grid) this.changed = true;
     this.grid.visible = grid;
     this.updateInterferenceLook();
+    const now = performance.now();
+    const still = d.reduceMotion;
     const sk = [...d.selected].sort().join(",");
     if (sk !== this.selKey) {
-      // a new selection pops in
-      this.selAmt = sk ? Math.min(this.selAmt, 0.25) : this.selAmt;
+      // parts new to the selection come in (those already in it stay as they are) and its glow swells once; parts
+      // taken out of it go, from as strongly as they showed
+      const gone = [...was.selected].filter((id) => !d.selected.has(id));
+      const added = [...d.selected].filter((id) => !was.selected.has(id));
+      if (gone.length && !still) {
+        this.selGone.set(now, gone.every((id) => this.selFresh.has(id)) ? this.selIn.at(now) : 1, 0, SEL_OUT_MS);
+        for (const id of gone) this.selOut.add(id);
+      }
+      for (const id of d.selected) this.selOut.delete(id);
+      for (const id of this.selFresh) if (!d.selected.has(id)) this.selFresh.delete(id);
+      if (added.length && !still) {
+        for (const id of added) this.selFresh.add(id);
+        this.selIn.set(now, 0, 1, SEL_IN_MS);
+        this.selPulseAt = now;
+      }
       this.selKey = sk;
       this.maskDirty = true;
     }
-    const hk = d.hovered ?? "";
+    // the hover outline, on a part not selected: a new one comes in, the one before goes (or comes back)
+    const hk = d.hovered && !d.selected.has(d.hovered) ? d.hovered : "";
     if (hk !== this.hoverKey) {
-      this.hoverAmt = 0;
+      const back = hk && hk === this.hoverOut ? this.hoverGone.at(now) : 0;
+      if (this.hoverKey && !still) {
+        this.hoverOut = this.hoverKey;
+        this.hoverGone.set(now, this.hoverIn.at(now), 0, HOVER_OUT_MS);
+      } else if (hk === this.hoverOut) this.hoverOut = null;
+      this.hoverIn.set(now, back, 1, still ? 0 : HOVER_IN_MS);
       this.hoverKey = hk;
       this.maskDirty = true;
     }
     this.needComposite = true;
+  }
+
+  /**
+   * A step on with the selection's and the hover's outlines coming and going: parts coming into or going out of the
+   * selection are drawn into the mask as strongly as they show, so it is drawn again meanwhile; the hover's strengths
+   * are the composite's. Whether any is still going.
+   */
+  private stepFades(now: number, dt: number): boolean {
+    let busy = false;
+    if (this.selFresh.size) {
+      if (this.selIn.done(now)) this.selFresh.clear();
+      this.maskDirty = true;
+      busy = true;
+    }
+    if (this.selOut.size) {
+      if (this.selGone.done(now)) this.selOut.clear();
+      this.maskDirty = true;
+      busy = true;
+    }
+    if (this.hoverKey && !this.hoverIn.done(now)) busy = true;
+    if (this.hoverOut) {
+      if (this.hoverGone.done(now)) this.hoverOut = null;
+      busy = true;
+    }
+    if (this.selPulseAt >= 0) {
+      if (now - this.selPulseAt >= SEL_PULSE_MS || this.display.reduceMotion) this.selPulseAt = -1;
+      busy = true;
+    }
+    // the selection's tint while materials are being chosen
+    const fillTarget = this.materialMode ? 0 : 1;
+    if (Math.abs(this.selFill - fillTarget) > 0.004) {
+      this.selFill += (fillTarget - this.selFill) * (this.display.reduceMotion ? 1 : Math.min(1, dt * 14));
+      busy = true;
+    }
+    return busy;
   }
 
   /** Show a part as hovered at once, in the frame drawn next (the view's own state follows, from onHover). */
@@ -4647,17 +4731,8 @@ export class SceneController {
       photo.sync(parts, this.photoStage(parts), now);
     }
     this.photoHeld = held;
-    // selection outline and hover fade in
-    const selTarget = this.display.selected.size ? 1 : 0;
-    const hovTarget = this.display.hovered && !this.display.selected.has(this.display.hovered) ? 1 : 0;
-    const fillTarget = this.materialMode ? 0 : 1;
-    if (Math.abs(this.selAmt - selTarget) > 0.004 || Math.abs(this.hoverAmt - hovTarget) > 0.004 || Math.abs(this.selFill - fillTarget) > 0.004) {
-      const k = this.display.reduceMotion ? 1 : Math.min(1, dt * 14);
-      this.selAmt += (selTarget - this.selAmt) * k;
-      this.hoverAmt += (hovTarget - this.hoverAmt) * k;
-      this.selFill += (fillTarget - this.selFill) * k;
-      this.needComposite = true;
-    }
+    // the selection's and hover's outlines come and go in 80 to 150 ms, and a new selection's glow swells once
+    if (this.stepFades(now, dt)) this.needComposite = true;
     if (this.interferences.length) this.needComposite = true;
     // overlays animate on top of the accumulated image without restarting it
     for (const o of this.overlays) if (o.tick?.(now, dt)) this.needComposite = true;
@@ -4960,7 +5035,17 @@ export class SceneController {
         if (!this.focusCheck || this.focusCheck.has(i.id)) mm.opacity = pulse;
       }
     }
-    this.pipe.composite(null, { mask: true, selAmt: this.selAmt, selFill: this.selFill, hoverAmt: this.hoverAmt, halo: SELECT_GLOW * this.selFill, time: now / 1000 });
+    // (the selection's strengths are in the mask; a new one's glow swells and settles)
+    const swell = this.selPulseAt >= 0 ? Math.sin(Math.PI * Math.min(1, Math.max(0, (now - this.selPulseAt) / SEL_PULSE_MS))) ** 2 : 0;
+    this.pipe.composite(null, {
+      mask: true,
+      selAmt: 1,
+      selFill: this.selFill * (1 + 0.5 * swell),
+      hoverAmt: smooth(this.hoverIn.at(now)),
+      hoverOutAmt: this.hoverOut ? smooth(this.hoverGone.at(now)) : 0,
+      halo: SELECT_GLOW * this.selFill * (1 + 1.2 * swell),
+      time: now / 1000,
+    });
     r.setRenderTarget(null);
     const marks = this.processMarks && this.photoMix > 0;
     if (this.overlays.size || marks) this.overlayDepth();
@@ -4978,7 +5063,11 @@ export class SceneController {
     r.render(this.overlay, this.camera);
   }
 
-  /** Selection mask: red = selected and visible, blue = selected but hidden behind others, green = hovered. */
+  /**
+   * Selection mask: red = selected and visible, blue = selected but hidden behind others, each as strongly as it
+   * shows (parts coming into or going out of the selection fade); green = hovered; alpha = the part hovered before,
+   * its outline going (the composite fades the two hovers).
+   */
   private renderMask() {
     const r = this.renderer;
     const cam = this.camera;
@@ -4987,41 +5076,85 @@ export class SceneController {
     r.setRenderTarget(this.pipe.maskRT);
     r.setClearColor(0x000000, 0);
     r.clear(true, true, false);
-    if (this.display.selected.size || this.display.hovered) {
+    const now = performance.now();
+    const shown = (id: string) => {
+      const o = this.parts.get(id);
+      return o && o.group.visible && !o.removing ? o : null;
+    };
+    const fresh = [...this.selFresh].map(shown).filter((o): o is PartObj => !!o);
+    const going = [...this.selOut].map(shown).filter((o): o is PartObj => !!o);
+    const before = this.hoverOut ? shown(this.hoverOut) : null;
+    if (this.display.selected.size || this.display.hovered || going.length || before) {
       const saveShadow = r.shadowMap.autoUpdate;
       r.shadowMap.autoUpdate = false;
       r.clippingPlanes = this.sectionAnim.on ? [this.sectionPlane] : [];
       this.masking = true;
+      const kept = this.pipe.hasViewDepth(cam);
+      // one pass of the mask: the selection (red in front, blue behind), the hover (green) or the hover before
+      // (alpha)
+      const pass = (layer: number, kind: "sel" | "hover" | "before", amt = 1) => {
+        if (amt <= 0.002) return;
+        cam.layers.set(layer);
+        if (kept) {
+          const u = this.keptMaskU;
+          u.uKind.value = kind === "sel" ? 0 : kind === "hover" ? 1 : 2;
+          u.uAmt.value = amt;
+          r.render(this.scene, cam);
+          return;
+        }
+        const m = this.maskMat;
+        m.depthFunc = THREE.LessEqualDepth;
+        m.opacity = kind === "before" ? 1 : 0;
+        m.color.setRGB(kind === "sel" ? amt : 0, kind === "hover" ? 1 : 0, 0);
+        r.render(this.scene, cam);
+        if (kind !== "sel") return;
+        m.color.setRGB(0, 0, amt);
+        m.depthFunc = THREE.GreaterDepth;
+        r.render(this.scene, cam);
+      };
+      // parts on their own in a pass: each on the fading layer for it (and drawn alone, not with its copies)
+      const alone = (objs: PartObj[], draw: () => void) => {
+        if (!objs.length) return;
+        const on = (o: PartObj, yes: boolean) => {
+          for (const m of [o.mesh, ...(o.decor?.meshes ?? [])]) if (yes) m.layers.enable(L_FADING);
+          else m.layers.disable(L_FADING);
+        };
+        for (const o of objs) on(o, true);
+        try {
+          draw();
+        } finally {
+          for (const o of objs) on(o, false);
+        }
+      };
       try {
-        if (this.pipe.hasViewDepth(cam)) {
-          // the selected and hovered parts alone, each fragment tested against the depth this view's first sample kept
+        if (kept) {
+          // the parts alone, each fragment tested against the depth this view's first sample kept
           const u = this.keptMaskU;
           u.tViewDepth.value = this.pipe.viewDepthRT.texture;
           u.uRes.value.set(this.pipe.width, this.pipe.height);
           this.scene.overrideMaterial = this.keptMaskMat;
-          u.uHover.value = 0;
-          cam.layers.set(L_SEL);
-          r.render(this.scene, cam);
-          u.uHover.value = 1;
-          cam.layers.set(L_HOVER);
-          r.render(this.scene, cam);
         } else {
           this.scene.overrideMaterial = this.depthOnly;
           cam.layers.set(L_OPAQUE);
           r.render(this.scene, cam);
           this.scene.overrideMaterial = this.maskMat;
-          this.maskMat.color.setRGB(1, 0, 0);
-          this.maskMat.depthFunc = THREE.LessEqualDepth;
-          cam.layers.set(L_SEL);
-          r.render(this.scene, cam);
-          this.maskMat.color.setRGB(0, 0, 1);
-          this.maskMat.depthFunc = THREE.GreaterDepth;
-          r.render(this.scene, cam);
-          this.maskMat.color.setRGB(0, 1, 0);
-          this.maskMat.depthFunc = THREE.LessEqualDepth;
-          cam.layers.set(L_HOVER);
-          r.render(this.scene, cam);
         }
+        // the selection: what was in it already, then the parts coming in (off its layer meanwhile), then those going
+        const sel = (o: PartObj, yes: boolean) => {
+          for (const m of [o.mesh, ...(o.decor?.meshes ?? [])]) if (yes) m.layers.enable(L_SEL);
+          else m.layers.disable(L_SEL);
+        };
+        const coming = fresh.filter((o) => o.mesh.layers.isEnabled(L_SEL));
+        for (const o of coming) sel(o, false);
+        try {
+          pass(L_SEL, "sel");
+        } finally {
+          for (const o of coming) sel(o, true);
+        }
+        alone(coming, () => pass(L_FADING, "sel", smooth(this.selIn.at(now))));
+        alone(going, () => pass(L_FADING, "sel", smooth(this.selGone.at(now))));
+        pass(L_HOVER, "hover");
+        if (before) alone([before], () => pass(L_FADING, "before"));
       } finally {
         this.masking = false;
       }
@@ -6009,13 +6142,29 @@ function gridMaterial() {
   });
 }
 
+/** Adds what it draws into the mask: colour and alpha as they are, so a pass can write one without the other. */
+function addInto<M extends THREE.Material>(m: M): M {
+  m.blending = THREE.CustomBlending;
+  m.blendEquation = THREE.AddEquation;
+  m.blendSrc = THREE.OneFactor;
+  m.blendDst = THREE.OneFactor;
+  m.blendSrcAlpha = THREE.OneFactor;
+  m.blendDstAlpha = THREE.OneFactor;
+  m.transparent = true;
+  m.depthWrite = false;
+  return m;
+}
+
+/** The selection mask drawn after a depth pass: its colour and alpha set for each pass (renderMask). */
+const maskMaterial = () => addInto(new THREE.MeshBasicMaterial());
+
 /**
  * The selection mask drawn without a depth pass: each fragment of a selected part is compared with the depth the
- * view's first sample kept (packed RGBA). Selected: red where it is in front, blue where something hides it; hovered
- * (uHover 1): green where it is in front.
+ * view's first sample kept (packed RGBA). Selected (uKind 0): red where it is in front, blue where something hides
+ * it, as strong as uAmt; hovered (1): green where it is in front; hovered before (2): alpha where it is in front.
  */
 function keptMask(u: Record<string, THREE.IUniform>) {
-  const m = new THREE.MeshBasicMaterial({ blending: THREE.AdditiveBlending, transparent: true, depthTest: false, depthWrite: false });
+  const m = addInto(new THREE.MeshBasicMaterial({ depthTest: false }));
   m.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, u);
     shader.fragmentShader = shader.fragmentShader
@@ -6025,20 +6174,54 @@ function keptMask(u: Record<string, THREE.IUniform>) {
 #include <packing>
 uniform sampler2D tViewDepth;
 uniform vec2 uRes;
-uniform float uHover;`,
+uniform float uKind;
+uniform float uAmt;`,
       )
       .replace(
         "vec4 diffuseColor = vec4( diffuse, opacity );",
         `float kept = unpackRGBAToDepth(texture2D(tViewDepth, gl_FragCoord.xy / uRes));
   // the kept depth may be another MSAA sample's of this pixel: allow the surface's slope across it, and a few steps
   float front = gl_FragCoord.z <= kept + fwidth(gl_FragCoord.z) + 2e-7 ? 1.0 : 0.0;
-  if (uHover > 0.5 && front < 0.5) discard;
-  vec4 diffuseColor = uHover > 0.5 ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(front, 0.0, 1.0 - front, 1.0);`,
+  if (uKind > 0.5 && front < 0.5) discard;
+  vec4 diffuseColor = uKind > 1.5 ? vec4(0.0, 0.0, 0.0, 1.0) : uKind > 0.5 ? vec4(0.0, 1.0, 0.0, 0.0) : vec4(vec3(front, 0.0, 1.0 - front) * uAmt, 0.0);`,
       );
   };
-  m.customProgramCacheKey = () => "kerf-kept-mask-1";
+  m.customProgramCacheKey = () => "kerf-kept-mask-2";
   return m;
 }
+
+/** A strength going from one value to another over a time, from when it was set (performance.now(), ms). */
+class Fade {
+  private from: number;
+  private to: number;
+  private t0 = 0;
+  private ms = 0;
+
+  constructor(v: number) {
+    this.from = this.to = v;
+  }
+
+  /** Go from `from` to `to`, over `ms` for the whole way (less for part of it). */
+  set(now: number, from: number, to: number, ms: number) {
+    this.from = from;
+    this.to = to;
+    this.t0 = now;
+    this.ms = ms * Math.abs(to - from);
+  }
+
+  at(now: number): number {
+    if (this.ms <= 0) return this.to;
+    const k = Math.min(1, Math.max(0, (now - this.t0) / this.ms));
+    return this.from + (this.to - this.from) * k;
+  }
+
+  done(now: number): boolean {
+    return this.ms <= 0 || now - this.t0 >= this.ms;
+  }
+}
+
+/** Eased in and out (0 to 1). */
+const smooth = (k: number) => k * k * (3 - 2 * k);
 
 function sameLens(a: { radius: number; focus: number } | null, b: { radius: number; focus: number } | null): boolean {
   if (!a || !b) return a === b;
