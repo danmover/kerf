@@ -10,6 +10,7 @@ import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { LAYOUT, basisOf, mmPerPx, rayRing, raySegment, ticksAlong, type HandleKind } from "../../app/handleMath";
 import type { OverlayHit, SceneOverlay } from "./scene";
+import { cssSize } from "./cssSize";
 
 export interface HandleSpec {
   /** stable while the handle stays: "move:x", "turn:z", "size:body:h" */
@@ -335,7 +336,7 @@ export class HandleOverlay implements SceneOverlay {
   }
 
   private height() {
-    return this.view.canvas.clientHeight || this.view.canvas.height || 1;
+    return cssSize(this.view.canvas).h || this.view.canvas.height || 1;
   }
 
   /** mm per pixel at a point now. */
@@ -688,9 +689,7 @@ export class HandleOverlay implements SceneOverlay {
     // where the drag began, a longer mark
     const h = 9 * k;
     pts.push(a.origin.x - across.x * h, a.origin.y - across.y * h, a.origin.z - across.z * h, a.origin.x + across.x * h, a.origin.y + across.y * h, a.origin.z + across.z * h);
-    const geo = this.axisLine.geometry;
-    geo.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
-    geo.computeBoundingSphere();
+    putPoints(this.axisLine.geometry, pts);
     // the limit: a bar across the axis with short wings pointing back, like a stop
     const lim = this.limit;
     if (lim) {
@@ -705,8 +704,7 @@ export class HandleOverlay implements SceneOverlay {
         const b = e.clone().addScaledVector(a.dir, -back);
         q.push(e.x, e.y, e.z, b.x, b.y, b.z);
       }
-      lim.line.geometry.setAttribute("position", new THREE.Float32BufferAttribute(q, 3));
-      lim.line.geometry.computeBoundingSphere();
+      putPoints(lim.line.geometry, q);
     }
   }
 
@@ -723,12 +721,13 @@ export class HandleOverlay implements SceneOverlay {
       p.copy(a.center).addScaledVector(a.u, R * Math.cos(t)).addScaledVector(a.v, R * Math.sin(t));
       pos.push(p.x, p.y, p.z);
     }
-    const idx: number[] = [];
-    for (let i = 1; i <= n; i++) idx.push(0, i, i + 1);
     const g = a.mesh.geometry;
-    g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-    g.setIndex(idx);
-    g.computeBoundingSphere();
+    putPoints(g, pos);
+    if (g.index?.count !== 3 * n) {
+      const idx: number[] = [];
+      for (let i = 1; i <= n; i++) idx.push(0, i, i + 1);
+      g.setIndex(idx);
+    }
     // ticks every 15°, longer every 45°, counted from where the turn began
     const tk: number[] = [];
     for (let i = 0; i < 24; i++) {
@@ -742,8 +741,7 @@ export class HandleOverlay implements SceneOverlay {
       const q1 = a.center.clone().addScaledVector(a.u, r1 * c).addScaledVector(a.v, r1 * s);
       tk.push(q0.x, q0.y, q0.z, q1.x, q1.y, q1.z);
     }
-    a.ticks.geometry.setAttribute("position", new THREE.Float32BufferAttribute(tk, 3));
-    a.ticks.geometry.computeBoundingSphere();
+    putPoints(a.ticks.geometry, tk);
   }
 
   /** The tip of a handle, where its pill goes. */
@@ -766,18 +764,16 @@ export class HandleOverlay implements SceneOverlay {
     const id = this.active;
     const p = id && this.tipOf(id);
     if (!p) return null;
-    const c = this.view.canvas;
+    const c = cssSize(this.view.canvas);
     p.project(this.view.camera);
     if (p.z <= -1 || p.z >= 1) return null;
-    return { x: (p.x * 0.5 + 0.5) * c.clientWidth, y: (-p.y * 0.5 + 0.5) * c.clientHeight };
+    return { x: (p.x * 0.5 + 0.5) * c.w, y: (-p.y * 0.5 + 0.5) * c.h };
   }
 
   private placeAnchors() {
     if (!this.onAnchors || !this.anchorsFor.size) return;
     const cam = this.view.camera;
-    const canvas = this.view.canvas;
-    const w = canvas.clientWidth;
-    const h = canvas.clientHeight;
+    const { w, h } = cssSize(this.view.canvas);
     const out = new Map<string, Anchor>();
     const p = new THREE.Vector3();
     for (const [id, at] of this.anchorsFor) {
@@ -834,4 +830,17 @@ export class HandleOverlay implements SceneOverlay {
     this.flashGeo.dispose();
     this.flashMat.dispose();
   }
+}
+
+/**
+ * The points as the geometry's positions, into the buffer it has while they are as many: a new buffer each frame of
+ * a drag (the axis, its ticks and the turn's arc) was made, sent to the card and dropped.
+ */
+function putPoints(g: THREE.BufferGeometry, pts: number[]) {
+  const a = g.getAttribute("position");
+  if (a instanceof THREE.BufferAttribute && a.array.length === pts.length) {
+    (a.array as Float32Array).set(pts);
+    a.needsUpdate = true;
+  } else g.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
+  g.computeBoundingSphere();
 }

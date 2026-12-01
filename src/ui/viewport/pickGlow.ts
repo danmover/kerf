@@ -8,6 +8,7 @@ import { LineSegments2 } from "three/examples/jsm/lines/LineSegments2.js";
 import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeometry.js";
 import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import type { SceneOverlay } from "./scene";
+import { cssSize } from "./cssSize";
 
 /** hover: under the pointer; pick: picked; chain: what a fillet would run on to; fail: at fault, pulsing red */
 export type GlowState = "hover" | "pick" | "chain" | "fail";
@@ -216,8 +217,8 @@ export class PickGlow implements SceneOverlay {
   tick(now: number): boolean {
     const dt = this.last ? Math.min(100, now - this.last) : 16;
     this.last = now;
-    const canvas = this.view.canvas;
-    this.size.set(canvas.clientWidth || 1, canvas.clientHeight || 1);
+    const css = cssSize(this.view.canvas);
+    this.size.set(css.w || 1, css.h || 1);
     const ratio = this.view.pixelRatio();
     let busy = false;
     const pulse = 0.55 + 0.45 * Math.sin(now / 140);

@@ -38,6 +38,7 @@ import { catchesAlong, nearestParts, type DragPart } from "./dragSnaps";
 import { ClashWatch } from "./dragClash";
 import { useDragPose } from "./DragLayer";
 import type { SceneOverlay } from "./scene";
+import { borderSize, cssSize } from "./cssSize";
 
 /** What the handles need of the 3D view. */
 export interface HandleScene {
@@ -1041,11 +1042,14 @@ export function LivePill({ text, overlay }: { text: string; overlay: HandleOverl
       const c = o.liveAnchor();
       if (el && c) {
         // kept inside the view, whole, near the edges of it
-        const W = el.parentElement?.clientWidth ?? 0;
-        const H = el.parentElement?.clientHeight ?? 0;
-        const w = el.offsetWidth / 2 + 8;
+        // (sizes as last laid out: asking the page each frame, just after the value changed, laid it all out again)
+        const view = el.parentElement ? cssSize(el.parentElement) : { w: 0, h: 0 };
+        const W = view.w;
+        const H = view.h;
+        const own = borderSize(el);
+        const w = own.w / 2 + 8;
         const x = W > 2 * w ? Math.min(Math.max(c.x, w), W - w) : c.x;
-        const y = H ? Math.min(Math.max(c.y, el.offsetHeight * 1.4 + 8), H - 8) : c.y;
+        const y = H ? Math.min(Math.max(c.y, own.h * 1.4 + 8), H - 8) : c.y;
         el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -140%)`;
         el.style.visibility = "visible";
       }
