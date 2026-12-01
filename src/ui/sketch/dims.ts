@@ -276,6 +276,61 @@ export const GLYPH: Record<string, string> = {
   concentric: "◎",
 };
 
+/** What a relation or dimension holds, in a few words: "l1 and l3 stay parallel", "l1 is 40 mm long". */
+export function describeRelation(c: SkConstraint): string {
+  const a = c.args;
+  const and = (xs: string[]) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+  const v = c.valueText ?? (c.value !== undefined ? fmtNum(c.value) : "");
+  const mm = /^-?\d+(\.\d+)?$/.test(v) ? `${v} mm` : v;
+  const one = a.length === 1;
+  switch (c.kind) {
+    case "fix":
+      return `${and(a)} ${one ? "is" : "are"} fixed where ${one ? "it is" : "they are"}`;
+    case "coincident":
+      return `${a[0]} stays on ${a[1]}`;
+    case "horizontal":
+      return one ? `${a[0]} stays level` : `${and(a)} stay level`;
+    case "vertical":
+      return one ? `${a[0]} stays upright` : `${and(a)} stay upright`;
+    case "parallel":
+      return `${and(a)} stay parallel`;
+    case "perpendicular":
+      return `${and(a)} stay square to each other`;
+    case "collinear":
+      return `${and(a)} stay in line`;
+    case "equal":
+      return `${and(a)} stay the same size`;
+    case "tangent":
+      return `${a[0]} runs smoothly into ${a[1]}`;
+    case "midpoint":
+      return `${a[0]} stays at the middle of ${a[1]}`;
+    case "symmetric":
+      return `${a[0]} and ${a[1]} stay mirrored about ${a[2]}`;
+    case "concentric":
+      return `${and(a)} share a centre`;
+    case "length":
+      return `${a[0]} is ${mm} long`;
+    case "distance":
+      return `${and(a)} are ${mm} apart`;
+    case "hdistance":
+      return one ? `${a[0]} is ${mm} wide` : `${a[1]} is ${mm} along from ${a[0]}`;
+    case "vdistance":
+      return one ? `${a[0]} is ${mm} high` : `${a[1]} is ${mm} up from ${a[0]}`;
+    case "radius":
+      return `${a[0]} has a radius of ${mm}`;
+    case "diameter":
+      return `${a[0]} is ${mm} across`;
+    case "angle":
+      return `${a[1]} is ${v}° round from ${a[0]}`;
+    case "fillet":
+      return `the corner${one ? "" : "s"} at ${and(a)} rounded to ${mm}`;
+    case "chamfer":
+      return `the corner${one ? "" : "s"} at ${and(a)} cut ${mm} back`;
+    default:
+      return `${c.kind} ${a.join(", ")}${v ? ` = ${v}` : ""}`;
+  }
+}
+
 export interface GlyphGfx {
   index: number;
   at: Px;

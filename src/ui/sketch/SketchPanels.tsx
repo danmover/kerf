@@ -12,13 +12,14 @@ import { toast } from "../../app/ui";
 import { addFeature, addStatements, deleteSelection, entitiesOf, extrudeExpr, regionRef, setCurveOption, suggestionsFor, toggleConstruction, fmt, type FeatureSpec } from "../../sketch/edits";
 import { MAX_PATTERN, sketchStatusText } from "../../sketch/evaluate";
 import { copyable } from "../../sketch/modify";
-import type { EvalSketch, SkCurve } from "../../sketch/types";
+import type { EvalSketch, SkConstraint, SkCurve } from "../../sketch/types";
 import { useChatDraft } from "../chatDraft";
 import { Icon } from "../icons";
 import { Segmented } from "../common";
 import { editSketch, exitSketch, createSketch, makePattern, setSelection, setTool, useSketch, type PatternUi, type SketchTool } from "./session";
 import { SketchOverlay, faceSketch } from "./SketchOverlay";
 import { T } from "./glyphs";
+import { GLYPH, describeRelation } from "./dims";
 import "./sketch.css";
 
 /** Everything sketch-related in the viewport. Mounted by the viewport once its scene exists. */
@@ -46,6 +47,8 @@ export function SketchLayer({ ctl }: { ctl: SceneController }) {
 // ---------------- header ----------------
 
 function SketchHeader({ sk, ctl }: { sk: EvalSketch; ctl: SceneController }) {
+  // over-defined: the one that broke it first, then the ones it fights
+  const clashes = [...sk.constraints.filter((c) => c.status === "conflict"), ...sk.constraints.filter((c) => c.status === "involved")];
   const empty = !sk.curves.some((c) => !c.external) && !sk.points.some((p) => !p.implicit);
   const state = empty ? "free" : !sk.solved ? "conflict" : sk.dof === 0 ? "defined" : "free";
   const usedBy = sk.usedBy;
@@ -75,25 +78,35 @@ function SketchHeader({ sk, ctl }: { sk: EvalSketch; ctl: SceneController }) {
           <T.Normal size={14} />
         </button>
       </div>
-      {sk.message && (
-        <div className="sk-problem">
-          <span>{sk.message}</span>
-          {sk.constraints.some((c) => c.status === "conflict") && (
-            <button
-              className="btn sm danger"
-              onClick={() => {
-                const c = sk.constraints.find((q) => q.status === "conflict")!;
-                editSketch((src, cur) => deleteSelection(src, cur, [`#${c.index}`]), "removed the conflicting constraint");
-              }}
-            >
-              Remove it
-            </button>
-          )}
-        </div>
-      )}
+      {sk.message && (clashes.length ? <ClashList sk={sk} clashes={clashes} /> : <div className="sk-problem">{sk.message}</div>)}
       {!sk.message && sk.profile.error && <div className="sk-problem warn">{sk.profile.error.message}</div>}
       {!sk.message && !sk.profile.error && sk.profile.open && <div className="sk-problem note">{sk.profile.open.message}</div>}
     </motion.div>
+  );
+}
+
+/** Constraints that can't all hold: each says what it holds, lights its geometry when pointed at, and can go. */
+function ClashList({ sk, clashes }: { sk: EvalSketch; clashes: SkConstraint[] }) {
+  const remove = (c: SkConstraint) => {
+    useSketch.setState({ hoverCon: null });
+    editSketch((src, cur) => deleteSelection(src, cur, [`#${c.index}`]), `removed ${c.kind} ${c.args.join(", ")}`);
+  };
+  return (
+    <div className="sk-problem sk-clashes">
+      <span>These can't all hold together. Remove one, or change a size:</span>
+      <ul>
+        {clashes.map((c) => (
+          <li key={c.index} className={`st-${c.status}`} onPointerEnter={() => useSketch.setState({ hoverCon: c.index })} onPointerLeave={() => useSketch.setState({ hoverCon: null })}>
+            <span className="g">{GLYPH[c.kind] ?? (c.dimension ? "↔" : "•")}</span>
+            <span className="t">{describeRelation(c)}</span>
+            {c.status === "conflict" && <span className="tag">clashes</span>}
+            <button className="icon-btn sm" onClick={() => remove(c)} data-tip="Remove it (Ctrl+Z brings it back)" aria-label={`Remove: ${describeRelation(c)}`}>
+              ×
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

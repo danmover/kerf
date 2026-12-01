@@ -29,7 +29,7 @@ import { sampleEllipse, splinePolyline } from "../../sketch/curves";
 import { kernel } from "../../kernel/client";
 import { applyXforms } from "../../kernel/recipe";
 import { Projector, add, arcPoints, ccwThrough, circlePoints, circleThrough, closestOnSeg, curvePoints, dist, len, mul, niceStep, positionsOf, pxDist, radiusOf, roundTo, snapAt, sub, type Positions, type Px, type Snap } from "./geom";
-import { labelWidth, layoutDims, layoutGlyphs, type DimGfx } from "./dims";
+import { describeRelation, labelWidth, layoutDims, layoutGlyphs, type DimGfx } from "./dims";
 import { commitSource } from "../../app/project";
 import { useView } from "../../app/view";
 import { evaluate } from "../../lang/evaluator";
@@ -94,6 +94,8 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [typed, setTyped] = useState("");
   const [hoverDim, setHoverDim] = useState<number | null>(null);
+  // the relation symbol under the pointer: what it holds is said beside it
+  const [glyphTip, setGlyphTip] = useState<{ index: number; at: Px } | null>(null);
   // the box beside the pointer, kept with the shape it belongs to (a new shape starts it empty)
   const [boxState, setBoxState] = useState<{ key: string; e: Entry } | null>(null);
   const boxKey = entryKeyOf(draft);
@@ -387,8 +389,10 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         return;
       }
       if (conEl) {
-        const id = `#${conEl.dataset.con}`;
-        setSelection(e.shiftKey ? toggle(s.selection, id) : [id]);
+        const index = Number(conEl.dataset.con);
+        // a click takes the relation away (Ctrl+Z brings it back); Shift-click selects it with the rest
+        if (e.shiftKey) setSelection(toggle(s.selection, `#${index}`));
+        else removeRelation(index);
         return;
       }
       const hit = hitTest(px);
@@ -1541,10 +1545,23 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
   const hoverIds = new Set<string>();
   if (s.hover) hoverIds.add(s.hover);
   if (hoverDim !== null) for (const id of sk.constraints.find((c) => c.index === hoverDim)?.ids ?? []) hoverIds.add(id);
+  if (s.hoverCon !== null) for (const id of sk.constraints.find((c) => c.index === s.hoverCon)?.ids ?? []) hoverIds.add(id);
   for (const id of s.selection) if (id.startsWith("#")) for (const x of sk.constraints.find((c) => `#${c.index}` === id)?.ids ?? []) hoverIds.add(x);
   // offset takes the whole chain the curve is part of
   if (s.tool === "offset") for (const id of draft?.t === "offset" ? draft.ids : s.hover ? chainFrom(sk, s.hover) : []) hoverIds.add(id);
-  const conflictIds = new Set(sk.profile.error?.refs ?? []);
+  // a profile that won't make a solid (an open end, curves crossing): marked in amber, once nothing is being drawn;
+  // red is kept for constraints that clash
+  const issueIds = new Set(s.tool === "select" && !draft ? (sk.profile.error?.refs ?? []) : []);
+  // and the loose ends of an outline that should close: every end only one curve reaches
+  const loose: V2[] = [];
+  if (s.tool === "select" && !draft && (sk.profile.error || sk.profile.open)) {
+    const ends = sk.curves
+      .filter((c) => !c.construction && !c.external && (c.kind === "line" || c.kind === "arc" || (c.kind === "spline" && !c.closed)))
+      .flatMap((c) => [c.pts[0], c.kind === "spline" ? c.pts[c.pts.length - 1] : c.pts[1]])
+      .map((id) => P[id])
+      .filter(Boolean);
+    for (const e of ends) if (ends.filter((f) => Math.hypot(f[0] - e[0], f[1] - e[1]) < 1e-6).length === 1) loose.push(e);
+  }
 
   const path = (pts: Px[]) => pts.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join("");
   const fills = liveFills(sk, P, s.live);
@@ -1569,7 +1586,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         {/* curves */}
         {sk.curves.map((c) => {
           const pts = curvePoints(sk, c, P, radii).map(S);
-          const cls = ["sk-curve", `st-${c.status}`, c.external ? "external" : c.construction ? "construction" : "", c.derived !== undefined ? "copy" : "", sel.has(c.id) ? "selected" : "", hoverIds.has(c.id) ? "hover" : "", conflictIds.has(c.id) ? "problem" : ""].join(" ");
+          const cls = ["sk-curve", `st-${c.status}`, c.external ? "external" : c.construction ? "construction" : "", c.derived !== undefined ? "copy" : "", sel.has(c.id) ? "selected" : "", hoverIds.has(c.id) ? "hover" : "", issueIds.has(c.id) ? "issue" : ""].join(" ");
           const cut = c.kind === "line" ? tips.get(c.id) : undefined;
           if (cut) {
             // ends short of a rounded or cut corner; the sharp tip it measures to, faintly
@@ -1600,7 +1617,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         {sk.points.map((p) => {
           if (HIDDEN_POINTS.has(p.id)) return null;
           const q = S(P[p.id]);
-          const cls = ["sk-point", `st-${p.status}`, p.id === "origin" ? "origin" : "", p.external ? "external" : "", sel.has(p.id) ? "selected" : "", hoverIds.has(p.id) ? "hover" : "", conflictIds.has(p.id) ? "problem" : ""].join(" ");
+          const cls = ["sk-point", `st-${p.status}`, p.id === "origin" ? "origin" : "", p.external ? "external" : "", sel.has(p.id) ? "selected" : "", hoverIds.has(p.id) ? "hover" : "", issueIds.has(p.id) ? "issue" : ""].join(" ");
           const fr = p.freedom;
           return (
             <g key={p.id} className={cls} transform={`translate(${q.x.toFixed(1)},${q.y.toFixed(1)})`}>
@@ -1609,9 +1626,26 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
             </g>
           );
         })}
+        {loose.map((e, i) => {
+          const q = S(e);
+          return <circle key={`o${i}`} className="sk-loose" cx={q.x} cy={q.y} r={8} />;
+        })}
         {/* relations */}
         {glyphs.map((g, i) => (
-          <g key={`g${i}`} className={`sk-glyph st-${g.status} ${sel.has(`#${g.index}`) ? "selected" : ""}`} transform={`translate(${g.at.x.toFixed(1)},${g.at.y.toFixed(1)})`} data-con={g.index} onPointerEnter={() => setHoverDim(g.index)} onPointerLeave={() => setHoverDim(null)}>
+          <g
+            key={`g${i}`}
+            className={`sk-glyph st-${g.status} ${sel.has(`#${g.index}`) ? "selected" : ""} ${s.tool === "select" ? "removable" : ""}`}
+            transform={`translate(${g.at.x.toFixed(1)},${g.at.y.toFixed(1)})`}
+            data-con={g.index}
+            onPointerEnter={() => {
+              setHoverDim(g.index);
+              setGlyphTip({ index: g.index, at: g.at });
+            }}
+            onPointerLeave={() => {
+              setHoverDim(null);
+              setGlyphTip(null);
+            }}
+          >
             <rect x={-7} y={-7} width={14} height={14} rx={4} />
             <text y={0.5}>{g.text}</text>
           </g>
@@ -1626,6 +1660,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         {cornerKind && <CornerPreview corners={corners} at={cornerNow?.c ?? null} kind={cornerKind} v={cornerNow?.v ?? 0} proj={proj} />}
       </svg>
       {s.editDim !== null && <DimEditor sk={sk} index={s.editDim} dims={dims} />}
+      {glyphTip && <GlyphTip c={sk.constraints.find((q) => q.index === glyphTip.index)} at={glyphTip.at} removable={s.tool === "select"} />}
       {s.region && picked.length > 0 && !picked.some((i) => i < 0) && (
         <PullPill
           at={pullAt(sk, s.region.at, pullDepth)}
@@ -1681,6 +1716,18 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       default:
         return { values: {} };
     }
+  }
+
+  /** Take a relation or dimension out of the sketch, saying what it held. */
+  function removeRelation(index: number) {
+    const c = activeSketch()?.constraints.find((q) => q.index === index);
+    if (!c) return;
+    const what = describeRelation(c);
+    setGlyphTip(null);
+    setHoverDim(null);
+    useSketch.setState({ selection: useSketch.getState().selection.filter((x) => x !== `#${index}`), hoverCon: null });
+    editSketch((src, cur) => deleteSelection(src, cur, [`#${index}`]), `removed ${c.kind} ${c.args.join(", ")}`);
+    flash(`Removed: ${what}. Ctrl+Z brings it back.`);
   }
 
   function applySuggestion(stmt: string, dimension: boolean) {
@@ -1872,6 +1919,19 @@ const BOX_W = 196;
 /**
  * The box beside the pointer: each size of the shape being drawn, what is typed holding, the field taking keys lit.
  */
+/** Beside a relation symbol under the pointer: what it holds, and that a click takes it away. */
+function GlyphTip({ c, at, removable }: { c?: SkConstraint; at: Px; removable: boolean }) {
+  if (!c) return null;
+  const clash = c.status === "conflict" ? "Clashes with the others" : c.status === "involved" ? "Part of a clash" : c.status === "redundant" ? "Already held by the others" : "";
+  return (
+    <div className="sk-ui sk-glyph-tip" style={{ left: at.x + 13, top: at.y - 13 }} role="tooltip">
+      <span className="what">{describeRelation(c)}</span>
+      {clash && <span className={`clash st-${c.status}`}>{clash}</span>}
+      {removable && <span className="how">Click to remove · Shift-click to select</span>}
+    </div>
+  );
+}
+
 /**
  * The fillet and chamfer tools: a ring on each corner they can take, and on the one under the pointer the round (or
  * cut) it would get, with the sharp corner it takes away dashed.

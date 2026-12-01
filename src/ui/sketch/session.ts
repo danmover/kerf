@@ -52,6 +52,8 @@ interface SketchSession {
   /** geometry ids, and constraints as "#index" */
   selection: string[];
   hover: string | null;
+  /** a constraint pointed at in a list (the clashes in the header): its geometry lights up */
+  hoverCon: number | null;
   /** solved positions while dragging, before the drag is written to the source */
   live: LiveSolve | null;
   /** constraint index whose value is being typed */
@@ -79,6 +81,7 @@ export const useSketch = create<SketchSession>(() => ({
   construction: false,
   selection: [],
   hover: null,
+  hoverCon: null,
   live: null,
   editDim: null,
   feature: false,
@@ -100,13 +103,13 @@ export function activeSketch(): EvalSketch | null {
 export function enterSketch(name: string) {
   // a hover comparison would otherwise become the base of the sketch's edits
   endComparison();
-  set({ active: name, picking: false, tool: "select", selection: [], hover: null, live: null, editDim: null, feature: false, hint: "", region: null });
+  set({ active: name, picking: false, tool: "select", selection: [], hover: null, hoverCon: null, live: null, editDim: null, feature: false, hint: "", region: null });
   const sk = useDesign.getState().model?.sketches.find((s) => s.name === name);
   if (sk) revealSpan(sk.span);
 }
 
 export function exitSketch() {
-  set({ active: null, picking: false, tool: "select", selection: [], hover: null, live: null, editDim: null, feature: false, hint: "", region: null });
+  set({ active: null, picking: false, tool: "select", selection: [], hover: null, hoverCon: null, live: null, editDim: null, feature: false, hint: "", region: null });
 }
 
 export function startPicking() {
