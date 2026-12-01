@@ -1114,7 +1114,8 @@ html[data-material] .lp-rail {
 .vp-selection {
   position: absolute;
   right: 12px;
-  top: 12px;
+  /* under the bar over the view, which reaches the right of a view less than about 1300 px wide (and covered it) */
+  top: var(--kb-bottom, 12px);
   width: 260px;
   z-index: 5;
 }
