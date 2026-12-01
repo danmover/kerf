@@ -1999,7 +1999,8 @@ export class SceneController {
     if (!finerOnly) this.computeBounds();
     if (!this.hasFitted && this.parts.size) {
       this.hasFitted = true;
-      this.fit("iso", false);
+      // the first part pulled out of a sketch: the view stays where the person is sketching
+      if (!this.sketching) this.fit("iso", false);
       this.onFirstFrame();
     } else if (this.autoFit && this.parts.size) this.growView();
     else if (!seen.isEmpty()) this.visitChange(seen);

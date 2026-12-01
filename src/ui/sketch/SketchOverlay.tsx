@@ -5,14 +5,20 @@
 // While a line, rectangle, circle or ellipse is drawn, a box beside the
 // pointer takes typed sizes (Tab moves between them), and a line lines up
 // with lines nearby: square to them, along them, or running on from an arc.
+// Closed regions shade under the pointer; click one (Shift for more) and pull
+// its arrow, or type a depth, to extrude it there and then, still sketching.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SceneController } from "../viewport/scene";
 import { setSource, useDesign } from "../../core/engine";
-import type { V2 } from "../../kernel/recipe";
+import type { V2, V3 } from "../../kernel/recipe";
 import { budgetMs, solveSketch } from "../../sketch/solver";
 import { buildProfile } from "../../sketch/regions";
-import { addStatements, consId, deleteSelection, dimensionFor, fmt, fmtPt, nextName, setConstraintValue, suggestionsFor, takenNames, toggleConstruction, writePositions } from "../../sketch/edits";
+import { addFeature, addStatements, consId, deleteSelection, dimensionFor, fmt, fmtPt, nextName, regionRef, setConstraintValue, suggestionsFor, takenNames, toggleConstruction, writePositions, type FeatureSpec } from "../../sketch/edits";
+import { toWorld } from "../../sketch/planes";
+import { toast } from "../../app/ui";
+import { RegionPull, fillAt, fillOf, firstDepth, frameToPull, regionMiddle, type Room } from "./regionPull";
+import { Icon } from "../icons";
 import type { EvalSketch, SkConstraint } from "../../sketch/types";
 import { MAX_POLYGON_SIDES, activeSketch, editSketch, exitSketch, flash, makePattern, patternSpec, setSelection, setTool, useSketch, type LiveSolve, type SketchTool } from "./session";
 import { chainFrom, copyable, extendAt, extensionAt, mirrorStatement, offsetFor, offsetStatement, patternMoves, pieceAt, reflectAcross, trimAt } from "../../sketch/modify";
@@ -48,7 +54,9 @@ type Draft =
   /** offset: the chain picked, waiting for the side and distance */
   | { t: "offset"; ids: string[] }
   /** mirror: what to copy is chosen, waiting for the line to mirror across */
-  | { t: "mirror" };
+  | { t: "mirror" }
+  /** pulling a picked region's arrow: along the normal `n` from `A`, from depth h0 */
+  | { t: "pull"; A: V3; n: V3; s0: number; h0: number; moved: boolean };
 
 /**
  * Where a line being drawn ends, and what it holds to: level or upright, a line or arc it lines up with, typed sizes.
@@ -93,6 +101,21 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
   }, [boxKey]);
   // lines the pointer passed over while drawing a line: the ones a new line may line up with
   const woken = useRef<string[]>([]);
+  // the closed region under the pointer, and the depth regions picked to pull out are pulled to
+  const [hoverFill, setHoverFill] = useState(-1);
+  const [pullH, setPullH] = useState(10);
+  const [pullTyped, setPullTyped] = useState("");
+  const [pullOp, setPullOp] = useState<"auto" | "new" | "add" | "cut">("auto");
+  const pull = useRef<RegionPull | null>(null);
+  useEffect(() => {
+    if (!s.active) return;
+    const r = new RegionPull(ctl);
+    pull.current = r;
+    return () => {
+      r.dispose();
+      pull.current = null;
+    };
+  }, [ctl, s.active]);
 
   // follow the camera: redraw when the view matrix changes
   useEffect(() => {
@@ -165,8 +188,21 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
 
   // ---------------- pointer and keyboard handling ----------------
 
-  const state = useRef({ sk, s, draft, typed, P, proj, cursor, entry });
-  state.current = { sk, s, draft, typed, P, proj, cursor, entry };
+  // the regions picked, as they now stand: dropped when one is no longer a closed region
+  const picked = sk && s.region ? s.region.curves.map((id) => fillOf(sk.profile.fills, id)) : [];
+  useEffect(() => {
+    if (s.region && picked.some((i) => i < 0)) useSketch.setState({ region: null });
+  });
+  const pullDepth = pullTyped ? Number(pullTyped) || 0 : pullH;
+  useEffect(() => {
+    const r = pull.current;
+    if (!r) return;
+    if (!sk || !s.region || picked.some((i) => i < 0)) return r.clear();
+    r.show(sk.frame, picked.map((i) => sk.profile.fills[i]), s.region.at, pullDepth);
+  }, [sk, s.region, pullDepth, picked.join()]);
+
+  const state = useRef({ sk, s, draft, typed, P, proj, cursor, entry, pullDepth, pullOp, pullTyped });
+  state.current = { sk, s, draft, typed, P, proj, cursor, entry, pullDepth, pullOp, pullTyped };
 
   const local = (e: { clientX: number; clientY: number }): Px => {
     const r = root.current!.getBoundingClientRect();
@@ -278,6 +314,14 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     if (!sk) return;
     const px = local(e);
     const tool = s.tool;
+    // a picked region's arrow: pull it out
+    if (s.region && pull.current?.hit(px.x, px.y)) {
+      const A = toWorld(sk.frame, s.region.at[0], s.region.at[1]);
+      const n = sk.frame.n;
+      setDraft({ t: "pull", A, n, s0: pull.current.along(px.x, px.y, A, n) ?? 0, h0: state.current.pullDepth, moved: false });
+      pull.current.hold(true);
+      return;
+    }
     const dimEl = (e.target as HTMLElement).closest?.("[data-dim]") as HTMLElement | null;
     const conEl = (e.target as HTMLElement).closest?.("[data-con]") as HTMLElement | null;
     if (tool === "select" || (tool === "dimension" && dimEl)) {
@@ -302,6 +346,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       if (hit) {
         const sel = e.shiftKey ? toggle(s.selection, hit) : s.selection.includes(hit) ? s.selection : [hit];
         setSelection(sel);
+        if (s.region) useSketch.setState({ region: null });
         const raw = sketchAt(px);
         if (!raw) return;
         const curve = sk.curves.find((c) => c.id === hit);
@@ -446,6 +491,15 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       });
       return;
     }
+    if (draft?.t === "pull") {
+      const at = pull.current?.along(px.x, px.y, draft.A, draft.n);
+      if (at == null || !pull.current) return;
+      if (!draft.moved) setDraft({ ...draft, moved: true });
+      const step = pull.current.step(draft.A);
+      setPullTyped("");
+      setPullH(roundTo(draft.h0 + at - draft.s0, step));
+      return;
+    }
     if (draft?.t === "drag") {
       const raw = sketchAt(px);
       if (!raw) return;
@@ -467,6 +521,9 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     }
     const hover = s.tool === "select" || s.tool === "dimension" ? hitTest(px) : modify ? modifyHover(px) : null;
     if (hover !== s.hover) useSketch.setState({ hover });
+    // a closed region under the pointer shades, to say a click picks it
+    const raw = s.tool === "select" && !hover && !pull.current?.hit(px.x, px.y) ? sketchAt(px) : null;
+    setHoverFill(raw ? fillAt(sk.profile.fills, raw) : -1);
     const snap = s.tool === "select" || modify ? null : draftSnap(px);
     setCursor({ px, snap });
   }
@@ -475,9 +532,20 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     flushFrame();
     const { draft, sk } = state.current;
     if (!sk || !draft) return;
+    if (draft.t === "pull") {
+      setDraft(null);
+      pull.current?.hold(false);
+      return;
+    }
     if (draft.t === "box") {
       const sel = boxSelect(sk, state.current.P, state.current.proj!, draft.from, draft.to);
       const moved = pxDist(draft.from, draft.to) > 4;
+      // a click (not a drag) in a closed region picks it to pull out; Shift adds or takes one away
+      if (!moved && state.current.s.tool === "select" && pickRegion(draft.from, draft.additive)) {
+        setDraft(null);
+        return;
+      }
+      if (!moved && !draft.additive) useSketch.setState({ region: null });
       setSelection(moved ? (draft.additive ? [...new Set([...state.current.s.selection, ...sel])] : sel) : draft.additive ? state.current.s.selection : []);
       setDraft(null);
       return;
@@ -517,6 +585,11 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     const { draft } = state.current;
     if (!draft) return;
     if (draft.t === "scrub" && draft.moved && useDesign.getState().source !== draft.base) setSource(draft.base);
+    if (draft.t === "pull") {
+      setPullH(draft.h0);
+      pull.current?.hold(false);
+      setDraft(null);
+    }
     if (draft.t === "drag" || draft.t === "scrub" || draft.t === "box") {
       setDraft(null);
       useSketch.setState({ live: null });
@@ -872,6 +945,89 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     applySuggestion(sug.stmt, true);
   }
 
+  // ---------------- pulling regions out into a solid ----------------
+
+  /** Pick the closed region under a click to pull out (Shift: add it to those picked, or take it away). */
+  function pickRegion(px: Px, additive: boolean): boolean {
+    const { sk, s } = state.current;
+    const raw = sketchAt(px);
+    if (!sk || !raw) return false;
+    const fills = sk.profile.fills;
+    const i = fillAt(fills, raw);
+    if (i < 0) return false;
+    const f = fills[i];
+    const id = f.curves?.find((c) => !sk.curves.find((q) => q.id === c)?.external) ?? f.curves?.[0];
+    if (!id) return false;
+    const cur = s.region;
+    if (additive && cur) {
+      const had = cur.curves.findIndex((c) => fillOf(fills, c) === i);
+      const curves = had >= 0 ? cur.curves.filter((_, k) => k !== had) : [...cur.curves, id];
+      useSketch.setState({ region: curves.length ? { ...cur, curves } : null });
+      return true;
+    }
+    const at = regionMiddle(f, raw);
+    // the part under the arrow: a solid pulled out of a part's face goes onto it (or into it, pulled back)
+    const q = state.current.proj!.S(at);
+    const box = root.current!.getBoundingClientRect();
+    const hit = ctl.hitAt(box.left + q.x, box.top + q.y, { ghosts: true });
+    const under = hit ? useDesign.getState().model?.parts.find((p) => p.id === hit.id)?.name : undefined;
+    setSelection([]);
+    useSketch.setState({ region: { curves: [id], at, under } });
+    const depth = firstDepth(f);
+    setPullH(depth);
+    setPullTyped("");
+    setPullOp("auto");
+    const moved = frameToPull(ctl, sk.frame, toWorld(sk.frame, at[0], at[1]), depth, freeRoom(box));
+    if (moved === "turned") flash("Turned to see it from an angle: pull the arrow out, or type a depth. N looks straight at the sketch again.");
+    else flash("Pull the arrow out, or type a depth, then Enter. Shift-click more regions to take them too.");
+    return true;
+  }
+
+  /**
+   * What a pull makes: over a part, added to it (cut from it, pulled back into it); else a new part. Or what was
+   * chosen: new, or added to or cut from the part under it (or the one the sketch already shapes).
+   */
+  function pullOpNow(h: number): { op: "new" | "add" | "cut"; part?: string } {
+    const { sk, s, pullOp: chosen } = state.current;
+    const under = s.region?.under;
+    const target = under ?? sk?.usedBy[0];
+    if (!target || chosen === "new") return { op: "new" };
+    if (chosen === "add" || chosen === "cut") return { op: chosen, part: target };
+    return under ? { op: h >= 0 ? "add" : "cut", part: under } : { op: "new" };
+  }
+
+  /** Tab: the next of new part, add to and cut from (as far as there is a part to add to). */
+  function nextPullOp() {
+    const { sk, s, pullDepth } = state.current;
+    const target = s.region?.under ?? sk?.usedBy[0];
+    if (!target) return flash("There is no part here to add to or cut from: this makes a new part.");
+    const now = pullOpNow(pullDepth).op;
+    setPullOp(now === "new" ? "add" : now === "add" ? "cut" : "new");
+  }
+
+  /** Extrude the regions picked by the depth pulled, and carry on sketching. */
+  function makePull() {
+    const cur = activeSketch();
+    const { s, pullDepth: h } = state.current;
+    if (!cur || !s.region) return;
+    if (!(Math.abs(h) > 1e-6)) return flash("Pull the arrow out first, or type a depth.");
+    const { op, part } = pullOpNow(h);
+    const spec: FeatureSpec = { kind: "extrude", op, part, depth: Math.abs(h), reverse: h < 0, region: s.region.curves.map((id) => regionRef(cur, id)), param: true };
+    try {
+      const r = addFeature(useDesign.getState().source, cur, spec);
+      const n = s.region.curves.length;
+      const what = n === 1 ? "a region" : `${n} regions`;
+      const m = commitSource(r.src, "you", `Extruded ${what} of ${cur.name} ${fmt(Math.abs(h))} mm ${op === "new" ? `into new part ${r.part}` : op === "add" ? `onto ${r.part}` : `out of ${r.part}`}`);
+      useSketch.setState({ region: null });
+      setPullTyped("");
+      const err = m.diagnostics.find((x) => x.severity === "error");
+      if (err) toast({ kind: "warn", title: "The new feature has a problem", detail: err.message }, 8000);
+      flash(`${op === "new" ? `Made ${r.part}` : op === "add" ? `Added to ${r.part}` : `Cut from ${r.part}`}. Carry on sketching, or Enter to finish.`);
+    } catch (e) {
+      toast({ kind: "error", title: "Could not extrude that", detail: (e as Error).message });
+    }
+  }
+
   // ---------------- changing geometry already drawn ----------------
 
   /** The x or y axis under the cursor, for mirroring across. */
@@ -1042,6 +1198,31 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
       else commitOffset(draft.ids, raw, Number(typed) || undefined);
       return true;
     }
+    // regions picked to pull out: type the depth (- for back from the plane), Tab for what it makes, Enter makes it
+    if (s.region && (!draft || draft.t === "pull")) {
+      const { pullTyped } = state.current;
+      if (key === "Enter") {
+        makePull();
+        return true;
+      }
+      if (key === "Escape") {
+        if (pullTyped) setPullTyped("");
+        else useSketch.setState({ region: null });
+        return true;
+      }
+      if (key === "Tab") {
+        nextPullOp();
+        return true;
+      }
+      if (/^[0-9.]$/.test(key) || (key === "-" && !pullTyped)) {
+        if (key !== "." || !pullTyped.includes(".")) setPullTyped(pullTyped + key);
+        return true;
+      }
+      if (key === "Backspace") {
+        if (pullTyped) setPullTyped(pullTyped.slice(0, -1));
+        return true;
+      }
+    }
     // the box beside the pointer: sizes typed while a line, rectangle, circle or ellipse is drawn
     const box = state.current.entry;
     if (box && draft && isEntryKind(draft.t)) {
@@ -1189,7 +1370,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
   const H = root.current?.clientHeight ?? 600;
 
   return (
-    <div ref={root} className={`sk-layer on tool-${s.tool}`}>
+    <div ref={root} className={`sk-layer on tool-${s.tool} ${s.region ? "pulling" : ""}`}>
       <svg className="sk-svg" width="100%" height="100%">
         <defs>
           <marker id="sk-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -1199,7 +1380,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         <SketchGrid proj={proj} w={W} h={H} />
         {/* profile fill */}
         {fills.map((f, i) => (
-          <path key={i} className="sk-fill" d={[f.outer, ...f.holes].map((loop) => path(loop.map(S)) + "Z").join("")} fillRule="evenodd" />
+          <path key={i} className={`sk-fill ${picked.includes(i) ? "picked" : i === hoverFill && !draft ? "hover" : ""}`} d={[f.outer, ...f.holes].map((loop) => path(loop.map(S)) + "Z").join("")} fillRule="evenodd" />
         ))}
         {/* curves */}
         {sk.curves.map((c) => {
@@ -1242,10 +1423,31 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
         {MODIFY.has(s.tool) && <ModifyPreview sk={sk} P={P} proj={proj} tool={s.tool} hover={s.hover} cursor={cursor} draft={draft} typed={typed} selection={s.selection} />}
       </svg>
       {s.editDim !== null && <DimEditor sk={sk} index={s.editDim} dims={dims} />}
+      {s.region && picked.length > 0 && !picked.some((i) => i < 0) && (
+        <PullPill
+          at={pullAt(sk, s.region.at, pullDepth)}
+          w={W}
+          layer={root.current?.getBoundingClientRect()}
+          depth={pullDepth}
+          typed={pullTyped}
+          make={pullOpNow(pullDepth)}
+          onOp={nextPullOp}
+          onMake={makePull}
+          onDrop={() => useSketch.setState({ region: null })}
+        />
+      )}
       {entry && draft && cursor?.snap && <EntryBox entry={entry} {...boxValues(draft, cursor.snap, entry)} at={cursor.px} w={W} h={H} layer={root.current?.getBoundingClientRect()} />}
       {draft?.t === "box" && <div className="sk-box" style={{ left: Math.min(draft.from.x, draft.to.x), top: Math.min(draft.from.y, draft.to.y), width: Math.abs(draft.to.x - draft.from.x), height: Math.abs(draft.to.y - draft.from.y) }} />}
     </div>
   );
+
+  /** Where the panel beside a picked region's arrow goes: by the top of the solid pulled out, on screen. */
+  function pullAt(k: EvalSketch, at: V2, h: number): Px {
+    const w = toWorld(k.frame, at[0], at[1]);
+    const n = k.frame.n;
+    const q = ctl.toScreen([w[0] + n[0] * h, w[1] + n[1] * h, w[2] + n[2] * h]);
+    return { x: q.x, y: q.y };
+  }
 
   /** A circle's radius as it would go down: typed, or out to the pointer on round numbers for the zoom. */
   function circleR(c: V2, at: V2, box: Entry | null): number {
@@ -1399,6 +1601,68 @@ function squareMark(a: V2, b: V2, proj: Projector): string {
   return `M${p1.x.toFixed(1)},${p1.y.toFixed(1)}L${p2.x.toFixed(1)},${p2.y.toFixed(1)}L${p3.x.toFixed(1)},${p3.y.toFixed(1)}`;
 }
 
+/**
+ * A box of this size wanted at (left, top) in the sketch layer, moved clear of the panels over the view: below the
+ * bar and the sketch's header, left of the side panel, above the hint along the bottom.
+ */
+/** Where a panel over the view is, in the view's pixels (null when it isn't showing). */
+function panelRect(layer: DOMRect, sel: string): { l: number; t: number; r: number; b: number } | null {
+  const r = document.querySelector(sel)?.getBoundingClientRect();
+  return r && r.width > 0 ? { l: r.left - layer.left, t: r.top - layer.top, r: r.right - layer.left, b: r.bottom - layer.top } : null;
+}
+
+/** The view's free space: below the bar and the sketch header, above the hint, left of the side panel. */
+function freeRoom(layer: DOMRect): Room {
+  let y0 = 8;
+  for (const sel of [".kb", ".sk-header"]) y0 = Math.max(y0, (panelRect(layer, sel)?.b ?? 0) + 8);
+  const side = panelRect(layer, ".sk-side");
+  const hint = panelRect(layer, ".sk-hint");
+  return { x0: 8, y0, x1: (side?.l ?? layer.width) - 8, y1: (hint?.t ?? layer.height) - 8 };
+}
+
+function clearOfPanels(layer: DOMRect | undefined, left: number, top: number, w: number, h: number): { left: number; top: number } {
+  if (!layer) return { left, top };
+  const rect = (sel: string) => panelRect(layer, sel);
+  const hits = (q: { l: number; t: number; r: number; b: number }) => left < q.r && left + w > q.l && top < q.b && top + h > q.t;
+  for (const sel of [".kb", ".sk-header"]) {
+    const q = rect(sel);
+    if (q && hits(q)) top = q.b + 8;
+  }
+  const side = rect(".sk-side");
+  if (side && hits(side)) left = side.l - w - 8;
+  const hint = rect(".sk-hint");
+  if (hint && hits(hint)) top = hint.t - h - 8;
+  return { left: Math.max(8, left), top: Math.max(8, top) };
+}
+
+/** Beside a picked region's arrow: the depth (typed, or as pulled), what it makes, and the button to make it. */
+function PullPill({ at, w, layer, depth, typed, make, onOp, onMake, onDrop }: { at: Px; w: number; layer?: DOMRect; depth: number; typed: string; make: { op: "new" | "add" | "cut"; part?: string }; onOp: () => void; onMake: () => void; onDrop: () => void }) {
+  const W = 330;
+  const H = 58;
+  const pos = clearOfPanels(layer, at.x + 34 + W > w - 8 ? at.x - 34 - W : at.x + 34, at.y - 22, W, H);
+  return (
+    <div className="sk-ui sk-pull" style={pos}>
+      <div className="sk-pull-row">
+        <span className={`sk-pull-depth ${typed ? "typed" : ""}`}>
+          {typed || fmt(depth)}
+          {typed && <i className="caret" />}
+          <small>mm</small>
+        </span>
+        <button className="sk-pull-op" onClick={onOp} title="What it makes (Tab)">
+          {make.op === "new" ? "New part" : make.op === "add" ? `Add to ${make.part}` : `Cut from ${make.part}`}
+        </button>
+        <button className="btn primary sm" onClick={onMake}>
+          <Icon.Check size={13} /> Extrude
+        </button>
+        <button className="icon-btn sm" onClick={onDrop} aria-label="Put it down">
+          <Icon.X size={13} />
+        </button>
+      </div>
+      <div className="sk-pull-hint">Drag the arrow, or type a depth · Tab: what it makes · Enter</div>
+    </div>
+  );
+}
+
 const BOX_W = 196;
 
 /**
@@ -1416,8 +1680,9 @@ function EntryBox({ entry, values, label, at, w, h, layer }: { entry: Entry; val
   const floor = hint ? Math.min(h, hint.top - layer.top) - 8 : h - 8;
   const left = at.x + 22 + BOX_W > right ? at.x - 22 - BOX_W : at.x + 22;
   const top = at.y + 22 + tall > floor ? Math.max(8, Math.min(at.y - 22, floor) - tall) : at.y + 22;
+  const pos = clearOfPanels(layer, left, top, BOX_W, tall);
   return (
-    <div className="sk-entry" style={{ left, top, width: BOX_W }} role="status" aria-live="polite">
+    <div className="sk-entry" style={{ ...pos, width: BOX_W }} role="status" aria-live="polite">
       {label && <div className="sk-entry-snap">{label}</div>}
       {fields.map((f, i) => {
         const t = entry.values[f];

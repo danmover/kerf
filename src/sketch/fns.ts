@@ -11,6 +11,7 @@ import { SHAPE_FNS } from "../lang/builtins";
 import { MODELLING_FNS, extrudeOptions, extrudeRecipe } from "../lang/modelling";
 import { UNTIL_LIMIT, rotateAbout, vadd, vcross, vdot, vlen, vnorm, vscale, vsub, type Path3, type Profile, type ProfileRegion, type Seg2, type ShapeRecipe, type V2, type V3 } from "../kernel/recipe";
 import { frameOf, isPlane, makeFrame, planeValue } from "./planes";
+import { sampleSeg } from "./regions";
 import type { Frame, SketchGeom } from "./types";
 
 function profileOf(v: Value | undefined, ctx: CallCtx, fname: string): SketchGeom {
@@ -25,6 +26,31 @@ function profileOf(v: Value | undefined, ctx: CallCtx, fname: string): SketchGeo
   return g;
 }
 
+/**
+ * The regions `region:` names, by a curve along each one's outline (`s1.l1`, a list of them, or a curve's name as
+ * text); all of them when it is not given.
+ */
+function pickRegions(a: Args, g: SketchGeom, fname: string): SketchGeom {
+  if (!a.has("region")) return g;
+  const ctx = a.ctx;
+  const v = a.value("region");
+  const items = Array.isArray(v) ? v : [v];
+  if (!items.length) ctx.error(`${fname}(): region: names no curves; give a curve along the outline, like ${g.name}.l1`);
+  const ids = items.map((x) => {
+    if (typeof x === "string") return x;
+    const label = x instanceof Obj ? x.label : undefined;
+    if (label?.startsWith(`${g.name}.`)) return label.slice(g.name.length + 1);
+    return ctx.error(`${fname}(): region: should be a curve of sketch ${g.name} along the outline to use, like ${g.name}.l1 (got ${label ?? typeName(x as Value)})`);
+  });
+  const curves = g.regionCurves ?? [];
+  for (const id of ids)
+    if (!curves.some((cs) => cs.includes(id)))
+      ctx.error(`${fname}(): ${g.name}.${id} is not along the outline of a closed region of ${g.name}. Name a curve on the region's outside edge (not a hole's), of a loop that closes.`);
+  const keep = g.regions.filter((_, i) => ids.some((id) => curves[i]?.includes(id)));
+  const extent = keep.flatMap((r) => [...r.outer, ...r.holes.flat()]).flatMap((sg) => sampleSeg(sg, 10));
+  return { ...g, regions: keep, regionCurves: curves.filter((cs) => ids.some((id) => cs.includes(id))), extent };
+}
+
 const isSketchCall = (pos: Value[], named: Record<string, Value>) => pos[0] instanceof SketchObj || named.profile instanceof SketchObj;
 const joinDocs = (before: Fn | undefined, own: string) => (before?.doc ? `${before.doc} Or ${own}` : own);
 
@@ -33,8 +59,8 @@ const extrudeOf = (before: Fn | undefined) =>
     "extrude",
     (pos, named, ctx) => {
       if (before && !isSketchCall(pos, named)) return before.call(pos, named, ctx);
-      const a = new Args("extrude", pos, named, ctx, ["profile", "h", "start", "symmetric", "reverse", "through", "taper", "thin", "thin_side", "until"]);
-      const g = profileOf(a.value("profile"), ctx, "extrude");
+      const a = new Args("extrude", pos, named, ctx, ["profile", "h", "start", "symmetric", "reverse", "through", "taper", "thin", "thin_side", "until", "region"]);
+      const g = pickRegions(a, profileOf(a.value("profile"), ctx, "extrude"), "extrude");
       const through = a.bool("through");
       if (a.has("taper") || a.has("thin") || a.has("until")) return new ShapeV(extrudeMore(a, g, through));
       let h = through ? 2000 : a.num("h");
@@ -49,7 +75,7 @@ const extrudeOf = (before: Fn | undefined) =>
     },
     joinDocs(
       before,
-      'extrude(sketch, h, start: 0, symmetric: false, reverse: false, through: false, taper: 0, thin: 0, thin_side: "inside", until: "next") — pushes the sketch\'s closed profile h along the plane\'s normal (negative h or reverse: true goes the other way). symmetric centres it on the plane; through: true makes a cutting tool through everything. taper, thin and until work as in extrude() of a profile: draft on the sides, only a wall along the outline, or up to the next face of the part it is added to or cut from.',
+      'extrude(sketch, h, start: 0, symmetric: false, reverse: false, through: false, taper: 0, thin: 0, thin_side: "inside", until: "next", region: sketch.l1) — pushes the sketch\'s closed profile h along the plane\'s normal (negative h or reverse: true goes the other way). symmetric centres it on the plane; through: true makes a cutting tool through everything. taper, thin and until work as in extrude() of a profile: draft on the sides, only a wall along the outline, or up to the next face of the part it is added to or cut from. region: takes only the closed regions with that curve (or any of a list of curves) along their outline; without it every region goes.',
 
     ),
   );
@@ -100,8 +126,8 @@ const revolveOf = (before: Fn | undefined) =>
     "revolve",
     (pos, named, ctx) => {
       if (before && !isSketchCall(pos, named)) return before.call(pos, named, ctx);
-      const a = new Args("revolve", pos, named, ctx, ["profile", "axis", "angle"]);
-      const g = profileOf(a.value("profile"), ctx, "revolve");
+      const a = new Args("revolve", pos, named, ctx, ["profile", "axis", "angle", "region"]);
+      const g = pickRegions(a, profileOf(a.value("profile"), ctx, "revolve"), "revolve");
       const ax = a.value("axis");
       let line: [V2, V2];
       if (ax === undefined) line = g.lines.y_axis;
@@ -127,7 +153,7 @@ const revolveOf = (before: Fn | undefined) =>
       const f = g.frame;
       return new ShapeV({ t: "sk_revolve", o: f.o, u: f.u, n: f.n, regions: g.regions, axis: [p, d], angle });
     },
-    joinDocs(before, "revolve(sketch, axis: sketch.line, angle: 360) — spins a sketch's closed profile about one of its lines (default: the sketch's y_axis)."),
+    joinDocs(before, "revolve(sketch, axis: sketch.line, angle: 360, region: sketch.l1) — spins a sketch's closed profile about one of its lines (default: the sketch's y_axis). region: takes only the regions with that curve along their outline."),
   );
 
 const plane = new Fn(

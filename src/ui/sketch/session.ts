@@ -65,6 +65,11 @@ interface SketchSession {
   pattern: PatternUi;
   /** counts requests to look straight at the whole sketch again (after geometry comes in from a file) */
   face: number;
+  /**
+   * Closed regions picked to pull out into a solid: a curve along each one's outline, where its arrow stands (sketch
+   * coordinates), and the part under it when picked
+   */
+  region: { curves: string[]; at: V2; under?: string } | null;
 }
 
 export const useSketch = create<SketchSession>(() => ({
@@ -81,6 +86,7 @@ export const useSketch = create<SketchSession>(() => ({
   polygonSides: 6,
   pattern: { mode: "row", count: 4, step: [10, 0], grid: false, count2: 2, step2: [0, 10], around: "origin", angle: 360, pickCentre: false },
   face: 0,
+  region: null,
 }));
 
 const set = useSketch.setState;
@@ -94,13 +100,13 @@ export function activeSketch(): EvalSketch | null {
 export function enterSketch(name: string) {
   // a hover comparison would otherwise become the base of the sketch's edits
   endComparison();
-  set({ active: name, picking: false, tool: "select", selection: [], hover: null, live: null, editDim: null, feature: false, hint: "" });
+  set({ active: name, picking: false, tool: "select", selection: [], hover: null, live: null, editDim: null, feature: false, hint: "", region: null });
   const sk = useDesign.getState().model?.sketches.find((s) => s.name === name);
   if (sk) revealSpan(sk.span);
 }
 
 export function exitSketch() {
-  set({ active: null, picking: false, tool: "select", selection: [], hover: null, live: null, editDim: null, feature: false, hint: "" });
+  set({ active: null, picking: false, tool: "select", selection: [], hover: null, live: null, editDim: null, feature: false, hint: "", region: null });
 }
 
 export function startPicking() {
@@ -109,7 +115,7 @@ export function startPicking() {
 }
 
 export function setTool(tool: SketchTool) {
-  set({ tool, hint: "", editDim: null });
+  set({ tool, hint: "", editDim: null, ...(tool === "select" ? {} : { region: null }) });
 }
 
 export function setSelection(selection: string[]) {

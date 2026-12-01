@@ -539,7 +539,18 @@ export interface FeatureSpec {
   angle?: number;
   /** keep the depth as a named parameter (shows up as a slider) */
   param?: boolean;
+  /** only these closed regions, each named by a curve along its outline as written (regionRef) */
+  region?: string[];
 }
+
+/**
+ * A curve along a region's outline as extrude(region:) takes it: `s1.l1`, or its name as text if it was projected.
+ */
+export function regionRef(sk: EvalSketch, id: string): string {
+  return sk.curves.find((c) => c.id === id)?.external ? `"${id}"` : `${sk.name}.${id}`;
+}
+
+const regionArg = (refs: string[]) => `region: ${refs.length === 1 ? refs[0] : `[${refs.join(", ")}]`}`;
 
 /** The extrude() call for a feature spec, with the depth written as `depthText`. */
 export function extrudeExpr(sketch: string, spec: FeatureSpec, depthText: string): string {
@@ -558,6 +569,7 @@ export function extrudeExpr(sketch: string, spec: FeatureSpec, depthText: string
     args.push(`thin: ${fmt(spec.thin)}`);
     if (spec.thinSide && spec.thinSide !== "inside") args.push(`thin_side: "${spec.thinSide}"`);
   }
+  if (spec.region?.length) args.push(regionArg(spec.region));
   return `extrude(${args.join(", ")})`;
 }
 
@@ -606,6 +618,7 @@ export function addFeature(src: string, sk: EvalSketch, spec: FeatureSpec): { sr
   else {
     if (spec.axis) extras.push(`axis: ${sk.name}.${spec.axis}`);
     if (spec.angle !== undefined && Math.abs(spec.angle - 360) > 1e-9) extras.push(`angle: ${fmt(spec.angle)}`);
+    if (spec.region?.length) extras.push(regionArg(spec.region));
     expr = `revolve(${sk.name}${extras.map((e) => ", " + e).join("")})`;
   }
   if (spec.op === "new") {

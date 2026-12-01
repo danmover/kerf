@@ -1267,6 +1267,7 @@ export function evaluateSketch(host: SketchHost, s: Extract<Stmt, { k: "sketch" 
     name: s.name,
     frame,
     regions: profile.regions,
+    regionCurves: profile.fills.map((f) => f.curves ?? []),
     profileError: profile.error?.message,
     solved: res.ok,
     message,

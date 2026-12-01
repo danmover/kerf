@@ -207,7 +207,23 @@ export function ToolBar({ photoLook }: { photoLook: boolean }) {
     const ro = new ResizeObserver(() => fit.current());
     ro.observe(host);
     ro.observe(i);
-    return () => ro.disconnect();
+    // the 3D / Drawings switch comes once the design has a part (and widens for its apps): measure again then
+    let sw: Element | null = null;
+    const watch = () => {
+      const now = document.querySelector(".dwg-switch");
+      if (now === sw) return;
+      if (sw) ro.unobserve(sw);
+      sw = now;
+      if (sw) ro.observe(sw);
+      fit.current();
+    };
+    watch();
+    const mo = new MutationObserver(watch);
+    mo.observe(host.closest(".center-stage") ?? host.parentElement ?? host, { childList: true });
+    return () => {
+      ro.disconnect();
+      mo.disconnect();
+    };
   }, []);
 
   // ---- the card shown on resting on a tool ----

@@ -57,8 +57,8 @@ export interface CornerSpec {
 
 export interface Profile {
   regions: ProfileRegion[];
-  /** loops as polygons, outer boundaries first, for display */
-  fills: { outer: V2[]; holes: V2[][] }[];
+  /** loops as polygons, outer boundaries first, for display; with the curves along each outline (as in regions) */
+  fills: { outer: V2[]; holes: V2[][]; curves?: string[] }[];
   area: number;
   loops: number;
   error?: { message: string; refs: string[] };
@@ -281,7 +281,7 @@ export function buildProfile(
     const outer = L.area < 0 ? reverseLoop(L) : L;
     const hs = holes.map((h) => (h.area > 0 ? reverseLoop(h) : h));
     regions.push({ outer: outer.segs, holes: hs.map((h) => h.segs) });
-    fills.push({ outer: outer.poly, holes: hs.map((h) => h.poly) });
+    fills.push({ outer: outer.poly, holes: hs.map((h) => h.poly), curves: [...new Set(outer.curves)] });
     area += Math.abs(L.area) - holes.reduce((s, h) => s + Math.abs(h.area), 0);
   });
   return { regions, fills, area, loops: loops.length, corners, cornerIssues, open };

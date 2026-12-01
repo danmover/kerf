@@ -134,6 +134,8 @@ export interface SketchGeom {
   name: string;
   frame: Frame;
   regions: ProfileRegion[];
+  /** the curves along each region's outline (not its holes), to pick regions by */
+  regionCurves?: string[][];
   profileError?: string;
   solved: boolean;
   message?: string;

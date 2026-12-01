@@ -40,7 +40,19 @@
 .sk-fill {
   fill: rgb(var(--accent-rgb) / 0.11);
   stroke: none;
-  transition: fill 0.2s var(--ease);
+  transition: fill 0.12s var(--ease);
+}
+/* a closed region under the pointer, and the ones picked to pull out */
+.sk-fill.hover {
+  fill: rgb(var(--accent-rgb) / 0.24);
+}
+.sk-fill.picked {
+  fill: rgb(var(--accent-2-rgb) / 0.34);
+}
+/* pulling a region out: the veil over the model lifts so the solid shows */
+.sk-layer.on.pulling {
+  background: radial-gradient(1400px 900px at 50% 40%, rgb(var(--bg-0-rgb) / 0.08), rgb(var(--bg-0-rgb) / 0.2));
+  transition: background 0.3s var(--ease);
 }
 
 /* curves: colour says how constrained they are */
@@ -308,6 +320,74 @@
   fill: none;
 }
 
+/* beside a picked region's arrow: its depth, what it makes, and Extrude */
+.sk-pull {
+  position: absolute;
+  z-index: 7;
+  padding: 6px 7px 5px;
+  border-radius: 10px;
+  background: rgb(var(--bg-1-rgb) / 0.95);
+  border: 1px solid var(--line-2);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(10px);
+  font-size: 12px;
+  color: var(--text);
+  pointer-events: auto;
+}
+.sk-pull-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sk-pull-depth {
+  min-width: 64px;
+  height: 26px;
+  line-height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid rgb(var(--accent-rgb) / 0.6);
+  background: rgb(var(--accent-rgb) / 0.12);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: right;
+}
+.sk-pull-depth small {
+  margin-left: 4px;
+  font-weight: 400;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+.sk-pull-depth .caret {
+  display: inline-block;
+  width: 1.5px;
+  height: 13px;
+  margin-left: 1px;
+  vertical-align: -2px;
+  background: var(--accent-2);
+  animation: sk-caret 1.05s step-end infinite;
+}
+.sk-pull-op {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line-2);
+  background: rgb(var(--bg-2-rgb) / 0.8);
+  color: var(--text);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sk-pull-op:hover {
+  border-color: rgb(var(--accent-rgb) / 0.6);
+}
+.sk-pull-hint {
+  margin: 4px 2px 0;
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
 /* the box beside the pointer: sizes typed while drawing */
 .sk-entry {
   position: absolute;
@@ -382,7 +462,8 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .sk-entry-row .caret {
+  .sk-entry-row .caret,
+  .sk-pull-depth .caret {
     animation: none;
   }
 }
@@ -610,6 +691,12 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.sk-field.sk-which {
+  flex-direction: row;
+  align-items: center;
+  font-size: 12px;
+  line-height: 1.35;
 }
 .sk-field .field-label {
   margin: 0;

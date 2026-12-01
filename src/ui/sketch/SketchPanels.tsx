@@ -9,7 +9,7 @@ import { useDesign } from "../../core/engine";
 import { commitSource } from "../../app/project";
 import { select } from "../../app/view";
 import { toast } from "../../app/ui";
-import { addFeature, addStatements, deleteSelection, entitiesOf, extrudeExpr, setCurveOption, suggestionsFor, toggleConstruction, fmt, type FeatureSpec } from "../../sketch/edits";
+import { addFeature, addStatements, deleteSelection, entitiesOf, extrudeExpr, regionRef, setCurveOption, suggestionsFor, toggleConstruction, fmt, type FeatureSpec } from "../../sketch/edits";
 import { MAX_PATTERN, sketchStatusText } from "../../sketch/evaluate";
 import { copyable } from "../../sketch/modify";
 import type { EvalSketch, SkCurve } from "../../sketch/types";
@@ -417,6 +417,8 @@ function FeaturePanel({ sk }: { sk: EvalSketch }) {
   const [asParam, setAsParam] = useState(true);
   const [axis, setAxis] = useState(lines.find((l) => l.construction)?.id ?? "y_axis");
   const [angle, setAngle] = useState("360");
+  // regions picked in the sketch (click one, Shift for more): only those; none picked, the whole sketch
+  const region = useSketch((s) => s.region);
   const depthRef = useRef<HTMLInputElement>(null);
   useEffect(() => depthRef.current?.focus(), []);
   useEffect(() => {
@@ -461,6 +463,7 @@ function FeaturePanel({ sk }: { sk: EvalSketch }) {
     axis,
     angle: a,
     param: asParam,
+    region: region?.curves.map((id) => regionRef(sk, id)),
   };
   const create = () => {
     if (bad) return;
@@ -468,7 +471,7 @@ function FeaturePanel({ sk }: { sk: EvalSketch }) {
       const src = useDesign.getState().source;
       const r = addFeature(src, sk, spec);
       const what = extrude ? (through ? "through all" : next ? "up to the next face" : `${fmt(d)} mm`) : `${fmt(a)}°`;
-      const m = commitSource(r.src, "you", `${kind === "extrude" ? "Extruded" : "Revolved"} ${sk.name} ${what} ${op === "new" ? `into new part ${r.part}` : op === "add" ? `onto ${r.part}` : `out of ${r.part}`}`);
+      const m = commitSource(r.src, "you", `${kind === "extrude" ? "Extruded" : "Revolved"} ${region ? `${region.curves.length === 1 ? "a region" : `${region.curves.length} regions`} of ` : ""}${sk.name} ${what} ${op === "new" ? `into new part ${r.part}` : op === "add" ? `onto ${r.part}` : `out of ${r.part}`}`);
       exitSketch();
       const err = m.diagnostics.find((x) => x.severity === "error");
       if (err) toast({ kind: "warn", title: "The new feature has a problem", detail: err.message }, 8000);
@@ -485,6 +488,20 @@ function FeaturePanel({ sk }: { sk: EvalSketch }) {
         <button className="icon-btn sm" onClick={() => useSketch.setState({ feature: false })} aria-label="Close">
           <Icon.X size={14} />
         </button>
+      </div>
+      <div className="sk-field sk-which">
+        {region ? (
+          <>
+            <span className="grow">
+              Only the {region.curves.length === 1 ? "region" : `${region.curves.length} regions`} picked (shaded)
+            </span>
+            <button className="btn ghost sm" onClick={() => useSketch.setState({ region: null })}>
+              Whole sketch
+            </button>
+          </>
+        ) : (
+          <span className="muted">The whole sketch. Click a region in it (Shift for more) to use only those.</span>
+        )}
       </div>
       <Segmented
         id="sk-kind"
@@ -628,7 +645,8 @@ function FeaturePanel({ sk }: { sk: EvalSketch }) {
 function previewCode(sk: EvalSketch, o: FeatureSpec, asParam: boolean) {
   const depth = asParam ? `${sk.name}_depth` : fmt(o.depth || 0);
   const angle = o.angle ?? 360;
-  const expr = o.kind === "extrude" ? extrudeExpr(sk.name, o, depth) : `revolve(${sk.name}, axis: ${sk.name}.${o.axis}${angle !== 360 ? `, angle: ${fmt(angle)}` : ""})`;
+  const only = o.region?.length ? `, region: ${o.region.length === 1 ? o.region[0] : `[${o.region.join(", ")}]`}` : "";
+  const expr = o.kind === "extrude" ? extrudeExpr(sk.name, o, depth) : `revolve(${sk.name}, axis: ${sk.name}.${o.axis}${angle !== 360 ? `, angle: ${fmt(angle)}` : ""}${only})`;
   return o.op === "new" ? `body ${expr}` : `${o.op} ${expr}   // in ${o.part}`;
 }
 
