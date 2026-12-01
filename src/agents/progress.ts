@@ -82,6 +82,8 @@ export interface AgentRunTree {
   integratedChecks?: { pass: number; fail: number; warn: number };
   /** the main chat's build_subassemblies call this run belongs to */
   toolUseId?: string;
+  /** the client whose own subagents built it (Claude Code), when Kerf started no agents of its own */
+  outside?: string;
   /** for a revision started from a build's card: that build */
   parentRunId?: string;
   createdAt: number;

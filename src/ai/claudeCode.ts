@@ -8,7 +8,7 @@ import { z } from "zod";
 import { TOOL_DEFS, briefSummary, modelSummary, numbered, reportSummary, runTool, type ToolResultContent } from "./tools";
 import { systemPrompt } from "./prompt";
 import { lessonsPrompt } from "./lessons";
-import { DEFERRED, REFERENCE_TOOL, ReferenceInput, headingsIn, pieces, referenceText } from "./leanReference";
+import { DEFERRED, REFERENCE_TOOL, ReferenceInput, headingsIn, leanReference, pieces, referenceText } from "./leanReference";
 import { useSettings } from "../app/settings";
 import { useChat } from "./chat";
 import { beginAsks } from "./asks";
@@ -22,12 +22,16 @@ import { reviewerPrompt } from "./review/prompt";
 import { desktop } from "../app/desktop";
 import { toast } from "../app/ui";
 import { forget, newShown, type Shown } from "./shown";
+import { BUILD_TOOL, parseBuild } from "../agents/tool";
+import { SUBAGENT_TOOLS } from "../agents/subagent";
+import { claimSection, finishOutsideBuild, finishSection, isBuilding, outsideSection, startOutsideBuild } from "../agents/orchestrator";
 
 /**
- * Tools that need Kerf's own chat: questions and follow-up chips show there, and parallel agents call the API with
- * Kerf's key. review_design is Claude Code's own here (REVIEW_MCP): what the reviewer is shown, for it to review.
+ * Tools that need Kerf's own chat: questions and follow-up chips show there. review_design and build_subassemblies
+ * are Claude Code's own here (REVIEW_MCP, BUILD_TOOLS): the reviewer's materials for it to review, and sections for
+ * its own subagents to write.
  */
-const CHAT_ONLY = new Set(["ask_user", "suggest_next_steps", "build_subassemblies"]);
+const CHAT_ONLY = new Set(["ask_user", "suggest_next_steps"]);
 
 const GUIDE_TOOL = "kerf_instructions";
 /** Tools that change the design, so the person sees a toast in Kerf's window when Claude Code makes one. */
@@ -35,7 +39,8 @@ const DESIGN_CHANGES = new Set(["edit_design", "write_design", "set_material", "
 
 const PREAMBLE = (clientName: string) => `You are working in Kerf through ${clientName}. Your tool calls run in Kerf, and the person watches the design change in Kerf's window. The guide below is written for Kerf's own chat, so read it with these differences:
 - There is no context note. Call get_design at the start of each task: it also says what the person has selected or picked in Kerf's window and the drawing they have open, which "this", "these" and "here" in their messages mean. A large design comes in parts: read them all, in one response. A tool's answer says when the person changed the design in Kerf since you last read it: call get_design again before your next edit.
-- ask_user, suggest_next_steps and build_subassemblies are not available here. Ask questions and offer follow-ups in your reply, and build subassemblies one after another yourself.
+- ask_user and suggest_next_steps are not available here: ask questions and offer follow-ups in your reply.
+- build_subassemblies sets up the sections and returns at once: your own subagents build them, one per subassembly, all started in one response, each calling start_subassembly with its id first (with no subagents, build each yourself the same way, one after another). When all have finished, finish_subassemblies merges and checks the design.
 - review_design gives what Kerf's reviewer is shown instead of a review: the renders from 7 angles, the measurements of every custom part, the checks, the asks and what changed, with the reviewer's instructions. Where the guide says to call review_design, have a subagent call it and review what it returns, so that the review is independent; with no subagents, review it yourself as a separate pass, as strictly as its instructions say. Then fix what it finds, and review again with each finding and what you did about it in earlier.
 - update_plan shows your plan in Kerf's plan panel beside the design.
 - The specialist sections of the language reference are left out, each with a note: read one with read_reference before you write or change what it covers, as its note says. A long one comes in parts: read them all.`;
@@ -48,6 +53,7 @@ const PREAMBLE = (clientName: string) => `You are working in Kerf through ${clie
 export const PART_CHARS = 30_000;
 
 const PartInput = z.object({ part: z.number().int().min(1).optional() });
+const GuideInput = PartInput.extend({ subassembly: z.boolean().optional() });
 const ReviewMcpInput = z.object({
   asked: z.string().max(4000).optional(),
   focus: z.string().max(500).optional(),
@@ -71,6 +77,114 @@ const REVIEW_MCP = {
     additionalProperties: false,
   },
 };
+
+const ID = { type: "string", description: "Your subassembly's id, as the lead engineer gave it." };
+const agentTool = (name: string) => SUBAGENT_TOOLS.find((t) => t.name === name)!.input_schema;
+const withId = (schema: { properties: object; required?: readonly string[] }) => ({
+  type: "object",
+  properties: { id: ID, ...schema.properties },
+  required: ["id", ...(schema.required ?? [])],
+  additionalProperties: false,
+});
+
+/**
+ * build_subassemblies in Claude Code: its own subagents write the sections, through these tools, on the person's
+ * Claude plan (agents/orchestrator.ts keeps the run: sections, live preview, plan branches, merge and checks).
+ */
+const BUILD_TOOLS = [
+  {
+    name: "build_subassemblies",
+    description:
+      "Have your own subagents build several subassemblies at the same time, each in its own marked section of the design file. Write the layout first with write_design or edit_design (params, skeleton lets, an interface for every connection) and check it. This sets the sections up, shows them in Kerf's plan, and returns at once saying which can start: start one subagent per subassembly, all in one response, each told only its id and to call start_subassembly with it first. Start one that waits for another once that one's subagent has finished. When every subagent has finished, call finish_subassemblies for the merged design and its checks. Listing an id that already has a section revises it; sections you do not list stay as they are. For a small change or a single part, edit yourself.",
+    inputSchema: BUILD_TOOL.input_schema,
+  },
+  {
+    name: "finish_subassemblies",
+    description:
+      "Once every subagent of a build has finished: merge the sections they wrote into the design as one change (keeping edits the person made meanwhile), check it, and return each subagent's report, their change requests and the integrated design's checks. A subassembly not finished by then stays as far as it got.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "start_subassembly",
+    description: "For a subagent the lead engineer started to build one subassembly: call it first, with that id. It claims the subassembly and returns how to work, the brief, the layout and the sections it builds on.",
+    inputSchema: withId({ properties: {} }),
+  },
+  {
+    name: "write_section",
+    description: "Replace your subassembly's whole section with new Kerf source (statements only, no section markers). Kerf builds it with the layout and the sections it builds on in a geometry worker of its own, and the answer comes back with the checks. Use for the first draft or a rewrite.",
+    inputSchema: withId(agentTool("write_section")),
+  },
+  {
+    name: "edit_section",
+    description: "Exact text replacements inside your section, in order; each old_text must appear exactly once in it. The answer comes back with the checks, as write_section's does.",
+    inputSchema: withId(agentTool("edit_section")),
+  },
+  {
+    name: "check_section",
+    description: "Build your section again with the layout and the sections it builds on, and run every check: build errors, requirements, interference, tool access, gear meshing and motion. Your writes and edits already return these: call it only to check again.",
+    inputSchema: withId(agentTool("check_section")),
+  },
+  {
+    name: "look_subassembly",
+    description: "Render the assembled design as it stands, with your parts highlighted and the others ghosted, and return the image. Other subassemblies may still be in progress.",
+    inputSchema: withId(agentTool("look")),
+  },
+  {
+    name: "read_subassembly",
+    description: "Read another subassembly's current section (it may still be in progress).",
+    inputSchema: withId({ properties: { other: { type: "string", description: "The id of the subassembly to read." } }, required: ["other"] }),
+  },
+  {
+    name: "request_change",
+    description: SUBAGENT_TOOLS.find((t) => t.name === "request_change")!.description,
+    inputSchema: withId(agentTool("request_change")),
+  },
+  {
+    name: "update_subassembly_plan",
+    description:
+      "Show the person your subassembly's to-do list as a branch of Kerf's plan, and keep it current: every step at the start (the parts and features you will build, then checking), in the same response as your first write_section, then again as steps start and finish. Send the whole list each time, keep one step doing, and name the parts each step works on. The person's changes to it reach you as a <plan-changes> note in a tool's answer.",
+    inputSchema: withId(agentTool("update_plan")),
+  },
+  {
+    name: "finish_subassembly",
+    description:
+      "Report your subassembly finished, once it is complete and checked, or failed: true when it cannot be: the lead engineer reads the report, and the subassemblies that build on yours can start. Under 120 words: what you built with the key numbers, your last check's result, the assumptions you made and anything unresolved.",
+    inputSchema: withId({
+      properties: { report: { type: "string", description: "Your report for the lead engineer." }, failed: { type: "boolean", description: "True when the subassembly could not be built." } },
+      required: ["report"],
+    }),
+  },
+];
+/** The tools a subagent calls on its own section: these run side by side, not one after another. */
+const SECTION_CALLS = new Set([
+  "start_subassembly",
+  "write_section",
+  "edit_section",
+  "check_section",
+  "look_subassembly",
+  "read_subassembly",
+  "request_change",
+  "update_subassembly_plan",
+  "finish_subassembly",
+]);
+const IdInput = z.object({ id: z.string().min(1).max(60) }).passthrough();
+
+/** A subagent's call on its section (see BUILD_TOOLS), under the name Kerf's own agents use. */
+async function sectionTool(name: string, args: unknown): Promise<McpToolResult> {
+  const a = IdInput.safeParse(args ?? {});
+  if (!a.success) return refuse("id is your subassembly's id, as the lead engineer gave it.");
+  const { id, ...rest } = a.data;
+  const answer = (r: { content: unknown; isError?: boolean }): McpToolResult => ({ content: toMcp((r.content ?? "") as ToolResultContent), ...(r.isError ? { isError: true } : {}) });
+  if (name === "start_subassembly") return answer(claimSection(id));
+  if (name === "finish_subassembly") {
+    const f = z.object({ report: z.string().max(4000), failed: z.boolean().optional() }).safeParse(rest);
+    if (!f.success) return refuse("report is your report for the lead engineer; failed is true or false.");
+    return answer(finishSection(id, f.data.report, !!f.data.failed));
+  }
+  if (name === "read_subassembly") return answer(await outsideSection(id, "read_subassembly", { id: (rest as { other?: unknown }).other }));
+  const own: Record<string, string> = { look_subassembly: "look", update_subassembly_plan: "update_plan" };
+  return answer(await outsideSection(id, own[name] ?? name, rest));
+}
 
 /** The source when Claude Code's work under review began, by project: the first change since the last review (see `review`). */
 const reviewFrom = new Map<string, string>();
@@ -161,6 +275,12 @@ function guideText(clientName: string): string {
   return `${PREAMBLE(clientName)}${lessonsPrompt(s.useLessons ? s.lessons : [])}\n\n${systemPrompt({ lean: true })}`;
 }
 
+/** Kerf's design language for a subassembly's subagent, with the lessons the person taught Kerf. */
+function subagentReference(): string {
+  const s = useSettings.getState();
+  return `${lessonsPrompt(s.useLessons ? s.lessons : [])}\n\n${leanReference()}`.trim();
+}
+
 /** `text` in parts that Claude Code keeps whole, each with where it starts. */
 function partsOf(text: string): { text: string; at: number }[] {
   let at = 0;
@@ -172,9 +292,10 @@ function partsOf(text: string): { text: string; at: number }[] {
 }
 
 function guidePart(args: unknown, clientName: string): McpToolResult {
-  const a = PartInput.safeParse(args ?? {});
-  if (!a.success) return refuse("part is a whole number from 1.");
-  const text = guideText(clientName);
+  const a = GuideInput.safeParse(args ?? {});
+  if (!a.success) return refuse("part is a whole number from 1; subassembly is true or false.");
+  // a subassembly's subagent has how to work from start_subassembly, and needs only the language
+  const text = a.data.subassembly ? subagentReference() : guideText(clientName);
   const parts = partsOf(text);
   const n = a.data.part ?? 1;
   if (n > parts.length) return refuse(`Kerf's guide has ${parts.length} parts.`);
@@ -205,13 +326,17 @@ function referencePart(args: unknown): McpToolResult {
 type McpContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string } | { type: "resource"; resource: { uri: string; mimeType: string; blob: string } };
 
 export function mcpTools() {
-  const own = new Map<string, { name: string; description: string; inputSchema: object }>([REVIEW_MCP, DESIGN_MCP].map((t) => [t.name, t]));
+  const own = new Map<string, { name: string; description: string; inputSchema: object }>([REVIEW_MCP, DESIGN_MCP, BUILD_TOOLS[0]].map((t) => [t.name, t]));
   const tools = TOOL_DEFS.filter((t) => "input_schema" in t && !CHAT_ONLY.has(t.name)).map((t) => own.get(t.name) ?? { name: t.name, description: t.description, inputSchema: t.input_schema });
   return [
     {
       name: GUIDE_TOOL,
       description: "Kerf's design guide and the core of the reference for its design language, in parts. Read every part before working on a design, and follow it.",
-      inputSchema: { type: "object", properties: { part: PART }, additionalProperties: false },
+      inputSchema: {
+        type: "object",
+        properties: { part: PART, subassembly: { type: "boolean", description: "True for a subassembly's subagent: the design language only, without the guide's part on working with the person." } },
+        additionalProperties: false,
+      },
     },
     {
       name: REFERENCE_TOOL.name,
@@ -219,6 +344,7 @@ export function mcpTools() {
       inputSchema: { ...REFERENCE_TOOL.input_schema, properties: { ...REFERENCE_TOOL.input_schema.properties, part: PART } },
     },
     ...tools,
+    ...BUILD_TOOLS.slice(1),
   ];
 }
 
@@ -244,11 +370,18 @@ let queue: Promise<unknown> = Promise.resolve();
 export async function callTool(params: { name?: unknown; arguments?: unknown }, signal: AbortSignal, clientName = "Claude Code"): Promise<McpToolResult> {
   const name = String(params.name ?? "");
   if (name === GUIDE_TOOL) {
-    for (const s of shownTo.values()) forget(s);
+    // a new conversation reads the guide first (a subassembly's subagent reads only the language, and no design)
+    if (!(params.arguments as { subassembly?: unknown } | undefined)?.subassembly) for (const s of shownTo.values()) forget(s);
     return guidePart(params.arguments, clientName);
   }
   if (name === REFERENCE_TOOL.name) return referencePart(params.arguments);
   if (!mcpTools().some((t) => t.name === name)) return refuse(`Kerf has no tool called ${name}.`);
+  if (SECTION_CALLS.has(name)) {
+    if (signal.aborted) return refuse("Cancelled.");
+    if (!useProject.getState().current) return refuse("No project is open in Kerf.");
+    if (useChat.getState().busy) return refuse("Kerf's own chat is working on this design right now. Ask the person to wait for it or stop it, so the two don't edit at once.");
+    return sectionTool(name, params.arguments);
+  }
   const run = async (): Promise<McpToolResult> => {
     if (signal.aborted) return refuse("Cancelled.");
     if (!useProject.getState().current) return refuse("No project is open in Kerf. Ask the person to open or create one in Kerf's window, then call get_design.");
@@ -263,6 +396,16 @@ export async function callTool(params: { name?: unknown; arguments?: unknown }, 
         return refuse(e instanceof Error ? e.message : String(e));
       }
     }
+    if (name === "build_subassemblies" || name === "finish_subassemblies") {
+      if (name === "build_subassemblies" && !reviewFrom.has(project)) reviewFrom.set(project, useDesign.getState().source);
+      const p = name === "build_subassemblies" ? parseBuild(params.arguments ?? {}) : null;
+      const out = p && "error" in p ? p.error : p ? startOutsideBuild(p.input, clientName) : await finishOutsideBuild();
+      if (!out.isError) toast({ kind: "info", title: `${clientName} ${p ? "started a parallel build" : "merged its subagents' work"}`, detail: out.card.title });
+      // the lead reads the merged design before it edits: no note that the person changed it
+      if (!p && !out.isError) seenSource.set(project, useDesign.getState().source);
+      const more = !p && !out.isError ? "\nRead the merged design with get_design before you edit it." : "";
+      return { content: [...toMcp(out.content), ...(more ? [{ type: "text" as const, text: more.trim() }] : [])], ...(out.isError ? { isError: true } : {}) };
+    }
     if (name === DESIGN_MCP.name) {
       const r = designPart(params.arguments);
       if (!r.isError) seenSource.set(project, useDesign.getState().source);
@@ -276,7 +419,9 @@ export async function callTool(params: { name?: unknown; arguments?: unknown }, 
     const out = await runTool(name, params.arguments ?? {}, { signal, check: true, shown: shownFor(project) });
     if (!out.isError && DESIGN_CHANGES.has(name)) toast({ kind: "info", title: `${clientName} changed the design`, detail: out.card.title });
     const content = toMcp(out.content);
-    if (seen !== undefined && seen !== before) content.push({ type: "text", text: "The person changed the design in Kerf's window since you last read it: call get_design before your next edit." });
+    // (while subagents build, it is their sections that change it)
+    if (seen !== undefined && seen !== before && !isBuilding())
+      content.push({ type: "text", text: "The person changed the design in Kerf's window since you last read it: call get_design before your next edit." });
     // (what this call changed it to, when Claude Code knew the design as it was; until get_design, once the person changed it)
     if (!out.isError && (seen === before || (seen === undefined && DESIGN_CHANGES.has(name)))) seenSource.set(project, useDesign.getState().source);
     return { content, ...(out.isError ? { isError: true } : {}) };

@@ -2,7 +2,7 @@
 
 import { z } from "zod";
 import type { ToolOutcome } from "../ai/tools";
-import { startBuild } from "./orchestrator";
+import { startBuild, type BuildInput } from "./orchestrator";
 
 z.config({ jitless: true });
 
@@ -58,11 +58,17 @@ const Input = z.object({
 });
 
 export async function runBuildTool(input: unknown, ctx: { signal?: AbortSignal; toolUseId?: string }): Promise<ToolOutcome> {
+  const p = parseBuild(input);
+  return "error" in p ? p.error : startBuild(p.input, ctx);
+}
+
+/** The tool's input as the orchestrator takes it, or the outcome that says what is wrong with it. */
+export function parseBuild(input: unknown): { input: BuildInput } | { error: ToolOutcome } {
   const p = Input.safeParse(input);
   if (!p.success) {
     const msg = p.error.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ");
-    return { isError: true, content: `Invalid tool input: ${msg}`, card: { title: "Invalid tool input", detail: msg, status: "error" } };
+    return { error: { isError: true, content: `Invalid tool input: ${msg}`, card: { title: "Invalid tool input", detail: msg, status: "error" } } };
   }
   const d = p.data;
-  return startBuild({ title: d.title, goal: d.goal, integration: d.integration, subassemblies: d.subassemblies.map((s) => ({ id: s.id, name: s.name, brief: s.brief, after: s.after ?? [], uses: s.uses ?? [] })) }, ctx);
+  return { input: { title: d.title, goal: d.goal, integration: d.integration, subassemblies: d.subassemblies.map((s) => ({ id: s.id, name: s.name, brief: s.brief, after: s.after ?? [], uses: s.uses ?? [] })) } };
 }

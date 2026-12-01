@@ -146,12 +146,14 @@ describe("Kerf's tools in Claude Code", () => {
     useChat.setState({ busy: false });
   });
 
-  it("offers the chat's tools except those that need Kerf's own chat, plus the design guide", () => {
+  it("offers the chat's tools except those that need Kerf's own chat, plus the design guide and the build's", () => {
     const names = mcpTools().map((t) => t.name);
     expect(names.slice(0, 2)).toEqual(["kerf_instructions", "read_reference"]);
-    for (const n of ["get_design", "edit_design", "write_design", "capture_view", "run_checks", "update_plan", "catalog_lookup", "review_design"]) expect(names).toContain(n);
-    for (const n of ["ask_user", "suggest_next_steps", "build_subassemblies"]) expect(names).not.toContain(n);
-    expect(names.length).toBe(TOOL_DEFS.length - 3 + 2);
+    for (const n of ["get_design", "edit_design", "write_design", "capture_view", "run_checks", "update_plan", "catalog_lookup", "review_design", "build_subassemblies"]) expect(names).toContain(n);
+    for (const n of ["ask_user", "suggest_next_steps"]) expect(names).not.toContain(n);
+    // the guide and the reference, then the chat's tools, then the 10 a parallel build's subagents and its lead use
+    expect(names.length).toBe(2 + TOOL_DEFS.length - 2 + 10);
+    expect(new Set(names).size).toBe(names.length);
     for (const t of mcpTools()) expect((t.inputSchema as { type: string }).type).toBe("object");
     // the review is Claude Code's own: what Kerf's reviewer is shown, for a subagent of its own to review
     const review = mcpTools().find((t) => t.name === "review_design")!;

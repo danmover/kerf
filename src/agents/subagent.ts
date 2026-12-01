@@ -405,6 +405,26 @@ const TOOL_ACTIVITY: Record<string, string> = {
 const CHANGE_TOOLS = new Set(["write_section", "edit_section"]);
 
 /**
+ * One tool call from an agent Kerf did not start (Claude Code's subagents, through Kerf's MCP tools): run as Kerf's
+ * own agents' calls are, a change coming back with its checks.
+ */
+export async function sectionCall(name: string, input: unknown, ws: Workspace, hooks: AgentHooks): Promise<{ content: ResultContent; isError?: boolean }> {
+  if (!SUBAGENT_TOOLS.some((t) => t.name === name)) return { content: `Unknown tool ${name}`, isError: true };
+  hooks.activity(TOOL_ACTIVITY[name]);
+  try {
+    const change = CHANGE_TOOLS.has(name);
+    const r = await runTool(name, input, ws, hooks, change ? "now" : undefined);
+    if (!change || r.isError || typeof r.content !== "string" || r.content.startsWith("No change")) return r;
+    const c = await runTool("check_section", {}, ws, hooks);
+    return { content: `${r.content}\n\nBuilt and checked:\n${typeof c.content === "string" ? c.content : ""}` };
+  } catch (e) {
+    return { content: `Tool failed: ${errorText(e)}`, isError: true };
+  } finally {
+    hooks.activity(undefined);
+  }
+}
+
+/**
  * mode, for a change: "now" leaves the checks to the caller, which adds them to the result; "later" says another
  * change in the same response carries them; undefined asks for check_section.
  */
