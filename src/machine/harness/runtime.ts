@@ -8,7 +8,7 @@
 // through full travel join the report too.
 
 import { create } from "zustand";
-import { meshes, refreshReport, useDesign } from "../../core/engine";
+import { meshes, onBuilt, refreshReport, useDesign } from "../../core/engine";
 import type { CheckItem } from "../../core/checks";
 import type { EvalPart, Model } from "../../core/model";
 import { registerReportPass, type ReportContext } from "../../core/reportPasses";
@@ -49,8 +49,58 @@ export const useHarness = create<HarnessState>(() => ({ harness: null, routes: n
 
 let worker: Worker | null = null;
 let nextId = 1;
-let pendingId = 0;
 let lastModel: Model | null = null;
+/** the route request the worker is on now (0 when it is free), and its inputs' key */
+let busy = 0;
+let busyKey = "";
+/** the design moved on from the inputs the worker is on: once it is free, the newest design goes (only that one) */
+let waiting = false;
+
+/** What the worker answered for a set of inputs. */
+interface Routed {
+  routes: Map<string, RoutedWire>;
+  plan: TravelPlan | null;
+  findings: WiringFindings | null;
+  mounts: MountResult[] | null;
+  splices: SplicePlace[];
+}
+
+/**
+ * The last few answers by their inputs' key: an undo, or a change tried and taken back, has its cables and their
+ * checks at once (the robot dog's took nine seconds to route again in the cloud, every time).
+ */
+const answers = new Map<string, Routed>();
+
+function keepAnswer(key: string, a: Routed) {
+  answers.delete(key);
+  answers.set(key, a);
+  while (answers.size > 4) answers.delete(answers.keys().next().value!);
+}
+
+/** Show the routes made for `key` while the inputs are still those, then count their checks in a turn of its own. */
+function showRouted(key: string, a: Routed) {
+  const st = useHarness.getState();
+  if (st.key !== key) return;
+  if (st.harness) placeSplices(st.harness, a.splices);
+  // The routes shown now (the 3D view's cables, the wiring panel), and the report made again with their checks in
+  // a turn of its own, the checks counted as in from then: all in one, the robot dog's answer held the page 87 to
+  // 122 ms on dan's PC.
+  useHarness.setState({ routes: a.routes, plan: a.plan, status: "done", error: "", findings: a.findings, mounts: a.mounts, splices: a.splices });
+  void breathe().then(() => {
+    // (a newer request went out meanwhile: its answer counts them)
+    if (useHarness.getState().key !== key) return;
+    useHarness.setState({ checked: key });
+    refreshReport();
+  });
+}
+
+/** The worker is free again: the newest design, if it waited for it, goes now. */
+function sendWaiting() {
+  if (!waiting) return;
+  waiting = false;
+  if (lastModel) updateHarness(lastModel, true);
+}
+
 /** the moving-cable plan for the report, by its inputs */
 const plans = new Map<string, TravelPlan | null>();
 let planWanted: { id: number; key: string } | null = null;
@@ -72,36 +122,34 @@ function ensureWorker(): Worker {
       refreshReport();
       return;
     }
-    if (msg.id !== pendingId) return;
+    if (msg.id !== busy) return;
+    const key = busyKey;
+    busy = 0;
+    busyKey = "";
     if (msg.ok) {
-      const splices = msg.splices ?? [];
-      const st = useHarness.getState();
-      if (st.harness) placeSplices(st.harness, splices);
-      // The routes shown now (the 3D view's cables, the wiring panel), and the report made again with their checks in
-      // a turn of its own, the checks counted as in from then: all in one, the robot dog's answer held the page 87 to
-      // 122 ms on dan's PC.
-      useHarness.setState({ routes: new Map((msg.result?.wires ?? []).map((r) => [r.id, r])), plan: msg.plan, status: "done", error: "", findings: msg.findings ?? null, mounts: msg.mounts ?? null, splices });
-      const key = st.key;
-      void breathe().then(() => {
-        // (a newer request went out meanwhile: its answer counts them)
-        if (useHarness.getState().key !== key) return;
-        useHarness.setState({ checked: key });
-        refreshReport();
-      });
-      return;
+      const a: Routed = { routes: new Map((msg.result?.wires ?? []).map((r) => [r.id, r])), plan: msg.plan, findings: msg.findings ?? null, mounts: msg.mounts ?? null, splices: msg.splices ?? [] };
+      // kept even when the design has moved on: it may come back to these inputs
+      keepAnswer(key, a);
+      showRouted(key, a);
+    } else if (useHarness.getState().key === key) {
+      useHarness.setState({ status: "error", error: msg.error });
+      refreshReport();
     }
-    useHarness.setState({ status: "error", error: msg.error });
-    refreshReport();
+    sendWaiting();
   };
   w.onerror = (e) => {
     worker?.terminate();
     worker = null;
+    busy = 0;
+    busyKey = "";
     if (planWanted) {
       keepPlan(planWanted.key, null);
       planWanted = null;
     }
     useHarness.setState({ status: "error", error: e.message || "The cable router stopped." });
     refreshReport();
+    // a newer design that was waiting for the worker has a new one to itself
+    sendWaiting();
   };
   worker = w;
   return w;
@@ -165,12 +213,13 @@ function travelInput(model: Model, harness: Harness, parts: EvalPart[]): { input
  * every solid's geometry and placement, by how the machine moves, and by
  * the modules whose holding is checked and the screws that might hold them.
  */
-export function updateHarness(model: Model) {
-  if (model === lastModel && useHarness.getState().harness) return;
+export function updateHarness(model: Model, again = false) {
+  if (model === lastModel && useHarness.getState().harness && !again) return;
   lastModel = model;
   const harness = buildHarness(model);
   const mounts = mountParts(model);
   if (!harness.wires.length && !mounts.size) {
+    waiting = false;
     useHarness.setState({ harness, routes: new Map(), plan: null, status: "done", key: "", findings: null, mounts: [], splices: [], checked: "" });
     return;
   }
@@ -197,25 +246,45 @@ export function updateHarness(model: Model) {
       JSON.stringify(flow.map((z) => [z.partId, z.kind, z.o, z.dir])),
   );
   const st = useHarness.getState();
-  if (key === st.key) {
+  if (key === st.key && !again) {
     // same routes: keep them, with the harness of this model (labels or colours may differ)
     placeSplices(harness, st.splices);
     useHarness.setState({ harness });
+    return;
+  }
+  // routed before, a moment ago: those routes and their checks, at once
+  const known = answers.get(key);
+  if (known) {
+    waiting = false;
+    useHarness.setState({ harness, key, status: "routing" });
+    keepAnswer(key, known);
+    showRouted(key, known);
     return;
   }
   // Keep showing the old routes for cables that still exist until the new ones arrive, with the splices where the
   // router last put them: left at their first places, every cable of the 3D view was built again at each edit (its
   // input had changed), and again when the routes came and moved them back.
   const routing = () => {
+    // (sent now after waiting for the worker: the harness shown is this design's already)
+    if (again && st.harness && st.key === key) return useHarness.setState({ status: "routing" });
     placeSplices(harness, st.splices);
     useHarness.setState({ harness, key, status: "routing" });
   };
   if (typeof Worker === "undefined") return routing();
+  // the worker is still on an earlier design (or on these same inputs): this one waits for it, and goes only if no
+  // newer one has come meanwhile. Each request it was sent used to be worked through in turn, the robot dog's taking
+  // nine seconds each in the cloud, though only the last answer was wanted.
+  if (busy) {
+    waiting = busyKey !== key;
+    return routing();
+  }
+  waiting = false;
   try {
     const { geos, placed } = solidsInput({ ...model, parts }, mesh, mounts);
-    pendingId = nextId++;
+    busy = nextId++;
+    busyKey = key;
     const req: HarnessRouteRequest = {
-      id: pendingId,
+      id: busy,
       // the worker takes the mesh buffers, so it gets its own copies
       input: { geos: geos.map((g) => ({ positions: g.positions.slice(), indices: g.indices.slice() })), placed, wires },
       travel: travel?.input,
@@ -262,8 +331,11 @@ function wiringPass(items: CheckItem[], ctx: ReportContext): CheckItem[] {
   // every part built (or failed to build) first
   if (model.parts.some((p) => !p.hidden && !ctx.buildErrors.has(p.hash) && !(meshes.get(p.hash)?.preview ?? meshes.get(p.hash)?.final))) return items;
   // routing runs in the worker; ask for it after this report is composed
-  // (in a turn of its own: reading the harness of a large machine takes a moment, and the report is shown first)
-  if (model !== lastModel) void breathe().then(() => updateHarness(model));
+  // (in a turn of its own: reading the harness of a large machine takes a moment, and the report is shown first).
+  // Only for the design as it is now: the last report is made again while an edit builds (its model is the one
+  // before), and its cables are no longer wanted.
+  const current = () => useDesign.getState().model === model;
+  if (model !== lastModel && current()) void breathe().then(() => current() && model !== lastModel && updateHarness(model));
   const st = useHarness.getState();
   if (model === lastModel && st.status === "done" && st.checked === st.key && st.harness) return [...items, ...wiringItems(st.harness, st.findings, st.mounts ?? [], model)];
   if (model === lastModel && st.status === "error")
@@ -331,6 +403,17 @@ export function startCableRuntime() {
   started = true;
   registerReportPass("cables", travelPass, 16);
   registerReportPass("wiring", wiringPass, 16.2);
+  // The cables route as soon as the parts are built, alongside the kernel's checks: asked for by the report's wiring
+  // pass, they started only once those were in, a second and more later on the robot dog after each edit.
+  onBuilt((model) =>
+    void breathe().then(() => {
+      if (typeof Worker === "undefined" || model === lastModel || useDesign.getState().model !== model) return;
+      if (!model.machine?.wires.length && !mountParts(model).size) return;
+      const errors = useDesign.getState().buildErrors;
+      if (model.parts.some((p) => !p.hidden && !errors.has(p.hash) && !(meshes.get(p.hash)?.preview ?? meshes.get(p.hash)?.final))) return;
+      updateHarness(model);
+    }),
+  );
   refreshReport();
 }
 

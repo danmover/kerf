@@ -794,6 +794,13 @@ async function runPipeline(rev: number, src: string, model: Model, parsed: Retur
   let result: ChecksResult | null = null;
   let checksError = "";
   const checking = kernel.checks(buildChecksRequest(model, builtHashes));
+  // and what works alongside them in a worker of its own (the wiring routes its cables)
+  for (const fn of builtHooks)
+    try {
+      fn(model);
+    } catch (e) {
+      console.error(e);
+    }
   // manufacturing-process checks: asked ahead of the build in the detail worker (processAhead), and kept by
   // geometry and rules from earlier reads of the design
   const process: Record<string, ProcessResult> = {};
@@ -919,6 +926,14 @@ export function detailItems(items: CheckItem[], model: Model, issues: Map<string
 registerReportPass("detail", (items, ctx) => (ctx.live ? detailItems(items, ctx.model, get().detailIssues) : items), 30);
 
 /** Compose the latest report again, after a pass's inputs changed (an analysis finished, for example). */
+/** Called with a design once its parts are built, as the kernel starts checking them. */
+const builtHooks: ((model: Model) => void)[] = [];
+
+/** Have `fn` called with each design once its parts are built (once per design read), alongside its checks. */
+export function onBuilt(fn: (model: Model) => void) {
+  builtHooks.push(fn);
+}
+
 export function refreshReport() {
   if (!reportBase || reportBase.ctx.rev !== get().reportRev) return;
   const next = composeReport(reportBase.report, reportBase.ctx);
