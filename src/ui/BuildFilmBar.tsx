@@ -6,6 +6,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useRef } from "react";
 import { closeBuildFilm, exportBuildFilm, FILM_SPEEDS, goToFilmStep, pauseFilm, setFilmSpeed, toggleFilm, useBuildFilm, type BuildFilm } from "../app/buildFilm";
 import { useChat } from "../ai/chat";
+import { useOutside } from "../ai/outside";
 import { Icon } from "./icons";
 import "../styles/buildFilm.css";
 
@@ -15,8 +16,8 @@ const speedLabel = (s: number) => (s === 0.5 ? "½×" : `${s}×`);
 
 export function BuildFilmBar() {
   const film = useBuildFilm((s) => s.film);
-  const busy = useChat((s) => s.busy);
-  // Claude starting another reply ends the replay: the view is wanted for the live build
+  const busy = useChat((s) => s.busy) || useOutside((s) => !!s.client);
+  // Claude starting another reply, or Claude Code starting work, ends the replay: the view shows the live build
   useEffect(() => {
     if (busy && useBuildFilm.getState().film) closeBuildFilm();
   }, [busy]);

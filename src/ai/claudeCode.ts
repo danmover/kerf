@@ -5,7 +5,7 @@
 // Kerf never sees those credentials.
 
 import { z } from "zod";
-import { TOOL_DEFS, briefSummary, modelSummary, numbered, reportSummary, runTool, type ToolResultContent } from "./tools";
+import { TOOL_DEFS, briefSummary, modelSummary, numbered, reportSummary, runTool, type ToolOutcome, type ToolResultContent } from "./tools";
 import { systemPrompt } from "./prompt";
 import { lessonsPrompt } from "./lessons";
 import { DEFERRED, REFERENCE_TOOL, ReferenceInput, headingsIn, leanReference, pieces, referenceText } from "./leanReference";
@@ -13,7 +13,7 @@ import { useSettings } from "../app/settings";
 import { useChat } from "./chat";
 import { beginAsks } from "./asks";
 import { useDesign } from "../core/engine";
-import { useProject } from "../app/project";
+import { endPreview, useProject } from "../app/project";
 import { useView } from "../app/view";
 import { picksSummary } from "../app/picks";
 import { drawingContext } from "../drawing/engine";
@@ -25,6 +25,7 @@ import { forget, newShown, type Shown } from "./shown";
 import { BUILD_TOOL, parseBuild } from "../agents/tool";
 import { SUBAGENT_TOOLS } from "../agents/subagent";
 import { claimSection, finishOutsideBuild, finishSection, isBuilding, outsideSection, startOutsideBuild } from "../agents/orchestrator";
+import { callEnds, callStarts } from "./outside";
 
 /**
  * Tools that need Kerf's own chat: questions and follow-up chips show there. review_design and build_subassemblies
@@ -367,56 +368,94 @@ const refuse = (text: string): McpToolResult => ({ isError: true, content: [{ ty
 // one call at a time, as in Kerf's chat: each edit starts from the last one's result
 let queue: Promise<unknown> = Promise.resolve();
 
+/** Calls that change the design: a step of the film, and part of the change shown to keep or discard. */
+const CHANGES = new Set([...DESIGN_CHANGES, "build_subassemblies", "finish_subassemblies"]);
+/** Calls not shown as steps in Kerf's chat: reading the guide, the reference or the rest of a large design. */
+const unlisted = (name: string, args: unknown) =>
+  name === GUIDE_TOOL || name === REFERENCE_TOOL.name || SECTION_CALLS.has(name) || (name === DESIGN_MCP.name && Number((args as { part?: unknown } | undefined)?.part ?? 1) > 1);
+const TITLES: Record<string, string> = { [GUIDE_TOOL]: "Reading Kerf's guide", finish_subassemblies: "Merging the subassemblies" };
+
+/** What goes back to Claude Code, and the card its step shows in Kerf's chat. */
+type Answer = { result: McpToolResult; card?: ToolOutcome["card"] };
+
+/**
+ * One of Claude Code's calls. The person watches its work in Kerf as it goes, and can pause or stop it; the lead's
+ * calls carry what the person wrote to it in Kerf since its last (ai/outside.ts).
+ */
 export async function callTool(params: { name?: unknown; arguments?: unknown }, signal: AbortSignal, clientName = "Claude Code"): Promise<McpToolResult> {
   const name = String(params.name ?? "");
+  const args = params.arguments;
+  const known = name === GUIDE_TOOL || name === REFERENCE_TOOL.name || mcpTools().some((t) => t.name === name);
+  if (!known || signal.aborted || !useProject.getState().current || useChat.getState().busy) return (await answer(name, args, signal, clientName)).result;
+  const section = SECTION_CALLS.has(name);
+  const call = await callStarts(clientName, name, { item: !unlisted(name, args), change: CHANGES.has(name), title: section ? "Subagents building the subassemblies" : TITLES[name] });
+  if ("refuse" in call) return refuse(call.refuse);
+  let a: Answer;
+  try {
+    a = await answer(name, args, signal, clientName, call.toolUseId);
+  } catch (e) {
+    callEnds(call, { isError: true }, { steer: false, change: false });
+    throw e;
+  }
+  // a subagent (a subassembly's, or the one reviewing) has its own notes: the lead reads the person's, and during a
+  // build only when it starts or finishes it
+  const sub = name === GUIDE_TOOL && !!(args as { subassembly?: unknown } | undefined)?.subassembly;
+  const lead = !section && !sub && name !== REVIEW_MCP.name && (!isBuilding() || name === "build_subassemblies" || name === "finish_subassemblies");
+  const told = callEnds(call, { isError: a.result.isError, card: a.card }, { steer: lead, change: CHANGES.has(name) });
+  return told ? { ...a.result, content: [...a.result.content, { type: "text", text: told }] } : a.result;
+}
+
+async function answer(name: string, args: unknown, signal: AbortSignal, clientName: string, toolUseId?: string): Promise<Answer> {
   if (name === GUIDE_TOOL) {
     // a new conversation reads the guide first (a subassembly's subagent reads only the language, and no design)
-    if (!(params.arguments as { subassembly?: unknown } | undefined)?.subassembly) for (const s of shownTo.values()) forget(s);
-    return guidePart(params.arguments, clientName);
+    if (!(args as { subassembly?: unknown } | undefined)?.subassembly) for (const s of shownTo.values()) forget(s);
+    return { result: guidePart(args, clientName) };
   }
-  if (name === REFERENCE_TOOL.name) return referencePart(params.arguments);
-  if (!mcpTools().some((t) => t.name === name)) return refuse(`Kerf has no tool called ${name}.`);
+  if (name === REFERENCE_TOOL.name) return { result: referencePart(args) };
+  if (!mcpTools().some((t) => t.name === name)) return { result: refuse(`Kerf has no tool called ${name}.`) };
   if (SECTION_CALLS.has(name)) {
-    if (signal.aborted) return refuse("Cancelled.");
-    if (!useProject.getState().current) return refuse("No project is open in Kerf.");
-    if (useChat.getState().busy) return refuse("Kerf's own chat is working on this design right now. Ask the person to wait for it or stop it, so the two don't edit at once.");
-    return sectionTool(name, params.arguments);
+    if (signal.aborted) return { result: refuse("Cancelled.") };
+    if (!useProject.getState().current) return { result: refuse("No project is open in Kerf.") };
+    if (useChat.getState().busy) return { result: refuse("Kerf's own chat is working on this design right now. Ask the person to wait for it or stop it, so the two don't edit at once.") };
+    return { result: await sectionTool(name, args) };
   }
-  const run = async (): Promise<McpToolResult> => {
-    if (signal.aborted) return refuse("Cancelled.");
-    if (!useProject.getState().current) return refuse("No project is open in Kerf. Ask the person to open or create one in Kerf's window, then call get_design.");
-    if (useChat.getState().busy) return refuse("Kerf's own chat is working on this design right now. Ask the person to wait for it or stop it, so the two don't edit at once.");
+  const run = async (): Promise<Answer> => {
+    if (signal.aborted) return { result: refuse("Cancelled.") };
+    if (!useProject.getState().current) return { result: refuse("No project is open in Kerf. Ask the person to open or create one in Kerf's window, then call get_design.") };
+    if (useChat.getState().busy) return { result: refuse("Kerf's own chat is working on this design right now. Ask the person to wait for it or stop it, so the two don't edit at once.") };
+    // Claude Code reads and edits the real design, never one the person is previewing
+    endPreview();
     // Kerf never sees Claude Code's messages, so its asks are measured against the design as it is when it notes them
     if (name === "record_asks") beginAsks(useDesign.getState().model, false);
     const project = useProject.getState().current!.id;
     if (name === REVIEW_MCP.name) {
       try {
-        return await review(params.arguments, signal);
+        return { result: await review(args, signal), card: { title: "Gathered what the reviewer is shown", detail: "renders, measurements, checks and asks" } };
       } catch (e) {
-        return refuse(e instanceof Error ? e.message : String(e));
+        return { result: refuse(e instanceof Error ? e.message : String(e)) };
       }
     }
     if (name === "build_subassemblies" || name === "finish_subassemblies") {
       if (name === "build_subassemblies" && !reviewFrom.has(project)) reviewFrom.set(project, useDesign.getState().source);
-      const p = name === "build_subassemblies" ? parseBuild(params.arguments ?? {}) : null;
-      const out = p && "error" in p ? p.error : p ? startOutsideBuild(p.input, clientName) : await finishOutsideBuild();
+      const p = name === "build_subassemblies" ? parseBuild(args ?? {}) : null;
+      const out = p && "error" in p ? p.error : p ? startOutsideBuild(p.input, clientName, toolUseId) : await finishOutsideBuild();
       if (!out.isError) toast({ kind: "info", title: `${clientName} ${p ? "started a parallel build" : "merged its subagents' work"}`, detail: out.card.title });
       // the lead reads the merged design before it edits: no note that the person changed it
       if (!p && !out.isError) seenSource.set(project, useDesign.getState().source);
       const more = !p && !out.isError ? "\nRead the merged design with get_design before you edit it." : "";
-      return { content: [...toMcp(out.content), ...(more ? [{ type: "text" as const, text: more.trim() }] : [])], ...(out.isError ? { isError: true } : {}) };
+      return { result: { content: [...toMcp(out.content), ...(more ? [{ type: "text" as const, text: more.trim() }] : [])], ...(out.isError ? { isError: true } : {}) }, card: out.card };
     }
     if (name === DESIGN_MCP.name) {
-      const r = designPart(params.arguments);
+      const r = designPart(args);
       if (!r.isError) seenSource.set(project, useDesign.getState().source);
       forget(shownFor(project));
-      return r;
+      return { result: r, card: r.isError ? undefined : { title: "Read the design" } };
     }
     // the work a review looks at starts with its first change
     const before = useDesign.getState().source;
     if (DESIGN_CHANGES.has(name) && !reviewFrom.has(project)) reviewFrom.set(project, before);
     const seen = seenSource.get(project);
-    const out = await runTool(name, params.arguments ?? {}, { signal, check: true, shown: shownFor(project) });
+    const out = await runTool(name, args ?? {}, { signal, check: true, shown: shownFor(project), toolUseId });
     if (!out.isError && DESIGN_CHANGES.has(name)) toast({ kind: "info", title: `${clientName} changed the design`, detail: out.card.title });
     const content = toMcp(out.content);
     // (while subagents build, it is their sections that change it)
@@ -424,7 +463,7 @@ export async function callTool(params: { name?: unknown; arguments?: unknown }, 
       content.push({ type: "text", text: "The person changed the design in Kerf's window since you last read it: call get_design before your next edit." });
     // (what this call changed it to, when Claude Code knew the design as it was; until get_design, once the person changed it)
     if (!out.isError && (seen === before || (seen === undefined && DESIGN_CHANGES.has(name)))) seenSource.set(project, useDesign.getState().source);
-    return { content, ...(out.isError ? { isError: true } : {}) };
+    return { result: { content, ...(out.isError ? { isError: true } : {}) }, card: out.card };
   };
   const p = queue.then(run, run);
   queue = p.catch(() => undefined);

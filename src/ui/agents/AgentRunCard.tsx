@@ -68,7 +68,11 @@ function RunHead({ run }: { run: AgentRunTree }) {
         <span>{run.mode === "revise" ? "REVISION" : "PARALLEL BUILD"}</span>
         <span className={`ar-state ${run.status}`}>{STATUS_LABEL[run.status]}</span>
         <div className="grow" />
-        {run.status === "review" ? (
+        {run.outside ? (
+          <span className="mono ar-cost dim" data-tip={`${run.outside}'s own subagents build the sections, on your Claude plan: no API credit is spent`}>
+            {run.outside}
+          </span>
+        ) : run.status === "review" ? (
           <span className="mono ar-cost" data-tip="Estimated cost of this run at your API rates">
             ≈ {fmtUsd(run.estimate.low)}–{fmtUsd(run.estimate.high)}
           </span>
@@ -92,7 +96,7 @@ function RunHead({ run }: { run: AgentRunTree }) {
           </button>
         )}
       </div>
-      {run.status !== "review" && (
+      {run.status !== "review" && !run.outside && (
         <div className="ar-budget" aria-hidden>
           <motion.div className={`ar-budget-fill ${frac > 0.85 ? "hot" : ""}`} animate={{ width: `${frac * 100}%` }} transition={{ type: "spring", stiffness: 120, damping: 20 }} />
           <div className="ar-budget-est" style={{ left: `${Math.min(1, run.estimate.high / Math.max(run.budget, 0.01)) * 100}%` }} />
@@ -315,7 +319,8 @@ function BranchRow({ b, run, i }: { b: AgentBranch; run: AgentRunTree; i: number
                 </button>
               )}
             </div>
-            {working && live ? <NoteBox id={b.id} /> : !live && <ReviseBox b={b} parent={run.parentRunId ?? run.runId} />}
+            {/* a revision would start Kerf's own agents: a build of Claude Code's is revised by asking Claude Code */}
+            {working && live ? <NoteBox id={b.id} /> : !live && !run.outside && <ReviseBox b={b} parent={run.parentRunId ?? run.runId} />}
           </motion.div>
         )}
       </AnimatePresence>

@@ -26,6 +26,7 @@ import {
   type Steer,
 } from "../ai/plan";
 import { useChat, applyPlanChangesNow, sendMessage, type ChatItem } from "../ai/chat";
+import { useOutside } from "../ai/outside";
 import { diffStats, lineDiff } from "../core/sourceEdit";
 import { usePlanUi, setPlanOpen, lightParts, unlightParts } from "./planUi";
 import { Icon } from "./icons";
@@ -41,9 +42,23 @@ function shownStatus(s: PlanStep, busy: boolean, asking: boolean): Shown {
   return asking ? "waiting" : "paused";
 }
 
-export function PlanPane() {
+/** Who worked on the design last: Claude Code (by its name) or Kerf's own Claude (null). */
+function lastLead(items: ChatItem[]) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.kind === "outside") return it.client;
+    if (it.kind === "user" && !it.midRun) return null;
+  }
+  return null;
+}
+
+export function PlanPane({ hasKey }: { hasKey: boolean }) {
   const plan = usePlan();
-  const busy = useChat((s) => s.busy);
+  // Claude Code working on its plan: its steps are live, and changes to them reach it with its next step
+  const outside = useOutside((s) => s.client);
+  const busy = useChat((s) => s.busy) || !!outside;
+  // a plan Claude Code left part done: Kerf cannot wake it, so Continue hands the plan to Kerf's own Claude
+  const lead = useChat((s) => lastLead(s.items));
   const asking = useChat((s) => !!s.pendingChoice);
   const open = usePlanUi((s) => s.open);
   const tree = useMemo(() => planTree(plan), [plan]);
@@ -116,11 +131,11 @@ export function PlanPane() {
           <motion.div key="steer" className="plan-steer" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} transition={{ duration: 0.18 }}>
             <span className="steer-dot" />
             <span className="grow">
-              {waiting.length} change{waiting.length > 1 ? "s" : ""} for Claude
+              {waiting.length} change{waiting.length > 1 ? "s" : ""} for {outside ?? "Claude"}
               <span className="dim"> · {busy ? (scoped.main ? "picked up after the current action" : "each agent picks up its own at its next step") : asking ? "sent with your answer" : "sent with your next message"}</span>
             </span>
             {/* with a question open, the changes go along with the answer; sending them now would answer it */}
-            {((!busy && !asking) || (busy && scoped.main > 0 && !agentsRunning)) && (
+            {((!busy && !asking) || (busy && scoped.main > 0 && !agentsRunning && !outside)) && (
               <button className="btn sm" onClick={() => void applyPlanChangesNow()} data-tip={busy ? "Stop the current response and continue with your changes" : "Send your changes to Claude now"}>
                 {busy ? "Apply now" : "Send now"}
               </button>
@@ -139,15 +154,24 @@ export function PlanPane() {
                   </>
                 ) : cur ? (
                   <>
-                    Stopped at <b>{cur.title}</b>
+                    {lead ? `${lead} stopped at ` : "Stopped at "}
+                    <b>{cur.title}</b>
                   </>
+                ) : lead ? (
+                  `${lead} left steps to do`
                 ) : (
                   "Steps left to do"
                 )}
               </span>
-              <button className="btn sm primary" onClick={() => void sendMessage("Continue with the plan.", { design: true })}>
-                <Icon.Play size={10} /> Continue
-              </button>
+              {(!lead || hasKey) && (
+                <button
+                  className="btn sm primary"
+                  onClick={() => void sendMessage("Continue with the plan.", { design: true })}
+                  data-tip={lead ? `Kerf's own Claude takes the plan on from here. To have ${lead} go on instead, tell it in ${lead}.` : undefined}
+                >
+                  <Icon.Play size={10} /> {lead ? "Continue here" : "Continue"}
+                </button>
+              )}
             </motion.div>
           )
         )}

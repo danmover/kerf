@@ -618,12 +618,15 @@ let lastOutside: ToolOutcome | null = null;
 type SectionAnswer = Awaited<ReturnType<typeof sectionCall>>;
 const refuse = (text: string): SectionAnswer => ({ content: text, isError: true });
 
-/** Start a build whose sections `who`'s own subagents write: returns at once, saying which can start. */
-export function startOutsideBuild(input: BuildInput, who: string): ToolOutcome {
+/**
+ * Start a build whose sections `who`'s own subagents write: returns at once, saying which can start. `toolUseId`:
+ * the call's step in Kerf's chat, which shows the run's card.
+ */
+export function startOutsideBuild(input: BuildInput, who: string, toolUseId?: string): ToolOutcome {
   if (live) return fail("A parallel build is already running. Wait for it to finish.", "Another build is running");
   const p = prepare(input);
   if ("outcome" in p) return p.outcome;
-  const l = begin({ ...p.tree, model: who, outside: who }, p.doc, p.source);
+  const l = begin({ ...p.tree, model: who, outside: who, toolUseId }, p.doc, p.source);
   const o: Outside = { l, hooks: new Map(), idle: null, ending: null };
   outside = o;
   lastOutside = null;

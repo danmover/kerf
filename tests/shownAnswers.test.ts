@@ -7,6 +7,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { forget, newShown, reportChanges, resultsLabel, summaryChanges, type SummaryEntry } from "../src/ai/shown";
 import { runTool } from "../src/ai/tools";
 import { callTool, type McpToolResult } from "../src/ai/claudeCode";
+import { endOutsideNow } from "../src/ai/outside";
 import { chatHistory, clearChat, sendMessage, setClientFactory, useChat } from "../src/ai/chat";
 import { useDesign } from "../src/core/engine";
 import { useProject } from "../src/app/project";
@@ -149,6 +150,8 @@ describe("edits through Kerf's tools", () => {
     const third = textOf(await edit(21, 22));
     expect(third.startsWith(`Results ${n + 2}.`)).toBe(true);
     expect(third).toContain("Machining plan 39");
+    // Claude Code has finished (Kerf's chat takes messages again)
+    endOutsideNow();
     useProject.setState({ current: null });
   });
 });

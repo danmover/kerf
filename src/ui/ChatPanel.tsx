@@ -39,6 +39,8 @@ import { MaterialAdviceCard } from "./materials/AdviceCard";
 import { PlanPane } from "./PlanPane";
 import { ReviewCard } from "./ReviewCard";
 import { AsksCard } from "./AsksCard";
+import { OutsideControls, OutsideLine } from "./OutsideWork";
+import { useOutside } from "../ai/outside";
 import { AttachButton, MessageFiles, PendingFiles, useAttachments } from "./Attachments";
 import { useStickToBottom } from "./useStickToBottom";
 import { CostLine, fmtCost, useChatSpend } from "./CostLine";
@@ -59,11 +61,13 @@ export function useApiKey() {
 export function ChatPanel() {
   const items = useChat((s) => s.items);
   const busy = useChat((s) => s.busy);
+  // Claude Code's steps fill the log as Kerf's own Claude's do, and it takes what is typed meanwhile
+  const working = useOutside((s) => !!s.client) || busy;
   const key = useApiKey();
   const feed = useRef<HTMLDivElement>(null);
   const lastUser = useMemo(() => [...items].reverse().find((i) => i.kind === "user")?.id, [items]);
   const stick = useStickToBottom(feed, lastUser);
-  const rows = useMemo(() => feedRows(items, busy), [items, busy]);
+  const rows = useMemo(() => feedRows(items, working), [items, working]);
   const opened = useLogs((s) => s.open);
   // the newest turn's work log is open; earlier ones fold to their summary line unless opened
   const lastTurn = useMemo(() => {
@@ -161,7 +165,7 @@ export function ChatPanel() {
         )}
         <button
           className="icon-btn sm"
-          disabled={!items.length || busy}
+          disabled={!items.length || working}
           data-tip="Clear conversation"
           aria-label="Clear conversation"
           onClick={async () => {
@@ -176,7 +180,7 @@ export function ChatPanel() {
       </div>
 
       <div className="chat">
-        <PlanPane />
+        <PlanPane hasKey={!!key} />
         <div className="chat-feed" ref={feed} aria-live="polite">
           {!items.length && <Welcome hasKey={!!key} />}
           {rows.map((r) =>
@@ -186,7 +190,7 @@ export function ChatPanel() {
               <FeedItem key={r.it.id} it={r.it} step={r.step} last={!!r.lastStep} />
             ) : null,
           )}
-          <Suggestions items={items} busy={busy} />
+          <Suggestions items={items} busy={working} />
           <JumpToLatest feed={feed} stick={stick} items={items} />
         </div>
         <Composer busy={busy} hasKey={!!key} />
@@ -347,11 +351,13 @@ function Item({ it }: { it: ChatItem }) {
           )}
           {it.image && <img className="mark-img" src={it.image} alt="Your marked-up view" />}
           {it.text}
-          {it.midRun && <MidRun id={it.id} />}
+          {it.midRun && <MidRun id={it.id} to={it.outside} />}
         </div>
       );
     case "assistant":
       return <AssistantMsg it={it} />;
+    case "outside":
+      return <OutsideLine it={it} />;
     case "tool":
       if (it.name === "compare_materials" && it.status === "done") return <MaterialAdviceCard toolUseId={it.toolUseId} fallback={<ToolCard it={it} />} />;
       return it.name === "build_subassemblies" ? <AgentRunCard toolUseId={it.toolUseId} fallback={<ToolCard it={it} />} /> : <ToolCard it={it} />;
@@ -822,18 +828,20 @@ const andList = (xs: string[]) => (xs.length > 1 ? `${xs.slice(0, -1).join(", ")
  * Claude's next step or has been read (and by which subassembly agents), with
  * a way to take it back or have Claude take it at once.
  */
-export function MidRun({ id, compact }: { id: string; compact?: boolean }) {
+export function MidRun({ id, compact, to }: { id: string; compact?: boolean; to?: string }) {
   const plan = usePlan();
   const busy = useChat((s) => s.busy);
   const asking = useChat((s) => !!s.pendingChoice);
   const building = useAgents((s) => isLive(s.run));
   const st = useMemo(() => messageState(plan, id), [plan, id]);
   if (!st) return null;
+  // `to`: written to Claude Code while it worked, which reads it with its next tool answer
+  const lead = to ?? "Claude";
   if (st.delivered) {
-    const who = st.agents.length ? `${st.main ? "Claude and " : ""}the ${andList(st.agents)} agent${st.agents.length > 1 ? "s" : ""}` : "Claude";
+    const who = st.agents.length ? `${st.main ? `${lead} and ` : ""}the ${andList(st.agents)} agent${st.agents.length > 1 ? "s" : ""}` : lead;
     return (
       <div className="midrun">
-        <span className="midrun-tag seen" data-tip="Sent while Claude worked: it took this into account from its next step, without starting over">
+        <span className="midrun-tag seen" data-tip={`Sent while ${lead} worked: it took this into account from its next step, without starting over`}>
           <Icon.Check size={9} /> added mid-run{compact ? "" : ` · ${who} ${st.agents.length + (st.main ? 1 : 0) > 1 ? "have" : "has"} it`}
         </span>
       </div>
@@ -841,11 +849,22 @@ export function MidRun({ id, compact }: { id: string; compact?: boolean }) {
   }
   // interrupting a parallel build would stop its agents, so they take it at their next step
   const agents = building || anyBranchOpen();
-  const where = busy || building ? (agents ? "waiting for the agents' next step" : "waiting for Claude's next step") : asking ? "goes with your answer" : "not sent yet";
-  const canNow = (busy && !agents) || (!busy && !building && !asking);
+  const where = to
+    ? agents
+      ? "waiting for the agents' next step"
+      : `waiting for ${to}'s next step`
+    : busy || building
+      ? agents
+        ? "waiting for the agents' next step"
+        : "waiting for Claude's next step"
+      : asking
+        ? "goes with your answer"
+        : "not sent yet";
+  // Claude Code can't be interrupted from Kerf: it reads the message when it next calls
+  const canNow = !to && ((busy && !agents) || (!busy && !building && !asking));
   return (
     <div className="midrun">
-      <span className="midrun-tag" data-tip="Claude takes this into account as it goes, without stopping or starting over">
+      <span className="midrun-tag" data-tip={`${lead} takes this into account as it goes, without stopping or starting over`}>
         <span className="steer-dot" /> {compact ? "waiting" : where}
       </span>
       {canNow && (
@@ -853,7 +872,7 @@ export function MidRun({ id, compact }: { id: string; compact?: boolean }) {
           {busy ? "now" : "send"}
         </button>
       )}
-      <button className="midrun-btn" onClick={() => withdrawMidRun(id)} data-tip="Take it back before Claude reads it">
+      <button className="midrun-btn" onClick={() => withdrawMidRun(id)} data-tip={`Take it back before ${lead} reads it`}>
         undo
       </button>
     </div>
@@ -864,6 +883,9 @@ function Composer({ busy, hasKey }: { busy: boolean; hasKey: boolean }) {
   const routing = useChat((s) => s.routing);
   const activity = useChat((s) => (s.busy ? currentActivity(s.items) : ""));
   const building = useAgents((s) => isLive(s.run));
+  // Claude Code working on the design: what is typed here goes to it (ai/outside.ts)
+  const outside = useOutside((s) => s.client);
+  const outsideNow = useOutside((s) => (s.paused ? "paused" : s.now));
   const [text, setText] = useState("");
   const ta = useRef<HTMLTextAreaElement>(null);
   const draft = useChatDraft();
@@ -893,7 +915,7 @@ function Composer({ busy, hasKey }: { busy: boolean; hasKey: boolean }) {
   const command = useMemo(() => (quickOn && !optionsFirst && !att.files.length && !pending && text.trim() ? quickCommandOf(text) : null), [quickOn, optionsFirst, att.files.length, pending, text, model]);
   const canSend = (!!text.trim() || att.files.length > 0) && !att.loading;
   // while Claude works, a message joins the run at its next step; files wait for the run to end
-  const midRun = busy || building;
+  const midRun = busy || building || !!outside;
   const send = () => {
     if (!canSend) return;
     if (midRun) {
@@ -937,7 +959,9 @@ function Composer({ busy, hasKey }: { busy: boolean; hasKey: boolean }) {
           placeholder={
             pending
               ? "Pick an option above, or answer here…"
-              : midRun && hasKey
+              : outside && !busy
+                ? `Write to ${outside}. It reads this with its next step…`
+                : midRun && hasKey
                 ? "Add to what Claude is doing. It reads this after its current step…"
                 : !hasKey
                 ? "Add your API key in settings to chat with Claude, or type a command: fillet 2, hole M3, wall 3…"
@@ -965,6 +989,11 @@ function Composer({ busy, hasKey }: { busy: boolean; hasKey: boolean }) {
                 <span className="shimmer-text">{routing ? "Choosing a model" : activity ? `Claude is working · ${activity}` : "Claude is working"}</span>
                 {text.trim() ? " · Enter adds this to the run" : ""}
               </>
+            ) : outside ? (
+              <>
+                <span className="shimmer-text">{`${outside} is working${outsideNow ? ` · ${outsideNow}` : ""}`}</span>
+                {text.trim() ? " · Enter sends it a note" : ""}
+              </>
             ) : building ? (
               "The agents are building · Enter adds a note for them"
             ) : command ? (
@@ -978,20 +1007,28 @@ function Composer({ busy, hasKey }: { busy: boolean; hasKey: boolean }) {
           <div className="grow" />
           {/* a note added mid-run is not a new request, so options first does not apply to it */}
           {!midRun && <OptionsFirst />}
-          <SpeedMenu />
+          {/* Kerf's own Claude's speed: no bearing on Claude Code's work */}
+          {(busy || !outside) && <SpeedMenu />}
           <MicButton voice={voice} />
           {busy && (
             <button className="btn sm danger" onClick={stop} aria-label="Stop">
               <Icon.Stop size={12} /> Stop
             </button>
           )}
+          {!busy && outside && <OutsideControls small />}
           {(!busy || !!text.trim()) && (
             <button
               className="btn sm primary"
               onClick={send}
               disabled={!canSend || (midRun && (!text.trim() || att.files.length > 0))}
               aria-label={midRun ? "Add to this run" : "Send"}
-              data-tip={midRun ? (att.files.length ? "Files go once Claude finishes. Remove them to add just the text now." : "Add this to what Claude is doing: it reads it after its current step, without starting over") : undefined}
+              data-tip={
+                midRun
+                  ? att.files.length
+                    ? `Files go once ${outside ?? "Claude"} finishes. Remove them to add just the text now.`
+                    : `Add this to what ${outside ?? "Claude"} is doing: it reads it after its current step, without starting over`
+                  : undefined
+              }
             >
               {midRun ? <Icon.Plus size={13} /> : command ? <Icon.Bolt size={13} /> : <Icon.Send size={13} />}
             </button>

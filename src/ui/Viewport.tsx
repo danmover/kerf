@@ -60,6 +60,7 @@ import { WiringLayer } from "./WiringLayer";
 import { FitLayer, playFitting, useFitView } from "./FitLayer";
 import { ProposalLayer } from "./ProposalLayer";
 import { BuildFilmBar } from "./BuildFilmBar";
+import { OutsideStrip } from "./OutsideWork";
 import { SelectionBar } from "./SelectionBar";
 import { attachViewKeys } from "./viewport/viewKeys";
 import { startSpaceMouse } from "./viewport/spaceMouseLink";
@@ -744,6 +745,7 @@ export function Viewport() {
       <LayerBoundary label="Claude's change" retry={model}>
         {scene && !inSketch && <ProposalLayer scene={scene} />}
         {scene && !inSketch && <BuildFilmBar />}
+        {!inSketch && <OutsideStrip />}
       </LayerBoundary>
       <LayerBoundary label="Selection toolbar" retry={model}>
         {scene && !inSketch && <SelectionBar />}

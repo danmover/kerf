@@ -1,0 +1,89 @@
+/* Claude Code at work in Kerf (ui/OutsideWork.tsx): its line in the chat and the strip over the 3D view */
+
+.oc-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line-2);
+  background: rgb(var(--bg-2-rgb) / 0.6);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.oc-line.live {
+  border-color: rgb(109 139 255 / 0.45);
+  box-shadow: 0 0 24px -12px rgb(109 139 255 / 0.7);
+}
+.oc-line b,
+.oc-strip b {
+  color: var(--text);
+  font-weight: 600;
+}
+.oc-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.oc-actions {
+  display: flex;
+  gap: 4px;
+  flex: none;
+}
+.oc-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 9px rgb(109 139 255 / 0.85);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+.oc-dot.held {
+  background: var(--warn);
+  box-shadow: 0 0 9px rgb(245 184 75 / 0.7);
+  animation: none;
+}
+
+.oc-strip {
+  left: 50%;
+  bottom: 18px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 32px);
+  padding: 6px 7px 6px 12px;
+  border-color: rgb(109 139 255 / 0.45);
+  box-shadow:
+    var(--shadow),
+    0 10px 40px -14px rgb(109 139 255 / 0.55);
+  font-size: 12.5px;
+}
+.oc-strip-text {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: text;
+  white-space: nowrap;
+}
+.oc-now {
+  min-width: 0;
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oc-dot {
+    animation: none;
+  }
+}

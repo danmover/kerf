@@ -74,7 +74,7 @@ export function ProposalLayer({ scene }: { scene: SceneController }) {
           key={p.turn}
           className="vp-float proposal-bar"
           role="region"
-          aria-label="Claude's change, waiting for you"
+          aria-label={`${p.by ?? "Claude"}'s change, waiting for you`}
           style={{ x: "-50%" }}
           initial={{ opacity: 0, y: 12, scale: 0.97 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -85,13 +85,13 @@ export function ProposalLayer({ scene }: { scene: SceneController }) {
             <span className="pp-glyph" aria-hidden>
               <Icon.Sparkle size={13} />
             </span>
-            <span className="pp-title">Claude's change</span>
+            <span className="pp-title">{p.by ?? "Claude"}'s change</span>
             <span className="pp-sub">over your design as it was</span>
             <div className="pp-actions">
-              <button className="btn sm ghost" onClick={() => openBuildFilm(useChat.getState().items, p.turn)} data-tip="Watch Claude build it, step by step">
+              <button className="btn sm ghost" onClick={() => openBuildFilm(useChat.getState().items, p.turn)} data-tip={`Watch ${p.by ?? "Claude"} build it, step by step`}>
                 <Icon.Play size={12} /> Replay
               </button>
-              <button className="btn sm ghost" onClick={discardProposal} data-tip="Put the design back as it was before this reply">
+              <button className="btn sm ghost" onClick={discardProposal} data-tip={`Put the design back as it was before ${p.by ? `${p.by}'s change` : "this reply"}`}>
                 <Icon.Undo size={13} /> Discard
               </button>
               <button className="btn sm primary" onClick={keepProposal} data-tip="Keep the change: it lands in the design">

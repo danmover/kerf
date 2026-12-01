@@ -44,8 +44,8 @@ export function isToolStep(it: ChatItem): it is Extract<ChatItem, { kind: "tool"
   return true;
 }
 
-/** A user message that starts a turn (one sent while Claude worked joins the run instead). */
-const startsTurn = (it: ChatItem) => it.kind === "user" && !it.midRun;
+/** A user message that starts a turn (one sent while Claude worked joins the run instead), or Claude Code's work. */
+const startsTurn = (it: ChatItem) => (it.kind === "user" && !it.midRun) || it.kind === "outside";
 
 /**
  * The feed as rows. In each turn, the assistant bubbles before its last tool
@@ -89,8 +89,9 @@ export function feedRows(items: ChatItem[], busy: boolean): FeedRow[] {
 
 function summarise(items: ChatItem[], isStep: (it: ChatItem, i: number) => boolean, running: boolean): LogSummary {
   const s: LogSummary = { steps: 0, thoughts: 0, edits: 0, errors: 0, running, marks: [] };
-  const user = items[0]?.kind === "user" ? items[0] : null;
-  if (user) s.from = user.ts;
+  const first = items[0];
+  if (first?.kind === "user") s.from = first.ts;
+  else if (first?.kind === "outside") s.from = first.started;
   const seen = (t: number | undefined) => {
     if (t === undefined || !Number.isFinite(t)) return;
     s.from ??= t;

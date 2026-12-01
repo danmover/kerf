@@ -16,11 +16,12 @@ import { commitSource, useProject, endPreview } from "../app/project";
 import { systemPrompt } from "./prompt";
 import { TOOL_DEFS, TOOL_TITLES, runTool, kernelGeo, modelSummary, reportSummary, briefSummary, summaryEntries, type AskOption, type ToolOutcome } from "./tools";
 import { forget, newShown, reportChanges, summaryChanges } from "./shown";
-import { checksOf, noteChecksSeen, type StepChecks } from "../core/checkDelta";
+import { checksOf, noteChecksSeen, type ChecksThen, type StepChecks } from "../core/checkDelta";
 import { proposeChange } from "../app/proposal";
+import type { Model } from "../core/model";
 import { paramEdits, upsertDecision, applySpanEdits, type SetMap } from "../core/decisions";
 import { fmtNum } from "../lang/values";
-import { shotOf, changeShots, type ChangeShots } from "../app/changeShots";
+import { shotOf, changeShots, type ChangeShots, type Shot } from "../app/changeShots";
 import { spotText, type SpotRef } from "../app/spot";
 import { runQuick } from "../app/quickRun";
 import { usePlan, loadPlan, resetPlan, planSnapshot, takeMainSteering, takePauseHit, mainActivityStart, mainActivityEnd, settleActivity, noteDesignEdit, pendingSteering, describeSteering, anyBranchOpen, userMessage, userWithdrawMessage, messageState } from "./plan";
@@ -30,6 +31,7 @@ import { isSubstantial } from "./review/gate";
 import { assetBlock } from "../persist/assets";
 import { briefChanges, briefData, briefHasErrors, emptyBrief, writeBrief, type BriefData } from "../core/brief";
 import { isBuilding, relayToAgents } from "../agents/orchestrator";
+import { useOutside } from "./outside";
 import { toast } from "../app/ui";
 import { claudeClient, claudeRoute } from "./client";
 import { isOpenAIModel } from "./openai";
@@ -59,7 +61,8 @@ export interface ChatFile {
 export type ChatItem =
   /** midRun: sent while Claude worked; it joined that run at its next step instead of starting a turn */
   /** optionsFirst: the user asked Claude to lay out options before building */
-  | { kind: "user"; id: string; text: string; ts: number; files?: ChatFile[]; spot?: SpotRef; image?: string; midRun?: boolean; optionsFirst?: boolean }
+  /** outside: sent while Claude Code worked on the design, to reach it with its next step (ai/outside.ts) */
+  | { kind: "user"; id: string; text: string; ts: number; files?: ChatFile[]; spot?: SpotRef; image?: string; midRun?: boolean; optionsFirst?: boolean; outside?: string }
   /** started: when the step began, for the live "Thinking" line; thoughtMs: how long Claude thought before it wrote or acted */
   | { kind: "assistant"; id: string; text: string; thinking: string; streaming: boolean; model?: string; note?: string; sources?: { url: string; title: string }[]; started?: number; thoughtMs?: number }
   /** ran: when Kerf started running the tool; ms: how long it took */
@@ -81,6 +84,8 @@ export type ChatItem =
     }
   | { kind: "notice"; id: string; level: "error" | "warn" | "info"; title: string; detail?: string; action?: "settings" | "retry" | "continue" }
   | { kind: "turn"; id: string; before: string; after: string; edits: number; reverted?: boolean; shots?: ChangeShots }
+  /** Claude Code worked on the design (ai/outside.ts): when, in how many calls, and whether the person stopped it */
+  | { kind: "outside"; id: string; client: string; started: number; ended?: number; steps?: number; stopped?: boolean }
   /**
    * A plain command done at once without Claude ("fillet 2", "hole M3 here"):
    * what it did, the source either side for undo, and why the part failed to
@@ -867,8 +872,8 @@ export async function sendMessage(text: string, opts: { files?: ChatFile[]; spot
   const t = text.trim();
   const attached = opts.files ?? [];
   if (!t && !attached.length) return;
-  // while Claude (or a parallel build) works, a message joins that run at its next step instead of waiting for it to end
-  if (get().busy || isBuilding()) {
+  // while Claude (a parallel build, or Claude Code) works, a message joins that run at its next step
+  if (get().busy || isBuilding() || useOutside.getState().client) {
     addMidRun(t, opts);
     return;
   }
@@ -932,7 +937,8 @@ export function addMidRun(text: string, opts: { files?: ChatFile[]; spot?: SpotR
   }
   const id = opts.id ?? nid();
   const to = isBuilding() ? relayToAgents(t, opts.spot?.partId) : [];
-  push({ kind: "user", id, text: t, ts: Date.now(), spot: opts.spot, midRun: true });
+  const outside = useOutside.getState().client ?? undefined;
+  push({ kind: "user", id, text: t, ts: Date.now(), spot: opts.spot, midRun: true, outside });
   userMessage({ msg: id, text: t, about: opts.spot ? spotText(opts.spot) : undefined, to });
   persist();
   return true;
@@ -1016,7 +1022,8 @@ export function withdrawMidRun(itemId: string) {
  */
 export async function sendQueuedNow() {
   if (get().busy) return applyPlanChangesNow();
-  if (get().pendingChoice || isBuilding()) return;
+  // Claude Code takes them with its next step
+  if (get().pendingChoice || isBuilding() || useOutside.getState().client) return;
   const blocks = steering();
   if (!blocks.length) return;
   endPreview();
@@ -1154,6 +1161,38 @@ export function revertTurn(itemId: string) {
   if (!it || it.kind !== "turn" || it.reverted) return;
   commitSource(it.before, "you", "Reverted Claude's change");
   patch(itemId, (x) => (x.kind === "turn" ? { ...x, reverted: true } : x));
+  persist();
+}
+
+// ---------- Claude Code's work, shown in this chat (ai/outside.ts) ----------
+
+/** Show a step of Claude Code's in the chat, when the chat open is the project's it works on. */
+export function outsideItem(project: string, it: ChatItem) {
+  if (get().projectId !== project) return;
+  push(it);
+  persist();
+}
+
+export function outsidePatch(project: string, id: string, fn: (it: ChatItem) => ChatItem) {
+  if (get().projectId !== project) return;
+  patch(id, fn);
+  persist();
+}
+
+/**
+ * Claude Code's stretch of work changed the design: its change card, shown first to keep or discard and replayable as
+ * a film, as a reply's change is.
+ */
+export function outsideTurn(project: string, o: { before: string; after: string; edits: number; beforeModel: Model | null; was: ChecksThen | null; shot: Promise<Shot | null>; by: string }) {
+  if (get().projectId !== project) return;
+  const tid = nid();
+  push({ kind: "turn", id: tid, before: o.before, after: o.after, edits: o.edits });
+  proposeChange({ turn: tid, before: o.before, after: o.after, beforeModel: o.beforeModel, was: o.was, discard: () => revertTurn(tid), by: o.by });
+  void changeShots(o.shot, o.after).then((shots) => {
+    if (!shots || !get().items.some((i) => i.id === tid)) return;
+    patch(tid, (it) => (it.kind === "turn" ? { ...it, shots } : it));
+    persist();
+  });
   persist();
 }
 
@@ -1402,6 +1441,14 @@ const WEB_NOTICE: Record<string, string> = {
 };
 
 async function runLoop(opts: LoopOptions = {}) {
+  // Kerf's own Claude and Claude Code don't edit the design at once
+  if (useOutside.getState().client) {
+    const who = useOutside.getState().client;
+    const detail = "Messages you send now go to it with its next step. Ask again here once it has finished.";
+    push({ kind: "notice", id: nid(), level: "info", title: `${who} is working on the design`, detail });
+    persist();
+    return;
+  }
   const anthropic = client();
   if (!anthropic) {
     push({ kind: "notice", id: nid(), level: "warn", title: "Add your selected provider's API key to chat", detail: "Add an OpenAI or Claude key in Settings → AI and select a matching model. Everything else works without a key.", action: "settings" });
@@ -1855,7 +1902,8 @@ const isAbort = (e: unknown) => e instanceof Anthropic.APIUserAbortError || (e i
  * is idle, the changes go as a message of their own.
  */
 export async function applyPlanChangesNow() {
-  if (!pendingSteering(usePlan.getState()).length) return;
+  // Claude Code takes them with its next step
+  if (!pendingSteering(usePlan.getState()).length || useOutside.getState().client) return;
   if (!get().busy) {
     // messages are already in the chat: with nothing else waiting, they go as they are
     const said = describeSteering(usePlan.getState());

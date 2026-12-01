@@ -67,6 +67,11 @@ export function filmSteps(items: ChatItem[], turnId: string): BuildFilm | null {
   for (let i = at - 1; i >= 0; i--) {
     const it = items[i];
     if (it.kind === "turn") break;
+    // Claude Code's stretch of work starts at its line in the chat
+    if (it.kind === "outside") {
+      ask = `${it.client}'s work`;
+      break;
+    }
     if (it.kind === "user") {
       // a message sent while Claude worked steers the same reply
       if (it.midRun) continue;

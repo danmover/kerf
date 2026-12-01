@@ -31,6 +31,8 @@ export interface Proposal {
   was: ChecksThen | null;
   /** put the design back as it was before the reply */
   discard: () => void;
+  /** who made it, when not Kerf's own Claude ("Claude Code") */
+  by?: string;
 }
 
 export type { ChecksThen };
@@ -48,14 +50,14 @@ export function checksNow(): ChecksThen | null {
  * for it and the change moves geometry (a change to the brief or a value that reshapes nothing lands as it is).
  * `beforeModel` is the design as the reply found it (null: `before` is evaluated again).
  */
-export function proposeChange(o: { turn: string; before: string; after: string; beforeModel: Model | null; was: ChecksThen | null; discard: () => void }) {
+export function proposeChange(o: { turn: string; before: string; after: string; beforeModel: Model | null; was: ChecksThen | null; discard: () => void; by?: string }) {
   if (!useSettings.getState().changesFirst) return;
   const s = useDesign.getState();
   if (s.source !== o.after || !s.model || useProject.getState().preview) return;
   const before = o.beforeModel ?? evaluateOnly(o.before);
   const shifts = partChanges(before, s.model);
   if (!shifts.length) return;
-  useProposal.setState({ p: { turn: o.turn, before: o.before, after: o.after, parts: s.model.parts, beforeParts: before.parts, shifts, now: checksNow(), was: o.was, discard: o.discard } });
+  useProposal.setState({ p: { turn: o.turn, before: o.before, after: o.after, parts: s.model.parts, beforeParts: before.parts, shifts, now: checksNow(), was: o.was, discard: o.discard, by: o.by } });
 }
 
 /** The parts the 3D view draws: the design's, or the parts as they were while a change of Claude's waits. */

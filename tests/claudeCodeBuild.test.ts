@@ -16,6 +16,7 @@ vi.mock("../src/agents/isolated", () => ({
 import { callTool, mcpTools, type McpToolResult } from "../src/ai/claudeCode";
 import { getAgentRun } from "../src/agents/progress";
 import { isBuilding, stopAgent } from "../src/agents/orchestrator";
+import { endOutsideNow } from "../src/ai/outside";
 import { useDesign } from "../src/core/engine";
 import { useProject } from "../src/app/project";
 import { useChat } from "../src/ai/chat";
@@ -49,6 +50,7 @@ describe("a parallel build Claude Code leads", () => {
   afterEach(async () => {
     // a test that failed part way leaves no build behind for the next
     if (isBuilding()) await call("finish_subassemblies");
+    endOutsideNow();
     stop();
     useProject.setState({ current: null });
   });

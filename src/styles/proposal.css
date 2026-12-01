@@ -31,9 +31,11 @@
   box-shadow: 0 0 14px rgb(var(--pp-glow) / 0.55);
 }
 .pp-title {
+  flex: none;
   font-weight: 600;
   font-size: 13px;
   color: var(--text);
+  white-space: nowrap;
 }
 .pp-sub {
   min-width: 0;
