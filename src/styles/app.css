@@ -827,8 +827,6 @@ html[data-material] .lp-rail {
   position: relative;
   min-height: 0;
   overflow: hidden;
-  /* its toolbar drops words when the centre is narrow */
-  container: vp / inline-size;
   background:
     radial-gradient(1200px 700px at 70% 10%, rgb(var(--accent-rgb) / 0.09), transparent 60%),
     radial-gradient(900px 600px at 10% 100%, rgb(var(--cyan-rgb) / 0.06), transparent 60%),
@@ -847,79 +845,8 @@ html[data-material] .lp-rail {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
-.vp-toolbar {
-  position: absolute;
-  top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 10px;
-  background: rgb(var(--bg-1-rgb) / 0.78);
-  border: 1px solid var(--line-2);
-  backdrop-filter: blur(10px);
-  box-shadow: var(--shadow);
-  z-index: 5;
-}
-.vp-look {
-  display: flex;
-  gap: 2px;
-}
-/* the labelled way to model it yourself, at the front of the toolbar */
-.vp-make {
-  display: flex;
-  gap: 2px;
-}
-.vp-lbtn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 9px 0 7px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line-2);
-  background: var(--bg-2);
-  color: var(--text-2);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition:
-    background 0.15s,
-    color 0.15s,
-    border-color 0.15s;
-}
-.vp-lbtn:hover {
-  color: var(--text);
-  border-color: var(--line-3);
-}
-.vp-lbtn.active {
-  background: var(--accent-soft);
-  color: var(--accent-2);
-  border-color: rgb(var(--accent-rgb) / 0.35);
-}
-.vp-lbtn > svg {
-  flex: none;
-}
-/* a narrow centre keeps the icons and drops the words */
-@container vp (max-width: 700px) {
-  .vp-lbtn {
-    width: 30px;
-    padding: 0;
-    justify-content: center;
-  }
-  .vp-lbtn > span {
-    display: none;
-  }
-}
 .photo-switch + .photo-switch {
   margin-top: 4px;
-}
-.vp-toolbar .sep {
-  width: 1px;
-  margin: 4px 3px;
-  background: var(--line-2);
 }
 .vp-float {
   position: absolute;
@@ -1099,7 +1026,7 @@ html[data-material] .lp-rail {
 /* what the view is waiting on while the model stays on screen (a kernel restart, a graphics card reset) */
 .vp-notice {
   position: absolute;
-  top: 64px;
+  top: calc(var(--kb-bottom, 56px) + 8px);
   left: 50%;
   z-index: 5;
   display: flex;
@@ -2717,7 +2644,7 @@ html[data-material] .lp-rail {
 /* New frame dialog */
 .frame-panel {
   right: 12px;
-  top: 56px;
+  top: var(--kb-bottom, 56px);
   width: 300px;
   max-height: calc(100% - 72px);
   overflow-y: auto;
@@ -2751,7 +2678,7 @@ html[data-material] .lp-rail {
 /* CNC toolpaths panel */
 .cam-panel {
   right: 12px;
-  top: 56px;
+  top: var(--kb-bottom, 56px);
   width: 318px;
   /* clear of the timeline bar along the bottom */
   max-height: calc(100% - 136px);
@@ -3470,7 +3397,7 @@ html[data-material] .lp-rail {
 }
 .mat-picker {
   right: 284px;
-  top: 56px;
+  top: var(--kb-bottom, 56px);
   width: 352px;
   max-height: calc(100% - 68px);
   max-width: calc(100% - 296px);
@@ -4766,7 +4693,7 @@ html[data-material] .lp-rail {
 /* over the 3D view while a preview shows */
 .preview-anchor {
   position: absolute;
-  top: 58px;
+  top: calc(var(--kb-bottom, 56px) + 2px);
   left: 12px;
   right: 12px;
   z-index: 6;
@@ -6287,34 +6214,12 @@ button.mp-stat:hover {
   color: var(--accent);
 }
 
-/* ── modelling tools (advanced mode) ──────────────────────────────── */
-/* two columns under the 3D | Drawings switch, clear of the build line and the axes in the bottom left */
-.mt-bar {
-  position: absolute;
-  left: 10px;
-  top: 100px;
-  display: grid;
-  grid-template-columns: repeat(2, auto);
-  gap: 2px;
-  padding: 3px;
-  border-radius: 10px;
-  background: rgb(var(--bg-1-rgb) / 0.78);
-  border: 1px solid var(--line-2);
-  backdrop-filter: blur(10px);
-  box-shadow: var(--shadow);
-  z-index: 5;
-}
-.mt-sep {
-  grid-column: 1 / -1;
-  height: 1px;
-  margin: 3px 4px;
-  background: var(--line-2);
-}
+/* ── modelling tools: a tool's panel, opened from the bar over the view (toolbar/ToolBar.tsx) ── */
 .mt-panel {
-  left: 90px;
-  top: 100px;
+  left: 12px;
+  top: max(var(--kb-bottom, 100px), 52px);
   width: 250px;
-  max-height: calc(100% - 116px);
+  max-height: calc(100% - max(var(--kb-bottom, 100px), 52px) - 16px);
   overflow-y: auto;
   font-size: 12px;
 }
@@ -6323,6 +6228,11 @@ button.mp-stat:hover {
   align-items: center;
   font-weight: 500;
   margin-bottom: 6px;
+}
+.mt-head-ico {
+  display: inline-grid;
+  margin-right: 6px;
+  color: var(--accent-2);
 }
 .mt-target {
   display: flex;
@@ -6747,7 +6657,7 @@ button.mp-stat:hover {
 }
 .cmp-label {
   position: absolute;
-  top: 60px;
+  top: calc(var(--kb-bottom, 56px) + 4px);
   transform: translateX(-50%);
   z-index: 4;
   display: flex;
@@ -6860,4 +6770,51 @@ button.mp-stat:hover {
 .cmp-probe-other {
   margin-top: 2px;
   color: var(--text-2);
+}
+
+/* a tool panel's field: its name drags the value; a sum it can't work out flashes; saved settings; asking Claude */
+.mt-scrub {
+  cursor: ew-resize;
+  user-select: none;
+  touch-action: none;
+}
+.mt-scrub:hover {
+  color: var(--text-2);
+}
+.mt-num .input.bad {
+  border-color: var(--fail);
+}
+.mt-preset {
+  display: flex;
+  align-items: center;
+}
+.mt-preset > .menu-item {
+  flex: 1;
+  min-width: 0;
+}
+.mt-preset > .icon-btn {
+  opacity: 0;
+  margin-right: 4px;
+}
+.mt-preset:hover > .icon-btn,
+.mt-preset > .icon-btn:focus-visible {
+  opacity: 1;
+}
+.mt-preset-none {
+  padding: 4px 10px 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.mt-preset-save {
+  display: flex;
+  gap: 6px;
+  padding: 4px 8px 6px;
+}
+.mt-preset-save .input {
+  flex: 1;
+  min-width: 0;
+}
+.mt-ask {
+  display: flex;
+  margin-top: 6px;
 }

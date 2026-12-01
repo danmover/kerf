@@ -2,7 +2,7 @@
 // what you'll do with it, with an "only the selected parts" switch and the
 // last format used offered first. The formats live in app/exportFormats.
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { EXPORT_FORMATS, EXPORT_GROUPS, exportFormat, runExport, useExports, type ExportFormat } from "../app/exportFormats";
 import { useView } from "../app/view";
 import { useDesign } from "../core/engine";
@@ -11,7 +11,8 @@ import { Menu, Toggle } from "./common";
 
 const iconFor = (name: string) => (Icon as Record<string, (p: { size?: number }) => JSX.Element>)[name] ?? Icon.Doc;
 
-export function ExportMenu() {
+/** `trigger` puts the menu on another button (the bar's own), opening from its left. */
+export function ExportMenu({ trigger }: { trigger?: (open: boolean, toggle: () => void) => ReactNode } = {}) {
   const running = useExports((s) => s.running);
   const done = useExports((s) => s.done);
   const [flash, setFlash] = useState(false);
@@ -23,9 +24,9 @@ export function ExportMenu() {
   }, [done]);
   return (
     <Menu
-      align="right"
+      align={trigger ? "left" : "right"}
       width={600}
-      trigger={(open, toggle) => (
+      trigger={trigger ?? ((open, toggle) => (
         <button className={`tb-export ${open ? "open" : ""} ${running ? "running" : ""} ${flash ? "done" : ""}`} onClick={toggle} aria-haspopup="menu" aria-expanded={open} data-tip={running ? `Exporting ${exportFormat(running)?.label ?? ""}…` : undefined}>
           <span className="tb-export-icon">{flash ? <Icon.Check size={14} /> : running ? <span className="spinner" style={{ width: 12, height: 12, borderWidth: 1.5 }} /> : <Icon.Download size={14} />}</span>
           <span className="narrow-hide-sm">Export</span>
@@ -33,7 +34,7 @@ export function ExportMenu() {
             <Icon.ChevronDown size={12} />
           </span>
         </button>
-      )}
+      ))}
     >
       {(close) => <ExportPanel close={close} />}
     </Menu>

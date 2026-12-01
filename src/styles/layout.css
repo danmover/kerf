@@ -212,10 +212,6 @@
     background: var(--accent);
   }
   /* finger-sized controls */
-  .vp-toolbar .icon-btn {
-    width: 36px;
-    height: 36px;
-  }
   .topbar .icon-btn {
     width: 36px;
     height: 36px;

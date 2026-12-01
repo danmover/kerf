@@ -413,6 +413,7 @@ describe("the set's diffuse light", () => {
     for (const n of between) expect(irradianceAt(map, n).r / (Math.PI * L)).toBeCloseTo(1, 3);
   });
 
+  // every set summed through 360 directions a face: about 6 s on a slow machine, so it has longer than most
   it("gives every set's fill light on a face as summed through the cosine: within 1% on its grid, 2% of the brightest between", () => {
     for (const p of LIGHTING) {
       const map = setIrradianceMap(p, true);
@@ -431,7 +432,7 @@ describe("the set's diffuse light", () => {
         for (const [c, x] of [[got.r, w.r], [got.g, w.g], [got.b, w.b]]) expect(Math.abs(c - x)).toBeLessThan(0.02 * top);
       });
     }
-  });
+  }, 20_000);
 
   it("leaves the shadow-casting softboxes out of the fill light, and only those", () => {
     const p = lightingPreset("studio");

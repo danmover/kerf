@@ -221,19 +221,6 @@
   transition: transform 0.7s var(--out);
 }
 
-/* the 3D view's toolbar floats in and its buttons light up when on */
-.vp-toolbar {
-  animation: m-toolbar 0.55s 0.25s var(--out) backwards;
-}
-@keyframes m-toolbar {
-  from {
-    opacity: 0;
-    transform: translate(-50%, -10px);
-  }
-}
-.vp-toolbar .icon-btn.active > svg {
-  filter: drop-shadow(0 0 4px var(--accent-glow));
-}
 
 /* menus open from their button */
 .menu {

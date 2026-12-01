@@ -102,7 +102,7 @@ export function SelectionBar() {
     if (!el || !host || !box) return setSpot(null);
     const view = { w: host.clientWidth, h: host.clientHeight };
     if (!boxOnScreen(box, view)) return setSpot(null);
-    const bar = host.querySelector(".vp-toolbar") as HTMLElement | null;
+    const bar = host.querySelector(".kb") as HTMLElement | null;
     const top = bar ? bar.offsetTop + bar.offsetHeight + 4 : 56;
     // what else floats on the view stays readable: the selection's card, legends, bars, the 3D and drawings switch,
     // the view cube

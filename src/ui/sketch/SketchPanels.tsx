@@ -1,7 +1,6 @@
-// Sketch editor chrome: the header with the sketch's state, the tool
-// palette, the selection panel with relations and dimensions to add, the
-// panel that turns a sketch into a solid, and the plane picker for new
-// sketches.
+// Sketch editor chrome: the header with the sketch's state, the selection panel with relations and dimensions to add,
+// the panel that turns a sketch into a solid, and the plane picker for new sketches. The sketch tools themselves are
+// on the bar over the view (toolbar/ToolBar.tsx), in its Sketch mode.
 
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -20,7 +19,6 @@ import { Segmented } from "../common";
 import { editSketch, exitSketch, createSketch, makePattern, setSelection, setTool, useSketch, type PatternUi, type SketchTool } from "./session";
 import { SketchOverlay, faceSketch } from "./SketchOverlay";
 import { T } from "./glyphs";
-import { insertDxfIntoSketch, pickDxf } from "../../app/dxf";
 import "./sketch.css";
 
 /** Everything sketch-related in the viewport. Mounted by the viewport once its scene exists. */
@@ -38,7 +36,6 @@ export function SketchLayer({ ctl }: { ctl: SceneController }) {
       {picking && <PlanePicker ctl={ctl} />}
       <AnimatePresence>
         {sk && <SketchHeader key="hdr" sk={sk} ctl={ctl} />}
-        {sk && <ToolPalette key="tools" />}
         {sk && <SidePanel key="side" sk={sk} />}
         {sk && <HintBar key="hint" />}
       </AnimatePresence>
@@ -49,13 +46,12 @@ export function SketchLayer({ ctl }: { ctl: SceneController }) {
 // ---------------- header ----------------
 
 function SketchHeader({ sk, ctl }: { sk: EvalSketch; ctl: SceneController }) {
-  const feature = useSketch((s) => s.feature);
   const empty = !sk.curves.some((c) => !c.external) && !sk.points.some((p) => !p.implicit);
   const state = empty ? "free" : !sk.solved ? "conflict" : sk.dof === 0 ? "defined" : "free";
   const usedBy = sk.usedBy;
   const regions = sk.profile.regions.length;
   const short = empty ? "empty" : sk.tooBig ? "too big to solve" : !sk.solved ? "conflict" : sk.dof === 0 ? "fully defined" : `${sk.dof} free`;
-  const shape = empty ? "pick a tool on the left" : sk.profile.error ? "profile problem" : regions ? `${regions > 1 ? `${regions} regions · ` : ""}${fmt(Math.round(sk.profile.area * 10) / 10)} mm²` : "open outline";
+  const shape = empty ? "pick a tool on the bar" : sk.profile.error ? "profile problem" : regions ? `${regions > 1 ? `${regions} regions · ` : ""}${fmt(Math.round(sk.profile.area * 10) / 10)} mm²` : "open outline";
   return (
     <motion.div className="sk-ui sk-header vp-float" style={{ x: "-50%" }} initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
       <div className="row sk-header-row">
@@ -74,14 +70,9 @@ function SketchHeader({ sk, ctl }: { sk: EvalSketch; ctl: SceneController }) {
           </span>
         )}
         <div className="grow" />
+        {/* extruding and finishing are on the bar above (toolbar/ToolBar.tsx) */}
         <button className="icon-btn sm" onClick={() => faceSketch(ctl, sk)} data-tip="Look straight at the sketch (N)" aria-label="Look at the sketch">
           <T.Normal size={14} />
-        </button>
-        <button className={`btn sm ${feature ? "primary" : ""}`} onClick={() => useSketch.setState({ feature: !feature })} disabled={!regions} data-tip={regions ? "Extrude or revolve this sketch" : "Close the outline first"}>
-          <Icon.Box size={13} /> Make solid
-        </button>
-        <button className="btn sm primary" onClick={exitSketch} data-tip="Finish editing (Enter)">
-          <Icon.Check size={13} /> Done
         </button>
       </div>
       {sk.message && (
@@ -129,52 +120,6 @@ const TOOLS: { id: SketchTool; label: string; key: string; icon: ReactNode; help
   { id: "pattern", label: "Pattern", key: "K", icon: <T.Pattern />, help: "Select what to repeat, set a row or a ring in the panel, and press Make pattern. The copies follow the original." },
   { id: "project", label: "Project", key: "J", icon: <T.Project />, help: "Click a face of a part to bring its edges into this sketch, fixed where they are, to draw and dimension from." },
 ];
-
-const RECTS: SketchTool[] = ["rect", "crect", "rect3"];
-let lastRect: SketchTool = "rect";
-// the circle and the ellipse share one too
-const ROUNDS: SketchTool[] = ["circle", "ellipse"];
-let lastRound: SketchTool = "circle";
-// trim and extend share a button the same way
-const CUTS: SketchTool[] = ["trim", "extend"];
-let lastCut: SketchTool = "trim";
-/** the tools that change geometry already drawn sit below a divider */
-const MODIFY: SketchTool[] = ["trim", "extend", "offset", "mirror", "pattern", "project"];
-
-function ToolPalette() {
-  const tool = useSketch((s) => s.tool);
-  const construction = useSketch((s) => s.construction);
-  // the three rectangles share one button: it shows the one in use, and a second click (or R again) moves to the next
-  if (RECTS.includes(tool)) lastRect = tool;
-  if (ROUNDS.includes(tool)) lastRound = tool;
-  if (CUTS.includes(tool)) lastCut = tool;
-  const button = (t: (typeof TOOLS)[number]) => {
-    const group = RECTS.includes(t.id) ? RECTS : ROUNDS.includes(t.id) ? ROUNDS : CUTS.includes(t.id) ? CUTS : null;
-    const on = tool === t.id;
-    const click = () => setTool(group && on ? group[(group.indexOf(t.id) + 1) % group.length] : t.id);
-    const tip = group ? `${t.label} (${t.key}; click again for ${group.filter((x) => x !== t.id).map((x) => TOOLS.find((q) => q.id === x)!.label.toLowerCase()).join(" or ")})` : `${t.label} (${t.key})`;
-    return (
-      <button key={group ? group[0] : t.id} className={`icon-btn ${on ? "active" : ""}`} onClick={click} data-tip={tip} aria-label={t.label} aria-pressed={on}>
-        {t.icon}
-      </button>
-    );
-  };
-  const shown = (t: (typeof TOOLS)[number]) => (!RECTS.includes(t.id) || t.id === lastRect) && (!ROUNDS.includes(t.id) || t.id === lastRound) && (!CUTS.includes(t.id) || t.id === lastCut);
-  return (
-    <motion.div className="sk-ui sk-tools vp-float" style={{ y: "-50%" }} initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -8 }} role="toolbar" aria-label="Sketch tools">
-      {TOOLS.filter((t) => shown(t) && !MODIFY.includes(t.id)).map(button)}
-      <div className="sep" />
-      {TOOLS.filter((t) => shown(t) && MODIFY.includes(t.id)).map(button)}
-      <button className="icon-btn" onClick={() => pickDxf((f) => void insertDxfIntoSketch(f))} data-tip="Insert a DXF drawing (I): its lines, arcs, circles and curves, joined and fixed where they were drawn" aria-label="Insert a DXF drawing">
-        <T.Insert />
-      </button>
-      <div className="sep" />
-      <button className={`icon-btn ${construction ? "active warnish" : ""}`} onClick={() => useSketch.setState({ construction: !construction })} data-tip="Draw construction geometry (G)" aria-label="Construction geometry" aria-pressed={construction}>
-        <T.Construction />
-      </button>
-    </motion.div>
-  );
-}
 
 function HintBar() {
   const tool = useSketch((s) => s.tool);
@@ -831,7 +776,7 @@ function PlanePicker({ ctl }: { ctl: SceneController }) {
     const onDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
       const t = e.target as HTMLElement;
-      if (t.closest(".sk-ui, .vp-toolbar, .vp-float")) return;
+      if (t.closest(".sk-ui, .kb, .kb-card, .vp-float")) return;
       e.stopPropagation();
       const h = find(e);
       if (h) pickRef.current(h);

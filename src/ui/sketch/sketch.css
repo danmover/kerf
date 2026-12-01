@@ -340,9 +340,10 @@
 .sk-ui {
   pointer-events: all;
 }
+/* under the bar, which shows the sketch tools while a sketch is open (toolbar/ToolBar.tsx) */
 .sk-header {
   left: 50%;
-  top: 10px;
+  top: var(--kb-bottom, 10px);
   width: max-content;
   max-width: calc(100% - 24px);
   padding: 6px 8px 6px 10px !important;
@@ -357,13 +358,9 @@
   margin: 0;
   white-space: nowrap;
 }
-/* the sketch header takes the view toolbar's place */
-.viewport.sketching .vp-toolbar {
-  display: none;
-}
 .sk-pick-card {
   left: 50%;
-  top: 56px;
+  top: var(--kb-bottom, 56px);
   width: min(460px, calc(100% - 24px));
   z-index: 6;
 }
@@ -434,24 +431,6 @@
   font-size: 10.5px;
   color: var(--text-3);
 }
-.sk-tools {
-  left: 12px;
-  top: 50%;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 4px;
-  z-index: 6;
-}
-.sk-tools .sep {
-  height: 1px;
-  margin: 3px 4px;
-  background: var(--line-2);
-}
-.sk-tools .icon-btn.warnish {
-  color: var(--warn);
-  background: var(--warn-soft);
-}
 .sk-hint {
   position: absolute;
   bottom: 12px;
@@ -473,9 +452,9 @@
 }
 .sk-side {
   right: 12px;
-  top: 64px;
+  top: calc(var(--kb-bottom, 56px) + 52px);
   width: 280px;
-  max-height: calc(100% - 140px);
+  max-height: calc(100% - var(--kb-bottom, 56px) - 104px);
   overflow: auto;
   z-index: 6;
 }

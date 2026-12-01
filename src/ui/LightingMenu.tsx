@@ -297,7 +297,8 @@ function compass(bearing: number): string {
 }
 
 /** The look of the 3D view: lighting, quality, photoreal, and the grid and edges drawn over it. */
-export function LightingMenu({ photoLook = false }: { photoLook?: boolean }) {
+/** `trigger` puts the menu on another button (the bar's own). */
+export function LightingMenu({ photoLook = false, trigger }: { photoLook?: boolean; trigger?: (open: boolean, toggle: () => void) => ReactNode }) {
   const s = useSettings();
   // the tiles show each set as it looks in this theme
   const theme = useTheme();
@@ -307,11 +308,14 @@ export function LightingMenu({ photoLook = false }: { photoLook?: boolean }) {
   return (
     <Menu
       width={340}
-      trigger={(open, toggle) => (
-        <button className={`icon-btn ${open ? "active" : ""}`} onClick={toggle} data-tip="Look: lighting, sun, your own lights, quality, grid and edges (L)" aria-label="Lighting, quality, grid and edges">
-          <Icon.Sun />
-        </button>
-      )}
+      trigger={
+        trigger ??
+        ((open, toggle) => (
+          <button className={`icon-btn ${open ? "active" : ""}`} onClick={toggle} data-tip="Look: lighting, sun, your own lights, quality, grid and edges (L)" aria-label="Lighting, quality, grid and edges">
+            <Icon.Sun />
+          </button>
+        ))
+      }
     >
       {() => (
         <div className="lighting-menu">

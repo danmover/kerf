@@ -58,6 +58,13 @@ export function useApiKey() {
   return key ?? (viaAccount ? "account" : null);
 }
 
+/** The same, read once outside React (a key press, the bar's next step). */
+export function apiKeyNow(): string | null {
+  if (useSettings.getState().model.startsWith("gpt-")) return getOpenAIKey() ?? null;
+  const a = useAccount.getState();
+  return getApiKey() ?? (a.status === "signed-in" && !!a.info?.claude?.source ? "account" : null);
+}
+
 export function ChatPanel() {
   const items = useChat((s) => s.items);
   const busy = useChat((s) => s.busy);

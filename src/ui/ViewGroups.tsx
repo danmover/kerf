@@ -5,7 +5,7 @@
 // writes `group:` into the design.
 
 import { AnimatePresence, motion } from "framer-motion";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useDesign } from "../core/engine";
 import { useView, showGroups, soloGroup } from "../app/view";
 import { partGroups } from "../app/partGroups";
@@ -17,17 +17,21 @@ import { Icon } from "./icons";
 import "../styles/view-groups.css";
 
 /** The toolbar's group menu. */
-export function GroupsMenu() {
+/** `trigger` puts the menu on another button (the bar's own). */
+export function GroupsMenu({ trigger }: { trigger?: (open: boolean, toggle: () => void) => ReactNode } = {}) {
   const model = useDesign((s) => s.model);
   const solo = useView((s) => s.soloGroups);
   const groups = useMemo(() => (model ? partGroups(model.parts) : []), [model]);
   return (
     <Menu
-      trigger={(open, toggle) => (
-        <button className={`icon-btn ${open || solo.length ? "active" : ""}`} onClick={toggle} disabled={!model?.parts.length} data-tip="Groups: show one group of parts on its own (G)" aria-label="Groups">
-          <Icon.Layers />
-        </button>
-      )}
+      trigger={
+        trigger ??
+        ((open, toggle) => (
+          <button className={`icon-btn ${open || solo.length ? "active" : ""}`} onClick={toggle} disabled={!model?.parts.length} data-tip="Groups: show one group of parts on its own (G)" aria-label="Groups">
+            <Icon.Layers />
+          </button>
+        ))
+      }
       width={250}
     >
       {(close) => (

@@ -380,6 +380,12 @@ export const Icon = {
       <circle cx="12" cy="10" r="2.3" />
     </I>
   ),
+  /** saved settings: a tool's presets */
+  Bookmark: (p: P) => (
+    <I {...p}>
+      <path d="M7 3.5h10a1 1 0 0 1 1 1V21l-6-4.2L6 21V4.5a1 1 0 0 1 1-1z" />
+    </I>
+  ),
   Chat: (p: P) => (
     <I {...p}>
       <path d="M6 18l-3 3V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2z" />

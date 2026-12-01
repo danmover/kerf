@@ -3,7 +3,7 @@
 /* below the 3D / Drawings switch, which steps down under the toolbar in a narrow view */
 .vg-key {
   left: 12px;
-  top: 100px;
+  top: max(var(--kb-bottom, 100px), 52px);
   width: 260px;
   padding: 8px 10px;
   font-size: 12px;

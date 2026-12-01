@@ -353,10 +353,10 @@
   left: 12px;
   pointer-events: auto;
 }
-/* Too narrow for the switch and a centred toolbar side by side (the drawing
-   toolbar and a touch screen's 3D toolbar run to about 590px): step under it. */
+/* Too narrow for the switch and the drawing toolbar side by side (it runs to about 590px): step under it. Over the
+   3D view the bar moves aside for the switch instead (toolbar/ToolBar.tsx). */
 @container dwg-row (max-width: 880px) {
-  .dwg-switch {
+  .over-sheet .dwg-switch {
     top: 60px;
   }
 }

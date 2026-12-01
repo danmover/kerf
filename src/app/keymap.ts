@@ -4,7 +4,7 @@
 // "f", "shift+2", "mod+1" (mod is Ctrl, or ⌘ on a Mac), "alt+e", "space",
 // "f5", "?". Ctrl+K, Ctrl+S, undo and redo, / and Esc stay where they are.
 
-export type KeyGroup = "General" | "Layouts" | "View" | "Tools";
+export type KeyGroup = "General" | "Layouts" | "View" | "Tools" | "Modelling";
 
 export interface KeyCommand {
   id: string;
@@ -51,6 +51,22 @@ export const KEY_COMMANDS: KeyCommand[] = [
   { id: "box", label: "Box select: dragging draws a box instead of turning the view", group: "Tools", keys: ["b"] },
   { id: "handles", label: "Drag handles on a selected part: pull its sizes, slide it along X, Y or Z", group: "Tools", keys: ["h"] },
   { id: "radial", label: "Radial menu: hold over the 3D view, flick toward an action and let go", group: "Tools", keys: ["z"] },
+  // the modelling tools on the bar (app/toolbar.ts), each with a key of its own
+  { id: "tool.sketch", label: "New sketch on a face or a plane", group: "Modelling", keys: ["k"] },
+  { id: "tool.box", label: "Box", group: "Modelling", keys: ["shift+b"] },
+  { id: "tool.cylinder", label: "Cylinder", group: "Modelling", keys: ["shift+c"] },
+  { id: "tool.hole", label: "Hole", group: "Modelling", keys: ["o"] },
+  { id: "tool.fillet", label: "Fillet", group: "Modelling", keys: ["shift+f"] },
+  { id: "tool.chamfer", label: "Chamfer", group: "Modelling", keys: ["shift+e"] },
+  { id: "tool.shell", label: "Shell", group: "Modelling", keys: ["u"] },
+  { id: "tool.move", label: "Move", group: "Modelling", keys: ["shift+m"] },
+  { id: "tool.rotate", label: "Turn", group: "Modelling", keys: ["shift+t"] },
+  { id: "tool.copy", label: "Copy", group: "Modelling", keys: ["shift+d"] },
+  { id: "tool.pattern", label: "Pattern", group: "Modelling", keys: ["shift+p"] },
+  { id: "tool.mirror", label: "Mirror", group: "Modelling", keys: ["shift+i"] },
+  { id: "tool.subtract", label: "Cut out", group: "Modelling", keys: ["shift+x"] },
+  { id: "tool.delete", label: "Delete the selected parts (shown first; Enter deletes)", group: "Modelling", keys: ["delete"] },
+  { id: "tool.mate", label: "Mate two parts", group: "Modelling", keys: ["j"] },
 ];
 
 const BY_ID = new Map(KEY_COMMANDS.map((c) => [c.id, c]));

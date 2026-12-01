@@ -166,7 +166,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     const onDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
       const t = e.target as HTMLElement;
-      if (t.closest(".sk-ui, .vp-toolbar, .vp-float, input, button")) return;
+      if (t.closest(".sk-ui, .kb, .kb-card, .vp-float, input, button")) return;
       e.stopPropagation();
       e.preventDefault();
       host.setPointerCapture?.(e.pointerId);
@@ -184,7 +184,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     const onCancel = () => pointerCancel();
     const onDbl = (e: MouseEvent) => {
       const t = e.target as HTMLElement;
-      if (t.closest(".sk-ui, .vp-toolbar, .vp-float")) return;
+      if (t.closest(".sk-ui, .kb, .kb-card, .vp-float")) return;
       e.stopPropagation();
       const { draft } = state.current;
       if (draft?.t === "line") setDraft(null);

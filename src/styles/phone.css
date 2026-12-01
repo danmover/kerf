@@ -141,27 +141,8 @@
 }
 
 /* the 3D view's floating controls fit a narrow screen */
-.app.phone .vp-toolbar {
-  max-width: calc(100% - 12px);
-  overflow-x: auto;
-  scrollbar-width: none;
-  top: 6px;
-}
 .app.phone .vp-selection {
   display: none;
-}
-/* the toolbar scrolls on a phone: lighting and photoreal move up beside the camera buttons so they stay on screen */
-.app.phone .vp-toolbar > * {
-  order: 1;
-}
-.app.phone .vp-toolbar > .vp-cam,
-.app.phone .vp-toolbar > .vp-look {
-  order: 0;
-}
-.app.phone .vp-look {
-  margin-left: 3px;
-  padding-left: 5px;
-  border-left: 1px solid var(--line-2);
 }
 /* the stats line has the bottom corner on a phone: the photoreal pill goes under the toolbar */
 .app.phone .vp-photo {

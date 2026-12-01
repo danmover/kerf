@@ -45,7 +45,7 @@ export function DrawingSwitch() {
   const in3d = !open && !app;
   return (
     // the row measures the centre's width, so the switch can step below a toolbar it would cover
-    <div className="dwg-switch-row">
+    <div className={`dwg-switch-row ${in3d ? "" : "over-sheet"}`}>
       <div className="dwg-switch segmented" role="tablist" aria-label="Centre view">
         <button
           className={in3d ? "active" : ""}

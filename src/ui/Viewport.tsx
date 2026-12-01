@@ -12,7 +12,7 @@ import { turns, type Motion } from "../core/model";
 import { findHolds, prepareHolds } from "../core/holds";
 import { ropeParts } from "../core/ropeChecks";
 import { planExplode } from "../core/explode";
-import { useView, requestCamera, revealSpan, select, type ViewPreset } from "../app/view";
+import { useView, revealSpan, select } from "../app/view";
 import { useSettings, updateSettings } from "../app/settings";
 import { useReduceMotion } from "../app/motion";
 import { useChat } from "../ai/chat";
@@ -23,24 +23,24 @@ import { registerViewport, viewport } from "../app/viewportApi";
 import { openFind } from "../app/ui";
 import { Icon } from "./icons";
 import { desktop } from "../app/desktop";
-import { Menu, MenuItem } from "./common";
 import { fmtNum } from "../lang/values";
 import { weigher } from "../core/weights";
 import { useChatDraft } from "./chatDraft";
-import { LightingMenu } from "./LightingMenu";
 import { MaterialButton } from "./MaterialPicker";
 import { MaterialCompareHost } from "./materials/CompareOverlay";
 import { SpotChat } from "./SpotChat";
 import { ModelTools, useModelTool } from "./ModelTools";
+import { ToolBar } from "./toolbar/ToolBar";
+import { setMode } from "../app/toolbar";
 import { FrameDialog } from "./FrameDialog";
 import { CamLayer } from "./CamPanel";
 import { SheetLayer } from "./SheetPanel";
-import { Markup, toggleMarkup, useMarkup } from "./Markup";
+import { Markup, toggleMarkup } from "./Markup";
 import { openSpot, closeSpot, useSpot } from "../app/spot";
 import { useGap, type Gap } from "./useGap";
 import { ImportFacts } from "./ImportsPanel";
 import { SketchLayer } from "./sketch/SketchPanels";
-import { enterSketch, exitSketch, startPicking, useSketch } from "./sketch/session";
+import { enterSketch, startPicking, useSketch } from "./sketch/session";
 import { T } from "./sketch/glyphs";
 import { ResultsLayer } from "./ResultsLayer";
 import { afterReset } from "./viewport/resetGuard";
@@ -49,8 +49,8 @@ import { showAirflow, useAirflow } from "../analysis/aeroRuntime";
 import { showFlow, useFlow } from "../analysis/flowRuntime";
 import { AirflowLayer } from "./AirflowLayer";
 import { FlowLayer } from "./FlowLayer";
-import { MeasureButton, MeasureTool, measuring } from "./viewport/MeasureTool";
-import { PickFilterMenu, PickLayer } from "./viewport/PickLayer";
+import { MeasureTool, measuring } from "./viewport/MeasureTool";
+import { PickLayer } from "./viewport/PickLayer";
 import { HandlesLayer } from "./viewport/HandlesLayer";
 import { RoundLayer } from "./viewport/RoundLayer";
 import { ToolLayer } from "./viewport/ToolLayer";
@@ -60,7 +60,7 @@ import { FindingPin } from "./viewport/FindingPin";
 import { usePicks } from "../app/picks";
 import { SimLayer } from "./sim/SimLayer";
 import { WiringLayer } from "./WiringLayer";
-import { FitLayer, playFitting, useFitView } from "./FitLayer";
+import { FitLayer, useFitView } from "./FitLayer";
 import { ProposalLayer } from "./ProposalLayer";
 import { BuildFilmBar } from "./BuildFilmBar";
 import { OutsideStrip } from "./OutsideWork";
@@ -70,17 +70,15 @@ import { startSpaceMouse } from "./viewport/spaceMouseLink";
 import { RadialMenuHost, useRadial } from "./RadialMenu";
 import { commandOf } from "../app/shortcuts";
 import { useBuildFilm } from "../app/buildFilm";
-import { PmiButton, PmiLayer } from "./PmiLayer";
+import { PmiLayer } from "./PmiLayer";
 import { hasFitting } from "../analysis/fitting";
-import { toggleWiring, useWiringView } from "./wiringView";
 import { LetGoCard, LetGoLayer } from "./LetGoLayer";
-import { toggleLetGo, useLetGo } from "./letGoView";
 import { BoardDecorator } from "./viewport/boards/decorate";
 import { Decorators, PartDetailDecorator } from "./viewport/parts/decorate";
 import { DecalDecorator } from "./viewport/parts/decals";
 import { useProject } from "../app/project";
 import { soloHidden } from "../app/partGroups";
-import { GroupButton, GroupsKey, GroupsMenu } from "./ViewGroups";
+import { GroupButton, GroupsKey } from "./ViewGroups";
 import { LayerBoundary } from "./ErrorBoundary";
 import { kernel } from "../kernel/client";
 import { during } from "../app/stalls";
@@ -175,7 +173,6 @@ export function Viewport() {
   }, [measureHost]);
   const picking = usePicks((s) => s.picks.length > 0);
   const [photo, setPhoto] = useState<PhotoStatus>({ state: "off", samples: 0, max: 0 });
-  const wiring = useWiringView((s) => s.on);
   const hasWires = !!model?.machine && model.machine.wires.length + model.machine.nets.length > 0;
 
   useEffect(() => {
@@ -473,7 +470,7 @@ export function Viewport() {
       const over = document.elementFromPoint(at.x, at.y);
       // over the 3D view itself (its drawing, or labels drawn on it), not over a panel, bar or button on it
       if (!api || !over || !api.canvas().closest(".viewport")?.contains(over)) return;
-      if (over.closest("button, input, textarea, select, [role='dialog'], [role='menu'], [role='toolbar'], .vp-float, .vp-toolbar")) return;
+      if (over.closest("button, input, textarea, select, [role='dialog'], [role='menu'], [role='toolbar'], .vp-float, .kb, .kb-card")) return;
       e.preventDefault();
       closeSpot();
       openViewportRadial(api.hitAt(at.x, at.y), at.x, at.y, "key", e.key);
@@ -537,8 +534,6 @@ export function Viewport() {
     else ctl.current?.fit(r.preset === "fit" ? "current" : r.preset);
   }, [view.cameraRequest]);
 
-  const hasMotion = !!model?.parts.some((p) => turns(p.motion));
-  const lettingGo = useLetGo((s) => s.on);
   const canFit = useMemo(() => !!model && hasFitting(model), [model]);
   const fitting = useFitView((f) => f.on);
   // the photoreal look hides the grid and CAD edges while it runs
@@ -547,8 +542,7 @@ export function Viewport() {
   const selectedParts = useMemo(() => (model ? model.parts.filter((p) => view.selected.includes(p.id)) : []), [model, view.selected]);
   const empty = model && model.parts.length === 0 && kernelStatus === "ready";
   const spotOpen = useSpot((s) => s.spot !== null);
-  const toolOpen = useModelTool((s) => !!s.tool) && settings.advanced;
-  const marking = useMarkup((s) => s.on);
+  const toolOpen = useModelTool((s) => !!s.tool);
   // a sketch takes the pointer, so the spot chat and view markup close while it lasts
   useEffect(() => {
     if (!sketching) return;
@@ -563,101 +557,14 @@ export function Viewport() {
       {hold && <div key={hold.n} className="vp-hold" style={{ left: hold.x, top: hold.y }} aria-hidden="true" />}
       {scene && <ViewCube scene={scene} />}
 
-      <div className="vp-toolbar" role="toolbar" aria-label="View controls">
-        {/* modelling it yourself comes first and is labelled, so it isn't lost among the view switches */}
-        <div className="vp-make">
-          <button className={`vp-lbtn ${settings.advanced ? "active" : ""}`} onClick={() => updateSettings({ advanced: !settings.advanced })} data-tip="Modelling tools: box, cylinder, hole, fillet, chamfer, shell, move, pattern, mirror, cut out. Model it yourself; Claude is optional" aria-label="Modelling tools" aria-pressed={settings.advanced}>
-            <Icon.Tools size={15} />
-            <span>Tools</span>
-          </button>
-          <button className={`vp-lbtn ${sketching ? "active" : ""}`} onClick={() => (sketching ? exitSketch() : startPicking())} data-tip={sketching ? "Leave the sketch" : "New sketch: draw a profile on a face or plane, then extrude or revolve it"} aria-label="Sketch" aria-pressed={sketching}>
-            <T.Sketch size={15} />
-            <span>Sketch</span>
-          </button>
-          <button className={`icon-btn ${marking ? "active" : ""}`} disabled={sketching} onClick={() => toggleMarkup()} data-tip={sketching ? "Leave the sketch to draw on the view" : "Draw on the view for Claude (M)"} aria-label="Draw on the view for Claude">
-            <Icon.Edit />
-          </button>
-        </div>
-        <div className="sep" />
-        <Menu
-          className="vp-cam"
-          trigger={(open, toggle) => (
-            <button className={`icon-btn ${open ? "active" : ""}`} onClick={toggle} data-tip="Camera view" aria-label="Camera view">
-              <Icon.Cube />
-            </button>
-          )}
-          width={190}
-        >
-          {(close) => (
-            <>
-              <div className="menu-label">Camera</div>
-              {(["iso", "front", "back", "left", "right", "top", "bottom"] as ViewPreset[]).map((p) => (
-                <MenuItem
-                  key={p}
-                  onClick={() => {
-                    requestCamera(p);
-                    close();
-                  }}
-                  hint={{ iso: "1", front: "2", back: "⇧2", left: "⇧3", right: "3", top: "4", bottom: "⇧4" }[p]}
-                >
-                  {p[0].toUpperCase() + p.slice(1)}
-                </MenuItem>
-              ))}
-            </>
-          )}
-        </Menu>
-        <button className="icon-btn vp-cam" onClick={() => requestCamera("fit")} data-tip="Fit to view (F)" aria-label="Fit to view">
-          <Icon.Fit />
-        </button>
-        <div className="sep" />
-        <button className={`icon-btn ${view.section.on ? "active" : ""}`} onClick={() => useView.setState({ section: { ...view.section, on: !view.section.on } })} data-tip="Section view (S)" aria-label="Section view">
-          <Icon.Scissors />
-        </button>
-        <button className={`icon-btn ${view.explode > 0 ? "active" : ""}`} onClick={() => useView.setState({ explode: view.explode > 0 ? 0 : 1 })} data-tip="Exploded view (E)" aria-label="Exploded view">
-          <Icon.Explode />
-        </button>
-        <button className={`icon-btn ${view.xray ? "active" : ""}`} onClick={() => useView.setState({ xray: !view.xray })} data-tip="X-ray (X)" aria-label="X-ray">
-          <Icon.Xray />
-        </button>
-        <button className={`icon-btn ${view.isolate ? "active" : ""}`} disabled={!view.selected.length && !view.isolate} onClick={() => useView.setState({ isolate: !view.isolate })} data-tip="Isolate selection (I)" aria-label="Isolate selection">
-          <Icon.Target />
-        </button>
-        <GroupsMenu />
-        <PickFilterMenu />
-        <MeasureButton />
-        <PmiButton />
-        {hasWires && (
-          <button className={`icon-btn ${wiring ? "active" : ""}`} onClick={() => toggleWiring()} data-tip="Wiring: every cable and plug (W)" aria-label="Wiring" aria-pressed={wiring}>
-            <Icon.Plug />
-          </button>
-        )}
-        {canFit && (
-          <button className={`icon-btn ${fitting ? "active" : ""}`} onClick={() => (fitting ? useFitView.setState({ on: false }) : playFitting())} data-tip="How it goes on and what keeps it there" aria-label="How it goes on" aria-pressed={fitting}>
-            <Icon.Assemble />
-          </button>
-        )}
-        <div className="sep" />
-        <button className={`icon-btn ${view.playing ? "active" : ""}`} disabled={!hasMotion} onClick={() => useView.setState({ playing: !view.playing })} data-tip={hasMotion ? "Run the mechanism (Space)" : "Nothing in this design moves"} aria-label="Run the mechanism">
-          {view.playing ? <Icon.Pause /> : <Icon.Play />}
-        </button>
-        <button className={`icon-btn ${lettingGo ? "active" : ""}`} disabled={!visibleParts} onClick={() => toggleLetGo()} data-tip="Let go: gravity on, hands off. Whatever is not held falls (Shift+Space)" aria-label="Let go" aria-pressed={lettingGo}>
-          <Icon.Drop />
-        </button>
-        <div className="sep" />
-        <div className="vp-look">
-          <LightingMenu photoLook={photoLook} />
-          <button className={`icon-btn vp-photo-btn ${settings.photoreal ? "active" : ""}`} onClick={() => updateSettings({ photoreal: !settings.photoreal })} data-tip="Photoreal view (P)" aria-label="Photoreal view" aria-pressed={settings.photoreal}>
-            <Icon.Aperture />
-          </button>
-        </div>
-        <button className={`icon-btn ${view.turntable ? "active" : ""}`} disabled={!visibleParts} onClick={() => useView.setState({ turntable: !view.turntable })} data-tip="Turntable (T)" aria-label="Turntable">
-          <Icon.Orbit />
-        </button>
-      </div>
+      {/* the bar: modes and their tools, each named with its key (toolbar/ToolBar.tsx) */}
+      <LayerBoundary label="Tools" retry={model}>
+        <ToolBar photoLook={photoLook} />
+      </LayerBoundary>
 
       <AnimatePresence>
         {(view.section.on || view.explode > 0 || view.playing) && (
-          <motion.div className="vp-float" style={{ left: "50%", top: 54, x: "-50%", width: 300 }} initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}>
+          <motion.div className="vp-float" style={{ left: "50%", top: "var(--kb-bottom, 56px)", x: "-50%", width: 300 }} initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}>
             <div className="col" style={{ gap: 10 }}>
               {view.section.on && (
                 <div>
@@ -782,7 +689,7 @@ export function Viewport() {
       </LayerBoundary>
 
       <LayerBoundary label="Modelling tools" retry={model}>
-        {settings.advanced && !inSketch && <ModelTools host={mount} />}
+        {!inSketch && <ModelTools host={mount} />}
       </LayerBoundary>
       <FrameDialog />
       <SpotChat />
@@ -810,7 +717,7 @@ export function Viewport() {
               <button className="btn sm" onClick={() => startPicking()}>
                 <T.Sketch size={13} /> Sketch
               </button>
-              <button className="btn sm" onClick={() => updateSettings({ advanced: true })}>
+              <button className="btn sm" onClick={() => setMode("design")} data-tip="The modelling tools are on the bar above: box, cylinder, hole, fillet and the rest">
                 <Icon.Tools size={13} /> Tools
               </button>
               <button className="btn sm ghost" onClick={openFind}>

@@ -2,7 +2,7 @@
 
 .wr-card {
   right: 12px;
-  top: 56px;
+  top: var(--kb-bottom, 56px);
   width: 290px;
   font-size: 12px;
 }

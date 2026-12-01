@@ -79,7 +79,8 @@ describe("key presses", () => {
   });
 
   it("keeps only sound keys from storage", () => {
-    expect(cleanKeys({ fit: ["j"], nosuch: ["k"], xray: ["mod+k", "shift+mod+1", 7, "x"], measure: ["j"] })).toEqual({ fit: ["j"], measure: [] });
+    // (J is Mate's own key, so it comes off Mate)
+    expect(cleanKeys({ fit: ["j"], nosuch: ["k"], xray: ["mod+k", "shift+mod+1", 7, "x"], measure: ["j"] })).toEqual({ fit: ["j"], measure: [], "tool.mate": [] });
     // a key someone moved is off the command it started on
     expect(cleanKeys({ measure: ["f"] })).toEqual({ measure: ["f"], fit: [] });
     expect(cleanKeys("nonsense")).toEqual({});

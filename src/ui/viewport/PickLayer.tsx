@@ -12,7 +12,7 @@
 // selectors it can use.
 
 import { AnimatePresence, motion } from "framer-motion";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import * as THREE from "three";
 import { create } from "zustand";
 import { facesFor, meshes, useDesign } from "../../core/engine";
@@ -89,7 +89,8 @@ export function FilterIcon({ filter, box, size = 16 }: { filter: PickFilter; box
 
 // ---------- the toolbar menu ----------
 
-export function PickFilterMenu() {
+/** `trigger` puts the menu on another button (the bar's own). */
+export function PickFilterMenu({ trigger }: { trigger?: (open: boolean, toggle: () => void) => ReactNode } = {}) {
   const filter = usePicks((s) => s.filter);
   const box = usePicks((s) => s.box);
   const picks = usePicks((s) => s.picks);
@@ -102,11 +103,14 @@ export function PickFilterMenu() {
     <Menu
       className="vp-pick"
       width={262}
-      trigger={(open, toggle) => (
-        <button className={`icon-btn ${open || filter !== "part" || box ? "active" : ""}`} onClick={toggle} data-tip={`Click picks ${FILTER_WORD[filter]}${box ? "; dragging draws a box" : ""} (Q to change, B for box select)`} aria-label="Selection filter">
-          <FilterIcon filter={filter} box={box} />
-        </button>
-      )}
+      trigger={
+        trigger ??
+        ((open, toggle) => (
+          <button className={`icon-btn ${open || filter !== "part" || box ? "active" : ""}`} onClick={toggle} data-tip={`Click picks ${FILTER_WORD[filter]}${box ? "; dragging draws a box" : ""} (Q to change, B for box select)`} aria-label="Selection filter">
+            <FilterIcon filter={filter} box={box} />
+          </button>
+        ))
+      }
     >
       {(close) => (
         <>

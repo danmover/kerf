@@ -230,20 +230,20 @@ const SKETCH: Lesson = {
     },
     {
       title: "Draw an outline",
-      body: "Pick the rectangle on the tool palette at the left (or press R), click one corner and then the other. Any closed outline works: lines that meet, a circle, a slot.",
-      target: ".sk-tools",
+      body: "Pick Rectangle on the bar at the top (or press R), click one corner and then the other. Any closed outline works: lines that meet, a circle, a slot.",
+      target: ".kb-row",
       done: (s) => !!s.model?.sketches.some((k) => k.profile.regions.length > 0),
     },
     {
       title: "Give it a size",
-      body: "Pick the dimension tool (D), click an edge, and type a length such as 60. Sizes make a sketch exact; the header says how many ways it can still move.",
-      target: ".sk-tools",
+      body: "Pick Dimension on the bar (D), click an edge, and type a length such as 60. Sizes make a sketch exact; the header says how many ways it can still move.",
+      target: ".kb-row",
       done: (s) => !!s.model?.sketches.some((k) => k.constraints.some((c) => c.value !== undefined)),
     },
     {
       title: "Make it solid",
-      body: "Click Make solid in the sketch's header, pick Extrude, give it a depth such as 10 mm and create it. Then click Done.",
-      target: ".sk-header",
+      body: "Click Extrude on the bar, give it a depth such as 10 mm and create it. Then click Finish (or press Enter).",
+      target: ".kb-row",
       done: (s) => !!s.model?.sketches.some((k) => k.usedBy.length > 0),
     },
     {

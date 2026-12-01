@@ -10,6 +10,7 @@
 // front, or its window focused.
 
 import { create } from "zustand";
+import { DEFAULT_BAR, cleanBar, type BarSetup } from "./toolbar";
 import { useView } from "./view";
 
 export type Area = "left" | "bottom" | "right";
@@ -37,6 +38,8 @@ export interface TaskLayout {
   sizes: { left: number; right: number; dock: number };
   /** floating panels, back to front */
   stack: string[];
+  /** the bar over the 3D view as the person set it out for this task (app/toolbar.ts) */
+  bar: BarSetup;
 }
 
 export const TASKS: { id: TaskId; label: string; detail: string }[] = [
@@ -76,7 +79,7 @@ export function floating(l: TaskLayout): string[] {
 }
 
 export function preset(task: TaskId): TaskLayout {
-  const base: TaskLayout = { moved: {}, spots: {}, shown: { left: "structure", bottom: "overview", right: "chat" }, dockOpen: true, sizes: { ...DEFAULT_SIZES }, stack: [] };
+  const base: TaskLayout = { moved: {}, spots: {}, shown: { left: "structure", bottom: "overview", right: "chat" }, dockOpen: true, sizes: { ...DEFAULT_SIZES }, stack: [], bar: cleanBar(DEFAULT_BAR) };
   switch (task) {
     case "model":
       return base;
@@ -118,6 +121,7 @@ export function cleanLayout(raw: unknown, task: TaskId): TaskLayout {
       dock: clamp(Number(sz.dock) || p.sizes.dock, SIZE_LIMITS.dock),
     },
     stack: Array.isArray(r.stack) ? r.stack.filter((id): id is string => typeof id === "string" && moved[id] === "float") : [],
+    bar: cleanBar(r.bar),
   };
 }
 
@@ -207,6 +211,11 @@ function change(fn: (l: TaskLayout) => TaskLayout) {
   const s = usePanels.getState();
   usePanels.setState({ layouts: { ...s.layouts, [s.task]: fn(s.layouts[s.task]) } });
   save();
+}
+
+/** Sets out the bar over the 3D view for the task on now. */
+export function setBar(fn: (b: BarSetup) => BarSetup) {
+  change((l) => ({ ...l, bar: cleanBar(fn(l.bar)) }));
 }
 
 /** Puts a panel somewhere: an area (as its shown tab), floating, or a window of its own. */

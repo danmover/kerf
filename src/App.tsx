@@ -41,6 +41,8 @@ import { startSync } from "./cloud/sync";
 import { toggleMarkup } from "./ui/Markup";
 import { toggleWiring } from "./ui/wiringView";
 import { toggleLetGo } from "./ui/letGoView";
+import { runBarTool } from "./app/toolbar";
+import { useSketch } from "./ui/sketch/session";
 import { startMaterialChecks } from "./materials/runtime";
 import { startAssemblyChecks } from "./mfg/dfaRuntime";
 import { startHeatAndWearChecks } from "./machine/runtime";
@@ -205,6 +207,16 @@ function useShortcuts() {
       if (cmd.startsWith("layout.")) {
         e.preventDefault();
         return setTask(cmd.slice("layout.".length) as TaskId);
+      }
+      // the modelling tools, as their buttons on the bar over the view run them (a sketch has keys of its own)
+      if (cmd.startsWith("tool.")) {
+        const sk = useSketch.getState();
+        if (sk.active || sk.picking) return;
+        const id = cmd === "tool.sketch" ? "sketch.new" : cmd.slice("tool.".length);
+        if (id === "delete" && !v.selected.length) return;
+        e.preventDefault();
+        runBarTool(id);
+        return;
       }
       switch (cmd) {
         case "shortcuts":

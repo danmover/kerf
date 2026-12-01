@@ -5,7 +5,7 @@
 import { create } from "zustand";
 import type { Model } from "../core/model";
 import type { EdgePreset, QuickCommand } from "../core/quickCommands";
-import { updateSettings } from "./settings";
+import { setMode } from "./toolbar";
 import type { SpotRef } from "./spot";
 
 export type ToolId = "box" | "cylinder" | "hole" | "fillet" | "chamfer" | "shell" | "move" | "rotate" | "copy" | "pattern" | "mirror" | "subtract" | "delete";
@@ -86,9 +86,9 @@ export interface ModelToolState {
  */
 export const useModelTool = create<ModelToolState>(() => ({ tool: null, spot: null, form: TOOL_START }));
 
-/** Show the modelling tools with one of them open, working at a spot when one is given. */
+/** Open one of the modelling tools, working at a spot when one is given; the bar over the view shows it in Design. */
 export function openModelTool(tool: ToolId, spot: SpotRef | null = null) {
-  updateSettings({ advanced: true });
+  setMode("design");
   useModelTool.setState({ tool, spot });
 }
 

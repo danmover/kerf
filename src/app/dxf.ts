@@ -70,7 +70,7 @@ async function statementsFor(file: File, taken: Set<string>, unit?: "mm" | "in")
 
 /**
  * Import DXF drawings as new sketches. With `open` (the default) the last one
- * opens in the sketch editor with Make solid showing. Returns the sketches made.
+ * opens in the sketch editor with its extrude panel open. Returns the sketches made.
  */
 export async function importDxfFiles(files: File[], opts: { open?: boolean } = {}): Promise<string[]> {
   const made: string[] = [];
@@ -88,7 +88,7 @@ export async function importDxfFiles(files: File[], opts: { open?: boolean } = {
         {
           kind: "success",
           title: `Imported ${cleanName(file.name, 60)} as sketch ${r.name}`,
-          detail: `${report(d, st)} Fixed where it was drawn${d.unit ? "" : `, read in ${d.readAs}`}: Make solid extrudes it, and deleting the fix lines lets you drag and dimension it.${d.warnings.length && d.unit ? ` ${d.warnings.join(" ")}` : ""}`,
+          detail: `${report(d, st)} Fixed where it was drawn${d.unit ? "" : `, read in ${d.readAs}`}: Extrude on the bar makes it solid, and deleting the fix lines lets you drag and dimension it.${d.warnings.length && d.unit ? ` ${d.warnings.join(" ")}` : ""}`,
           action: other ? { label: other === "in" ? "Read as inches" : "Read as millimetres", run: () => void rereadDxf(r.name, file, other) } : undefined,
         },
         12000,

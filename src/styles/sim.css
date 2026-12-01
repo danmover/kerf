@@ -674,7 +674,7 @@
 .simv-hud {
   position: absolute;
   left: 12px;
-  top: 54px;
+  top: var(--kb-bottom, 54px);
   z-index: 6;
   width: 236px;
   padding: 10px 12px;

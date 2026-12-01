@@ -579,9 +579,6 @@ function AiSettings() {
         <Row t="Slimmer prompt (trial)" d="Claude starts each chat without the reference for machines, simulations, analyses, drawings and imported STEP files, about 40% of what it rereads at every step, and reads a section when a design needs it. Steps start sooner and cost a little less; the bench below shows whether the designs are as good. Applies from your next chat.">
           <Toggle on={s.leanPrompt} onChange={(v) => updateSettings({ leanPrompt: v })} label="Slimmer prompt" />
         </Row>
-        <Row t="Modelling tools" d="Tools beside the 3D view for modelling it yourself: boxes, cylinders, holes, fillets, chamfers, shells, move, turn, copy and delete. Then “Fix it up” or “Make it buildable” has Claude finish what you modelled. The pencil in the view's toolbar shows and hides them.">
-          <Toggle on={s.advanced} onChange={(v) => updateSettings({ advanced: v })} label="Modelling tools" />
-        </Row>
         <Row t="Show reasoning" d="Shows a summary of the assistant's thinking above each answer, collapsed by default.">
           <Toggle on={s.showThinking} onChange={(v) => updateSettings({ showThinking: v })} label="Show Claude's reasoning" />
         </Row>

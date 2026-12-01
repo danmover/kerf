@@ -69,6 +69,7 @@ import { hasFitting } from "../analysis/fitting";
 import { exitSketch, setTool, startPicking, useSketch } from "./sketch/session";
 import { STEP_ACCEPT } from "./ImportsPanel";
 import { FIX_IT_UP, MAKE_BUILDABLE, openModelTool } from "./ModelTools";
+import { setMode } from "../app/toolbar";
 import { askClaude, REVIEW_ASK } from "./chatDraft";
 import { compareWith, leftStudy, previousVersion, sameWith, stopComparing, useCompare, versionWith, type CompareWith } from "../app/compare";
 import { alternatives } from "../ai/compare";
@@ -328,7 +329,7 @@ export function findItems(ctx: FindContext): FindItem[] {
     // ── modelling ──
     const sketching = useSketch.getState();
     push(
-      { id: "model:tools", group: "Model", title: "Modelling tools", detail: "Box, cylinder, hole, fillet, chamfer, shell, move, turn, copy, pattern, mirror, cut out: model it yourself, with or without Claude", keywords: "advanced manual direct edit extrude cad tools hand without ai offline", icon: <Icon.Wrench size={14} />, tag: s.advanced ? "on" : undefined, run: () => updateSettings({ advanced: !s.advanced }) },
+      { id: "model:tools", group: "Model", title: "Modelling tools", detail: "Box, cylinder, hole, fillet, chamfer, shell, move, turn, copy, pattern, mirror, cut out: the Design mode of the bar over the view. Model it yourself, with or without Claude", keywords: "advanced manual direct edit extrude cad tools hand without ai offline toolbar design mode", icon: <Icon.Wrench size={14} />, run: () => setMode("design") },
       { id: "model:pattern", group: "Model", title: "Pattern parts", detail: "Copies of the selected parts in a row or round an axis (a hole or boss inside a part: the feature tree)", keywords: "pattern array linear circular polar repeat copies rectangular radial duplicate", icon: <Icon.Pattern size={14} />, run: () => openModelTool("pattern") },
       { id: "model:mirror", group: "Model", title: "Mirror a part", detail: "The other hand of a part, linked so it follows every change", keywords: "mirror symmetric symmetry flip reflect opposite left right hand", icon: <Icon.Mirror size={14} />, run: () => openModelTool("mirror") },
       { id: "model:subtract", group: "Model", title: "Cut one part out of another", detail: "A pocket or opening exactly where another part sits, linked to it", keywords: "subtract boolean combine difference cut out pocket cavity recess negative", icon: <Icon.Subtract size={14} />, run: () => openModelTool("subtract") },

@@ -3,13 +3,17 @@
 // "fillet 2" in the chat (see core/quickCommands), so every change is one
 // ordinary, undoable edit to the design's text. Click the model to pick the
 // spot a tool works on. When the shape is roughly right, "Fix it up" and
-// "Make it buildable" hand it to Claude to finish properly.
+// "Make it buildable" hand it to Claude to finish properly. Every tool's panel is
+// the same: its fields take a number or a sum (w/2 + 3) and drag by their names,
+// its settings can be saved and used again, and Claude can be asked to do what
+// the tool can't.
 
 import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { sendMessage, useChat } from "../ai/chat";
 import { useAgents, isLive } from "../agents/progress";
 import { useDesign } from "../core/engine";
+import type { EvalParam } from "../core/model";
 import { describeQuick } from "../core/quickCommands";
 import { runQuick, runQuickCommand, type QuickOutcome } from "../app/quickRun";
 import { realSource, undo } from "../app/project";
@@ -17,14 +21,17 @@ import type { SpotRef } from "../app/spot";
 import { useView } from "../app/view";
 import { PICKS, TOOLS, commandFor, cutFor, setToolForm, useModelTool, type ToolForm, type ToolId } from "../app/modelTool";
 import { restToolPreview, toolActions, useToolShown } from "../app/toolTrial";
+import { PRESET_KEYS, presetOf, removePreset, savePreset, useToolPresets, type ToolPreset } from "../app/toolPresets";
+import { evalTyped } from "../app/handleMath";
 import { viewport } from "../app/viewportApi";
 import { fmtNum } from "../lang/values";
 import { useApiKey } from "./ChatPanel";
+import { Menu, MenuItem } from "./common";
 import { Icon } from "./icons";
 
 export { openModelTool, useModelTool, type ToolId } from "../app/modelTool";
 
-/** Each tool's picture on the toolbar (the tools themselves are listed in app/modelTool.ts). */
+/** Each tool's picture, at the head of its panel (the bar over the view has the same, toolbar/barTools.tsx). */
 const ICONS: Record<ToolId, (p: { size?: number }) => ReactNode> = {
   box: (p) => <Icon.Box {...p} />,
   cylinder: (p) => <Icon.Cylinder {...p} />,
@@ -74,6 +81,9 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
   const working = busy || building;
   const pin = useRef<HTMLDivElement>(null);
   const set = <K extends keyof ToolForm>(k: K, v: ToolForm[K]) => setToolForm({ [k]: v } as Partial<ToolForm>);
+  const params = useDesign((s) => s.model?.params);
+  // what a field's sum can name: the tool's own sizes and the design's number parameters
+  const names = useMemo(() => fieldNames(tool, form, params), [tool, form, params]);
 
   const picking = tool ? PICKS[tool] : undefined;
 
@@ -121,6 +131,11 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
   useEffect(() => {
     if (pick && !model?.parts.some((p) => p.id === pick.partId)) setPick(null);
   }, [model, pick]);
+  // the tools open from the bar over the view (toolbar/ToolBar.tsx): a tool opened afresh has nothing to report yet
+  useEffect(() => {
+    setWhy(null);
+    setDone(null);
+  }, [tool]);
   useEffect(() => {
     if (!tool) return;
     const onKey = (e: KeyboardEvent) => {
@@ -168,6 +183,16 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
     if (!c) return;
     report(runQuickCommand(c, pick));
   };
+  // the tool can't do it: Claude is told what was tried, where, and why it didn't work, and does it another way
+  const askClaude = (because: string) => {
+    if (!tool) return;
+    const label = TOOLS.find((t) => t.id === tool)!.label;
+    const c = command(tool);
+    const what = c ? `“${describeQuick(c)}”` : `the ${label.toLowerCase()} tool`;
+    const where = targetText ? ` on ${targetText}` : "";
+    void sendMessage(`I tried ${what}${where} with the ${label} tool, but ${because.replace(/\.$/, "")}. Do what I was after another way that works, keeping the rest of the design as it is, and tell me what you did differently.`, { spot: pick ?? undefined, design: true });
+    setWhy(null);
+  };
   // Enter on the model, or a handle let go with Enter, applies the tool as the button does
   const applyRef = useRef(apply);
   applyRef.current = apply;
@@ -199,41 +224,13 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
           <span className="dot" />
         </div>
       )}
-      <div className="mt-bar" role="toolbar" aria-label="Modelling tools" onPointerDown={(e) => e.stopPropagation()}>
-        {TOOLS.map((t) => (
-          <button
-            key={t.id}
-            className={`icon-btn ${tool === t.id ? "active" : ""}`}
-            aria-pressed={tool === t.id}
-            aria-label={t.label}
-            data-tip={t.hint}
-            data-tip-pos="right"
-            onClick={() => {
-              setTool(tool === t.id ? null : t.id);
-              setWhy(null);
-              setDone(null);
-              // a copy goes beside the original unless an offset is given; a move needs one
-              if (t.id === "copy") setToolForm({ dx: 0, dy: 0, dz: 0 });
-              if (t.id === "move" && !(form.dx || form.dy || form.dz)) setToolForm({ dz: 10 });
-            }}
-          >
-            {ICONS[t.id]({ size: 16 })}
-          </button>
-        ))}
-        <div className="mt-sep" />
-        <button className="icon-btn" disabled={!hasKey || working || !model?.parts.length} aria-label="Fix it up" data-tip={hasKey ? "Fix it up: Claude makes what you modelled fit, hold together and pass the checks, keeping your shapes" : "Add a Claude key in Settings to use this"} data-tip-pos="right" onClick={() => void sendMessage(FIX_IT_UP, { design: true })}>
-          <Icon.Wand size={16} />
-        </button>
-        <button className="icon-btn" disabled={!hasKey || working || !model?.parts.length} aria-label="Make it buildable" data-tip={hasKey ? "Make it buildable: real fasteners and fits, processes you have, wiring, assembly order and a parts list" : "Add a Claude key in Settings to use this"} data-tip-pos="right" onClick={() => void sendMessage(MAKE_BUILDABLE, { design: true })}>
-          <Icon.Wrench size={16} />
-        </button>
-      </div>
-
       <AnimatePresence>
         {tool && (
           <motion.div key="panel" className="vp-float mt-panel" initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -8 }} transition={{ type: "spring", stiffness: 480, damping: 36 }} onPointerDown={(e) => e.stopPropagation()}>
             <div className="mt-head">
+              <span className="mt-head-ico">{ICONS[tool]({ size: 14 })}</span>
               <span className="grow">{TOOLS.find((t) => t.id === tool)!.label}</span>
+              {PRESET_KEYS[tool] && <PresetMenu tool={tool} form={form} suggested={preview ? describeQuick(preview) : TOOLS.find((t) => t.id === tool)!.label} />}
               <button className="icon-btn sm" onClick={() => setTool(null)} aria-label="Close" data-tip="Close (Esc)">
                 <Icon.X size={12} />
               </button>
@@ -251,7 +248,7 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
               )}
             </div>
 
-            <ToolFields tool={tool} form={form} set={set} pick={pick} others={others} cutTool={cutTool} />
+            <ToolFields tool={tool} form={form} set={set} pick={pick} others={others} cutTool={cutTool} names={names} />
 
             <div className="row" style={{ gap: 6, marginTop: 10 }}>
               <button className={`btn sm ${tool === "delete" ? "danger" : "primary"}`} disabled={!preview || needsPick || !!needsTarget || working} onClick={apply} style={{ flex: 1 }}>
@@ -281,9 +278,15 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
                     </button>
                   </div>
                 )}
+                {hasKey && <AskClaude disabled={working} onClick={() => askClaude(shown.state === "failed" ? `it doesn't build: ${shown.why ?? "the shape fails"}` : (shown.why ?? "the tool can't do it here"))} />}
               </div>
             )}
-            {why && <div className="mt-msg warn">{why}</div>}
+            {why && (
+              <div className="mt-msg warn">
+                {why}
+                {hasKey && tool !== "delete" && <AskClaude disabled={working} onClick={() => askClaude(why)} />}
+              </div>
+            )}
             {done && done.after === source && (
               <div className={`mt-msg ${done.failed ? "fail" : "ok"}`}>
                 <div className="row" style={{ gap: 6 }}>
@@ -333,25 +336,226 @@ function faceWord(n: [number, number, number]) {
   return `${words[`${i}${n[i] > 0 ? "+" : "-"}`]} face`;
 }
 
-function Num({ label, value, onChange, unit = "mm", step = 0.5 }: { label: string; value: number; onChange: (v: number) => void; unit?: string; step?: number }) {
+/**
+ * What a field's sum can name (w/2 + 3): the design's number parameters, and the tool's sizes by their fields' names.
+ */
+function fieldNames(tool: ToolId | null, f: ToolForm, params: readonly EvalParam[] | undefined): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const p of params ?? []) if (typeof p.value === "number" && Number.isFinite(p.value)) out[p.name] = p.value;
+  const own: Partial<Record<ToolId, Record<string, number>>> = {
+    box: { w: f.w, d: f.d, h: f.h },
+    cylinder: { d: f.cd, h: f.ch },
+    hole: { d: f.holeD, depth: f.depth },
+    fillet: { r: f.r, r2: f.r2 },
+    chamfer: { size: f.r },
+    shell: { wall: f.t },
+    move: { x: f.dx, y: f.dy, z: f.dz },
+    copy: { x: f.dx, y: f.dy, z: f.dz },
+    rotate: { angle: f.angle },
+    pattern: { copies: f.count, apart: f.gap, over: f.spread },
+    mirror: { at: f.mAt },
+  };
+  // the tool's own win over a parameter of the same name, written either way (w or W)
+  for (const [k, v] of Object.entries((tool && own[tool]) || {})) out[k] = out[k.toUpperCase()] = v;
+  return out;
+}
+
+/** Pixels of drag for one step of a field. */
+const DRAG_PX = 4;
+
+/**
+ * A number in a tool's form: typed (a sum such as w/2 + 3 works, naming the tool's sizes and the design's
+ * parameters), dragged by its name, or stepped with the arrow keys; Shift steps finer and Alt coarser, as the
+ * handles in the 3D view do. The model shows each value as it changes, and Escape takes back what was typed.
+ */
+function Num({ label, value, onChange, unit = "mm", step = 0.5, min, int }: { label: string; value: number; onChange: (v: number) => void; unit?: string; step?: number; min?: number; int?: boolean }) {
+  const names = useContext(Names);
   const [text, setText] = useState(fmtNum(value, 3));
-  useEffect(() => setText(fmtNum(value, 3)), [value]);
+  const [bad, setBad] = useState(false);
+  // while typing, a sum is worked out with the values as they were when the field was entered (w/2 halves it once)
+  const typing = useRef<{ names: Record<string, number>; from: number } | null>(null);
+  const drag = useRef<{ x: number; v: number; mod: string; moved: boolean } | null>(null);
+  const dragged = useRef(false);
+  const keep = (v: number) => {
+    const r = int ? Math.round(v) : +v.toFixed(6);
+    return min !== undefined ? Math.max(min, r) : r;
+  };
+  const fit = (v: number, inc = step) => keep(Math.round(v / inc) * inc);
+  const valueOf = (t: string) => {
+    const v = evalTyped(t, typing.current?.names ?? names);
+    return v === null ? null : int ? Math.round(v) : min !== undefined ? Math.max(min, v) : v;
+  };
+  // a value changed elsewhere (a handle dragged, a preset used) shows here, unless it is what the typed sum comes to
+  useEffect(() => {
+    const now = typing.current ? valueOf(text) : null;
+    if (now === null || Math.abs(now - value) > 1e-9) setText(fmtNum(value, 3));
+  }, [value]);
+  useEffect(() => {
+    if (!bad) return;
+    const t = setTimeout(() => setBad(false), 700);
+    return () => clearTimeout(t);
+  }, [bad]);
+  const done = () => {
+    if (!typing.current) return;
+    const v = valueOf(text);
+    if (v === null) setBad(true);
+    else if (Math.abs(v - value) > 1e-9) onChange(v);
+    typing.current = null;
+    setText(fmtNum(v ?? value, 3));
+  };
+  const inc = (e: { shiftKey: boolean; altKey: boolean }) => (int ? 1 : step) * (e.shiftKey && !int ? 0.1 : e.altKey ? 10 : 1);
+  const sum = typing.current && !/^\s*[-+]?(\d+\.?\d*|\.\d+)\s*$/.test(text) ? valueOf(text) : null;
   return (
     <label className="mt-num">
-      <span className="mono">{label}</span>
+      <span
+        className="mono mt-scrub"
+        data-tip="Drag to change it (Shift finer, Alt coarser), or type a sum such as w/2 + 3"
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          drag.current = { x: e.clientX, v: value, mod: `${e.shiftKey}${e.altKey}`, moved: false };
+          dragged.current = false;
+        }}
+        onPointerMove={(e) => {
+          const d = drag.current;
+          if (!d) return;
+          // a change of Shift or Alt mid-drag carries on from where the value is, at the new step
+          const mod = `${e.shiftKey}${e.altKey}`;
+          if (mod !== d.mod) Object.assign(d, { x: e.clientX, v: value, mod });
+          const dx = e.clientX - d.x;
+          if (!d.moved && Math.abs(dx) < 3) return;
+          d.moved = dragged.current = true;
+          const step = inc(e);
+          const v = fit(d.v + Math.round(dx / DRAG_PX) * step, step);
+          if (Math.abs(v - value) > 1e-9) onChange(v);
+        }}
+        onPointerUp={() => (drag.current = null)}
+        onPointerCancel={() => (drag.current = null)}
+        // a drag is not a click on the field's name, which would put the caret in it
+        onClick={(e) => dragged.current && e.preventDefault()}
+      >
+        {label}
+      </span>
       <input
-        className="input mono"
-        type="number"
-        step={step}
+        className={`input mono ${bad ? "bad" : ""}`}
+        spellCheck={false}
+        autoComplete="off"
         value={text}
+        aria-label={label}
+        onFocus={(e) => {
+          typing.current = { names, from: value };
+          e.currentTarget.select();
+        }}
         onChange={(e) => {
+          if (!typing.current) typing.current = { names, from: value };
           setText(e.target.value);
-          const v = parseFloat(e.target.value);
-          if (Number.isFinite(v)) onChange(v);
+          // shown on the model as it is typed, once it comes to a number
+          const v = valueOf(e.target.value);
+          if (v !== null && Math.abs(v - value) > 1e-9) onChange(v);
+        }}
+        onBlur={done}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            done();
+            e.currentTarget.blur();
+          } else if (e.key === "Escape" && typing.current && (text !== fmtNum(typing.current.from, 3) || value !== typing.current.from)) {
+            // the first Escape takes back what was typed; the next closes the tool
+            e.stopPropagation();
+            const from = typing.current.from;
+            typing.current = null;
+            if (from !== value) onChange(from);
+            setText(fmtNum(from, 3));
+            e.currentTarget.blur();
+          } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+            e.preventDefault();
+            // a step from where it is (a drag lands on whole steps instead)
+            const step = inc(e);
+            const v = keep((valueOf(text) ?? value) + (e.key === "ArrowUp" ? step : -step));
+            typing.current = { names, from: typing.current?.from ?? value };
+            setText(fmtNum(v, 3));
+            if (Math.abs(v - value) > 1e-9) onChange(v);
+          }
         }}
       />
-      <span className="dim mono">{unit}</span>
+      <span className="dim mono">{sum !== null ? `= ${fmtNum(sum, 3)}${unit && unit !== "°" ? ` ${unit}` : unit}` : unit}</span>
     </label>
+  );
+}
+
+/** A tool's saved settings: used again in a click, saved under a name, taken off with the cross. */
+function PresetMenu({ tool, form, suggested }: { tool: ToolId; form: ToolForm; suggested: string }) {
+  const list = useToolPresets((s) => s.presets[tool]) ?? NO_PRESETS;
+  const [name, setName] = useState("");
+  const now = JSON.stringify(presetOf(tool, form));
+  const at = list.findIndex((p) => JSON.stringify(p.form) === now);
+  return (
+    // it opens over the view, away from the panel's side
+    <Menu
+      width={260}
+      trigger={(open, toggle) => (
+        <button
+          className={`icon-btn sm ${open || at >= 0 ? "on" : ""}`}
+          onClick={() => {
+            setName("");
+            toggle();
+          }}
+          aria-label="Saved settings"
+          data-tip={open ? "" : at >= 0 ? `Saved settings: ${list[at].name}` : "Saved settings for this tool"}
+        >
+          <Icon.Bookmark size={12} />
+        </button>
+      )}
+    >
+      {(close) => (
+        <>
+          <div className="menu-label">Saved settings</div>
+          {list.length ? (
+            list.map((p, i) => (
+              <div key={`${i}:${p.name}`} className="mt-preset">
+                <MenuItem
+                  icon={i === at ? <Icon.Check size={12} /> : undefined}
+                  onClick={() => {
+                    setToolForm(p.form);
+                    close();
+                  }}
+                >
+                  {p.name}
+                </MenuItem>
+                <button className="icon-btn sm" aria-label={`Forget ${p.name}`} data-tip="Forget these settings" onClick={() => removePreset(tool, i)}>
+                  <Icon.X size={10} />
+                </button>
+              </div>
+            ))
+          ) : (
+            <div className="mt-preset-none dim">None yet. Save the settings you use often, and they are a click away on every design.</div>
+          )}
+          <div className="menu-sep" />
+          <form
+            className="mt-preset-save"
+            onSubmit={(e) => {
+              e.preventDefault();
+              savePreset(tool, form, name.trim() || suggested);
+              close();
+            }}
+          >
+            <input className="input sm" value={name} placeholder={suggested} onChange={(e) => setName(e.target.value)} aria-label="A name for these settings" />
+            <button className="btn sm" type="submit" disabled={at >= 0 && !name.trim()}>
+              Save
+            </button>
+          </form>
+        </>
+      )}
+    </Menu>
+  );
+}
+const NO_PRESETS: ToolPreset[] = [];
+
+function AskClaude({ onClick, disabled }: { onClick: () => void; disabled: boolean }) {
+  return (
+    <button className="btn sm mt-ask" disabled={disabled} onClick={onClick} data-tip="Claude does it another way, and says what it changed">
+      <Icon.Sparkle size={11} /> Ask Claude to do it
+    </button>
   );
 }
 
@@ -402,7 +606,17 @@ const AXIS_OPTIONS: { value: 0 | 1 | 2; label: string }[] = [
   { value: 2, label: "Z (up)" },
 ];
 
-function ToolFields({ tool, form: f, set, pick, others, cutTool }: { tool: ToolId; form: ToolForm; set: <K extends keyof ToolForm>(k: K, v: ToolForm[K]) => void; pick: SpotRef | null; others: [string, string][]; cutTool: string }) {
+function ToolFields({ names, ...p }: { tool: ToolId; form: ToolForm; set: <K extends keyof ToolForm>(k: K, v: ToolForm[K]) => void; pick: SpotRef | null; others: [string, string][]; cutTool: string; names: Record<string, number> }) {
+  // every number field's sum can name the tool's sizes and the design's parameters
+  return (
+    <Names.Provider value={names}>
+      <Fields {...p} />
+    </Names.Provider>
+  );
+}
+const Names = createContext<Record<string, number>>({});
+
+function Fields({ tool, form: f, set, pick, others, cutTool }: { tool: ToolId; form: ToolForm; set: <K extends keyof ToolForm>(k: K, v: ToolForm[K]) => void; pick: SpotRef | null; others: [string, string][]; cutTool: string }) {
   switch (tool) {
     case "pattern":
       return (
@@ -419,10 +633,10 @@ function ToolFields({ tool, form: f, set, pick, others, cutTool }: { tool: ToolI
               if (v === "round") set("patAxis", 2);
             }}
           />
-          <Num label="Copies" value={f.count} onChange={(v) => set("count", v)} unit="" step={1} />
+          <Num label="Copies" value={f.count} onChange={(v) => set("count", v)} unit="" step={1} min={2} int />
           {f.patKind === "line" ? (
             <>
-              <Num label="Apart" value={f.gap} onChange={(v) => set("gap", v)} step={1} />
+              <Num label="Apart" value={f.gap} onChange={(v) => set("gap", v)} step={1} min={0.1} />
               <Pick label="Along" value={f.patAxis} options={AXIS_OPTIONS} onChange={(v) => set("patAxis", v)} />
             </>
           ) : (
@@ -471,14 +685,14 @@ function ToolFields({ tool, form: f, set, pick, others, cutTool }: { tool: ToolI
         <div className="mt-form">
           {tool === "box" ? (
             <>
-              <Num label="W" value={f.w} onChange={(v) => set("w", v)} />
-              <Num label="D" value={f.d} onChange={(v) => set("d", v)} />
-              <Num label="H" value={f.h} onChange={(v) => set("h", v)} />
+              <Num label="W" value={f.w} onChange={(v) => set("w", v)} min={0.1} />
+              <Num label="D" value={f.d} onChange={(v) => set("d", v)} min={0.1} />
+              <Num label="H" value={f.h} onChange={(v) => set("h", v)} min={0.1} />
             </>
           ) : (
             <>
-              <Num label="⌀" value={f.cd} onChange={(v) => set("cd", v)} />
-              <Num label="H" value={f.ch} onChange={(v) => set("ch", v)} />
+              <Num label="⌀" value={f.cd} onChange={(v) => set("cd", v)} min={0.1} />
+              <Num label="H" value={f.ch} onChange={(v) => set("ch", v)} min={0.1} />
             </>
           )}
           {pick && (
@@ -493,7 +707,7 @@ function ToolFields({ tool, form: f, set, pick, others, cutTool }: { tool: ToolI
         <div className="mt-form">
           <Pick label="Size" value={f.size} options={[...SIZES.map((s) => ({ value: s, label: `${s} screw` })), { value: "custom", label: "Diameter…" }]} onChange={(v) => set("size", v)} />
           {f.size === "custom" ? (
-            <Num label="⌀" value={f.holeD} onChange={(v) => set("holeD", v)} />
+            <Num label="⌀" value={f.holeD} onChange={(v) => set("holeD", v)} min={0.1} step={0.1} />
           ) : (
             <Pick
               label="Fit"
@@ -510,7 +724,7 @@ function ToolFields({ tool, form: f, set, pick, others, cutTool }: { tool: ToolI
           <label className="mt-check">
             <input type="checkbox" checked={f.through} onChange={(e) => set("through", e.target.checked)} /> Right through
           </label>
-          {!f.through && <Num label="Depth" value={f.depth} onChange={(v) => set("depth", v)} />}
+          {!f.through && <Num label="Depth" value={f.depth} onChange={(v) => set("depth", v)} min={0.1} />}
         </div>
       );
     case "fillet":
@@ -518,8 +732,8 @@ function ToolFields({ tool, form: f, set, pick, others, cutTool }: { tool: ToolI
       return (
         <div className="mt-form">
           {tool === "fillet" && <Pick label="Kind" value={f.roundKind} options={ROUND_KINDS} onChange={(v) => set("roundKind", v)} />}
-          {(tool !== "fillet" || f.roundKind !== "full") && <Num label={tool === "fillet" ? (f.roundKind === "grow" ? "R at the end clicked" : "R") : "Size"} value={f.r} onChange={(v) => set("r", v)} step={0.25} />}
-          {tool === "fillet" && f.roundKind === "grow" && <Num label="R at the far end" value={f.r2} onChange={(v) => set("r2", v)} step={0.25} />}
+          {(tool !== "fillet" || f.roundKind !== "full") && <Num label={tool === "fillet" ? (f.roundKind === "grow" ? "R at the end clicked" : "R") : "Size"} value={f.r} onChange={(v) => set("r", v)} step={0.25} min={0.05} />}
+          {tool === "fillet" && f.roundKind === "grow" && <Num label="R at the far end" value={f.r2} onChange={(v) => set("r2", v)} step={0.25} min={0.05} />}
           {(tool !== "fillet" || f.roundKind !== "full") && <Pick label="Edges" value={f.edges} options={EDGE_OPTIONS} onChange={(v) => set("edges", v)} />}
           {tool === "fillet" && f.roundKind === "full" && <div className="dim" style={{ fontSize: 11.5 }}>Click the face to round over: the top of a rib or wall, a rim, a plate&apos;s edge. It becomes a half-round between its two long sides.</div>}
         </div>
@@ -527,7 +741,7 @@ function ToolFields({ tool, form: f, set, pick, others, cutTool }: { tool: ToolI
     case "shell":
       return (
         <div className="mt-form">
-          <Num label="Wall" value={f.t} onChange={(v) => set("t", v)} step={0.2} />
+          <Num label="Wall" value={f.t} onChange={(v) => set("t", v)} step={0.2} min={0.1} />
           <Pick label="Open" value={f.open} options={OPEN_OPTIONS} onChange={(v) => set("open", v)} />
         </div>
       );
