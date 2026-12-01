@@ -183,6 +183,8 @@ export class WiringOverlay implements SceneOverlay {
   /** the wiring drawn together while it is at rest (see merged.ts), and since when nothing of it has moved */
   private merged = new MergedWiring();
   private stillSince = 0;
+  /** what moves while the rest is drawn together (cables, plugs, headers, ties), each drawn by itself (see tick) */
+  private apart: THREE.Object3D[] = [];
   /** placements followed so far, each a new one (what a follow's key is) */
   private moves = 0;
   private readonly delta = new THREE.Matrix4();
@@ -846,6 +848,7 @@ export class WiringOverlay implements SceneOverlay {
     c.clippingPlanes = this.planes;
     if (this.merged.group.parent !== this.object) this.object.add(this.merged.group);
     this.showPieces(false);
+    for (const u of this.apart) u.visible = true;
   }
 
   /** The pieces drawn each by itself again (as they were: a filter's hidden cables stay hidden). */
@@ -854,7 +857,32 @@ export class WiringOverlay implements SceneOverlay {
     const was = this.merged.whole;
     this.object.remove(this.merged.group);
     this.merged.clear();
+    this.apart = [];
     if (was) this.showPieces(true);
+  }
+
+  /**
+   * The cables, plugs, headers and ties that follow these parts, left out of what is drawn together and drawn each
+   * by itself while they move: the rest stays drawn together. False when nothing is drawn together.
+   */
+  private leaveOut(moved: Set<Follow>): boolean {
+    if (!this.merged.whole) return false;
+    const units: THREE.Object3D[] = [];
+    for (const o of this.wires.values()) {
+      for (const sg of o.segs) if (moved.has(sg.follows[0]) || moved.has(sg.follows[1])) units.push(sg.cable);
+      o.plugs.forEach((g, k) => {
+        if (moved.has(o.plugFollows[k])) units.push(g);
+      });
+    }
+    for (const s of [...this.sockets, ...this.ties]) if (moved.has(s.follow)) units.push(s.group);
+    const pieces = units.flatMap((u) => ((u as THREE.Mesh).isMesh ? [u] : u.children));
+    if (!this.merged.leaveOut(pieces)) return false;
+    for (const u of units) {
+      if (u.visible) continue;
+      u.visible = true;
+      this.apart.push(u);
+    }
+    return true;
   }
 
   private showPieces(on: boolean) {
@@ -868,7 +896,7 @@ export class WiringOverlay implements SceneOverlay {
 
   /** Cables are still to be built (see build), or the wiring to be copied together (see settle): the view keeps drawing frames for it. */
   busy(): boolean {
-    return this.next < this.todo.length || this.tieTodo.length > 0 || (!this.merged.whole && this.alike());
+    return this.next < this.todo.length || this.tieTodo.length > 0 || ((!this.merged.whole || this.merged.leftOut) && this.alike());
   }
 
   /** A still picture of it: every cable built now. */
@@ -878,6 +906,20 @@ export class WiringOverlay implements SceneOverlay {
 
   /** While nothing moves: the wiring copied together a little each frame, then drawn so. True when that changed what is drawn. */
   private settle(now: number): boolean {
+    // what moved copied back in where it is now, once all has been still a moment
+    if (this.merged.whole && this.merged.leftOut) {
+      if (!this.alike() || now - this.stillSince < MERGE_AFTER_MS) return false;
+      const back = this.merged.takeBack(MERGE_STEP_MS);
+      if (back === "more") return false;
+      // (a piece made again meanwhile: everything is copied together anew)
+      if (back === "lost") {
+        this.unmerge();
+        return true;
+      }
+      this.apart = [];
+      this.showMerged();
+      return true;
+    }
     // (not before every cable is built)
     if (this.merged.whole || !this.alike() || this.next < this.todo.length || this.tieTodo.length || now - this.stillSince < MERGE_AFTER_MS) return false;
     if (!this.merged.busy) this.merged.start(this.pieces(), this.object);
@@ -957,9 +999,12 @@ export class WiringOverlay implements SceneOverlay {
   /** Follow the parts: plugs and headers move with them, cables stretch between their ends. */
   tick(now = performance.now()): boolean {
     let moved = false;
+    let seating = false;
+    const movedNow = new Set<Follow>();
     // a plug shown going home moves on every frame until it is seated
     for (const o of this.wires.values()) {
       if (o.seating === null) continue;
+      seating = true;
       const t = Math.min(1, (now - o.seating) / SEAT_MS);
       // eases in, then a small overshoot as the latch clicks home
       const e = t < 0.8 ? 1 - Math.pow(1 - t / 0.8, 3) : 1 + Math.sin(((t - 0.8) / 0.2) * Math.PI) * 0.04;
@@ -982,12 +1027,14 @@ export class WiringOverlay implements SceneOverlay {
         f.key = String(++this.moves);
         f.delta.copy(delta);
         moved = true;
+        movedNow.add(f);
       }
     }
     if (!moved && !this.unplaced) return false;
     if (moved) {
       this.stillSince = now;
-      this.unmerge();
+      // what moves with the parts draws itself, the rest stays drawn together
+      if (seating || !this.leaveOut(movedNow)) this.unmerge();
     }
     this.unplaced = false;
     for (const s of [...this.sockets, ...this.ties]) {
@@ -1034,6 +1081,7 @@ export class WiringOverlay implements SceneOverlay {
   private clear() {
     this.object.remove(this.merged.group);
     this.merged.clear();
+    this.apart = [];
     for (const o of [...this.wires.values(), ...this.spare.values()]) this.dropWire(o);
     this.spare.clear();
     for (const f of this.flexes) f.d.dispose();

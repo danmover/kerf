@@ -84,4 +84,38 @@ describe("the wiring drawn together", () => {
     expect(calls).toBe(50);
     expect((m.group.children[0] as THREE.Mesh).geometry.getAttribute("position").count).toBe(150);
   });
+
+  it("leaves out what moves, draws the rest as before, and copies it back in where it is once still", () => {
+    const root = new THREE.Group();
+    const a = piece(10, plastic, root);
+    const b = piece(20, plastic, root);
+    const c = piece(30, metal, root);
+    root.updateMatrixWorld(true);
+    const m = new MergedWiring();
+    expect(m.leaveOut([a])).toBe(false);
+    m.start([{ mesh: a, mat: plastic }, { mesh: b, mat: plastic }, { mesh: c, mat: metal }], root);
+    m.step(1000);
+    const [pm, mm] = m.group.children as THREE.Mesh[];
+    expect(m.leaveOut([a])).toBe(true);
+    expect(m.leftOut).toBe(true);
+    // the plastic mesh draws b's triangle alone (still one draw), the metal one all it had
+    expect(Array.from(pm.geometry.index!.array).slice(0, pm.geometry.drawRange.count)).toEqual([3, 4, 5]);
+    expect(mm.geometry.drawRange.count).toBe(Infinity);
+    expect(m.draws).toBe(2);
+    // a moved 5 up, then still: copied back in where it is now, and every triangle drawn again
+    a.parent!.position.y += 5;
+    root.updateMatrixWorld(true);
+    expect(m.takeBack(1000)).toBe("done");
+    expect(m.leftOut).toBe(false);
+    expect(Array.from(pm.geometry.index!.array)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(pm.geometry.drawRange.count).toBe(Infinity);
+    const pos = pm.geometry.getAttribute("position");
+    expect([pos.getX(0), pos.getY(0), pos.getX(3), pos.getY(3)].map((v) => Math.round(v * 1e6) / 1e6)).toEqual([10, 5, 20, 0]);
+    expect(pm.geometry.boundingBox!.max.y).toBeGreaterThanOrEqual(5);
+    expect(pm.geometry.boundingSphere!.containsPoint(new THREE.Vector3(10, 5, 0))).toBe(true);
+    // a piece made again with another number of points meanwhile is not the piece copied: all is copied anew
+    m.leaveOut([b]);
+    b.geometry = new THREE.BoxGeometry();
+    expect(m.takeBack(1000)).toBe("lost");
+  });
 });

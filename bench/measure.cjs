@@ -177,7 +177,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     // the view's frames timed (the work in each, by phase), and the hover each one drew
     await page.evaluate(() => {
       const v = window.__kerfViewport;
-      const W = (window.__work = { by: {}, hover: null });
+      const W = (window.__work = { by: {}, split: {}, cur: null, hover: null });
       const own = v.frame;
       v.frame = function () {
         const a = performance.now();
@@ -185,18 +185,41 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
         const shown = this.display.hovered;
         // changed outside a pointer event (a move held over to the next frame): the last move made it
         if (H && shown !== H.known) { H.known = shown; H.cause = H.last; H.handlerOf = 0; }
+        W.cur = { model: 0, overlay: 0, other: 0, overlayDraws: 0 };
         try {
           return own.call(this);
         } finally {
           const b = performance.now();
           (W.by[window.__m.phase] ??= []).push(b - a);
+          (W.split[window.__m.phase] ??= []).push(W.cur);
+          W.cur = null;
           if (H && shown !== H.drawn) { H.drawn = shown; H.changes.push([b - H.cause, b - a + H.handlerOf]); }
+        }
+      };
+      // the frame's drawing split by what is drawn: the model (its samples, shadows and masks), the overlay scene
+      // drawn over it (handles, cables, previews) and the rest (the passes that put the picture together)
+      const r = v.renderer;
+      const render = r.render;
+      r.render = function (scene, camera) {
+        const c = W.cur;
+        if (!c) return render.call(this, scene, camera);
+        const t = performance.now();
+        try {
+          return render.call(this, scene, camera);
+        } finally {
+          const k = scene === v.overlay ? 'overlay' : scene === v.scene ? 'model' : 'other';
+          c[k] += performance.now() - t;
+          if (k === 'overlay') c.overlayDraws += this.info.render.calls;
         }
       };
     });
     const q = (list, p) => { const g = list.slice().sort((a, b) => a - b); return g.length ? Math.round(g[Math.min(g.length - 1, Math.floor(g.length * p))] * 10) / 10 : null; };
     const spread = (list) => ({ median: q(list, 0.5), p95: q(list, 0.95), worst: q(list, 1) });
     const workIn = async (name) => spread(await page.evaluate((n) => window.__work.by[n] ?? [], name));
+    const drawingIn = async (name) => {
+      const f = await page.evaluate((n) => window.__work.split[n] ?? [], name);
+      return { modelMs: spread(f.map((x) => x.model)), overlayMs: spread(f.map((x) => x.overlay)), otherMs: spread(f.map((x) => x.other)), overlayDraws: spread(f.map((x) => x.overlayDraws)) };
+    };
     const view = await page.evaluate(() => { const r = window.__kerfViewport.renderer.domElement.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; });
     await page.waitForTimeout(3000);
 
@@ -233,6 +256,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       shownWithin8_3ms: hov.toShown.filter((x) => x <= 8.3).length,
       handlersAndFrameMs: spread(hov.work),
       frameWorkMs: await workIn('hover'),
+      drawing: await drawingIn('hover'),
     };
     await page.mouse.move(view.x + 4, view.y + view.h - 4);
     await page.waitForTimeout(1500);
@@ -297,6 +321,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
         const d0 = await page.evaluate(() => ({ sources: window.__drag.sources, models: window.__drag.models }));
         let during = null;
         let work = null;
+        let drawing = null;
         await frames(name, async () => {
           await page.mouse.down();
           for (let i = 1; i <= (few || 240); i++) {
@@ -312,6 +337,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
           }
           during = await page.evaluate(() => ({ sources: window.__drag.sources, models: window.__drag.models }));
           work = await workIn(name);
+          drawing = await drawingIn(name);
           // what the page does once the drag is let go, from the pointer's release on, has a phase of its own (its
           // stops are listed under it; no comma in its name, so CPUPROFILE can name it)
           await phase(`${name} let go`);
@@ -325,6 +351,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
           ...out.phases[name],
           handle: h.id,
           frameWorkMs: work,
+          drawing,
           whileDragging: { textChanges: during.sources - d0.sources, modelChanges: during.models - d0.models },
           afterLettingGo: { textChanges: d1.sources - during.sources, modelChanges: d1.models - during.models, checkedAfterMs: after.checkedAfterMs },
         };

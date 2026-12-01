@@ -121,13 +121,44 @@ describe("the cables in the 3D view", () => {
     o.setFocus(null, null);
     still(400);
     expect(together()).toBeDefined();
-    // a part moves: its plugs and cables follow it at once, each drawn by itself
-    const moved = groups.get(h.wires[0].ends[0].partId)!;
+    // a part moves: its plugs and cables follow it at once, each drawn by itself, while the rest stays drawn together
+    // (the part with the fewest cables on it)
+    const ends = new Map<string, number>();
+    for (const w of h.wires) for (const e of w.ends) ends.set(e.partId, (ends.get(e.partId) ?? 0) + 1);
+    const partId = [...ends].sort((x, y) => x[1] - y[1])[0][0];
+    const moved = groups.get(partId)!;
     moved.position.x += 10;
     moved.updateMatrixWorld();
     frame((t += 16));
-    expect(together()).toBeUndefined();
-    expect(ownDraws()).toBe(own);
+    expect(together()).toBeDefined();
+    const apart = ownDraws();
+    expect(apart).toBeGreaterThan(0);
+    expect(apart).toBeLessThan(own);
+    // moving on: the same ones
+    moved.position.x += 10;
+    moved.updateMatrixWorld();
+    frame((t += 16));
+    expect(ownDraws()).toBe(apart);
+    // still a moment: copied back in where they are now, and all drawn together again
+    const plug = h.wires.find((w) => w.ends.some((e) => e.partId === partId))!;
+    let mark: THREE.Mesh | null = null;
+    o.object.traverse((m) => {
+      if (!mark && (m as THREE.Mesh).isMesh && m.userData.wire === plug.id && !m.userData.xray && m.visible && m.parent?.visible) mark = m as THREE.Mesh;
+    });
+    for (let i = 0; i < 400 && ownDraws(); i++) frame((t += 16));
+    expect(ownDraws()).toBe(0);
+    expect(together()).toBeDefined();
+    // (a point of one of the pieces that moved, where it is now, is among those drawn together)
+    expect(mark).not.toBeNull();
+    const m0 = mark as unknown as THREE.Mesh;
+    m0.updateWorldMatrix(true, false);
+    const p0 = new THREE.Vector3().fromBufferAttribute(m0.geometry.getAttribute("position") as THREE.BufferAttribute, 0).applyMatrix4(m0.matrixWorld);
+    const drawn = together()!.children.some((c) => {
+      const pos = (c as THREE.Mesh).geometry.getAttribute("position");
+      for (let i = 0; i < pos.count; i++) if (Math.abs(pos.getX(i) - p0.x) < 1e-3 && Math.abs(pos.getY(i) - p0.y) < 1e-3 && Math.abs(pos.getZ(i) - p0.z) < 1e-3) return true;
+      return false;
+    });
+    expect(drawn).toBe(true);
     o.dispose();
   });
 
