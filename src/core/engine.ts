@@ -17,7 +17,7 @@ import { during } from "../app/stalls";
 import { prepareFits } from "../analysis/fits/report";
 import { motionOfPart, prepareHolds } from "./holds";
 import { sweepChecks, type SweepInputs } from "./sweepChecks";
-import { awaiting, breathe, inSlices, pacer } from "./slices";
+import { afterFrame, awaiting, breathe, inSlices, pacer } from "./slices";
 import type { Conflict } from "./feasibility";
 import { turns, type EvalPart, type Model } from "./model";
 import type { SolveRequest, SolveResponse } from "./solver.worker";
@@ -720,11 +720,10 @@ async function runPipeline(rev: number, src: string, model: Model, parsed: Retur
   // for, they start with it and are done, at a small edit, by the time the kernel has checked the geometry. (With
   // nothing to build the kernel answers in a moment, and work begun early only gets in the way of what the report
   // waits for. Nor where the design is about to be read again for its mates' faces: that makes a new model, and the
-  // work would be thrown away.) They begin once the page has had its turn: an edit has just been read and shown in
-  // this one.
+  // work would be thrown away.) They begin once the page has drawn the edit, just read in this turn.
   if (todo.length && !(model.mateQueries ?? []).some((h) => !faceCats.has(h))) {
     const wanted = () => get().rev === rev;
-    void breathe().then(() => {
+    void afterFrame().then(() => {
       if (!wanted()) return;
       void prepareFits(model, wanted);
       void inSlices(reportAhead(model), wanted);

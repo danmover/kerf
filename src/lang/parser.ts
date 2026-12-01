@@ -87,7 +87,8 @@ export function parseShared(src: string): ReturnType<typeof parse> {
  * statement now reads as something that ends somewhere else): the whole text is read then.
  */
 function reread(src: string): ReturnType<typeof parse> | null {
-  for (let r = recent.length - 1; r >= 0 && r >= recent.length - 2; r--) {
+  // newest first: the texts read since the one before an edit (the steps a part's handles offer) are tried as well
+  for (let r = recent.length - 1; r >= 0; r--) {
     try {
       const parsed = rereadFrom(recent[r].src, recent[r].parsed, src);
       if (parsed) return parsed;

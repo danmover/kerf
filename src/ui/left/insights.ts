@@ -187,13 +187,26 @@ export const isLiteral = (p: EvalParam) => /^-?\d+(\.\d+)?\s*[a-zA-Z%]*$|^".*"$|
 
 /** One line saying what a part is: "Spur gear m1 z12", "Bearing 625", "PETG". */
 export function describePart(model: Model, part: EvalPart): string {
-  const node = model.graph.nodes.find((n) => n.id === part.name);
+  const node = nodeNamed(model, part.name);
   if (part.kind === "component") {
     if (node && node.label !== part.name) return node.label;
     if (part.bom?.description) return part.bom.description;
     return part.label.replace(/\s#\d+$/, "");
   }
   return part.material || "";
+}
+
+/** a design's graph nodes by their names (the parts list described every part by looking through all of them) */
+const nodesByName = new WeakMap<Model["graph"], Map<string, Model["graph"]["nodes"][number]>>();
+function nodeNamed(model: Model, name: string) {
+  let m = nodesByName.get(model.graph);
+  if (!m) {
+    m = new Map();
+    // the first of a name, as a search from the start finds it
+    for (const n of model.graph.nodes) if (!m.has(n.id)) m.set(n.id, n);
+    nodesByName.set(model.graph, m);
+  }
+  return m.get(name);
 }
 
 /** Short content hash shown next to versions, like a commit id. */

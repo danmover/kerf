@@ -25,6 +25,17 @@ interface Row {
   count: number;
 }
 
+/** What a row shows of its part, as text: a row showing the same after an edit is the row from before. */
+function rowLook(r: Row): string {
+  const p = r.part;
+  return `${r.desc}|${r.count}|${r.ids.join(",")}|${p.kind}|${p.libKind ?? ""}|${p.material}|${p.finish ?? ""}|${p.color}|${+p.locked}|${+p.hidden}|${p.motion?.ratio ?? 0}`;
+}
+
+/** The part as the design now has it (a row kept from before an edit holds the part as it was then). */
+function partNow(r: Row): EvalPart {
+  return useDesign.getState().model?.parts.find((p) => p.id === r.ids[0]) ?? r.part;
+}
+
 function kindIcon(p: EvalPart) {
   if (p.kind === "part") return <Icon.Box size={13} />;
   switch (p.libKind) {
@@ -53,6 +64,8 @@ export function PartsTab({ filter }: { filter: string }) {
   const hiddenIds = useView((s) => s.hiddenIds);
   const soloGroups = useView((s) => s.soloGroups);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  // the rows as they were, by name, with what each showed
+  const rowsBefore = useRef(new Map<string, { row: Row; look: string }>());
 
   const groups = useMemo(() => {
     const g = new Map<string, Row[]>();
@@ -69,6 +82,21 @@ export function PartsTab({ filter }: { filter: string }) {
       r.ids.push(p.id);
       if (!p.id.includes(".")) r.count++;
     }
+    // A row that shows what it showed before is the row from before, which is not drawn again: an edit, a part's
+    // handle let go among them, changes a few of the robot dog's hundreds.
+    const kept = new Map<string, { row: Row; look: string }>();
+    for (const [key, rows] of g)
+      g.set(
+        key,
+        rows.map((r) => {
+          const look = rowLook(r);
+          const was = rowsBefore.current.get(r.name);
+          const row = was && was.look === look ? was.row : r;
+          kept.set(r.name, { row, look });
+          return row;
+        }),
+      );
+    rowsBefore.current = kept;
     return g;
   }, [model]);
 
@@ -249,7 +277,7 @@ const PartRow = memo(function PartRow({ r, filter, delay, selected, hidden, fail
         if (e.shiftKey || e.metaKey || e.ctrlKey) select(selected ? selectedIds.filter((x) => !r.ids.includes(x)) : [...selectedIds, ...r.ids]);
         else select(r.ids);
       }}
-      onDoubleClick={() => revealSpan(r.part.span)}
+      onDoubleClick={() => revealSpan(partNow(r).span)}
       onContextMenu={(e) => {
         e.preventDefault();
         // from the keyboard (the menu key, Shift+F10) there is no pointer: open it by the row
@@ -304,7 +332,7 @@ const PartRow = memo(function PartRow({ r, filter, delay, selected, hidden, fail
           aria-label={`Show ${r.name} in code`}
           onClick={(e) => {
             e.stopPropagation();
-            revealSpan(r.part.span);
+            revealSpan(partNow(r).span);
           }}
         >
           <Icon.Code size={13} />

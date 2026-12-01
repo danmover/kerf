@@ -35,6 +35,26 @@ export function breathe(): Promise<void> {
   return new Promise((ok) => setTimeout(back(ok), 0));
 }
 
+/**
+ * Once the page has drawn its next frame (then as breathe): for work that is not to hold up the picture of what
+ * was just done. A message to ourselves (breathe) can come back before the frame is drawn: after a drag was let go
+ * on the robot dog, the checks begun early ran first, 25 ms and more of the stop. Where no frame is coming (the page
+ * hidden, or no page), as breathe; and a frame that takes long holds the work up a tenth of a second at most.
+ */
+export function afterFrame(): Promise<void> {
+  if (typeof document === "undefined" || typeof requestAnimationFrame === "undefined" || document.hidden) return breathe();
+  return new Promise((ok) => {
+    let done = false;
+    const go = () => {
+      if (done) return;
+      done = true;
+      ok();
+    };
+    requestAnimationFrame(() => void breathe().then(go));
+    setTimeout(go, 100);
+  });
+}
+
 /** answers from a worker that work on the page is waiting for, each with until when it counts as work waiting */
 const awaited = new Set<{ until: number }>();
 
