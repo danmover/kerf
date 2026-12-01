@@ -21,7 +21,7 @@ import { LivePill } from "./HandlesLayer";
 import { faceAt, faceOutline, type FaceFact } from "./edgeFacts";
 import { levelsAlong, nearestParts, type DragPart } from "./dragSnaps";
 import { meshData, partMeshes, useMeasure } from "./MeasureTool";
-import { usePickHover, type PickHost } from "./PickLayer";
+import { useMatePick, usePickHover, type PickHost } from "./PickLayer";
 import type { SceneController } from "./scene";
 
 /** How long the arrow stays once the pointer has left its face, to be reached. */
@@ -182,9 +182,10 @@ export function FacePush({ host, scene }: { host: () => PickHost | null; scene: 
   const box = usePicks((s) => s.box);
   const measureOn = useMeasure((s) => s.on);
   const sketching = useSketch((s) => !!s.active || s.picking);
-  // a modelling tool's clicks pick where it works: no arrow to catch them
+  // a modelling tool's clicks pick where it works, and a mate's pick its two faces: no arrow to catch them
   const toolOpen = useModelTool((s) => !!s.tool);
-  const on = filter === "face" && !box && !measureOn && !sketching && !toolOpen;
+  const mating = useMatePick((s) => s.on);
+  const on = filter === "face" && !box && !measureOn && !sketching && !toolOpen && !mating;
   const [live, setLive] = useState<string | null>(null);
   const [overlay, setOverlay] = useState<HandleOverlay | null>(null);
   const cursorWas = useRef("");
