@@ -23,6 +23,8 @@ export interface DesktopSettings {
     token: string;
     /** how Kerf added its bridge to Claude Code with Connect, so a moved or updated Kerf can put it right; null when it hasn't */
     registered: { command: string; args: string[] } | null;
+    /** the same for the Claude desktop app (desktop/claudeApp.ts) */
+    app?: { command: string; args: string[] } | null;
   };
 }
 
@@ -32,6 +34,12 @@ export interface WindowState {
   width: number;
   height: number;
   maximized: boolean;
+}
+
+/** A saved command and its arguments, or null when the file has none or something else. */
+function spec(x: unknown): { command: string; args: string[] } | null {
+  const c = x as { command?: unknown; args?: unknown } | null | undefined;
+  return c && typeof c.command === "string" && Array.isArray(c.args) && c.args.every((a) => typeof a === "string") ? { command: c.command, args: c.args as string[] } : null;
 }
 
 const DEFAULTS: DesktopSettings = { graphics: "auto", material: "auto", zoom: 1, claudeCode: { enabled: false, port: 47615, token: "", registered: null } };
@@ -94,10 +102,8 @@ export function loadSettings(dir: string, platform: NodeJS.Platform): DesktopSet
     enabled: cc.enabled === true,
     port: Number.isInteger(cc.port) && cc.port! >= 1024 && cc.port! < 65536 ? cc.port! : DEFAULTS.claudeCode.port,
     token: typeof cc.token === "string" && cc.token.length >= 32 ? cc.token : "",
-    registered:
-      cc.registered && typeof cc.registered.command === "string" && Array.isArray(cc.registered.args) && cc.registered.args.every((a) => typeof a === "string")
-        ? { command: cc.registered.command, args: cc.registered.args }
-        : null,
+    registered: spec(cc.registered),
+    app: spec(cc.app),
   };
   return s;
 }

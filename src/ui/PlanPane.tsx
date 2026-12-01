@@ -42,6 +42,9 @@ function shownStatus(s: PlanStep, busy: boolean, asking: boolean): Shown {
   return asking ? "waiting" : "paused";
 }
 
+/** Claude Code's slash command for going on with the plan (ai/mcpExtras.ts). */
+const CONTINUE_CMD = " (/mcp__kerf__continue_plan)";
+
 /** Who worked on the design last: Claude Code (by its name) or Kerf's own Claude (null). */
 function lastLead(items: ChatItem[]) {
   for (let i = items.length - 1; i >= 0; i--) {
@@ -167,7 +170,7 @@ export function PlanPane({ hasKey }: { hasKey: boolean }) {
                 <button
                   className="btn sm primary"
                   onClick={() => void sendMessage("Continue with the plan.", { design: true })}
-                  data-tip={lead ? `Kerf's own Claude takes the plan on from here. To have ${lead} go on instead, tell it in ${lead}.` : undefined}
+                  data-tip={lead ? `Kerf's own Claude takes the plan on from here. To have ${lead} go on instead, tell it so${lead === "Claude Code" ? CONTINUE_CMD : ""}.` : undefined}
                 >
                   <Icon.Play size={10} /> {lead ? "Continue here" : "Continue"}
                 </button>

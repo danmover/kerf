@@ -9,15 +9,16 @@
 // account's projects live in its own storage.
 
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, protocol, screen, session, shell, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent, type Session, type WebContents } from "electron";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { homedir, release, tmpdir } from "node:os";
 import { join } from "node:path";
 import { HOST, ORIGIN, SCHEME, staticHandler } from "./serve.js";
 import { backendsFor, loadSettings, loadWindowState, materialFor, saveSettings, saveWindowState, stepZoom, ZOOMS, type GraphicsBackend, type WindowMaterial } from "./settings.js";
 import { runSmokeTest } from "./smoke.js";
 import { DEFAULT_PORT, MCP_INSTRUCTIONS, newToken, pipePath, startMcp, type RunningMcp } from "./mcp.js";
-import { Down, TOOLS_CACHE, post } from "./bridge.js";
+import { Down, LISTS, post, saveList } from "./bridge.js";
 import { describe, findClaude, getEntry, isConnected, isOurs as isOurEntry, kerfEntries, register, unregister, type BridgeSpec, type ClaudeCli, type Step } from "./claudeCli.js";
+import { addToApp, appState, removeFromApp } from "./claudeApp.js";
 import { Gate } from "./access/gate.js";
 import type { OwnerOp } from "./access/controller.js";
 
@@ -378,6 +379,11 @@ function bridge() {
         const cli = await findClaude(homedir());
         if (cli && (await unregister(cli, homedir()))) settings.claudeCode.registered = null;
       }
+      // and out of the Claude app, as Kerf added itself there
+      if (settings.claudeCode.app) {
+        removeFromApp(homedir(), { ...bridgeSpec(), ...settings.claudeCode.app });
+        settings.claudeCode.app = null;
+      }
       saveSettings(userData, settings);
     }
     return claudeCodeInfo();
@@ -389,6 +395,10 @@ function bridge() {
   ipcMain.handle("kerf:claude-code-check", async (e) => {
     fromKerf(e);
     return checkClaudeCode();
+  });
+  ipcMain.handle("kerf:claude-app-connect", async (e) => {
+    fromKerf(e);
+    return connectClaudeApp();
   });
   ipcMain.handle("kerf:claude-code-new-token", async (e) => {
     fromKerf(e);
@@ -405,6 +415,7 @@ function bridge() {
     pageReady = true;
     for (const w of readyWaiters) w();
     readyWaiters = [];
+    void keepLists();
   });
   ipcMain.handle("kerf:mcp-response", (e, r: { id: number; result?: unknown; error?: string }) => {
     fromKerf(e);
@@ -447,8 +458,8 @@ function pageAnswering(signal: AbortSignal, ms = 90_000) {
   });
 }
 
-/** Run a tools/list or tools/call in the page, where the design and its tools live. */
-async function askPage(method: string, params: unknown, signal: AbortSignal): Promise<unknown> {
+/** Run an MCP request in the page, where the design and its tools live; `client` is who asked. */
+async function askPage(method: string, params: unknown, signal: AbortSignal, client = ""): Promise<unknown> {
   if (!(await pageAnswering(signal))) throw new Error(signal.aborted ? "Cancelled." : "Kerf is still starting. Try again in a few seconds.");
   const wc = win?.webContents;
   if (!wc || wc.isDestroyed()) throw new Error("Kerf's window is closed. Ask the person to open Kerf.");
@@ -457,7 +468,7 @@ async function askPage(method: string, params: unknown, signal: AbortSignal): Pr
   signal.addEventListener("abort", onAbort, { once: true });
   return new Promise<unknown>((resolve, reject) => {
     calls.set(id, { resolve, reject });
-    wc.send("kerf:mcp-request", { id, method, params });
+    wc.send("kerf:mcp-request", { id, method, params, client });
   }).finally(() => {
     calls.delete(id);
     signal.removeEventListener("abort", onAbort);
@@ -471,17 +482,24 @@ function pageGone() {
   calls.clear();
 }
 
-/** The page's answer, with the tool list kept for the bridge to offer while Kerf is closed. */
-async function fromPage(method: "tools/list" | "tools/call", params: unknown, signal: AbortSignal) {
-  const r = await askPage(method, params, signal);
-  if (method === "tools/list") {
+/** The page's answer, with its lists kept for the bridge to offer while Kerf is closed. */
+async function fromPage(method: string, params: unknown, signal: AbortSignal, client = "") {
+  const r = await askPage(method, params, signal, client);
+  const key = LISTS[method];
+  if (key) {
     try {
-      writeFileSync(join(userData, TOOLS_CACHE), JSON.stringify({ version: app.getVersion(), tools: (r as { tools?: unknown })?.tools ?? [] }));
+      saveList(userData, key, (r as Record<string, unknown>)?.[key] ?? [], app.getVersion());
     } catch {
       /* the bridge waits for Kerf instead */
     }
   }
   return r;
+}
+
+/** The lists Claude Code asks for as it starts, kept once the page is ready, for a Claude Code started later. */
+async function keepLists() {
+  if (!settings.claudeCode.enabled) return;
+  for (const method of ["tools/list", "prompts/list", "resources/list"]) await fromPage(method, {}, AbortSignal.timeout(15_000)).catch(() => {});
 }
 
 async function startClaudeCode() {
@@ -544,6 +562,7 @@ function claudeCodeInfo() {
     pipe: mcp?.pipe ?? "",
     registered: !!cc.registered,
     bridgeCommand: bridgeCommand(spec),
+    app: appState(homedir(), spec),
   };
 }
 
@@ -589,6 +608,29 @@ async function connectClaudeCode() {
   if (where) steps.push(where);
   // what the add saved stays saved even when the check after it failed
   if (r.steps.some((s) => s.t === "Added Kerf to Claude Code")) cc.registered = { command: spec.command, args: spec.args };
+  saveSettings(userData, settings);
+  return { ok: r.ok, steps, info: claudeCodeInfo() };
+}
+
+/** Add Kerf to the Claude desktop app: Kerf's tools on, and its bridge in the app's settings as "kerf". */
+async function connectClaudeApp() {
+  const cc = settings.claudeCode;
+  const steps: Step[] = [];
+  if (!cc.enabled || !mcp) {
+    cc.enabled = true;
+    await stopClaudeCode();
+    await startClaudeCode();
+  }
+  if (!mcp) {
+    steps.push({ ok: false, t: "Kerf couldn't start its tools", d: mcpError });
+    return { ok: false, steps, info: claudeCodeInfo() };
+  }
+  const spec = bridgeSpec();
+  const r = addToApp(homedir(), spec);
+  steps.push(...r.steps);
+  const where = placeWarning();
+  if (where) steps.push(where);
+  if (r.steps.some((s) => s.t === "Added Kerf to the Claude app")) cc.app = { command: spec.command, args: spec.args };
   saveSettings(userData, settings);
   return { ok: r.ok, steps, info: claudeCodeInfo() };
 }
@@ -659,6 +701,11 @@ async function checkClaudeCode() {
 async function keepRegistrationCurrent() {
   const cc = settings.claudeCode;
   const spec = bridgeSpec();
+  // the Claude app's too, when Kerf added itself there
+  if (cc.enabled && cc.app && (cc.app.command !== spec.command || JSON.stringify(cc.app.args) !== JSON.stringify(spec.args))) {
+    if (addToApp(homedir(), spec).ok) cc.app = { command: spec.command, args: spec.args };
+    saveSettings(userData, settings);
+  }
   if (!cc.enabled || !cc.registered || (cc.registered.command === spec.command && JSON.stringify(cc.registered.args) === JSON.stringify(spec.args))) return;
   const cli: ClaudeCli | null = await findClaude(homedir());
   if (!cli) return;

@@ -14,9 +14,6 @@ import { useChat } from "./chat";
 import { beginAsks } from "./asks";
 import { useDesign } from "../core/engine";
 import { endPreview, useProject } from "../app/project";
-import { useView } from "../app/view";
-import { picksSummary } from "../app/picks";
-import { drawingContext } from "../drawing/engine";
 import { appDeps, reviewMaterials } from "./review";
 import { reviewerPrompt } from "./review/prompt";
 import { desktop } from "../app/desktop";
@@ -26,6 +23,7 @@ import { BUILD_TOOL, parseBuild } from "../agents/tool";
 import { SUBAGENT_TOOLS } from "../agents/subagent";
 import { claimSection, finishOutsideBuild, finishSection, isBuilding, outsideSection, startOutsideBuild } from "../agents/orchestrator";
 import { callEnds, callStarts } from "./outside";
+import { PROMPTS, RESOURCES, getPrompt, inKerf, readResource } from "./mcpExtras";
 
 /**
  * Tools that need Kerf's own chat: questions and follow-up chips show there. review_design and build_subassemblies
@@ -237,14 +235,6 @@ const seenSource = new Map<string, string>();
  */
 const shownTo = new Map<string, Shown>();
 const shownFor = (project: string) => shownTo.get(project) ?? shownTo.set(project, newShown(true)).get(project)!;
-
-/** What the person has chosen in Kerf's window, with get_design: the chat has it in its context note at every turn. */
-function inKerf(): string {
-  const { model } = useDesign.getState();
-  const { selected } = useView.getState();
-  const lines = [selected.length ? `Selected: ${selected.slice(0, 20).join(", ")}${selected.length > 20 ? ` and ${selected.length - 20} more` : ""}.` : "", picksSummary(model), drawingContext()].filter(Boolean);
-  return lines.length ? `<in_kerf note="what the person has chosen in Kerf's window now: “this”, “these” and “here” in their messages mean these">\n${lines.join("\n")}\n</in_kerf>` : "";
-}
 
 async function review(args: unknown, signal: AbortSignal): Promise<McpToolResult> {
   const a = ReviewMcpInput.safeParse(args ?? {});
@@ -472,6 +462,30 @@ async function answer(name: string, args: unknown, signal: AbortSignal, clientNa
 
 let serving = false;
 
+/** What the person knows the program as, from the name it gave Kerf: "claude-code 2.1.40" is Claude Code. */
+export function clientTitle(client: string | undefined): string {
+  const c = (client ?? "").trim();
+  const name = c.split(/\s+/)[0];
+  if (!name || c.startsWith("A program") || /^claude[-_ ]?code$/i.test(name)) return "Claude Code";
+  if (/^claude([-_ ]?(ai|desktop))?$/i.test(name)) return "Claude Desktop";
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+/**
+ * The MCP requests the page answers: the tools, and the slash commands and @-mentions (mcpExtras.ts). Those two
+ * only read what is open in Kerf, so they answer at once, without waiting for a call under way.
+ */
+export async function answerMcp(method: string, params: unknown, signal: AbortSignal, client?: string): Promise<unknown> {
+  if (method === "tools/list") return { tools: mcpTools() };
+  if (method === "prompts/list") return { prompts: PROMPTS };
+  if (method === "prompts/get") return getPrompt(params);
+  if (method === "resources/list") return { resources: RESOURCES };
+  if (method === "resources/templates/list") return { resourceTemplates: [] };
+  if (method === "resources/read") return readResource(params);
+  if (method !== "tools/call") throw new Error(`Kerf has no method ${method}`);
+  return callTool((params ?? {}) as { name?: unknown; arguments?: unknown }, signal, clientTitle(client));
+}
+
 /** In the desktop app, answer Claude Code's calls whenever Settings → AI has them switched on. */
 export function serveClaudeCode() {
   const cc = desktop()?.claudeCode;
@@ -479,11 +493,11 @@ export function serveClaudeCode() {
   serving = true;
   const running = new Map<number, AbortController>();
   void cc.serve({
-    run: async (id, method, params) => {
+    run: async (id, method, params, client) => {
       const ac = new AbortController();
       running.set(id, ac);
       try {
-        return method === "tools/list" ? { tools: mcpTools() } : await callTool((params ?? {}) as { name?: unknown; arguments?: unknown }, ac.signal);
+        return await answerMcp(method, params, ac.signal, client);
       } finally {
         running.delete(id);
       }

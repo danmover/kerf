@@ -44,6 +44,8 @@ export interface ClaudeCodeInfo {
   registered?: boolean;
   /** the terminal command that does what Connect does */
   bridgeCommand?: string;
+  /** the Claude desktop app: on this computer, and with Kerf's bridge in its settings as it is now */
+  app?: { installed: boolean; added: boolean };
 }
 
 /** One line of what Connect did or what Check found: ok true passes, false is what's wrong, null is worth knowing. */
@@ -67,7 +69,10 @@ export interface ClaudeCodeBridge {
   connect(): Promise<ClaudeCodeReport>;
   /** check every link between Claude Code and Kerf */
   check(): Promise<ClaudeCodeReport>;
-  serve(page: { run(id: number, method: string, params: unknown): Promise<unknown>; cancel(id: number): void }): Promise<void>;
+  /** turn Kerf's tools on and add Kerf to the Claude desktop app too (missing from desktop apps built before it) */
+  connectApp?(): Promise<ClaudeCodeReport>;
+  /** `client`: the program that asked, as it named itself ("claude-code 2.1.40"), when Kerf's bridge passed it on */
+  serve(page: { run(id: number, method: string, params: unknown, client?: string): Promise<unknown>; cancel(id: number): void }): Promise<void>;
 }
 
 /** Who is signed in to the desktop app (desktop/access/), each account locked to one computer. */

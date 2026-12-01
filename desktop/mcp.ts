@@ -49,10 +49,16 @@ export function pipePath(dataDir: string, platform: NodeJS.Platform = process.pl
   return Buffer.byteLength(inData) < 100 ? inData : join(tmpdir(), `kerf-mcp-${id}.sock`);
 }
 
+/** What the page answers: Kerf's tools, and its prompts (slash commands) and resources (@-mentions). */
+export const PAGE_METHODS = new Set(["tools/list", "tools/call", "prompts/list", "prompts/get", "resources/list", "resources/read", "resources/templates/list"]);
+
 /** What the page answers for the server. */
 export interface McpBackend {
-  /** tools/list or tools/call, run in the page; `signal` aborts when Claude Code cancels the call or disconnects */
-  request(method: "tools/list" | "tools/call", params: unknown, signal: AbortSignal): Promise<unknown>;
+  /**
+   * One of PAGE_METHODS, run in the page; `signal` aborts when Claude Code cancels the call or disconnects, and
+   * `client` is the program that asked, as it named itself ("claude-code 2.1.40"), or "" when Kerf doesn't know
+   */
+  request(method: string, params: unknown, signal: AbortSignal, client: string): Promise<unknown>;
   instructions: string;
   version: string;
 }
@@ -111,7 +117,7 @@ export function initializeResult(msg: { id?: Rpc["id"]; params?: Record<string, 
     id: msg.id,
     result: {
       protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
-      capabilities: { tools: { listChanged: false } },
+      capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { listChanged: false } },
       serverInfo: { name: "kerf", title: "Kerf", version },
       instructions,
     },
@@ -144,8 +150,8 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-/** The reply to one JSON-RPC message, or null for a notification. */
-export async function handleRpc(msg: Rpc, backend: McpBackend, signal: AbortSignal, cancels: Map<string, AbortController>): Promise<unknown | null> {
+/** The reply to one JSON-RPC message, or null for a notification. `client`: who sent it, for the page. */
+export async function handleRpc(msg: Rpc, backend: McpBackend, signal: AbortSignal, cancels: Map<string, AbortController>, client = ""): Promise<unknown | null> {
   if (msg?.jsonrpc !== "2.0" || typeof msg.method !== "string") return rpcError(msg?.id, -32600, "Invalid request");
   const isNote = msg.id === undefined || msg.id === null;
   if (msg.method === "notifications/cancelled") {
@@ -158,15 +164,15 @@ export async function handleRpc(msg: Rpc, backend: McpBackend, signal: AbortSign
       return initializeResult(msg, backend.instructions, backend.version);
     case "ping":
       return { jsonrpc: "2.0", id: msg.id, result: {} };
-    case "tools/list":
-    case "tools/call": {
+    default: {
+      if (!PAGE_METHODS.has(msg.method)) return rpcError(msg.id, -32601, `Kerf has no method ${msg.method}`);
       const ac = new AbortController();
       const key = String(msg.id);
       cancels.set(key, ac);
       const stop = () => ac.abort();
       signal.addEventListener("abort", stop, { once: true });
       try {
-        return { jsonrpc: "2.0", id: msg.id, result: await backend.request(msg.method, msg.params ?? {}, ac.signal) };
+        return { jsonrpc: "2.0", id: msg.id, result: await backend.request(msg.method, msg.params ?? {}, ac.signal, client) };
       } catch (e) {
         return rpcError(msg.id, -32603, (e as Error).message || "Kerf could not run that");
       } finally {
@@ -174,8 +180,6 @@ export async function handleRpc(msg: Rpc, backend: McpBackend, signal: AbortSign
         signal.removeEventListener("abort", stop);
       }
     }
-    default:
-      return rpcError(msg.id, -32601, `Kerf has no method ${msg.method}`);
   }
 }
 
@@ -212,13 +216,14 @@ export async function startMcp(opts: { port: number; token: string; backend: Mcp
     }
     if (Array.isArray(msg)) return send(res, 400, rpcError(null, -32600, "Kerf takes one message per request"));
     const via = req.headers[CLIENT_HEADER];
-    if (msg?.method === "initialize") opts.onSeen?.({ kind: "connected", client: clientOf(msg) });
-    else if (typeof via === "string" && via && msg?.method !== "ping") opts.onSeen?.({ kind: "connected", client: via.slice(0, 80) });
+    const client = msg?.method === "initialize" ? clientOf(msg) : typeof via === "string" ? via.slice(0, 80) : "";
+    if (msg?.method === "initialize") opts.onSeen?.({ kind: "connected", client });
+    else if (client && msg?.method !== "ping") opts.onSeen?.({ kind: "connected", client });
     const ac = new AbortController();
     res.on("close", () => {
       if (!res.writableEnded) ac.abort();
     });
-    const reply = await handleRpc(msg, opts.backend, ac.signal, cancels);
+    const reply = await handleRpc(msg, opts.backend, ac.signal, cancels, client);
     if (reply === null) return send(res, 202);
     send(res, 200, reply);
   };

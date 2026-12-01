@@ -33,12 +33,13 @@ contextBridge.exposeInMainWorld("kerfDesktop", {
     newToken: () => ipcRenderer.invoke("kerf:claude-code-new-token"),
     connect: () => ipcRenderer.invoke("kerf:claude-code-connect"),
     check: () => ipcRenderer.invoke("kerf:claude-code-check"),
+    connectApp: () => ipcRenderer.invoke("kerf:claude-app-connect"),
     /** Claude Code's tool calls, run by the page; the main process only passes them on */
-    serve: (page: { run: (id: number, method: string, params: unknown) => Promise<unknown>; cancel: (id: number) => void }) => {
+    serve: (page: { run: (id: number, method: string, params: unknown, client?: string) => Promise<unknown>; cancel: (id: number) => void }) => {
       ipcRenderer.on("kerf:mcp-cancel", (_e, id: number) => page.cancel(id));
-      ipcRenderer.on("kerf:mcp-request", async (_e, r: { id: number; method: string; params: unknown }) => {
+      ipcRenderer.on("kerf:mcp-request", async (_e, r: { id: number; method: string; params: unknown; client?: string }) => {
         try {
-          const result = await page.run(r.id, r.method, r.params);
+          const result = await page.run(r.id, r.method, r.params, r.client);
           await ipcRenderer.invoke("kerf:mcp-response", { id: r.id, result });
         } catch (e) {
           await ipcRenderer.invoke("kerf:mcp-response", { id: r.id, error: (e as Error)?.message ?? String(e) });

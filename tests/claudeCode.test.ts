@@ -55,7 +55,9 @@ describe("Kerf's MCP server", () => {
     const unknown = await (await post(r.url, { jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "1999-01-01" } })).json();
     expect(unknown.result.protocolVersion).toBe("2025-11-25");
     expect((await post(r.url, { jsonrpc: "2.0", method: "notifications/initialized" })).status).toBe(202);
-    const missing = await (await post(r.url, { jsonrpc: "2.0", id: 3, method: "resources/list" })).json();
+    // Kerf has tools, prompts and resources, and nothing else
+    expect(init.result.capabilities).toMatchObject({ prompts: {}, resources: {} });
+    const missing = await (await post(r.url, { jsonrpc: "2.0", id: 3, method: "completion/complete" })).json();
     expect(missing.error.code).toBe(-32601);
   });
 

@@ -105,7 +105,12 @@ function LinkPanel({ light, close }: { light: Light; close: () => void }) {
         <b>{title}</b>
       </div>
       <div className="cc-panel-d">{detail}</div>
-      {(light === "connected" || light === "ready") && <StartCommand />}
+      {(light === "connected" || light === "ready") && (
+        <>
+          <StartCommand />
+          <SlashTips />
+        </>
+      )}
       {busy && (
         <div className="cc-panel-d cc-busy" aria-live="polite">
           <span className="spinner" style={{ width: 11, height: 11, borderWidth: 1.5 }} />
@@ -180,6 +185,17 @@ function Report({ report }: { report: ClaudeCodeReport }) {
 }
 const rank = (ok: boolean | null) => (ok === false ? 0 : ok === null ? 1 : 2);
 
+/** Kerf's slash commands and @-mentions in Claude Code (src/ai/mcpExtras.ts), in a line. */
+function SlashTips() {
+  return (
+    <div className="cc-panel-d cc-tips">
+      In Claude Code, <code>/mcp__kerf__build "a brief"</code> starts a design, <code>/mcp__kerf__fix_checks</code>,{" "}
+      <code>/mcp__kerf__review</code> and <code>/mcp__kerf__continue_plan</code> do what they say, and <code>@kerf:</code> gives it
+      the design, its checks, parts list, brief, plan or what you've selected.
+    </div>
+  );
+}
+
 /** The command that starts Claude Code with Kerf's tools allowed, to copy into a terminal. */
 export function StartCommand() {
   return (
@@ -241,7 +257,10 @@ export function ClaudeCodeOffer({ compact, onConnected }: { compact?: boolean; o
           : "On a Claude Pro or Max plan, your own Claude Code can design here with no API key. Kerf adds itself to Claude Code for you; you watch each step and steer it from Kerf's chat."}
       </div>
       {on ? (
-        <StartCommand />
+        <>
+          <StartCommand />
+          <SlashTips />
+        </>
       ) : (
         <button className="btn" style={{ marginTop: 12 }} disabled={!!busy} onClick={() => void connect(onConnected)}>
           {busy === "connect" ? <span className="spinner" style={{ width: 12, height: 12, borderWidth: 1.5 }} /> : <Icon.Plug size={14} />}

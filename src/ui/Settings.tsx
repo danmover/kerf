@@ -26,7 +26,7 @@ import { AccessEditor } from "./make/AccessEditor";
 import { MachineEditor } from "./make/MachineEditor";
 import "../styles/make.css";
 import { onStall, stallReport, stallSummary, STALL_MS } from "../app/stalls";
-import { noteLinkInfo } from "../app/claudeCodeLink";
+import { noteLinkInfo, refusedLast, useLink } from "../app/claudeCodeLink";
 import { desktop, graphicsCard, isSoftwareRenderer, showMaterial, type ClaudeCodeInfo, type ClaudeCodeReport, type DesktopInfo, type GraphicsBackend } from "../app/desktop";
 import { MOUSE_SCHEMES, MOUSE_SCHEME_IDS, type MouseScheme } from "../app/mouse";
 import type { TouchpadMode } from "../app/trackpad";
@@ -266,8 +266,10 @@ function ClaudeCodeStatus({ info }: { info: ClaudeCodeInfo }) {
   useTick(15000);
   const ok = info.lastConnect;
   const bad = info.lastRefused;
+  // a refusal Connect has put right since is no longer news, as the light in the top bar says
+  const fixedAt = useLink((s) => s.fixedAt);
   const [dot, t, d] =
-    bad && (!ok || bad.at > ok.at)
+    bad && refusedLast(info, fixedAt)
       ? [
           "fail",
           `A program was turned away ${timeAgo(bad.at)}`,
@@ -323,7 +325,7 @@ function ClaudeCodeSection() {
   const [report, setReport] = useState<ClaudeCodeReport | null>(null);
   // the light in the top bar follows what this finds
   useEffect(() => void (info && noteLinkInfo(info)), [info]);
-  const [busy, setBusy] = useState<"" | "connect" | "check" | "other">("");
+  const [busy, setBusy] = useState<"" | "connect" | "check" | "app" | "other">("");
   useEffect(() => {
     void cc?.info().then(setInfo);
   }, [cc]);
@@ -342,7 +344,7 @@ function ClaudeCodeSection() {
       setBusy("");
     }
   };
-  const report_ = async (kind: "connect" | "check", f: () => Promise<ClaudeCodeReport>) => {
+  const report_ = async (kind: "connect" | "check" | "app", f: () => Promise<ClaudeCodeReport>) => {
     setBusy(kind);
     setReport(null);
     try {
@@ -351,6 +353,7 @@ function ClaudeCodeSection() {
       setReport(r);
       if (kind === "connect" && r.ok) noteLinkInfo(r.info, true);
       if (kind === "connect" && r.ok) toast({ kind: "success", title: "Claude Code is connected to Kerf", detail: "Start Claude Code in a terminal and ask it to design something here." });
+      if (kind === "app" && r.ok) toast({ kind: "success", title: "Kerf is in the Claude app", detail: "Quit the Claude app and open it again, then ask it to design something in Kerf." });
     } catch (e) {
       setReport({ ok: false, steps: [{ ok: false, t: "Kerf couldn't finish", d: (e as Error).message }], info: info! });
     } finally {
@@ -426,6 +429,23 @@ function ClaudeCodeSection() {
               Connect again
             </button>
           </div>
+        </div>
+      )}
+      {cc.connectApp && (
+        <div className="setting">
+          <div className="grow">
+            <div className="t">Kerf in the Claude app</div>
+            <div className="d">
+              {info?.app?.added
+                ? "The Claude desktop app has Kerf's tools, slash commands and @-mentions too. Ask it to design something in Kerf, and watch and steer it here as you would Claude Code."
+                : info?.app?.installed === false
+                  ? "The Claude desktop app isn't on this computer. Install it from claude.ai/download and open it once to design in Kerf from the app too, on your Claude plan."
+                  : "Add Kerf to the Claude desktop app too: ask it to design something in Kerf, on your Claude plan, and watch and steer it here. Quit the app and open it again after."}
+            </div>
+          </div>
+          <button className="btn sm" disabled={!!busy || info?.app?.installed === false} onClick={() => void report_("app", () => cc.connectApp!())}>
+            {busy === "app" ? "Adding…" : info?.app?.added ? "Add again" : "Add to the Claude app"}
+          </button>
         </div>
       )}
       {on && info?.running && (

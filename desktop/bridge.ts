@@ -16,13 +16,24 @@
 // Kerf and waits for it.
 
 import { request } from "node:http";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { CLIENT_HEADER, DEFAULT_PORT, KERF_HEADER, MCP_INSTRUCTIONS, clientOf, initializeResult, pipePath } from "./mcp.js";
+import { CLIENT_HEADER, DEFAULT_PORT, KERF_HEADER, MCP_INSTRUCTIONS, PAGE_METHODS, clientOf, initializeResult, pipePath } from "./mcp.js";
 
-/** The tool list Kerf saves each time Claude Code lists its tools, for the bridge to offer while Kerf is closed. */
+/**
+ * The lists Kerf saves each time they are asked for, and when its page is ready: its tools, prompts (slash commands)
+ * and resources (@-mentions), for the bridge to offer while Kerf is closed.
+ */
 export const TOOLS_CACHE = "claude-code-tools.json";
+
+/** The list each list method answers with, by its key in the answer and in the saved lists. */
+export const LISTS: Record<string, "tools" | "prompts" | "resources" | "resourceTemplates"> = {
+  "tools/list": "tools",
+  "prompts/list": "prompts",
+  "resources/list": "resources",
+  "resources/templates/list": "resourceTemplates",
+};
 
 export interface BridgeOptions {
   /** Kerf's data folder (Electron's userData), where its settings and pipe are */
@@ -56,13 +67,27 @@ export function readKerf(dataDir: string): { enabled: boolean; port: number; tok
   }
 }
 
-function cachedTools(dataDir: string): unknown[] | null {
+/** A list Kerf saved, or null when it has none (an empty tool list counts as none). */
+function cachedList(dataDir: string, key: string): unknown[] | null {
   try {
-    const t = JSON.parse(readFileSync(join(dataDir, TOOLS_CACHE), "utf8"))?.tools;
-    return Array.isArray(t) && t.length ? t : null;
+    const t = JSON.parse(readFileSync(join(dataDir, TOOLS_CACHE), "utf8"))?.[key];
+    return Array.isArray(t) && (t.length || key !== "tools") ? t : null;
   } catch {
     return null;
   }
+}
+
+/** Keep a list the page answered with, beside the others, for the bridge (called by Kerf, not the bridge). */
+export function saveList(dataDir: string, key: string, list: unknown, version: string) {
+  if (!Array.isArray(list)) return;
+  const file = join(dataDir, TOOLS_CACHE);
+  let saved: Record<string, unknown> = {};
+  try {
+    saved = JSON.parse(readFileSync(file, "utf8")) ?? {};
+  } catch {
+    /* none yet */
+  }
+  writeFileSync(file, JSON.stringify({ ...saved, version, [key]: list }));
 }
 
 /** Kerf isn't listening: closed, starting, or with Claude Code turned off. */
@@ -193,9 +218,12 @@ export function runBridge(o: BridgeOptions): Promise<void> {
       }
       // Kerf isn't listening
       if (msg.method === "initialize") return send(initializeResult(msg, MCP_INSTRUCTIONS, o.version));
-      const tools = msg.method === "tools/list" ? cachedTools(o.dataDir) : null;
-      if (tools) return send({ jsonrpc: "2.0", id: msg.id, result: { tools } });
-      if (msg.method !== "tools/list" && msg.method !== "tools/call") return send(rpcError(msg.id, -32601, `Kerf has no method ${msg.method}`));
+      const key = LISTS[msg.method ?? ""];
+      const list = key ? cachedList(o.dataDir, key) : null;
+      if (list) return send({ jsonrpc: "2.0", id: msg.id, result: { [key]: list } });
+      // prompts and resources Kerf never saved: none, rather than opening Kerf to ask (it opens for tools)
+      if (key && key !== "tools") return send({ jsonrpc: "2.0", id: msg.id, result: { [key]: [] } });
+      if (!PAGE_METHODS.has(msg.method ?? "")) return send(rpcError(msg.id, -32601, `Kerf has no method ${msg.method}`));
       if (!readKerf(o.dataDir).enabled) return send(msg.method === "tools/call" ? toolError(msg.id, OFF) : rpcError(msg.id, -32603, OFF));
       if (!(await openKerf())) return send(msg.method === "tools/call" ? toolError(msg.id, NO_ANSWER) : rpcError(msg.id, -32603, NO_ANSWER));
       if (ac.signal.aborted) return;
