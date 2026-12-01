@@ -1,0 +1,98 @@
+// What picking reads off a part's mesh (ui/viewport/edgeFacts.ts): edge shapes, ridges and valleys, the edges a
+// fillet runs on to, loops round faces, edges like each other, and faces' areas and outlines. On real solids from the
+// kernel.
+
+import { beforeAll, describe, expect, it } from "vitest";
+import { evaluate } from "../src/lang/evaluator";
+import { buildPart, meshShape, type MeshData } from "../src/kernel/build";
+import { bendOf, edgeAt, edgesOfMesh, faceAt, faceFact, faceOutline, loopOf, similarEdges, tangentChain, type EdgeFact } from "../src/ui/viewport/edgeFacts";
+import { initKernel } from "./helpers/kernel";
+
+const meshOf = (body: string): MeshData => {
+  const model = evaluate(`design "t"\npart p {\n${body}\n}\n`);
+  expect(model.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+  return meshShape(buildPart(model.parts[0].recipe), "final");
+};
+/** the edge through a point */
+const edgeThrough = (d: MeshData, x: number, y: number, z: number): EdgeFact => {
+  const e = edgesOfMesh(d).find((q) => q.mid.distanceTo({ x, y, z } as never) < 1e-3);
+  if (!e) throw new Error(`no edge with its middle at ${x}, ${y}, ${z}`);
+  return e;
+};
+
+describe("edges and faces read off a part's mesh", () => {
+  beforeAll(() => initKernel(), 60_000);
+
+  it("reads a block's edges: lines 20 long, all ridges, a loop of four round a face, all twelve alike", () => {
+    const d = meshOf("body box(20, 20, 20)");
+    const edges = edgesOfMesh(d);
+    expect(edges).toHaveLength(12);
+    for (const e of edges) {
+      expect(e.shape).toBe("line");
+      expect(e.length).toBeCloseTo(20, 4);
+      expect(bendOf(d, e).bend).toBe("convex");
+      expect(bendOf(d, e).faces).toHaveLength(2);
+      expect(tangentChain(d, e)).toEqual([]);
+    }
+    // the top edge at the front: its loop round the top face, and round the front face
+    const top = edgeThrough(d, 0, -10, 20);
+    const [f1, f2] = bendOf(d, top).faces;
+    for (const f of [f1, f2]) {
+      const loop = loopOf(d, top, f);
+      expect(loop).toHaveLength(4);
+      expect(new Set(loop.map((e) => e.index)).size).toBe(4);
+    }
+    expect(similarEdges(d, top)).toHaveLength(12);
+    expect(edgeAt(d, top.first)).toBe(top);
+  });
+
+  it("tells a valley from a ridge", () => {
+    // a step cut out of the top: the inside corner of the step is a valley
+    const d = meshOf("body box(30, 20, 10)\ncut box(15, 20, 5, at: (7.5, 0, 5))");
+    const valley = edgeThrough(d, 0, 0, 5);
+    expect(valley.shape).toBe("line");
+    expect(bendOf(d, valley).bend).toBe("concave");
+    expect(bendOf(d, edgeThrough(d, 15, 0, 5)).bend).toBe("convex");
+    // edges like the valley: only itself (the other 20 long edges are ridges)
+    expect(similarEdges(d, valley).map((e) => e.index)).toEqual([valley.index]);
+  });
+
+  it("follows a fillet's run round tangent corners, and reads arcs and holes", () => {
+    const d = meshOf('body box(40, 30, 10)\nfillet(5, edges: "vertical")\ncut cylinder(d: 8, h: 30, at: (0, 0, -10))');
+    // a straight top edge carries on through the four rounded corners: the whole top outline but itself
+    const side = edgeThrough(d, 0, -15, 10);
+    const run = tangentChain(d, side);
+    expect(run).toHaveLength(7);
+    expect(run.filter((e) => e.shape === "arc")).toHaveLength(4);
+    for (const a of run.filter((e) => e.shape === "arc")) expect(a.radius).toBeCloseTo(5, 2);
+    // the hole's rim on top: a circle, a ridge, and a loop of its own
+    const rim = edgesOfMesh(d).find((e) => e.shape === "circle" && Math.abs(e.center!.z - 10) < 1e-3)!;
+    expect(rim.radius).toBeCloseTo(4, 2);
+    expect(bendOf(d, rim).bend).toBe("convex");
+    expect(loopOf(d, rim)).toEqual([rim]);
+    expect(similarEdges(d, rim).length).toBe(2);
+  });
+
+  it("reads a face's area, flatness, facing, a point on it and its outline", () => {
+    const d = meshOf("body box(40, 30, 10)\ncut cylinder(d: 8, h: 30, at: (0, 0, -10))");
+    const F = d.faceGroups!;
+    const faces = Array.from({ length: F.length / 3 }, (_, i) => faceFact(d, i)!);
+    const top = faces.find((f) => f.flat && f.normal.z > 0.999)!;
+    expect(top.area).toBeCloseTo(40 * 30 - Math.PI * 16, 0);
+    // its middle is in the hole: the point found is on the face, out of the hole
+    expect(top.inside.z).toBeCloseTo(10, 4);
+    // (the hole's rim is a polygon in the mesh, its sides a little inside the circle)
+    expect(Math.hypot(top.inside.x, top.inside.y)).toBeGreaterThan(3.9);
+    const bore = faces.find((f) => !f.flat)!;
+    expect(bore.area).toBeCloseTo(Math.PI * 8 * 10, -1);
+    expect(faceAt(d, top.start)).toBe(top);
+    // the outline: the rectangle's four sides and the rim, as pairs of points, all on the top
+    const o = faceOutline(d, top.index);
+    let len = 0;
+    for (let i = 0; i + 5 < o.length; i += 6) {
+      expect(o[i + 2]).toBeCloseTo(10, 4);
+      len += Math.hypot(o[i + 3] - o[i], o[i + 4] - o[i + 1], o[i + 5] - o[i + 2]);
+    }
+    expect(len).toBeCloseTo(2 * (40 + 30) + Math.PI * 8, 0);
+  });
+});

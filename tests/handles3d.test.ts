@@ -6,7 +6,7 @@ import * as THREE from "three";
 import { axisParam, evalTyped, mmPerPx, planePoint, rayRing, raySegment, ringAngle, snapAngle, snapValue, stepFor, ticksAlong, turnCommand, typedKey, wrapAngle, basisOf } from "../src/app/handleMath";
 import { evaluate } from "../src/lang/evaluator";
 import { applyQuick, type QuickCommand } from "../src/core/quickCommands";
-import { catchesAlong, nearestParts, type DragPart } from "../src/ui/viewport/dragSnaps";
+import { catchesAlong, levelsAlong, nearestParts, type DragPart } from "../src/ui/viewport/dragSnaps";
 import { ClashWatch, clashReady } from "../src/ui/viewport/dragClash";
 import type { MeshData } from "../src/kernel/build";
 
@@ -180,6 +180,19 @@ describe("what a drag catches on", () => {
     expect(at(30).length).toBeGreaterThan(0);
     // sorted, for the nearest to be found quickly
     expect(out.map((c) => c.value)).toEqual([...out.map((c) => c.value)].sort((x, y) => x - y));
+  });
+
+  it("brings a pushed face level with the flat faces of its own part and of the parts round", () => {
+    const a = part("A", boxData(10, 10, 10), [0, 0, 0]);
+    const b = part("B", boxData(10, 10, 14), [20, 0, 2]);
+    // A's top, at z 5, pushed up or pulled down
+    const out = levelsAlong(new THREE.Vector3(0, 0, 5), [a, b], Z);
+    const at = (v: number) => out.filter((c) => Math.abs(c.value - v) < 1e-6).map((c) => c.what);
+    // B's top is at 9, A's own bottom (and B's) at -5
+    expect(at(4)).toEqual(["level with B's face"]);
+    expect(at(-10)).toEqual(["level with A's face", "level with B's face"]);
+    // where it is now is not a catch
+    expect(at(0)).toEqual([]);
   });
 
   it("looks at the nearest parts first", () => {

@@ -1,5 +1,8 @@
 // Picking faces, edges and corners in the 3D view, and dragging a box to
-// pick many at once. The selection filter (Q, or the pointer menu in the
+// pick many at once. What is picked, and what is under the pointer, is lit
+// on the model itself (pickGlow.ts), with what it is in a pill beside the
+// pointer; a double click on an edge takes the loop it makes round the face
+// under the pointer. The selection filter (Q, or the pointer menu in the
 // toolbar) says what a click picks; with box select on (B) a drag draws a
 // box instead of turning the view: dragged left to right it takes what is
 // wholly inside, right to left whatever it touches. Picked edges can be
@@ -9,7 +12,7 @@
 // selectors it can use.
 
 import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { create } from "zustand";
 import { facesFor, meshes, useDesign } from "../../core/engine";
@@ -22,6 +25,9 @@ import type { MeshData } from "../../kernel/build";
 import type { V3 } from "../../kernel/recipe";
 import { fmtNum } from "../../lang/values";
 import { FILTERS, FILTER_WORD, addPicks, anchorOf, clearPicks, countText, cycleFilter, deleteSet, picksByBlock, resolvePick, savedSets, saveSet, selectorFor, setFilter, setPicks, toggleBox, usePicks, useSets, type Pick, type PickFilter, type SelectionSet } from "../../app/picks";
+import { PickGlow, type GlowGroup, type GlowState } from "./pickGlow";
+import { bendOf, edgeAt, faceAt, faceOutline, loopOf, similarEdges, tangentChain, type EdgeFact } from "./edgeFacts";
+import type { SceneController } from "./scene";
 import { directPicked, roundPicked } from "../../app/quickRun";
 import type { DirectAsk } from "../../core/directEdits";
 import { select, useView } from "../../app/view";
@@ -39,6 +45,12 @@ import { measuring, meshData, partMeshes, pickRef, snapAt, useMeasure, type Meas
 
 /** Picking two faces, holes or corners for a mate: each click adds a pick, up to two. */
 export const useMatePick = create<{ on: boolean }>(() => ({ on: false }));
+
+/**
+ * The edge, face or corner under the pointer while picking (for the push arrow on faces, FacePush.tsx), and whether
+ * the pointer is on a handle of one, which holds it: what is under the handle is not taken for it.
+ */
+export const usePickHover = create<{ hover: Pick | null; held: boolean }>(() => ({ hover: null, held: false }));
 
 /** Start the mate tool: pick on the part that moves, then on the part it meets. */
 export function startMatePick() {
@@ -193,7 +205,7 @@ function currentMesh(part: EvalPart): MeshData | undefined {
 
 // ---------- picking in the view ----------
 
-export function PickLayer({ host }: { host: () => PickHost | null }) {
+export function PickLayer({ host, scene }: { host: () => PickHost | null; scene?: SceneController | null }) {
   const filter = usePicks((s) => s.filter);
   // box select turned on (B), or a mouse scheme whose left drag selects (SolidWorks, Fusion, Onshape)
   const schemeBox = useSettings((s) => MOUSE_SCHEMES[s.mouseScheme].leftBox);
@@ -204,8 +216,50 @@ export function PickLayer({ host }: { host: () => PickHost | null }) {
   const meshVersion = useDesign((s) => s.meshVersion);
   const [hover, setHover] = useState<Pick | null>(null);
   const [rect, setRect] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
-  const [, setFrame] = useState(0);
   const active = (filter !== "part" || box) && !measureOn && !sketching;
+  // the glow on the model, what it shows (kept outside React, so a hover is lit in the frame drawn next), and the
+  // pill
+  const glow = useRef<PickGlow | null>(null);
+  const hoverRef = useRef<Pick | null>(null);
+  const hidden = useRef(false);
+  const tip = useRef<HTMLDivElement | null>(null);
+  const redraw = useCallback(() => {
+    const g = glow.current;
+    const h = host();
+    if (!g || !h) return;
+    if (hidden.current) return g.set([]);
+    showGlow(g, h, usePicks.getState().picks, hoverRef.current);
+  }, [host]);
+  const showHover = useCallback(
+    (p: Pick | null) => {
+      const was = hoverRef.current;
+      hoverRef.current = p;
+      if (was === p || (was && p && glowKey(was) === glowKey(p) && was.data === p.data)) return;
+      redraw();
+      setHover(p);
+      usePickHover.setState({ hover: p });
+    },
+    [redraw],
+  );
+  useEffect(() => {
+    if (!scene) return;
+    const g = new PickGlow({ canvas: scene.renderer.domElement, invalidate: () => scene.invalidate(), pixelRatio: () => scene.renderer.getPixelRatio() });
+    scene.addOverlay(g);
+    glow.current = g;
+    redraw();
+    // picks are lit as they are made, not when React next draws
+    const unsub = usePicks.subscribe((s, p) => s.picks !== p.picks && redraw());
+    return () => {
+      unsub();
+      glow.current = null;
+      scene.removeOverlay(g);
+      g.dispose();
+    };
+  }, [scene, redraw]);
+  useEffect(() => {
+    hidden.current = sketching;
+    redraw();
+  }, [sketching, redraw]);
 
   // back to picking parts ends the mate tool
   useEffect(() => {
@@ -260,7 +314,7 @@ export function PickLayer({ host }: { host: () => PickHost | null }) {
   useEffect(() => {
     const h = host();
     if (!active || !h) {
-      setHover(null);
+      showHover(null);
       return;
     }
     const el = h.canvas;
@@ -269,11 +323,31 @@ export function PickLayer({ host }: { host: () => PickHost | null }) {
     let drag: { x0: number; y0: number; x1: number; y1: number } | null = null;
     let pending: PointerEvent | null = null;
     let raf = 0;
+    // a hover test ran this frame: a second move in it waits for the next
+    let tested = false;
     const prevCursor = el.style.cursor;
     el.style.cursor = usePicks.getState().box ? "crosshair" : usePicks.getState().filter !== "part" ? "pointer" : prevCursor;
     const kindNow = () => {
       const f = usePicks.getState().filter;
       return f === "part" ? null : f;
+    };
+    // what is under the pointer, worked out in the event itself so the frame drawn next lights it
+    const test = (e: PointerEvent) => {
+      tested = true;
+      if (!raf)
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          tested = false;
+          const p = pending;
+          pending = null;
+          if (p && !drag && !p.buttons) test(p);
+        });
+      if (usePickHover.getState().held) return;
+      const kind = kindNow();
+      if (!kind || e.target !== el) return showHover(null);
+      const s = snapAt(h, e.clientX, e.clientY, kind);
+      placeTip(tip.current, h, e.clientX, e.clientY);
+      showHover(s ? toPick(s) : null);
     };
     const move = (e: PointerEvent) => {
       if (drag) {
@@ -281,17 +355,12 @@ export function PickLayer({ host }: { host: () => PickHost | null }) {
         setRect(drag);
         return;
       }
-      if (e.buttons) return setHover(null);
-      const kind = kindNow();
-      if (!kind) return;
-      pending = e;
-      if (!raf)
-        raf = requestAnimationFrame(() => {
-          raf = 0;
-          if (!pending) return;
-          const s = snapAt(h, pending.clientX, pending.clientY, kind);
-          setHover(s ? toPick(s) : null);
-        });
+      if (e.buttons) return showHover(null);
+      if (tested) {
+        pending = e;
+        return;
+      }
+      test(e);
     };
     const pd = (e: PointerEvent) => {
       if (e.button !== 0 || e.altKey || e.target !== el) return;
@@ -300,7 +369,7 @@ export function PickLayer({ host }: { host: () => PickHost | null }) {
       if (usePicks.getState().box || (MOUSE_SCHEMES[useSettings.getState().mouseScheme].leftBox && !h.hit?.(e.clientX, e.clientY))) {
         drag = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY };
         if (h.orbit) h.orbit.enabled = false;
-        setHover(null);
+        showHover(null);
       }
     };
     const pu = (e: PointerEvent) => {
@@ -329,8 +398,25 @@ export function PickLayer({ host }: { host: () => PickHost | null }) {
       if (additive || mating) addPicks([toPick(s)], true);
       else setPicks([toPick(s)]);
     };
-    const leave = () => setHover(null);
+    // a double click on an edge takes the loop it makes round the face under the pointer (in place of zooming to the
+    // part)
+    const dbl = (e: MouseEvent) => {
+      if (e.button !== 0 || e.target !== el || usePicks.getState().filter !== "edge" || usePicks.getState().box) return;
+      const s = snapAt(h, e.clientX, e.clientY, "edge");
+      const first = s?.range && edgeAt(s.data, s.range[0]);
+      if (!s || !first) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const under = snapAt(h, e.clientX, e.clientY, "face");
+      const face = under && under.partId === s.partId && under.range ? faceAt(s.data, under.range[0])?.index : undefined;
+      const loop = loopOf(s.data, first, face).map((x) => edgePick(s.partId, s.data, x));
+      if (e.shiftKey || e.metaKey || e.ctrlKey) addPicks(loop, false);
+      else setPicks(loop);
+      if (loop.length > 1) toast({ kind: "info", title: `The loop: ${loop.length} edges` }, 1600);
+    };
+    const leave = () => showHover(null);
     parent.addEventListener("pointerdown", pd, true);
+    parent.addEventListener("dblclick", dbl, true);
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", pu);
     el.addEventListener("pointerleave", leave);
@@ -339,50 +425,23 @@ export function PickLayer({ host }: { host: () => PickHost | null }) {
       if (h.orbit) h.orbit.enabled = true;
       el.style.cursor = prevCursor;
       parent.removeEventListener("pointerdown", pd, true);
+      parent.removeEventListener("dblclick", dbl, true);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", pu);
       el.removeEventListener("pointerleave", leave);
     };
-  }, [active, host, box]);
-
-  // follow the camera, the viewport's size and parts easing apart while picks are shown
-  useEffect(() => {
-    const h = host();
-    if (!h || (!picks.length && !hover)) return;
-    const bump = () => setFrame((f) => f + 1);
-    h.controls?.addEventListener("change", bump);
-    const ro = new ResizeObserver(bump);
-    ro.observe(h.canvas);
-    let raf = 0;
-    let until = 0;
-    const tick = () => {
-      bump();
-      raf = performance.now() < until ? requestAnimationFrame(tick) : 0;
-    };
-    const unsub = useView.subscribe((s, p) => {
-      if (s.explode === p.explode && s.playing === p.playing) return;
-      until = performance.now() + (s.playing ? 60_000 : 1500);
-      if (!raf) raf = requestAnimationFrame(tick);
-    });
-    return () => {
-      h.controls?.removeEventListener("change", bump);
-      ro.disconnect();
-      unsub();
-      cancelAnimationFrame(raf);
-    };
-  }, [host, picks, hover]);
+  }, [active, host, box, showHover]);
 
   const h = host();
-  const shapes = h && !sketching ? drawPicks(h, picks, active ? hover : null) : null;
-  const vp = h?.canvas.closest(".viewport")?.getBoundingClientRect();
+  const vp = rect ? h?.canvas.closest(".viewport")?.getBoundingClientRect() : undefined;
+  const said = hover && active ? hoverText(hover) : "";
   return (
     <>
-      {shapes && (
-        <svg className="measure-svg pick-svg">
-          {shapes.hover}
-          {shapes.picks}
-        </svg>
-      )}
+      <div className="hd-pills pick-tips" aria-hidden="true">
+        <div ref={tip} className={`hd-pill pick-tip ${hover?.kind ?? ""}`} style={{ visibility: said ? "visible" : "hidden" }}>
+          {said}
+        </div>
+      </div>
       {rect && vp && (
         <div
           className={`vp-boxsel ${rect.x1 < rect.x0 ? "crossing" : "window"}`}
@@ -602,61 +661,157 @@ function finishBox(h: PickHost, d: { x0: number; y0: number; x1: number; y1: num
   if (!found.length) toast({ kind: "info", title: `No ${FILTER_WORD[filter]} ${crossing ? "touched by" : "wholly inside"} the box` }, 2400);
 }
 
-// ---------- drawing the picks ----------
+// ---------- lighting the picks on the model ----------
 
-function drawPicks(h: PickHost, picks: Pick[], hover: Pick | null) {
-  if (!picks.length && !hover) return null;
-  const rect = h.canvas.getBoundingClientRect();
-  const parent = h.canvas.closest(".viewport")?.getBoundingClientRect() ?? rect;
-  const ox = rect.left - parent.left;
-  const oy = rect.top - parent.top;
-  const byId = partMeshes(h.scene);
-  const v = new THREE.Vector3();
-  const screen = (mesh: THREE.Mesh, x: number, y: number, z: number): [number, number] => {
-    v.set(x, y, z).applyMatrix4(mesh.matrixWorld).project(h.camera);
-    return [ox + (v.x * 0.5 + 0.5) * rect.width, oy + (-v.y * 0.5 + 0.5) * rect.height];
-  };
-  const shape = (p: Pick, cls: string, key: string) => {
-    const mesh = byId.get(p.partId);
-    if (!mesh || !shownMesh(mesh)) return null;
-    let path = "";
+/** The same edge or face (wherever along or on it), or the same corner. */
+const glowKey = (p: Pick) => (p.kind === "vertex" || !p.range ? `${p.partId}|${p.kind}|${p.at.join(",")}` : `${p.partId}|${p.kind}|${p.range[0]}`);
+
+// what each pick is drawn with, kept so that the same pick hands the glow the same arrays (and is not made again)
+const edgeLines = new WeakMap<MeshData, Map<number, Float32Array>>();
+const faceTris = new WeakMap<MeshData, Map<number, Float32Array>>();
+const chainLines = new WeakMap<MeshData, Map<number, Float32Array>>();
+const cornerDots = new Map<string, Float32Array>();
+function kept(m: WeakMap<MeshData, Map<number, Float32Array>>, d: MeshData, k: number, make: () => Float32Array): Float32Array {
+  let byKey = m.get(d);
+  if (!byKey) m.set(d, (byKey = new Map()));
+  let a = byKey.get(k);
+  if (!a) byKey.set(k, (a = make()));
+  return a;
+}
+const joined = (list: Float32Array[]) => {
+  const out = new Float32Array(list.reduce((n, a) => n + a.length, 0));
+  let at = 0;
+  for (const a of list) {
+    out.set(a, at);
+    at += a.length;
+  }
+  return out;
+};
+/** An edge's segments, as pairs of points (its point range in the mesh). */
+const linesOf = (d: MeshData, first: number, count: number) => kept(edgeLines, d, first, () => d.edges.slice(first * 3, (first + count) * 3));
+/** A face's triangles, nine numbers each (its index range in the mesh). */
+const trisOf = (d: MeshData, start: number, count: number) =>
+  kept(faceTris, d, start, () => {
+    const out = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) out.set(d.positions.subarray(d.indices[start + i] * 3, d.indices[start + i] * 3 + 3), i * 3);
+    return out;
+  });
+/** The edges a fillet or chamfer on this one would run on to. */
+const chainOf = (d: MeshData, e: EdgeFact) => kept(chainLines, d, e.first, () => joined(tangentChain(d, e).map((o) => linesOf(d, o.first, o.count))));
+const dotOf = (at: V3) => {
+  const k = at.join(",");
+  let a = cornerDots.get(k);
+  if (!a) {
+    if (cornerDots.size > 4000) cornerDots.clear();
+    cornerDots.set(k, (a = Float32Array.from(at)));
+  }
+  return a;
+};
+
+/** An edge as a pick, at the point halfway along it. */
+function edgePick(partId: string, d: MeshData, e: EdgeFact): Pick {
+  return { partId, kind: "edge", id: e.id, at: [e.mid.x, e.mid.y, e.mid.z].map((v) => Math.round(v * 1e4) / 1e4) as V3, range: [e.first, e.count], data: d };
+}
+
+/** What to light for one pick: an edge with the edges a fillet on it would run on to, a face, a corner. */
+function glowOf(p: Pick, mesh: THREE.Mesh, state: GlowState, key: string, out: GlowGroup[], chain: boolean) {
+  const d = p.data;
+  if (p.kind === "vertex") return void out.push({ key, mesh, state, points: dotOf(p.at) });
+  if (!d || !p.range) return;
+  if (p.kind === "edge") {
+    out.push({ key, mesh, state, lines: linesOf(d, p.range[0], p.range[1]) });
+    const e = chain ? edgeAt(d, p.range[0]) : null;
+    const run = e && chainOf(d, e);
+    if (run && run.length) out.push({ key: `${key}|run`, mesh, state: "chain", lines: run });
+    return;
+  }
+  const f = faceAt(d, p.range[0]);
+  out.push({ key, mesh, state, tris: trisOf(d, p.range[0], p.range[1]), outline: f ? faceOutline(d, f.index) : undefined });
+}
+
+/** Many picks: one glow per part, made again when the picks change. */
+const manyKept = new WeakMap<readonly Pick[], GlowGroup[]>();
+let manyMade = 0;
+function manyGlow(picks: readonly Pick[], byId: Map<string, THREE.Mesh>): GlowGroup[] {
+  const was = manyKept.get(picks);
+  if (was && was.every((g) => byId.get(g.key.split("|")[2]) === g.mesh)) return was;
+  const per = new Map<string, { lines: Float32Array[]; tris: Float32Array[]; outline: Float32Array[]; points: number[] }>();
+  for (const p of picks) {
     const d = p.data;
-    if (d && p.range && p.kind === "face" && p.range[1] <= 30000) {
-      // the side turned to the viewer (the far side of a round face would show through it and cancel its fill); a face turned away is drawn whole
-      const I = d.indices;
-      const P = d.positions;
-      const front = facingTest(h, mesh, d);
-      const tris = (all: boolean) => {
-        let out = "";
-        for (let i = p.range![0]; i + 2 < p.range![0] + p.range![1]; i += 3) {
-          if (!all && !front(i)) continue;
-          const t = [I[i], I[i + 1], I[i + 2]].map((k) => screen(mesh, P[k * 3], P[k * 3 + 1], P[k * 3 + 2]));
-          out += `M${t.map((q) => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join("L")}Z`;
-        }
-        return out;
-      };
-      path = tris(false) || tris(true);
-    } else if (d && p.range && p.kind === "edge") {
-      const E = d.edges;
-      for (let k = p.range[0]; k + 1 < p.range[0] + p.range[1]; k += 2) {
-        const a = screen(mesh, E[k * 3], E[k * 3 + 1], E[k * 3 + 2]);
-        const b = screen(mesh, E[(k + 1) * 3], E[(k + 1) * 3 + 1], E[(k + 1) * 3 + 2]);
-        path += `M${a[0].toFixed(1)},${a[1].toFixed(1)}L${b[0].toFixed(1)},${b[1].toFixed(1)}`;
-      }
+    let a = per.get(p.partId);
+    if (!a) per.set(p.partId, (a = { lines: [], tris: [], outline: [], points: [] }));
+    if (p.kind === "vertex") a.points.push(...p.at);
+    else if (d && p.range && p.kind === "edge") a.lines.push(linesOf(d, p.range[0], p.range[1]));
+    else if (d && p.range) {
+      a.tris.push(trisOf(d, p.range[0], p.range[1]));
+      const f = faceAt(d, p.range[0]);
+      if (f) a.outline.push(faceOutline(d, f.index));
     }
-    const [x, y] = screen(mesh, ...p.at);
-    return (
-      <g key={key} className={`measure-${cls} ${p.kind}`}>
-        {path && <path d={path} />}
-        {p.kind === "vertex" && <rect x={x - 4} y={y - 4} width={8} height={8} />}
-      </g>
-    );
-  };
-  const same = (a: Pick, b: Pick) => a.partId === b.partId && a.kind === b.kind && (a.kind === "vertex" ? Math.hypot(a.at[0] - b.at[0], a.at[1] - b.at[1], a.at[2] - b.at[2]) < 1e-4 : !!a.range && !!b.range && a.range[0] === b.range[0]);
-  return {
-    hover: hover && !picks.some((p) => same(p, hover)) ? shape(hover, "hover", "hover") : null,
-    picks: picks.slice(0, 400).map((p, i) => shape(p, "pick", `p${i}`)),
-  };
+  }
+  const serial = ++manyMade;
+  const out: GlowGroup[] = [];
+  for (const [id, a] of per) {
+    const mesh = byId.get(id);
+    if (!mesh) continue;
+    const some = (list: Float32Array[]) => (list.length ? joined(list) : undefined);
+    const points = a.points.length ? Float32Array.from(a.points) : undefined;
+    out.push({ key: `p|all|${id}|${serial}`, mesh, state: "pick", lines: some(a.lines), tris: some(a.tris), outline: some(a.outline), points });
+  }
+  manyKept.set(picks, out);
+  return out;
+}
+
+const GLOW_DARK = { hover: 0x9fb2ff, pick: 0x4fd1c5, fail: 0xff4d5e };
+const GLOW_LIGHT = { hover: 0x4763e6, pick: 0x0c8d83, fail: 0xd62839, light: true };
+
+/** Light the picks, and what is under the pointer, on the model. */
+function showGlow(glow: PickGlow, h: PickHost, picks: readonly Pick[], hover: Pick | null) {
+  glow.setColors(h.canvas.closest(".viewport")?.getAttribute("data-backdrop") === "light" ? GLOW_LIGHT : GLOW_DARK);
+  const byId = partMeshes(h.scene);
+  const out: GlowGroup[] = [];
+  if (picks.length > 60) out.push(...manyGlow(picks, byId));
+  else
+    for (const p of picks) {
+      const mesh = byId.get(p.partId);
+      if (mesh) glowOf(p, mesh, "pick", `p|${glowKey(p)}`, out, true);
+    }
+  if (hover) {
+    const k = glowKey(hover);
+    const mesh = byId.get(hover.partId);
+    if (mesh && !picks.some((p) => glowKey(p) === k)) glowOf(hover, mesh, "hover", `h|${k}`, out, true);
+  }
+  glow.set(out);
+}
+
+/** What is under the pointer, in words: an edge's shape, length and how its faces meet; a face's kind and area. */
+function hoverText(p: Pick): string {
+  const d = p.data;
+  if (p.kind === "vertex") return "Corner";
+  if (!d || !p.range) return p.kind === "edge" ? "Edge" : "Face";
+  if (p.kind === "edge") {
+    const e = edgeAt(d, p.range[0]);
+    if (!e) return "Edge";
+    const r = e.radius ?? 0;
+    const len = `${fmtNum(e.length, 2)} mm`;
+    const shape = e.shape === "circle" ? `Circle Ø${fmtNum(r * 2, 2)}` : e.shape === "arc" ? `Arc R${fmtNum(r, 2)} · ${len}` : `${e.shape === "line" ? "Line" : "Curve"} · ${len}`;
+    const bend = bendOf(d, e).bend;
+    const run = tangentChain(d, e).length;
+    return `${shape}${bend === "open" ? "" : ` · ${bend}`}${run ? ` · runs on to ${run} more` : ""}`;
+  }
+  const f = faceAt(d, p.range[0]);
+  return f ? `${f.flat ? "Flat" : "Curved"} face · ${fmtNum(f.area, f.area < 100 ? 2 : 1)} mm²` : "Face";
+}
+
+/** The pill sits beside the pointer, on whichever side of it has room. */
+function placeTip(el: HTMLDivElement | null, h: PickHost, x: number, y: number) {
+  const vp = el && h.canvas.closest(".viewport")?.getBoundingClientRect();
+  if (!el || !vp) return;
+  let left = x - vp.left + 16;
+  let top = y - vp.top + 18;
+  const w = el.offsetWidth;
+  if (left + w > vp.width - 8) left = x - vp.left - 12 - w;
+  if (top + 24 > vp.height - 8) top = y - vp.top - 34;
+  el.style.transform = `translate(${Math.round(left)}px, ${Math.round(top)}px)`;
 }
 
 // ---------- the card: what is picked, and what can be done with it ----------
@@ -738,6 +893,42 @@ function PickCard({ picks }: { picks: Pick[] }) {
   }, [picks, model]);
 
   const face = picks.length === 1 && picks[0].kind === "face" ? infos.get(pickKey(picks[0])) : undefined;
+  // the loop each picked edge makes round one of its faces; pressed again, round the face on its other side
+  const loopWas = useRef<{ seeds: Pick[]; side: number; made: Pick[] } | null>(null);
+  const takeLoop = () => {
+    const w = loopWas.current;
+    const again = !!w && w.made === usePicks.getState().picks;
+    const seeds = again ? w!.seeds : edges;
+    const side = again ? w!.side + 1 : 0;
+    const out = picks.filter((p) => p.kind !== "edge");
+    let n = 0;
+    for (const p of seeds) {
+      const e = p.data && p.range ? edgeAt(p.data, p.range[0]) : null;
+      if (!e || !p.data) {
+        out.push(p);
+        continue;
+      }
+      const faces = bendOf(p.data, e).faces;
+      const loop = loopOf(p.data, e, faces[side % Math.max(1, faces.length)]);
+      n = Math.max(n, loop.length);
+      for (const x of loop) out.push(edgePick(p.partId, p.data, x));
+    }
+    setPicks(out);
+    loopWas.current = { seeds, side, made: usePicks.getState().picks };
+    if (n <= 1) toast({ kind: "info", title: "That edge closes on itself: it is its own loop" }, 2400);
+  };
+  // every edge of the part like the picked ones
+  const takeSimilar = () => {
+    const more: Pick[] = [];
+    for (const p of edges) {
+      const e = p.data && p.range ? edgeAt(p.data, p.range[0]) : null;
+      if (e && p.data) for (const x of similarEdges(p.data, e)) more.push(edgePick(p.partId, p.data, x));
+    }
+    const before = usePicks.getState().picks.length;
+    addPicks(more, false);
+    const added = usePicks.getState().picks.length - before;
+    toast({ kind: "info", title: added ? `Added ${added} edge${added === 1 ? "" : "s"} like ${edges.length === 1 ? "it" : "them"}` : "No other edge of the part is like it" }, 2400);
+  };
   const round = (k: "fillet" | "chamfer") => {
     const r = Number(size);
     if (!(r > 0)) return toast({ kind: "warn", title: `Give the ${k} a size in mm` });
@@ -843,6 +1034,12 @@ function PickCard({ picks }: { picks: Pick[] }) {
           </button>
           <button className="btn sm" disabled={!roundable} onClick={() => round("chamfer")} data-tip={roundable ? `Bevel the ${edges.length === 1 ? "edge" : `${edges.length} edges`}` : "Only parts made in this design can be chamfered"}>
             <Icon.Chamfer size={13} /> Chamfer
+          </button>
+          <button className="btn sm" onClick={takeLoop} data-tip="Take the loop the edge makes round a face it is on (press again for the face on its other side; or double-click an edge)">
+            Loop
+          </button>
+          <button className="btn sm" onClick={takeSimilar} data-tip="Add every edge of the part like this one: the same shape, length and size, with its faces meeting the same way">
+            Similar
           </button>
         </div>
       )}

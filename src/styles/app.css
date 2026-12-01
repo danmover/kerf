@@ -1206,9 +1206,6 @@ html[data-material] .lp-rail {
   border: 1px dashed rgb(var(--pass-rgb) / 0.95);
   background: rgb(var(--pass-rgb) / 0.1);
 }
-.pick-svg {
-  z-index: 3;
-}
 .pick-namer {
   display: flex;
   align-items: center;
@@ -1284,6 +1281,12 @@ html[data-material] .lp-rail {
   background: rgb(var(--bg-1-rgb) / 0.94);
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / 0.18), 0 4px 16px rgb(0 0 0 / 0.3);
+}
+/* what is under the pointer while picking edges, faces or corners (PickLayer), beside the pointer */
+.pick-tip {
+  color: var(--text-2);
+  border-color: rgb(159 178 255 / 0.5);
+  transition: none;
 }
 .hd-edit-box {
   position: absolute;

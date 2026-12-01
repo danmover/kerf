@@ -909,9 +909,6 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
       update(d, d.x, d.y, mode);
     };
 
-    parent.addEventListener("pointerdown", pd, true);
-    window.addEventListener("pointermove", pm);
-    window.addEventListener("pointerup", pu);
     // Shift and Ctrl let go: back to the steps
     const keyUp = (e: KeyboardEvent) => {
       const d = drag.current;
@@ -1029,7 +1026,7 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
 }
 
 /** The value of the drag going on, beside the pointer's handle. */
-function LivePill({ text, overlay }: { text: string; overlay: HandleOverlay | null }) {
+export function LivePill({ text, overlay }: { text: string; overlay: HandleOverlay | null }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const o = overlay;

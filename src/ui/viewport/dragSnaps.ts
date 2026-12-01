@@ -174,3 +174,25 @@ export function catchesAlong(moved: readonly DragPart[], others: readonly DragPa
     }
   return out.sort((a, b) => a.value - b.value);
 }
+
+/**
+ * The pushes along `dir` (unit, world) that bring a face now at `from` level with a flat face or a side of the parts
+ * given (its own part among them): a value for each, sorted.
+ */
+export function levelsAlong(from: THREE.Vector3, parts: readonly DragPart[], dir: THREE.Vector3): Catch[] {
+  const o = from.dot(dir);
+  const out: Catch[] = [];
+  const seen = new Set<string>();
+  for (const p of parts)
+    // (a face before a side of its box at the same place, for the words)
+    for (const t of valuesAlong(p, dir).sort((x, y) => Number(x.what !== "face") - Number(y.what !== "face"))) {
+      if (t.what !== "face" && t.what !== "side") continue;
+      const value = t.v - o;
+      if (Math.abs(value) < 1e-4) continue;
+      const key = `${Math.round(value * 1000)}|${p.label}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ value, what: `level with ${p.label}'s ${t.what}`, at: [t.at.x, t.at.y, t.at.z] });
+    }
+  return out.sort((a, b) => a.value - b.value);
+}
