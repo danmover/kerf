@@ -201,6 +201,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
     return s.live ? { ...base, ...s.live.points } : base;
   }, [sk, s.live]);
   const radii = s.live?.radii ?? {};
+  const workArea = useMemo(() => (sk ? planeFrame(sk, P) : { lo: [-50, -50] as V2, hi: [50, 50] as V2 }), [sk, P]);
   // corners two lines make: for the fillet and chamfer tools, and to end lines short of a corner rounded or cut
   const hasCornerStmts = !!sk?.constraints.some((c) => c.kind === "fillet" || c.kind === "chamfer");
   const allCorners = useMemo(() => (sk && (cornerKind || hasCornerStmts) ? cornersOf(sk, P) : []), [sk, P, cornerKind, hasCornerStmts]);
@@ -1578,7 +1579,7 @@ export function SketchOverlay({ ctl }: { ctl: SceneController }) {
             <path d="M0,1 L10,5 L0,9 z" fill="currentColor" />
           </marker>
         </defs>
-        <SketchGrid proj={proj} w={W} h={H} />
+        <SketchGrid proj={proj} w={W} h={H} frame={workArea} />
         {/* profile fill */}
         {fills.map((f, i) => (
           <path key={i} className={`sk-fill ${picked.includes(i) ? "picked" : i === hoverFill && !draft ? "hover" : ""}`} d={[f.outer, ...f.holes].map((loop) => path(loop.map(S)) + "Z").join("")} fillRule="evenodd" />
@@ -2183,34 +2184,110 @@ function ModifyPreview({ sk, P, proj, tool, hover, cursor, draft, typed, selecti
   return <g className="sk-drafting">{out}</g>;
 }
 
-function SketchGrid({ proj, w, h }: { proj: Projector; w: number; h: number }) {
+/**
+ * The sketch's working area: what is drawn (and the origin), with a margin; a square round the origin while empty.
+ */
+export function planeFrame(sk: EvalSketch, P: Positions): { lo: V2; hi: V2 } {
+  const pts: V2[] = sk.points.filter((p) => !HIDDEN_POINTS.has(p.id) && !p.external && P[p.id]).map((p) => P[p.id]);
+  for (const c of sk.curves) {
+    if (c.external) continue;
+    // round curves reach out past their points
+    const ctr = P[c.kind === "arc" ? c.pts[2] : c.pts[0]];
+    const r = c.kind === "circle" ? (c.r ?? 0) : c.kind === "ellipse" ? Math.max(c.rx ?? 0, c.ry ?? 0) : c.kind === "arc" && ctr && P[c.pts[0]] ? dist(ctr, P[c.pts[0]]) : 0;
+    if (ctr && r > 0) pts.push([ctr[0] - r, ctr[1] - r], [ctr[0] + r, ctr[1] + r]);
+  }
+  if (pts.length < 2) return { lo: [-50, -50], hi: [50, 50] };
+  const xs = pts.map((p) => p[0]);
+  const ys = pts.map((p) => p[1]);
+  const size = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys), 20);
+  const m = Math.max(5, size * 0.12);
+  return { lo: [Math.min(...xs) - m, Math.min(...ys) - m], hi: [Math.max(...xs) + m, Math.max(...ys) + m] };
+}
+
+const smooth = (a: number, b: number, x: number) => {
+  const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
+
+/**
+ * The grid on the sketch plane, and a faint frame round the working area so it is clear where the drawing goes.
+ * Grid lines come in sizes (1, 5, 10, 50 mm, …); each size fades in as its lines spread from 6 to 30 px apart and
+ * out again far apart, and a line on several sizes is that much brighter, so zooming never makes lines pop. Away from
+ * the frame the grid fades.
+ */
+function SketchGrid({ proj, w, h, frame }: { proj: Projector; w: number; h: number; frame: { lo: V2; hi: V2 } }) {
   // visible part of the plane: unproject the corners
   const corners = [proj.toSketch(0, 0), proj.toSketch(w, 0), proj.toSketch(w, h), proj.toSketch(0, h)].filter(Boolean) as V2[];
   if (corners.length < 4) return null;
   const xs = corners.map((c) => c[0]);
   const ys = corners.map((c) => c[1]);
-  const c0: V2 = [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2];
-  const scale = proj.scale(c0);
-  let step = niceStep(scale) * 5;
-  const span = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
-  while (span / step > 120) step *= 2;
-  const lines: JSX.Element[] = [];
-  const x0 = Math.floor(Math.min(...xs) / step) * step;
-  const y0 = Math.floor(Math.min(...ys) / step) * step;
+  const [xa, xb, ya, yb] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  const c0: V2 = [(xa + xb) / 2, (ya + yb) / 2];
+  const pxPerMm = proj.scale(c0);
+  const weight = (spacing: number) => smooth(6, 30, spacing) * (1 - smooth(400, 4000, spacing));
+  // sizes go 1, 5, 10, 50, 100, …: the finest worth drawing (6 px apart or more, and no more than a few hundred lines
+  // along the view), and the two above it
+  const size = (j: number) => 10 ** Math.floor(j / 2) * (j % 2 ? 5 : 1);
+  let j0 = 2 * Math.floor(Math.log10(6 / pxPerMm)) - 1;
+  const span = Math.max(xb - xa, yb - ya);
+  while (size(j0) * pxPerMm < 6 || span / size(j0) > 400) j0++;
+  const step = size(j0);
+  const wt = [0, 1, 2].map((j) => weight(size(j0 + j) * pxPerMm));
+  const on = (i: number, j: number) => {
+    const q = (i * step) / size(j0 + j);
+    return Math.abs(q - Math.round(q)) < 1e-6;
+  };
+  const alpha = (i: number) => Math.min(0.22, 0.085 * (wt[0] + (on(i, 1) ? wt[1] : 0) + (on(i, 2) ? wt[2] : 0)));
   const S = proj.S;
-  for (let x = x0; x <= Math.max(...xs); x += step) {
-    const major = Math.abs(roundTo(x / step, 1) % 5) < 1e-9;
-    const a = S([x, Math.min(...ys)]);
-    const b = S([x, Math.max(...ys)]);
-    lines.push(<line key={`x${x}`} className={Math.abs(x) < step / 2 ? "axis-y" : major ? "major" : ""} x1={a.x} y1={a.y} x2={b.x} y2={b.y} />);
+  const lines: JSX.Element[] = [];
+  for (let i = Math.floor(xa / step); i * step <= xb; i++) {
+    const a = alpha(i);
+    if (a < 0.012 && i !== 0) continue;
+    const p = S([i * step, ya]);
+    const q = S([i * step, yb]);
+    lines.push(<line key={`x${i}`} className={i === 0 ? "axis-y" : ""} strokeOpacity={i === 0 ? undefined : a} x1={p.x} y1={p.y} x2={q.x} y2={q.y} />);
   }
-  for (let y = y0; y <= Math.max(...ys); y += step) {
-    const major = Math.abs(roundTo(y / step, 1) % 5) < 1e-9;
-    const a = S([Math.min(...xs), y]);
-    const b = S([Math.max(...xs), y]);
-    lines.push(<line key={`y${y}`} className={Math.abs(y) < step / 2 ? "axis-x" : major ? "major" : ""} x1={a.x} y1={a.y} x2={b.x} y2={b.y} />);
+  for (let i = Math.floor(ya / step); i * step <= yb; i++) {
+    const a = alpha(i);
+    if (a < 0.012 && i !== 0) continue;
+    const p = S([xa, i * step]);
+    const q = S([xb, i * step]);
+    lines.push(<line key={`y${i}`} className={i === 0 ? "axis-x" : ""} strokeOpacity={i === 0 ? undefined : a} x1={p.x} y1={p.y} x2={q.x} y2={q.y} />);
   }
-  return <g className="sk-grid">{lines}</g>;
+  // the frame on screen, and the grid faded away from it
+  const fc = [frame.lo, [frame.hi[0], frame.lo[1]] as V2, frame.hi, [frame.lo[0], frame.hi[1]] as V2].map(S);
+  const mid = { x: fc.reduce((t, p) => t + p.x, 0) / 4, y: fc.reduce((t, p) => t + p.y, 0) / 4 };
+  const reach = Math.max(220, ...fc.map((p) => Math.hypot(p.x - mid.x, p.y - mid.y))) * 1.5;
+  const bracket = (c: Px, a: Px, b: Px) => {
+    const leg = (to: Px) => {
+      const l = Math.hypot(to.x - c.x, to.y - c.y) || 1;
+      const k2 = Math.min(16, l * 0.25) / l;
+      return `${c.x + (to.x - c.x) * k2},${c.y + (to.y - c.y) * k2}`;
+    };
+    return `M${leg(a)} L${c.x},${c.y} L${leg(b)}`;
+  };
+  return (
+    <g>
+      <defs>
+        <radialGradient id="sk-grid-fade" cx={mid.x} cy={mid.y} r={reach} gradientUnits="userSpaceOnUse">
+          <stop offset="0.5" stopColor="#fff" />
+          <stop offset="1" stopColor="#fff" stopOpacity="0.2" />
+        </radialGradient>
+        <mask id="sk-grid-mask" maskUnits="userSpaceOnUse" x={0} y={0} width={w} height={h}>
+          <rect x={0} y={0} width={w} height={h} fill="url(#sk-grid-fade)" />
+        </mask>
+      </defs>
+      <g className="sk-grid" mask="url(#sk-grid-mask)">
+        {lines}
+      </g>
+      <g className="sk-frame">
+        <path d={`M${fc.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" L")} Z`} />
+        {fc.map((c, i) => (
+          <path key={i} className="corner" d={bracket(c, fc[(i + 1) % 4], fc[(i + 3) % 4])} />
+        ))}
+      </g>
+    </g>
+  );
 }
 
 // ---------------- helpers ----------------

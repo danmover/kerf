@@ -24,11 +24,19 @@
 
 /* grid on the sketch plane */
 .sk-grid line {
-  stroke: rgb(var(--text-2-rgb) / 0.09);
+  stroke: rgb(var(--text-2-rgb));
   stroke-width: 1;
 }
-.sk-grid line.major {
-  stroke: rgb(var(--text-2-rgb) / 0.17);
+/* the working area of the sketch plane: a faint outline with brighter corners */
+.sk-frame path {
+  fill: none;
+  stroke: rgb(var(--text-2-rgb) / 0.16);
+  stroke-width: 1;
+}
+.sk-frame path.corner {
+  stroke: color-mix(in srgb, var(--accent-2) 55%, transparent);
+  stroke-width: 1.6;
+  stroke-linecap: round;
 }
 .sk-grid line.axis-x {
   stroke: rgb(var(--fail-rgb) / 0.45);
