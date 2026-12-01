@@ -3429,12 +3429,37 @@ export class SceneController {
     r.shadowMap.autoUpdate = saveShadow;
   }
 
-  private placeSection() {
-    const ax = this.section.axis === "x" ? 0 : this.section.axis === "y" ? 1 : 2;
-    const lo = this.bounds.min.getComponent(ax);
-    const hi = this.bounds.max.getComponent(ax);
+  /** The section's axis, and the span it slides along (from a little before the model to a little past it), mm. */
+  private sectionSpan(): { axis: 0 | 1 | 2; from: number; span: number } {
+    const axis = this.section.axis === "x" ? 0 : this.section.axis === "y" ? 1 : 2;
+    const lo = this.bounds.min.getComponent(axis);
+    const hi = this.bounds.max.getComponent(axis);
     const pad = (hi - lo) * 0.002 + 0.01;
-    const c = lo - pad + (hi - lo + 2 * pad) * this.sectionAnim.t;
+    return { axis, from: lo - pad, span: hi - lo + 2 * pad };
+  }
+
+  /** Puts the section's plane at `t` at once, so it keeps up with the arrow dragging it rather than sliding after. */
+  sectionAt(t: number) {
+    if (!this.section.on) return;
+    this.sectionAnim.t = t;
+    this.placeSection();
+    this.sceneMoved = true;
+    this.invalidate();
+  }
+
+  /**
+   * Where the section's plane is drawn (it slides to where it is set), for the arrow that drags it; null when off.
+   */
+  sectionGrip(): { at: THREE.Vector3; axis: 0 | 1 | 2; xOf: (t: number) => number; tOf: (x: number) => number } | null {
+    if (!this.section.on) return null;
+    const { axis, from, span } = this.sectionSpan();
+    const xOf = (t: number) => from + span * t;
+    return { at: this.bounds.getCenter(new THREE.Vector3()).setComponent(axis, xOf(this.sectionAnim.t)), axis, xOf, tOf: (x) => (x - from) / span };
+  }
+
+  private placeSection() {
+    const { axis: ax, from, span } = this.sectionSpan();
+    const c = from + span * this.sectionAnim.t;
     const n = new THREE.Vector3();
     n.setComponent(ax, this.section.flip ? 1 : -1);
     this.sectionPlane.set(n, this.section.flip ? -c : c);

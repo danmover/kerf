@@ -7,101 +7,61 @@
 
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
-import { create } from "zustand";
 import { sendMessage, useChat } from "../ai/chat";
 import { useAgents, isLive } from "../agents/progress";
 import { useDesign } from "../core/engine";
-import { describeQuick, type EdgePreset, type QuickCommand } from "../core/quickCommands";
+import { describeQuick } from "../core/quickCommands";
 import { runQuick, runQuickCommand, type QuickOutcome } from "../app/quickRun";
 import { realSource, undo } from "../app/project";
 import type { SpotRef } from "../app/spot";
 import { useView } from "../app/view";
-import { updateSettings } from "../app/settings";
+import { PICKS, TOOLS, commandFor, cutFor, setToolForm, useModelTool, type ToolForm, type ToolId } from "../app/modelTool";
+import { restToolPreview, toolActions, useToolShown } from "../app/toolTrial";
 import { viewport } from "../app/viewportApi";
 import { fmtNum } from "../lang/values";
 import { useApiKey } from "./ChatPanel";
 import { Icon } from "./icons";
 
-export type ToolId = "box" | "cylinder" | "hole" | "fillet" | "chamfer" | "shell" | "move" | "rotate" | "copy" | "pattern" | "mirror" | "subtract" | "delete";
+export { openModelTool, useModelTool, type ToolId } from "../app/modelTool";
 
-/** The open modelling tool, so other places (the find palette, right-click menus) can open one, at a spot already picked. */
-export const useModelTool = create<{ tool: ToolId | null; pick: SpotRef | null }>(() => ({ tool: null, pick: null }));
-/** Show the modelling tools with one of them open, working at a spot when one is given. */
-export function openModelTool(tool: ToolId, pick: SpotRef | null = null) {
-  updateSettings({ advanced: true });
-  useModelTool.setState({ tool, pick });
-}
-
-const TOOLS: { id: ToolId; label: string; icon: (p: { size?: number }) => ReactNode; hint: string }[] = [
-  { id: "box", label: "Box", icon: (p) => <Icon.Box {...p} />, hint: "Add a box: on the face you click, or as a new part" },
-  { id: "cylinder", label: "Cylinder", icon: (p) => <Icon.Cylinder {...p} />, hint: "Add a cylinder: on the face you click, or as a new part" },
-  { id: "hole", label: "Hole", icon: (p) => <Icon.Hole {...p} />, hint: "Drill a hole where you click" },
-  { id: "fillet", label: "Fillet", icon: (p) => <Icon.Fillet {...p} />, hint: "Round edges: the one you click, or a set" },
-  { id: "chamfer", label: "Chamfer", icon: (p) => <Icon.Chamfer {...p} />, hint: "Bevel edges: the one you click, or a set" },
-  { id: "shell", label: "Shell", icon: (p) => <Icon.Shell {...p} />, hint: "Hollow a part out, leaving a face open" },
-  { id: "move", label: "Move", icon: (p) => <Icon.Move {...p} />, hint: "Move the selected parts" },
-  { id: "rotate", label: "Turn", icon: (p) => <Icon.Refresh {...p} />, hint: "Turn the selected parts where they are" },
-  { id: "copy", label: "Copy", icon: (p) => <Icon.Copy {...p} />, hint: "Copy the selected parts" },
-  { id: "pattern", label: "Pattern", icon: (p) => <Icon.Pattern {...p} />, hint: "Pattern: copies of the selected parts in a row or round an axis (to pattern a hole or boss inside a part, use the features tab)" },
-  { id: "mirror", label: "Mirror", icon: (p) => <Icon.Mirror {...p} />, hint: "Mirror: the other hand of the selected part, linked so it follows every change" },
-  { id: "subtract", label: "Cut out", icon: (p) => <Icon.Subtract {...p} />, hint: "Cut out: cut another part out of the selected one, where it sits (a pocket for a magnet, a hole for a connector)" },
-  { id: "delete", label: "Delete", icon: (p) => <Icon.Trash {...p} />, hint: "Delete the selected parts" },
-];
-
-/** Tools that work on a spot you click (the others work on the selection). */
-const PICKS: Partial<Record<ToolId, "needs" | "may">> = { hole: "needs", box: "may", cylinder: "may", fillet: "may", chamfer: "may", shell: "may" };
+/** Each tool's picture on the toolbar (the tools themselves are listed in app/modelTool.ts). */
+const ICONS: Record<ToolId, (p: { size?: number }) => ReactNode> = {
+  box: (p) => <Icon.Box {...p} />,
+  cylinder: (p) => <Icon.Cylinder {...p} />,
+  hole: (p) => <Icon.Hole {...p} />,
+  fillet: (p) => <Icon.Fillet {...p} />,
+  chamfer: (p) => <Icon.Chamfer {...p} />,
+  shell: (p) => <Icon.Shell {...p} />,
+  move: (p) => <Icon.Move {...p} />,
+  rotate: (p) => <Icon.Refresh {...p} />,
+  copy: (p) => <Icon.Copy {...p} />,
+  pattern: (p) => <Icon.Pattern {...p} />,
+  mirror: (p) => <Icon.Mirror {...p} />,
+  subtract: (p) => <Icon.Subtract {...p} />,
+  delete: (p) => <Icon.Trash {...p} />,
+};
 
 export const FIX_IT_UP =
   "I modelled this by hand with the modelling tools. Fix it up so it works: keep the shapes, sizes and positions I chose and what the design is for, but make the parts fit and hold together, fix anything that no longer builds or passes the checks, and tidy the code (parameters and named features instead of loose numbers). Tell me what you changed.";
 export const MAKE_BUILDABLE =
   "Make this an actual buildable product: real fasteners and fits, parts that can be made with the processes I have, wiring and electronics if it needs them, an assembly order, and a parts list with where to buy each part. Keep the design's shape and purpose, and fix every failing check.";
 
-interface Form {
-  w: number;
-  d: number;
-  h: number;
-  cd: number;
-  ch: number;
-  size: string;
-  holeD: number;
-  through: boolean;
-  depth: number;
-  fit: "clearance" | "tap" | "insert" | "thread";
-  r: number;
-  edges: "picked" | EdgePreset;
-  /** fillet: the same radius all along, one that changes to r2 from the end clicked, or the face clicked rounded right over */
-  roundKind: "even" | "grow" | "full";
-  r2: number;
-  t: number;
-  open: "picked" | "Z" | "-Z" | "-Y" | "Y" | "-X" | "X" | "closed";
-  dx: number;
-  dy: number;
-  dz: number;
-  angle: number;
-  axis: 0 | 1 | 2;
-  newPart: boolean;
-  patKind: "line" | "round";
-  count: number;
-  gap: number;
-  patAxis: 0 | 1 | 2;
-  spread: number;
-  cx: number;
-  cy: number;
-  cz: number;
-  mAxis: 0 | 1 | 2;
-  mAt: number;
-  cutTool: string;
-}
-
-const START: Form = { w: 40, d: 30, h: 10, cd: 20, ch: 20, size: "M3", holeD: 5, through: true, depth: 8, fit: "clearance", r: 1, edges: "picked", roundKind: "even", r2: 3, t: 2, open: "picked", dx: 0, dy: 0, dz: 10, angle: 90, axis: 2, newPart: false, patKind: "line", count: 3, gap: 30, patAxis: 0, spread: 360, cx: 0, cy: 0, cz: 0, mAxis: 0, mAt: 0, cutTool: "" };
-
 type Done = Extract<QuickOutcome, { ok: true }> & { failed?: string };
+
+/** Tools whose size stops at the largest that builds (ui/viewport/ToolLayer.tsx): what it is called, its field. */
+const MOST: Partial<Record<ToolId, { word: string; key: "t" | "r" }>> = {
+  shell: { word: "thickest wall", key: "t" },
+  fillet: { word: "largest radius", key: "r" },
+  chamfer: { word: "largest chamfer", key: "r" },
+};
 
 export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> }) {
   const tool = useModelTool((s) => s.tool);
   const setTool = (t: ToolId | null) => useModelTool.setState({ tool: t });
-  const [pick, setPick] = useState<SpotRef | null>(null);
-  const [form, setForm] = useState<Form>(START);
+  // the spot the tool works at and its form live in app/modelTool, where the 3D view's handles change them too
+  const pick = useModelTool((s) => s.spot);
+  const setPick = (spot: SpotRef | null) => useModelTool.setState({ spot });
+  const form = useModelTool((s) => s.form);
   const [done, setDone] = useState<Done | null>(null);
   const [why, setWhy] = useState<string | null>(null);
   const [cmd, setCmd] = useState("");
@@ -113,14 +73,7 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
   const source = useDesign((s) => s.source);
   const working = busy || building;
   const pin = useRef<HTMLDivElement>(null);
-  const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => ({ ...f, [k]: v }));
-  // a spot picked before the tool opened (a right-click on the model)
-  const given = useModelTool((s) => s.pick);
-  useEffect(() => {
-    if (!given) return;
-    setPick(given);
-    useModelTool.setState({ pick: null });
-  }, [given]);
+  const set = <K extends keyof ToolForm>(k: K, v: ToolForm[K]) => setToolForm({ [k]: v } as Partial<ToolForm>);
 
   const picking = tool ? PICKS[tool] : undefined;
 
@@ -133,8 +86,10 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
       down = e.button === 0 ? { x: e.clientX, y: e.clientY } : null;
     };
     const onUp = (e: PointerEvent) => {
-      if (!down || e.button !== 0 || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5) return;
+      // a press the 3D view's handles took never reaches here, so the last press is forgotten whatever this one was
+      const d = down;
       down = null;
+      if (!d || e.button !== 0 || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5) return;
       const hit = viewport()?.hitAt(e.clientX, e.clientY);
       const part = hit && useDesign.getState().model?.parts.find((p) => p.id === hit.id);
       setPick(hit && part ? { partId: hit.id, label: part.label, local: hit.local, point: hit.point, normal: hit.normal, localNormal: hit.localNormal } : null);
@@ -197,20 +152,34 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
     setWhy(null);
     setDone(r);
     setCmd("");
+    restToolPreview();
     void r.built.then((err) => err && setDone((d) => (d === r || d?.after === r.after ? { ...r, failed: err } : d)));
   };
 
   // cut out: the part to cut is the first one selected, the one cut out of it the second (or picked in the form)
-  const blocks = useMemo(() => [...new Set(selected.map((id) => model?.parts.find((p) => p.id === id)?.name).filter((n): n is string => !!n))], [selected, model]);
-  const others = useMemo(() => [...new Map((model?.parts ?? []).filter((p) => p.name !== blocks[0]).map((p) => [p.name, p.label])).entries()], [model, blocks]);
-  const cutTool = form.cutTool && others.some(([n]) => n === form.cutTool) ? form.cutTool : (blocks[1] ?? others[0]?.[0] ?? "");
-  const command = (t: ToolId) => (t === "subtract" ? (cutTool && blocks[0] ? ({ k: "subtract", tool: cutTool, target: blocks[0] } as QuickCommand) : null) : commandFor(t, form, pick));
+  const cut = useMemo(() => cutFor(model, selected, form), [model, selected, form]);
+  const blocks = cut.target ? [cut.target] : [];
+  const others = cut.others;
+  const cutTool = cut.tool;
+  const command = (t: ToolId) => commandFor(t, form, pick, cut);
 
   const apply = () => {
     const c = command(tool!);
     if (!c) return;
     report(runQuickCommand(c, pick));
   };
+  // Enter on the model, or a handle let go with Enter, applies the tool as the button does
+  const applyRef = useRef(apply);
+  applyRef.current = apply;
+  useEffect(() => {
+    if (!tool) return;
+    const go = () => applyRef.current();
+    toolActions.apply = go;
+    return () => {
+      if (toolActions.apply === go) toolActions.apply = undefined;
+    };
+  }, [tool]);
+  const shown = useToolShown((s) => s);
 
   const targetText = pick ? `${pick.label}${pick.normal ? ` · ${faceWord(pick.normal)}` : ""}` : selected.length ? `${selected.length === 1 ? (model?.parts.find((p) => p.id === selected[0])?.label ?? selected[0]) : `${selected.length} selected parts`}` : null;
   const cutFrom = tool === "subtract" && blocks[0] ? `Cut from ${model?.parts.find((p) => p.name === blocks[0])?.label ?? blocks[0]}` : null;
@@ -218,6 +187,8 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
   // with nothing selected, a design of one part means that part
   const onlyPart = new Set(model?.parts.filter((p) => p.kind === "part").map((p) => p.name)).size === 1;
   const needsTarget = tool && !PICKS[tool] && !selected.length && !pick && (!onlyPart || tool === "subtract");
+  // a tool that works on a spot, with nothing clicked or selected yet: the line above says to click
+  const waitsForClick = !!picking && !pick && !selected.length && !onlyPart;
   const preview = tool ? command(tool) : null;
 
   return (
@@ -242,11 +213,11 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
               setWhy(null);
               setDone(null);
               // a copy goes beside the original unless an offset is given; a move needs one
-              if (t.id === "copy") setForm((f) => ({ ...f, dx: 0, dy: 0, dz: 0 }));
-              if (t.id === "move") setForm((f) => (f.dx || f.dy || f.dz ? f : { ...f, dz: 10 }));
+              if (t.id === "copy") setToolForm({ dx: 0, dy: 0, dz: 0 });
+              if (t.id === "move" && !(form.dx || form.dy || form.dz)) setToolForm({ dz: 10 });
             }}
           >
-            {t.icon({ size: 16 })}
+            {ICONS[t.id]({ size: 16 })}
           </button>
         ))}
         <div className="mt-sep" />
@@ -280,14 +251,38 @@ export function ModelTools({ host }: { host: RefObject<HTMLDivElement | null> })
               )}
             </div>
 
-            <ToolForm tool={tool} form={form} set={set} pick={pick} others={others} cutTool={cutTool} />
+            <ToolFields tool={tool} form={form} set={set} pick={pick} others={others} cutTool={cutTool} />
 
             <div className="row" style={{ gap: 6, marginTop: 10 }}>
               <button className={`btn sm ${tool === "delete" ? "danger" : "primary"}`} disabled={!preview || needsPick || !!needsTarget || working} onClick={apply} style={{ flex: 1 }}>
                 <Icon.Bolt size={11} /> {preview ? describeQuick(preview) : "Apply"}
               </button>
             </div>
+            <div className={`mt-shown ${shown.state}`} aria-live="polite">
+              {shown.state === "shown"
+                ? shown.handles
+                  ? "Shown on the model: drag its handles, Enter applies it"
+                  : "Shown on the model: Enter applies it"
+                : shown.state === "trying"
+                  ? "Working out the result…"
+                  : ""}
+            </div>
 
+            {(shown.state === "failed" || shown.state === "cant") && !why && !needsPick && !needsTarget && !waitsForClick && (
+              <div className="mt-msg warn" role="status">
+                {shown.state === "failed" ? <>Doesn&apos;t build like this: {shown.why}</> : shown.why}
+                {shown.state === "failed" && typeof shown.most === "number" && MOST[tool] && (
+                  <div className="row" style={{ gap: 6, marginTop: 6 }}>
+                    <span className="grow">
+                      The {MOST[tool]!.word} that builds is {fmtNum(shown.most, shown.most < 1 ? 2 : 1)} mm.
+                    </span>
+                    <button className="btn sm ghost" onClick={() => set(MOST[tool]!.key, shown.most as number)}>
+                      Use it
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             {why && <div className="mt-msg warn">{why}</div>}
             {done && done.after === source && (
               <div className={`mt-msg ${done.failed ? "fail" : "ok"}`}>
@@ -338,53 +333,6 @@ function faceWord(n: [number, number, number]) {
   return `${words[`${i}${n[i] > 0 ? "+" : "-"}`]} face`;
 }
 
-/** The command a tool's form describes, or null when it is not complete. */
-function commandFor(tool: ToolId, f: Form, pick: SpotRef | null): QuickCommand | null {
-  const pos = (v: number) => Number.isFinite(v) && v > 0;
-  switch (tool) {
-    case "box":
-      return [f.w, f.d, f.h].every(pos) ? { k: "new", shape: "box", size: [f.w, f.d, f.h], join: pick ? !f.newPart : undefined } : null;
-    case "cylinder":
-      return [f.cd, f.ch].every(pos) ? { k: "new", shape: "cylinder", size: [f.cd, f.ch], join: pick ? !f.newPart : undefined } : null;
-    case "hole": {
-      const custom = f.size === "custom";
-      if (custom ? !pos(f.holeD) : false) return null;
-      const depth = f.through || !pos(f.depth) ? undefined : f.depth;
-      return { k: "hole", size: custom ? undefined : f.size, d: custom ? f.holeD : undefined, through: depth === undefined, depth, fit: custom ? undefined : f.fit === "clearance" ? undefined : f.fit };
-    }
-    case "fillet":
-    case "chamfer":
-      if (tool === "fillet" && f.roundKind === "full") return { k: "full_round" };
-      if (tool === "fillet" && f.roundKind === "grow") return pos(f.r) && pos(f.r2) ? { k: "fillet", r: f.r, to: f.r2, edges: f.edges === "picked" ? (pick ? undefined : "all") : f.edges } : null;
-      return pos(f.r) ? { k: tool, r: f.r, edges: f.edges === "picked" ? (pick ? undefined : "all") : f.edges } : null;
-    case "shell":
-      return pos(f.t) ? { k: "shell", t: f.t, open: f.open === "picked" ? (pick ? "here" : "Z") : f.open === "closed" ? null : f.open } : null;
-    case "move":
-      return [f.dx, f.dy, f.dz].some((v) => Number.isFinite(v) && v !== 0) ? { k: "move", by: [f.dx || 0, f.dy || 0, f.dz || 0] } : null;
-    case "rotate":
-      return Number.isFinite(f.angle) && f.angle !== 0 ? { k: "rotate", angle: f.angle, axis: f.axis } : null;
-    case "copy":
-      return { k: "copy", by: [f.dx, f.dy, f.dz].some((v) => Number.isFinite(v) && v !== 0) ? [f.dx || 0, f.dy || 0, f.dz || 0] : undefined };
-    case "pattern": {
-      const count = Math.round(f.count);
-      if (!(count >= 2)) return null;
-      if (f.patKind === "line") {
-        if (!Number.isFinite(f.gap) || f.gap === 0) return null;
-        const step: [number, number, number] = [0, 0, 0];
-        step[f.patAxis] = f.gap;
-        return { k: "pattern", count, step };
-      }
-      return Number.isFinite(f.spread) && f.spread !== 0 ? { k: "pattern", count, angle: f.spread, axis: f.patAxis, center: [f.cx || 0, f.cy || 0, f.cz || 0] } : null;
-    }
-    case "mirror":
-      return { k: "mirror", axis: f.mAxis, at: Number.isFinite(f.mAt) ? f.mAt : 0 };
-    case "subtract":
-      return null;
-    case "delete":
-      return { k: "delete" };
-  }
-}
-
 function Num({ label, value, onChange, unit = "mm", step = 0.5 }: { label: string; value: number; onChange: (v: number) => void; unit?: string; step?: number }) {
   const [text, setText] = useState(fmtNum(value, 3));
   useEffect(() => setText(fmtNum(value, 3)), [value]);
@@ -423,7 +371,7 @@ function Pick<T extends string | number>({ label, value, options, onChange }: { 
 }
 
 const SIZES = ["M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10"];
-const EDGE_OPTIONS: { value: Form["edges"]; label: string }[] = [
+const EDGE_OPTIONS: { value: ToolForm["edges"]; label: string }[] = [
   { value: "picked", label: "The edge or face I click" },
   { value: "all", label: "All edges" },
   { value: "top", label: "Top edges" },
@@ -432,12 +380,12 @@ const EDGE_OPTIONS: { value: Form["edges"]; label: string }[] = [
   { value: "convex", label: "Outside edges" },
   { value: "concave", label: "Inside corners" },
 ];
-const ROUND_KINDS: { value: Form["roundKind"]; label: string }[] = [
+const ROUND_KINDS: { value: ToolForm["roundKind"]; label: string }[] = [
   { value: "even", label: "Same radius all along" },
   { value: "grow", label: "Radius changes along the edge" },
   { value: "full", label: "Full round (the face I click)" },
 ];
-const OPEN_OPTIONS: { value: Form["open"]; label: string }[] = [
+const OPEN_OPTIONS: { value: ToolForm["open"]; label: string }[] = [
   { value: "picked", label: "The face I click (else the top)" },
   { value: "Z", label: "Top" },
   { value: "-Z", label: "Bottom" },
@@ -454,7 +402,7 @@ const AXIS_OPTIONS: { value: 0 | 1 | 2; label: string }[] = [
   { value: 2, label: "Z (up)" },
 ];
 
-function ToolForm({ tool, form: f, set, pick, others, cutTool }: { tool: ToolId; form: Form; set: <K extends keyof Form>(k: K, v: Form[K]) => void; pick: SpotRef | null; others: [string, string][]; cutTool: string }) {
+function ToolFields({ tool, form: f, set, pick, others, cutTool }: { tool: ToolId; form: ToolForm; set: <K extends keyof ToolForm>(k: K, v: ToolForm[K]) => void; pick: SpotRef | null; others: [string, string][]; cutTool: string }) {
   switch (tool) {
     case "pattern":
       return (

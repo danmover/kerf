@@ -28,6 +28,7 @@ import { isCommand } from "../../app/shortcuts";
 import { usePicks } from "../../app/picks";
 import { fmtNum } from "../../lang/values";
 import { AXIS_COLOR, PIVOT_COLOR, SIZE_COLOR, axisParam, basisOf, evalTyped, planePoint, ringAngle, snapAngle, snapModeOf, snapValue, stepFor, turnCommand, typedKey, wrapAngle, type Catch, type SnapMode } from "../../app/handleMath";
+import { useModelTool } from "../../app/modelTool";
 import { useSketch } from "../sketch/session";
 import { useMarkup } from "../Markup";
 import { meshData, partMeshes, snapAt, useMeasure } from "./MeasureTool";
@@ -235,6 +236,8 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
   const picking = usePicks((s) => s.picks.length > 0);
   const measureOn = useMeasure((s) => s.on);
   const sketching = useSketch((s) => !!s.active || s.picking);
+  // a modelling tool open has handles of its own (ToolLayer)
+  const toolOpen = useModelTool((s) => !!s.tool);
   const markup = useMarkup((s) => s.on);
   const [pills, setPills] = useState<{ id: string; text: string; cls: string; tip?: string }[]>([]);
   const [live, setLive] = useState<string | null>(null);
@@ -283,7 +286,7 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
   }, [scene]);
 
   const parts = useMemo(() => (model ? selected.map((id) => model.parts.find((p) => p.id === id)).filter((p): p is EvalPart => !!p) : []), [model, selected]);
-  const shown = !!(on && model && parts.length && filter === "part" && !picking && !measureOn && !sketching && !markup && !playing && explode === 0);
+  const shown = !!(on && model && parts.length && filter === "part" && !picking && !measureOn && !sketching && !toolOpen && !markup && !playing && explode === 0);
   const selKey = selected.join("|");
 
   // the parts the gizmo moves: free to move (not locked, not on mates or a mechanism, which drag their own way)

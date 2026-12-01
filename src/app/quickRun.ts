@@ -54,13 +54,30 @@ export function runQuick(text: string, spot?: SpotRef | null): QuickOutcome | nu
 }
 
 export function runQuickCommand(cmd: QuickCommand, spot?: SpotRef | null): QuickOutcome {
-  const { src, model } = current();
   if (cmd.k === "undo" || cmd.k === "redo") {
+    const src = realSource();
     const did = cmd.k === "undo" ? undo() : redo();
     const after = realSource();
     if (!did) return { ok: false, why: cmd.k === "undo" ? "There is nothing to undo." : "There is nothing to redo.", ai: false };
     return { ok: true, kind: cmd.k, title: cmd.k === "undo" ? "Undid the last change" : "Redid the change", before: src, after, targets: [], built: Promise.resolve(null) };
   }
+  const p = planQuickCommand(cmd, spot);
+  if (!p.ok) return p;
+  commitSource(p.after, "you", p.title);
+  return { ok: true, kind: cmd.k, title: p.title, detail: p.detail, before: p.before, after: p.after, targets: p.targets, built: buildError(p.targets) };
+}
+
+/**
+ * What a command would do to the design (not undo or redo), without doing it: the source after it, and the design
+ * read both ways.
+ */
+export type QuickPlan =
+  | { ok: true; title: string; detail?: string; before: string; after: string; targets: string[]; model: Model; nextModel: Model }
+  | { ok: false; why: string; ai: boolean };
+
+export function planQuickCommand(cmd: QuickCommand, spot?: SpotRef | null): QuickPlan {
+  const { src, model } = current();
+  if (cmd.k === "undo" || cmd.k === "redo") return { ok: false, why: "Done by the app", ai: false };
   const spotPart = spot ? model.parts.find((p) => p.id === spot.partId) : undefined;
   const targets = targetsFor(cmd, model, spotPart?.name);
   const qspot = spot && spotPart ? spotFor(spot, spotPart) : undefined;
@@ -103,10 +120,10 @@ export function runQuickCommand(cmd: QuickCommand, spot?: SpotRef | null): Quick
   if (next === src) return { ok: false, why: "Nothing to change: it is already like that.", ai: false };
   // a change that breaks the source is not made
   const errorsIn = (m: Model) => m.diagnostics.filter((d) => d.severity === "error");
-  const broke = errorsIn(evaluateOnly(next)).filter((e) => !errorsIn(model).some((o) => o.message === e.message));
+  const after = evaluateOnly(next);
+  const broke = errorsIn(after).filter((e) => !errorsIn(model).some((o) => o.message === e.message));
   if (broke.length) return { ok: false, why: `That would break the design: ${broke[0].message}`, ai: true };
-  commitSource(next, "you", title);
-  return { ok: true, kind: cmd.k, title, detail, before: src, after: next, targets: changed, built: buildError(changed) };
+  return { ok: true, title, detail, before: src, after: next, targets: changed, model, nextModel: after };
 }
 
 /**

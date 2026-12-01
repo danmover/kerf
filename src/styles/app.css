@@ -6386,6 +6386,19 @@ button.mp-stat:hover {
   background: var(--fail-soft);
   color: var(--fail-ink);
 }
+.mt-shown {
+  min-height: 15px;
+  margin-top: 6px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  transition: opacity 120ms ease;
+}
+.mt-shown.off,
+.mt-shown.cant,
+.mt-shown.failed {
+  min-height: 0;
+  margin-top: 0;
+}
 .mt-cmd {
   margin-top: 10px;
   padding-top: 8px;

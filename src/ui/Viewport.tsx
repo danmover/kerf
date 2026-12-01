@@ -31,7 +31,7 @@ import { LightingMenu } from "./LightingMenu";
 import { MaterialButton } from "./MaterialPicker";
 import { MaterialCompareHost } from "./materials/CompareOverlay";
 import { SpotChat } from "./SpotChat";
-import { ModelTools } from "./ModelTools";
+import { ModelTools, useModelTool } from "./ModelTools";
 import { FrameDialog } from "./FrameDialog";
 import { CamLayer } from "./CamPanel";
 import { SheetLayer } from "./SheetPanel";
@@ -53,6 +53,7 @@ import { MeasureButton, MeasureTool, measuring } from "./viewport/MeasureTool";
 import { PickFilterMenu, PickLayer } from "./viewport/PickLayer";
 import { HandlesLayer } from "./viewport/HandlesLayer";
 import { RoundLayer } from "./viewport/RoundLayer";
+import { ToolLayer } from "./viewport/ToolLayer";
 import { FacePush } from "./viewport/FacePush";
 import { DragLayer } from "./viewport/DragLayer";
 import { FindingPin } from "./viewport/FindingPin";
@@ -546,6 +547,7 @@ export function Viewport() {
   const selectedParts = useMemo(() => (model ? model.parts.filter((p) => view.selected.includes(p.id)) : []), [model, view.selected]);
   const empty = model && model.parts.length === 0 && kernelStatus === "ready";
   const spotOpen = useSpot((s) => s.spot !== null);
+  const toolOpen = useModelTool((s) => !!s.tool) && settings.advanced;
   const marking = useMarkup((s) => s.on);
   // a sketch takes the pointer, so the spot chat and view markup close while it lasts
   useEffect(() => {
@@ -716,6 +718,7 @@ export function Viewport() {
         {scene && <HandlesLayer host={pickHost} scene={scene} />}
         {scene && <FacePush host={pickHost} scene={scene} />}
         {scene && <RoundLayer host={pickHost} scene={scene} />}
+        {scene && <ToolLayer host={pickHost} scene={scene} />}
       </LayerBoundary>
       <LayerBoundary label="Dragging" retry={model}>
         {scene && !inSketch && <DragLayer host={pickHost} scene={scene} />}
@@ -774,7 +777,8 @@ export function Viewport() {
       </LayerBoundary>
 
       <LayerBoundary label="Selection" retry={model}>
-        <AnimatePresence>{selectedParts.length > 0 && !spotOpen && !sketching && !picking && <SelectionCard key="sel" ids={view.selected} gap={gap} />}</AnimatePresence>
+        {/* a modelling tool's panel says what it works on, and its handles want the view clear */}
+        <AnimatePresence>{selectedParts.length > 0 && !spotOpen && !sketching && !picking && !toolOpen && <SelectionCard key="sel" ids={view.selected} gap={gap} />}</AnimatePresence>
       </LayerBoundary>
 
       <LayerBoundary label="Modelling tools" retry={model}>

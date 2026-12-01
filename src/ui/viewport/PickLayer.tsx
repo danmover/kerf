@@ -17,6 +17,7 @@ import * as THREE from "three";
 import { create } from "zustand";
 import { facesFor, meshes, useDesign } from "../../core/engine";
 import { addMate, mateChoices, pickedRef, type MateChoice } from "../../core/mateTool";
+import { usePeek } from "../../app/toolTrial";
 import { commitSource, realSource } from "../../app/project";
 import type { EvalPart } from "../../core/model";
 import { kernel } from "../../kernel/client";
@@ -458,7 +459,7 @@ export function PickLayer({ host, scene }: { host: () => PickHost | null; scene?
   );
 }
 
-function toPick(s: Snap): Pick {
+export function toPick(s: Snap): Pick {
   return { partId: s.partId, kind: s.kind, id: s.id, at: [s.local.x, s.local.y, s.local.z].map((v) => Math.round(v * 1e4) / 1e4) as V3, range: s.range, data: s.data };
 }
 
@@ -718,7 +719,7 @@ function edgePick(partId: string, d: MeshData, e: EdgeFact): Pick {
 }
 
 /** What to light for one pick: an edge with the edges a fillet on it would run on to, a face, a corner. */
-function glowOf(p: Pick, mesh: THREE.Mesh, state: GlowState, key: string, out: GlowGroup[], chain: boolean) {
+export function glowOf(p: Pick, mesh: THREE.Mesh, state: GlowState, key: string, out: GlowGroup[], chain: boolean) {
   const d = p.data;
   if (p.kind === "vertex") return void out.push({ key, mesh, state, points: dotOf(p.at) });
   if (!d || !p.range) return;
@@ -765,8 +766,8 @@ function manyGlow(picks: readonly Pick[], byId: Map<string, THREE.Mesh>): GlowGr
   return out;
 }
 
-const GLOW_DARK = { hover: 0x9fb2ff, pick: 0x4fd1c5, fail: 0xff4d5e };
-const GLOW_LIGHT = { hover: 0x4763e6, pick: 0x0c8d83, fail: 0xd62839, light: true };
+export const GLOW_DARK = { hover: 0x9fb2ff, pick: 0x4fd1c5, fail: 0xff4d5e };
+export const GLOW_LIGHT = { hover: 0x4763e6, pick: 0x0c8d83, fail: 0xd62839, light: true };
 
 /** Light the picks, and what is under the pointer, on the model. */
 function showGlow(glow: PickGlow, h: PickHost, picks: readonly Pick[], hover: Pick | null) {
@@ -1030,8 +1031,15 @@ function PickCard({ picks }: { picks: Pick[] }) {
       alive = false;
     };
   }, [picks, model]);
+  // a mate's choice under the pointer shows on the model, the part that moves where it would go
+  const peekMate = (c: MateChoice) => {
+    if (!mate || "why" in mate || !model) return;
+    usePeek.setState({ src: addMate(realSource(), model, c, mate.a, mate.b).src });
+  };
+  useEffect(() => () => usePeek.setState({ src: null, plane: null }), []);
   const makeMate = (c: MateChoice) => {
     if (!mate || "why" in mate || !model) return;
+    usePeek.setState({ src: null });
     const r = addMate(realSource(), model, c, mate.a, mate.b);
     commitSource(r.src, "you", `Mate ${mate.a.label} to ${mate.b.label}: ${c.kind}`);
     useMatePick.setState({ on: false });
@@ -1081,7 +1089,16 @@ function PickCard({ picks }: { picks: Pick[] }) {
           </div>
           <div className="row" style={{ marginTop: 6, gap: 6, flexWrap: "wrap" }}>
             {mate.choices.map((c, i) => (
-              <button key={c.kind} className={`btn sm ${i === 0 ? "primary" : ""}`} onClick={() => makeMate(c)} data-tip={`${c.tip}: mate … = ${c.kind}(${mate.a.text}, ${mate.b.text}${c.arg ? `, ${c.arg}` : ""})`}>
+              <button
+                key={c.kind}
+                className={`btn sm ${i === 0 ? "primary" : ""}`}
+                onClick={() => makeMate(c)}
+                onPointerEnter={() => peekMate(c)}
+                onPointerLeave={() => usePeek.setState({ src: null })}
+                onFocus={() => peekMate(c)}
+                onBlur={() => usePeek.setState({ src: null })}
+                data-tip={`${c.tip}: mate … = ${c.kind}(${mate.a.text}, ${mate.b.text}${c.arg ? `, ${c.arg}` : ""})`}
+              >
                 {c.kind}
               </button>
             ))}
@@ -1187,9 +1204,13 @@ function PickCard({ picks }: { picks: Pick[] }) {
             className="btn sm"
             onClick={() => {
               const f = planeForFace(face.point, face.normal!);
+              usePeek.setState({ plane: null });
               clearPicks();
               createSketch(f.plane, f.offset);
             }}
+            // the plane it would start on shows on the face
+            onPointerEnter={() => usePeek.setState({ plane: { point: face.point, normal: face.normal!, size: Math.max(20, Math.sqrt(face.area ?? 400) * 1.4) } })}
+            onPointerLeave={() => usePeek.setState({ plane: null })}
             data-tip="Start a sketch on this face"
           >
             <Icon.Edit size={13} /> Sketch on it

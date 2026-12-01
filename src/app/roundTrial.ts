@@ -98,15 +98,27 @@ export interface Live {
 }
 
 /** One part tried: kept, or built a step on from the part before. Null when cancelled. */
-async function tryPart(p: RoundPart, recipe: PartRecipe, live: Live): Promise<StageResult | { why: string } | null> {
+function tryPart(p: RoundPart, recipe: PartRecipe, live: Live): Promise<StageResult | { why: string } | null> {
+  return stageTry(recipe, { key: p.before, ops: p.at }, live);
+}
+
+/** A try's key: its recipe, and the stage it carried on from (what it marks as made depends on that). */
+const tryKey = (recipe: PartRecipe, prev: { ops: number } | null) => `${recipeHash(recipe)}|${prev ? prev.ops : "whole"}`;
+
+/**
+ * A part's recipe tried in the kernel a step on from the part before (`prev`: its key and how many of the steps it
+ * has; null: built whole), or what an earlier try of it gave. Null when cancelled.
+ */
+export async function stageTry(recipe: PartRecipe, prev: { key: string; ops: number } | null, live: Live): Promise<StageResult | { why: string } | null> {
   const key = recipeHash(recipe);
-  const was = tried.get(key);
+  const kept = tryKey(recipe, prev);
+  const was = tried.get(kept);
   if (was) {
-    tried.delete(key);
-    tried.set(key, was);
+    tried.delete(kept);
+    tried.set(kept, was);
     return was;
   }
-  const job = kernel.stage({ key, recipe, prev: { key: p.before, ops: p.at }, detail: false, views: false });
+  const job = kernel.stage({ key, recipe, prev, detail: false, views: false });
   let stopped = false;
   live.cancel = () => {
     stopped = true;
@@ -123,7 +135,7 @@ async function tryPart(p: RoundPart, recipe: PartRecipe, live: Live): Promise<St
     live.cancel = undefined;
   }
   if (stopped) return null;
-  tried.set(key, out);
+  tried.set(kept, out);
   while (tried.size > KEEP) tried.delete(tried.keys().next().value!);
   return out;
 }
@@ -148,7 +160,7 @@ export async function tryRound(t: RoundTrial, kind: RoundKind, r: number, live: 
 export function triedAlready(t: RoundTrial, kind: RoundKind, r: number): Tried | undefined {
   const parts: { block: string; stage: StageResult }[] = [];
   for (const p of t.parts) {
-    const res = tried.get(recipeHash(withSize(p, kind, r)));
+    const res = tried.get(tryKey(withSize(p, kind, r), { ops: p.at }));
     if (!res) return undefined;
     if ("why" in res) return { ok: false, why: res.why, block: p.block };
     parts.push({ block: p.block, stage: res });

@@ -14,6 +14,7 @@ import { picksByBlock, selectorFor, usePicks, type Pick } from "../../app/picks"
 import { directPicked } from "../../app/quickRun";
 import { toast } from "../../app/ui";
 import { SIZE_COLOR, axisParam, evalTyped, snapModeOf, snapValue, stepFor, typedKey, type Catch, type SnapMode } from "../../app/handleMath";
+import { useModelTool } from "../../app/modelTool";
 import { useSketch } from "../sketch/session";
 import { HandleOverlay } from "./handleOverlay";
 import { LivePill } from "./HandlesLayer";
@@ -181,7 +182,9 @@ export function FacePush({ host, scene }: { host: () => PickHost | null; scene: 
   const box = usePicks((s) => s.box);
   const measureOn = useMeasure((s) => s.on);
   const sketching = useSketch((s) => !!s.active || s.picking);
-  const on = filter === "face" && !box && !measureOn && !sketching;
+  // a modelling tool's clicks pick where it works: no arrow to catch them
+  const toolOpen = useModelTool((s) => !!s.tool);
+  const on = filter === "face" && !box && !measureOn && !sketching && !toolOpen;
   const [live, setLive] = useState<string | null>(null);
   const [overlay, setOverlay] = useState<HandleOverlay | null>(null);
   const cursorWas = useRef("");

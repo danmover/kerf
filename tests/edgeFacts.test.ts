@@ -5,7 +5,8 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { evaluate } from "../src/lang/evaluator";
 import { buildPart, meshShape, type MeshData } from "../src/kernel/build";
-import { bendOf, edgeAt, edgesOfMesh, faceAt, faceFact, faceOutline, loopOf, outwardOf, similarEdges, tangentChain, type EdgeFact } from "../src/ui/viewport/edgeFacts";
+import * as THREE from "three";
+import { bendOf, edgeAt, edgeNearPoint, edgesOfMesh, faceAt, faceFact, faceOutline, loopOf, outwardOf, similarEdges, tangentChain, type EdgeFact } from "../src/ui/viewport/edgeFacts";
 import { initKernel } from "./helpers/kernel";
 
 const meshOf = (body: string): MeshData => {
@@ -121,5 +122,24 @@ describe("edges and faces read off a part's mesh", () => {
       len += Math.hypot(o[i + 3] - o[i], o[i + 4] - o[i + 1], o[i + 5] - o[i + 2]);
     }
     expect(len).toBeCloseTo(2 * (40 + 30) + Math.PI * 8, 0);
+  });
+
+  it("finds the edge nearest a point, and the way across the face clicked from it, turning round a curved edge", () => {
+    const r = (x: number) => Math.round(x * 1000) / 1000 + 0;
+    // a plate's top edge at the front, clicked on the top just behind it, and on the front just below it
+    const d = meshOf("body box(60, 40, 10)");
+    const onTop = edgeNearPoint(d, new THREE.Vector3(24, -19.5, 10), new THREE.Vector3(0, 0, 1))!;
+    expect(onTop.at.toArray().map(r)).toEqual([24, -20, 10]);
+    expect(onTop.across.toArray().map(r)).toEqual([0, 1, 0]);
+    const onFront = edgeNearPoint(d, new THREE.Vector3(24, -20, 9.6), new THREE.Vector3(0, -1, 0))!;
+    expect(onFront.at.toArray().map(r)).toEqual([24, -20, 10]);
+    expect(onFront.across.toArray().map(r)).toEqual([0, 0, -1]);
+    // a peg's top rim, clicked on its top: towards its axis, wherever round the rim
+    const c = meshOf("body cylinder(d: 12, h: 24)");
+    for (const a of [1, 2.5, 4]) {
+      const e = edgeNearPoint(c, new THREE.Vector3(Math.cos(a) * 5.8, Math.sin(a) * 5.8, 24), new THREE.Vector3(0, 0, 1))!;
+      expect(e.at.z).toBeCloseTo(24, 4);
+      expect(e.across.dot(new THREE.Vector3(-Math.cos(a), -Math.sin(a), 0))).toBeGreaterThan(0.98);
+    }
   });
 });

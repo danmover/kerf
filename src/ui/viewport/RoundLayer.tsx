@@ -22,7 +22,7 @@ import { LivePill } from "./HandlesLayer";
 import { bendOf, edgeAt, outwardOf } from "./edgeFacts";
 import { partMeshes, useMeasure } from "./MeasureTool";
 import { glowKey, usePickHover, type PickHost } from "./PickLayer";
-import { RoundPreview } from "./roundPreview";
+import { ToolPreview } from "./toolPreview";
 import type { SceneController } from "./scene";
 
 /** The colour of the stop at the largest size that builds. */
@@ -89,7 +89,7 @@ export function RoundLayer({ host, scene }: { host: () => PickHost | null; scene
   useEffect(() => {
     const h = host();
     if (!h) return;
-    const preview = new RoundPreview({ invalidate: () => scene.invalidate(), changed: () => scene.overlaysChanged() });
+    const preview = new ToolPreview({ invalidate: () => scene.invalidate(), changed: () => scene.overlaysChanged() }, "round preview");
     const o = new HandleOverlay({ camera: scene.camera, canvas: scene.renderer.domElement, invalidate: () => scene.invalidate() });
     o.set([]);
     scene.addOverlay(preview);

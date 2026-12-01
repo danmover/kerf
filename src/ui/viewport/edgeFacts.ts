@@ -287,7 +287,40 @@ export function bendOf(d: MeshData, e: EdgeFact): EdgeBend {
   const f = factsOf(d);
   const was = f.bends.get(e.index);
   if (was) return was;
-  const tris = trianglesOn(d, e.midA, e.midB);
+  const out = sidesAt(d, e.midA, e.midB);
+  f.bends.set(e.index, out);
+  return out;
+}
+
+/**
+ * The edge nearest a point (both in the mesh's frame), the point on it nearest, and the way across the face the point
+ * is on away from the edge, square to it: of the two faces either side, the one facing most along `normal`. Worked
+ * out where that point is, so round a curved edge it turns with it. Null when there is no edge, or a face on only
+ * one side of it.
+ */
+export function edgeNearPoint(d: MeshData, p: THREE.Vector3, normal?: THREE.Vector3): { at: THREE.Vector3; across: THREE.Vector3; edge: EdgeFact } | null {
+  const E = d.edges;
+  const seg = new THREE.Line3();
+  const q = new THREE.Vector3();
+  let best: { e: EdgeFact; a: THREE.Vector3; b: THREE.Vector3; q: THREE.Vector3; d2: number } | null = null;
+  for (const e of edgesOfMesh(d))
+    for (let k = e.first; k + 1 < e.first + e.count; k += 2) {
+      seg.start.fromArray(E, k * 3);
+      seg.end.fromArray(E, (k + 1) * 3);
+      seg.closestPointToPoint(p, true, q);
+      const d2 = q.distanceToSquared(p);
+      if (!best || d2 < best.d2) best = { e, a: seg.start.clone(), b: seg.end.clone(), q: q.clone(), d2 };
+    }
+  if (!best) return null;
+  const s = sidesAt(d, best.a, best.b);
+  if (!s.normals || !s.across || s.faces.length < 2) return null;
+  const k = normal && s.normals[1].dot(normal) > s.normals[0].dot(normal) ? 1 : 0;
+  return { at: best.q, across: s.across[k].clone(), edge: best.e };
+}
+
+/** How the faces either side of one segment a–b of an edge meet there (bendOf, at its middle segment). */
+function sidesAt(d: MeshData, a: THREE.Vector3, b: THREE.Vector3): EdgeBend {
+  const tris = trianglesOn(d, a, b);
   const faces = [...new Set(tris.map((t) => faceOfTriangle(d, t)).filter((x) => x >= 0))];
   let bend: Bend = "open";
   let normals: [THREE.Vector3, THREE.Vector3] | undefined;
@@ -301,14 +334,14 @@ export function bendOf(d: MeshData, e: EdgeFact): EdgeBend {
     // the surfaces' own normals at the edge, as the kernel gave them at the corner there: a coarse triangle of a
     // curve leans by half its angle, which would make an edge where a curve runs on flat into a face look like a
     // crease
-    const sA = cornerNormal(d, t0, e.midA) ?? nA.clone();
-    const sB = cornerNormal(d, t1, e.midA) ?? nB.clone();
+    const sA = cornerNormal(d, t0, a) ?? nA.clone();
+    const sB = cornerNormal(d, t1, a) ?? nB.clone();
     normals = [sA, sB];
     // from the edge towards each triangle's far corner, square to the edge: into that face
-    const along = e.midB.clone().sub(e.midA).normalize();
-    const m0 = e.midA.clone().add(e.midB).multiplyScalar(0.5);
+    const along = b.clone().sub(a).normalize();
+    const m0 = a.clone().add(b).multiplyScalar(0.5);
     const into = (t: THREE.Triangle, n: THREE.Vector3) => {
-      const v = apex(t, e.midA, e.midB).clone().sub(m0);
+      const v = apex(t, a, b).clone().sub(m0);
       v.addScaledVector(along, -v.dot(along));
       // kept in the face's plane, where a coarse curved face's triangle leans off it
       v.addScaledVector(n, -v.dot(n));
@@ -317,15 +350,13 @@ export function bendOf(d: MeshData, e: EdgeFact): EdgeBend {
     across = [into(tA, sA), into(tB, sB)];
     if (faces.length < 2 || sA.dot(sB) > 0.9995) bend = "smooth";
     else {
-      const m = e.midA.clone().add(e.midB).multiplyScalar(0.5);
+      const m = a.clone().add(b).multiplyScalar(0.5);
       // the far corner of each triangle lies behind the other's face at a ridge, in front of it in a valley
-      const s = apex(tB, e.midA, e.midB).clone().sub(m).dot(nA) + apex(tA, e.midA, e.midB).clone().sub(m).dot(nB);
+      const s = apex(tB, a, b).clone().sub(m).dot(nA) + apex(tA, a, b).clone().sub(m).dot(nB);
       bend = s < 0 ? "convex" : "concave";
     }
   }
-  const out: EdgeBend = { bend, faces, normals, across };
-  f.bends.set(e.index, out);
-  return out;
+  return { bend, faces, normals, across };
 }
 
 /**
