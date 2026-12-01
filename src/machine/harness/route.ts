@@ -17,6 +17,7 @@ import type { V3 } from "../../kernel/recipe";
 import { inCone, zoneBounds, type FlowZone } from "./flow";
 import { relaxCables, type SignedField } from "./relax";
 import { Solids, invert, transform, type SolidRole } from "./solids";
+import { BoxTree } from "./boxTree";
 
 export interface RouteGeometry {
   positions: Float32Array;
@@ -918,8 +919,14 @@ export function routeWithField(input: RouteInput, solids?: Solids): { result: Ro
   // the true distance to the parts around each run: to their surfaces, or to the box a bought part fills
   const boxed = input.placed.flatMap((pl) => {
     const inv = pl.box && invert(pl.m);
-    return inv ? [{ inv, lo: pl.box![0], hi: pl.box![1] }] : [];
+    return inv ? [{ inv, lo: pl.box![0], hi: pl.box![1], ...worldBox(pl.m, pl.box!), rigid: rigid(pl.m) }] : [];
   });
+  // the boxes near a point, from a tree of the boxes' bounds in the assembly: on the robot dog every cell measured
+  // looked at every bought part's box, a second and a half of the router's ten
+  const sized = boxed.filter((b) => b.rigid);
+  const always = boxed.filter((b) => !b.rigid);
+  const boxTree = sized.length >= 8 ? new BoxTree(sized.map((b) => ({ lo: b.wlo, hi: b.whi }))) : null;
+  const nearBoxes: number[] = [];
   const at: V3 = [0, 0, 0];
   grid.sharpen(
     paths.map((p) => ({ cells: p.cells, reach: p.cable.trunk.d / 2 + CLEAR + 1.1 * h })),
@@ -929,12 +936,19 @@ export function routeWithField(input: RouteInput, solids?: Solids): { result: Ro
       at[2] = z;
       const hit = sol.nearest(at, reach);
       let d = hit ? (hit.inside ? -hit.d : hit.d) : Infinity;
-      for (const b of boxed) {
+      const toBox = (b: (typeof boxed)[number]) => {
         const q = transform(b.inv, x, y, z);
         const out = Math.hypot(Math.max(b.lo[0] - q[0], 0, q[0] - b.hi[0]), Math.max(b.lo[1] - q[1], 0, q[1] - b.hi[1]), Math.max(b.lo[2] - q[2], 0, q[2] - b.hi[2]));
         const db = out > 0 ? out : -Math.min(q[0] - b.lo[0], b.hi[0] - q[0], q[1] - b.lo[1], b.hi[1] - q[1], q[2] - b.lo[2], b.hi[2] - q[2]);
         if (db < d) d = db;
-      }
+      };
+      if (boxTree && Number.isFinite(d)) {
+        // a box whose bounds are further off than the nearest surface found already cannot be nearer: the rest are
+        // measured as before, and the nearest of them is the same
+        nearBoxes.length = 0;
+        for (const i of boxTree.query(at, at, Math.max(d, 0) + BOX_SLACK, nearBoxes)) toBox(sized[i]);
+        for (const b of always) toBox(b);
+      } else for (const b of boxed) toBox(b);
       return d;
     },
   );
@@ -978,6 +992,30 @@ export function routeWithField(input: RouteInput, solids?: Solids): { result: Ro
   });
   lap("relax");
   return { result: { wires, cell: h, ms: Date.now() - t0, stages }, field };
+}
+
+/** How far past the nearest surface found a box's bounds may be and still be measured, mm: rounding, many times. */
+const BOX_SLACK = 1e-4;
+
+/** A box in a part's frame, as bounds in the assembly. */
+function worldBox(m: number[], box: [V3, V3]): { wlo: V3; whi: V3 } {
+  const lo: V3 = [Infinity, Infinity, Infinity];
+  const hi: V3 = [-Infinity, -Infinity, -Infinity];
+  for (let c = 0; c < 8; c++) {
+    const p = transform(m, c & 1 ? box[1][0] : box[0][0], c & 2 ? box[1][1] : box[0][1], c & 4 ? box[1][2] : box[0][2]);
+    for (let k = 0; k < 3; k++) {
+      lo[k] = Math.min(lo[k], p[k]);
+      hi[k] = Math.max(hi[k], p[k]);
+    }
+  }
+  return { wlo: lo, whi: hi };
+}
+
+/** Whether a placement keeps distances (turns and moves, perhaps mirrors, but does not scale). */
+function rigid(m: number[]): boolean {
+  const c = [0, 4, 8].map((o): V3 => [m[o], m[o + 1], m[o + 2]]);
+  const dot3 = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  return c.every((a, i) => Math.abs(dot3(a, a) - 1) < 1e-9 && c.every((b, j) => j <= i || Math.abs(dot3(a, b)) < 1e-9));
 }
 
 /** distance from p to the line through `at` along unit `axis` */
@@ -1297,6 +1335,11 @@ class Search {
     stamp[start] = gen;
     heap.push(hcost(start), start);
     const steps = [1, -1, nx, -nx, sxy, -sxy];
+    // each step's move in cells, for the estimate of the way left from the cell it reaches
+    const di = [1, -1, 0, 0, 0, 0];
+    const dj = [0, 0, 1, -1, 0, 0];
+    const dk = [0, 0, 0, 0, 1, -1];
+    const { solid, use, side, keep } = gr;
     // the room this cable needs from a part, and the band along a surface it is happy to run in
     const need = d / 2 + CLEAR;
     const hugTo = need + gr.h;
@@ -1323,26 +1366,27 @@ class Search {
       const uk = Math.floor(u / sxy);
       const pu = parent[u];
       const inDir = pu < 0 ? 0 : u - pu;
+      const gu = g[u];
       for (let s = 0; s < 6; s++) {
         const dd = steps[s];
         if ((s === 0 && ui === nx - 1) || (s === 1 && ui === 0) || (s === 2 && uj === ny - 1) || (s === 3 && uj === 0) || (s === 4 && uk === nz - 1) || (s === 5 && uk === 0)) continue;
         const v = u + dd;
         if (closed[v] === gen) continue;
         const room = phi[v];
-        let c = gr.solid[v] ? COST_SOLID : room < need ? COST_TIGHT : room < hugTo ? COST_HUG : room < nearTo ? COST_NEAR : COST_FREE;
-        if (gr.use[v]) c += COST_SHARE;
-        else if (gr.side[v] && room < hugTo) c *= BUNDLE;
+        let c = solid[v] ? COST_SOLID : room < need ? COST_TIGHT : room < hugTo ? COST_HUG : room < nearTo ? COST_NEAR : COST_FREE;
+        if (use[v]) c += COST_SHARE;
+        else if (side[v] && room < hugTo) c *= BUNDLE;
         if (outCost && outer[v]) c += outCost;
-        if (avoid && gr.keep[v] & avoid) c += COST_KEEP;
+        if (avoid && keep[v] & avoid) c += COST_KEEP;
         if (flow[v]) c += COST_FLOW;
         if (fold[v] === folds) c += COST_FOLD;
         if (inDir && dd !== inDir) c += TURN;
-        const ng = g[u] + c;
+        const ng = gu + c;
         if (stamp[v] !== gen || ng < g[v]) {
           stamp[v] = gen;
           g[v] = ng;
           parent[v] = u;
-          heap.push(ng + hcost(v), v);
+          heap.push(ng + (Math.abs(ui + di[s] - gi) + Math.abs(uj + dj[s] - gj) + Math.abs(uk + dk[s] - gk)) * AIM, v);
         }
       }
     }

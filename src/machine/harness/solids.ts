@@ -6,6 +6,7 @@
 // and in Node tests.
 
 import { TriBVH } from "../../mfg/bvh";
+import { BoxTree } from "./boxTree";
 import type { V3 } from "../../kernel/recipe";
 
 /** What a solid is to the wiring: a made part, a fastener, an electronics module whose holding is checked, or another bought part. */
@@ -79,8 +80,12 @@ export interface OBox {
   hi: V3;
 }
 
+/** from this many solids up, `near` asks a tree of their boxes instead of looking at each */
+const TREE_FROM = 24;
+
 export class Solids {
   readonly items: SolidItem[] = [];
+  private tree: BoxTree | null = null;
   private bvhs: (TriBVH | null)[];
   /** +1 when a geometry's triangles are wound with their normals out, −1 inward, 0 when it is not closed */
   private orient: number[];
@@ -132,14 +137,23 @@ export class Solids {
     return b;
   }
 
-  /** Items whose box comes within `grow` of the box lo..hi. */
+  /** Items whose box comes within `grow` of the box lo..hi, in their order. */
   near(lo: V3, hi: V3, grow = 0, skip?: Skip): number[] {
     const out: number[] = [];
-    this.items.forEach((it, i) => {
+    const test = (i: number) => {
+      const it = this.items[i];
       if (it.lo[0] > hi[0] + grow || it.hi[0] < lo[0] - grow || it.lo[1] > hi[1] + grow || it.hi[1] < lo[1] - grow || it.lo[2] > hi[2] + grow || it.hi[2] < lo[2] - grow) return;
       if (skip?.(it, i)) return;
       out.push(i);
-    });
+    };
+    if (this.items.length < TREE_FROM) {
+      for (let i = 0; i < this.items.length; i++) test(i);
+      return out;
+    }
+    // the few the tree finds near, each tested as before, in the same order (the first of two equally near wins)
+    const found = (this.tree ??= new BoxTree(this.items)).query(lo, hi, grow, []);
+    found.sort((a, b) => a - b);
+    for (const i of found) test(i);
     return out;
   }
 

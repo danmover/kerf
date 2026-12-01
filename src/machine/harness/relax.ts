@@ -42,6 +42,108 @@ const FAIR = 0.35;
 /** A cell's key, wrapping every 1024 cells: far-apart cells that share one only cost a few extra distance checks. */
 const cellKey = (x: number, y: number, z: number) => (x & 1023) | ((y & 1023) << 10) | ((z & 1023) << 20);
 
+/**
+ * The cables' points by cell key, made again every round: each cell's points side by side, in the order they were
+ * added, with their places. A Map of arrays for it took most of the relaxing's time on the robot dog.
+ */
+class CellTable {
+  /** the points in cell order: each one's cable, its index on the cable, and where it is */
+  readonly chainOf: Int32Array;
+  readonly pointOf: Int32Array;
+  readonly at: Float64Array;
+  /** the points as added, before they are put in cell order */
+  private addKey: Int32Array;
+  private addChain: Int32Array;
+  private addPoint: Int32Array;
+  private addAt: Float64Array;
+  private size = 0;
+  /** an open-addressed table of cell keys, each with its run of points */
+  private keys: Int32Array;
+  private first: Int32Array;
+  private count: Int32Array;
+  private mask: number;
+
+  constructor(points: number) {
+    this.chainOf = new Int32Array(points);
+    this.pointOf = new Int32Array(points);
+    this.at = new Float64Array(points * 3);
+    this.addKey = new Int32Array(points);
+    this.addChain = new Int32Array(points);
+    this.addPoint = new Int32Array(points);
+    this.addAt = new Float64Array(points * 3);
+    let cap = 16;
+    while (cap < 2 * points) cap *= 2;
+    this.mask = cap - 1;
+    this.keys = new Int32Array(cap).fill(-1);
+    this.first = new Int32Array(cap);
+    this.count = new Int32Array(cap);
+  }
+
+  clear() {
+    this.keys.fill(-1);
+    this.size = 0;
+  }
+
+  private slot(key: number): number {
+    let h = Math.imul(key, 0x9e3779b1) & this.mask;
+    while (this.keys[h] !== -1 && this.keys[h] !== key) h = (h + 1) & this.mask;
+    return h;
+  }
+
+  add(key: number, chain: number, point: number, x: number, y: number, z: number) {
+    const e = this.size++;
+    this.addKey[e] = key;
+    this.addChain[e] = chain;
+    this.addPoint[e] = point;
+    this.addAt[e * 3] = x;
+    this.addAt[e * 3 + 1] = y;
+    this.addAt[e * 3 + 2] = z;
+  }
+
+  /** Put the points added in cell order, keeping the order they came in within each cell. */
+  finish() {
+    const { keys, first, count } = this;
+    const slots = new Int32Array(this.size);
+    for (let e = 0; e < this.size; e++) {
+      const h = this.slot(this.addKey[e]);
+      if (keys[h] === -1) {
+        keys[h] = this.addKey[e];
+        count[h] = 0;
+      }
+      count[h]++;
+      slots[e] = h;
+    }
+    let run = 0;
+    for (let h = 0; h <= this.mask; h++)
+      if (keys[h] !== -1) {
+        first[h] = run;
+        run += count[h];
+        count[h] = 0;
+      }
+    for (let e = 0; e < this.size; e++) {
+      const h = slots[e];
+      const m = first[h] + count[h]++;
+      this.chainOf[m] = this.addChain[e];
+      this.pointOf[m] = this.addPoint[e];
+      this.at[m * 3] = this.addAt[e * 3];
+      this.at[m * 3 + 1] = this.addAt[e * 3 + 1];
+      this.at[m * 3 + 2] = this.addAt[e * 3 + 2];
+    }
+  }
+
+  /** a cell's points: the first one's place in cell order, and the one after its last (both 0 when it has none) */
+  from = 0;
+  to = 0;
+  find(key: number) {
+    const h = this.slot(key);
+    if (this.keys[h] === -1) this.from = this.to = 0;
+    else {
+      this.from = this.first[h];
+      this.to = this.from + this.count[h];
+    }
+  }
+}
+
 interface Chain {
   p: Float64Array;
   n: number;
@@ -86,15 +188,24 @@ export function relaxCables(cables: RelaxInput[], field: SignedField, solids: So
     for (const ea of a.ends) for (const eb of b.ends) if (Math.hypot(ea[0] - eb[0], ea[1] - eb[1], ea[2] - eb[2]) < a.r + b.r + 1) out.push(ea);
     return out;
   };
-  const shared = new Map<string, V3[]>();
+  const shared = new Map<number, V3[]>();
   const sharedOf = (i: number, j: number) => {
-    const key = i < j ? `${i}|${j}` : `${j}|${i}`;
+    const key = i < j ? i * chains.length + j : j * chains.length + i;
     let s = shared.get(key);
     if (!s) shared.set(key, (s = sharedEnd(chains[i], chains[j])));
     return s;
   };
   const delta = chains.map((c) => new Float64Array(c.p.length));
-  const best = new Map<number, { j: number; d2: number }>();
+  // the nearest point of each cable around the point being moved (bestJ, bestD2), and those cables in the order found
+  const bestJ = new Int32Array(chains.length);
+  const bestD2 = new Float64Array(chains.length);
+  const bestAt = new Int32Array(chains.length);
+  const found = new Int32Array(chains.length);
+  let asked = 0;
+  // the points by cell, made again each round, and the runs of them in the cells round a point
+  const cells = new CellTable(chains.reduce((a, c) => a + Math.max(0, c.n - 2), 0));
+  const runFrom = new Int32Array(27);
+  const runTo = new Int32Array(27);
   const g: V3 = [0, 0, 0];
   // where each point was at the end of the last round, and whether that was clear of the parts:
   // a point that was clear never moves into one (a thin wall would let it out the other side)
@@ -119,15 +230,21 @@ export function relaxCables(cables: RelaxInput[], field: SignedField, solids: So
       for (let i = 1; i < c.n - 1; i++) for (let k = 0; k < 3; k++) c.p[i * 3 + k] = q[i * 3 + k] + FAIR * (0.5 * (q[(i - 1) * 3 + k] + q[(i + 1) * 3 + k]) - q[i * 3 + k]);
     }
     // apart from each other
-    const hash = new Map<number, number[]>();
+    cells.clear();
     chains.forEach((c, ci) => {
       for (let i = 1; i < c.n - 1; i++) {
-        const k = cellKey(Math.floor(c.p[i * 3] / cell), Math.floor(c.p[i * 3 + 1] / cell), Math.floor(c.p[i * 3 + 2] / cell));
-        let list = hash.get(k);
-        if (!list) hash.set(k, (list = []));
-        list.push(ci, i);
+        const x = c.p[i * 3],
+          y = c.p[i * 3 + 1],
+          z = c.p[i * 3 + 2];
+        cells.add(cellKey(Math.floor(x / cell), Math.floor(y / cell), Math.floor(z / cell)), ci, i, x, y, z);
       }
     });
+    cells.finish();
+    const { chainOf, pointOf, at } = cells;
+    // the runs of the 27 cells round the last point's cell: the next point is often in the same one
+    let ox = NaN,
+      oy = NaN,
+      oz = NaN;
     for (const d of delta) d.fill(0);
     chains.forEach((a, ai) => {
       for (let i = 1; i < a.n - 1; i++) {
@@ -138,34 +255,46 @@ export function relaxCables(cables: RelaxInput[], field: SignedField, solids: So
           cy = Math.floor(y / cell),
           cz = Math.floor(z / cell);
         // the nearest point of each cable around this one
-        best.clear();
-        for (let dx = -1; dx <= 1; dx++)
-          for (let dy = -1; dy <= 1; dy++)
-            for (let dz = -1; dz <= 1; dz++) {
-              const list = hash.get(cellKey(cx + dx, cy + dy, cz + dz));
-              if (!list) continue;
-              for (let m = 0; m < list.length; m += 2) {
-                const bi = list[m];
-                if (bi === ai) continue;
-                const b = chains[bi];
-                const j = list[m + 1];
-                const ex = x - b.p[j * 3],
-                  ey = y - b.p[j * 3 + 1],
-                  ez = z - b.p[j * 3 + 2];
-                const d2 = ex * ex + ey * ey + ez * ez;
-                const was = best.get(bi);
-                if (!was || d2 < was.d2) best.set(bi, { j, d2 });
+        if (cx !== ox || cy !== oy || cz !== oz) {
+          ox = cx;
+          oy = cy;
+          oz = cz;
+          let q = 0;
+          for (let dx = -1; dx <= 1; dx++)
+            for (let dy = -1; dy <= 1; dy++)
+              for (let dz = -1; dz <= 1; dz++, q++) {
+                cells.find(cellKey(cx + dx, cy + dy, cz + dz));
+                runFrom[q] = cells.from;
+                runTo[q] = cells.to;
               }
-            }
-        for (const [bi, hit] of best) {
+        }
+        asked++;
+        let nFound = 0;
+        for (let q = 0; q < 27; q++)
+          for (let m = runFrom[q], e = runTo[q]; m < e; m++) {
+            const bi = chainOf[m];
+            if (bi === ai) continue;
+            const ex = x - at[m * 3],
+              ey = y - at[m * 3 + 1],
+              ez = z - at[m * 3 + 2];
+            const d2 = ex * ex + ey * ey + ez * ez;
+            if (bestAt[bi] !== asked) {
+              bestAt[bi] = asked;
+              found[nFound++] = bi;
+            } else if (!(d2 < bestD2[bi])) continue;
+            bestJ[bi] = pointOf[m];
+            bestD2[bi] = d2;
+          }
+        for (let f = 0; f < nFound; f++) {
+          const bi = found[f];
           const b = chains[bi];
           const need = a.r + b.r + GAP;
           // the nearest place on that cable's centre line, between its points
-          const j = hit.j;
+          const j = bestJ[bi];
           let qx = b.p[j * 3],
             qy = b.p[j * 3 + 1],
             qz = b.p[j * 3 + 2];
-          let d2 = hit.d2;
+          let d2 = bestD2[bi];
           for (const o of [-1, 1]) {
             const k = j + o;
             if (k < 0 || k > b.n - 1) continue;
