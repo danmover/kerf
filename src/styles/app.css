@@ -1227,87 +1227,81 @@ html[data-material] .lp-rail {
   flex: 1;
   min-width: 0;
 }
-/* drag handles: arrows on a selected part's sizes and the move arrows in its middle */
-.hd-svg .hd-grip {
-  pointer-events: auto;
-  cursor: grab;
+/* drag handles (ui/viewport/handleOverlay.ts draws them in 3D): the size values and the value of a drag */
+.hd-pills {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+  overflow: hidden;
 }
-.hd-svg .hd-grip:active {
-  cursor: grabbing;
-}
-.hd-hit {
-  fill: none;
-  stroke: transparent;
-  stroke-width: 16;
-}
-.hd-shaft {
-  fill: none;
-  stroke-width: 2.2;
-}
-.hd-head {
-  stroke: rgb(var(--bg-1-rgb) / 0.85);
-  stroke-width: 1;
-}
-.hd-size .hd-shaft {
-  stroke: var(--cyan);
-}
-.hd-size .hd-head {
-  fill: var(--cyan);
-}
-.hd-grip:hover .hd-shaft {
-  stroke-width: 3.2;
-}
-.hd-label rect {
-  fill: rgb(var(--bg-1-rgb) / 0.9);
-  stroke: rgb(var(--cyan-rgb) / 0.55);
-  stroke-width: 1;
-}
-.hd-label text {
-  fill: var(--text);
+.hd-pill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
   font-family: var(--mono);
   font-size: 11px;
-  text-anchor: middle;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--text);
+  background: rgb(var(--bg-1-rgb) / 0.9);
+  border: 1px solid rgb(var(--cyan-rgb) / 0.55);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.25);
+  will-change: transform;
+  transition: opacity 0.16s ease;
 }
-.hd-label.fixed rect {
-  stroke: var(--line-2);
-  stroke-dasharray: 3 2;
+/* while a handle is dragged only its own value shows */
+.hd-pills.dragging .hd-pill {
+  opacity: 0;
+  pointer-events: none;
+  transition-duration: 0.08s;
 }
-.hd-label.fixed text {
-  fill: var(--text-3);
+/* (a pill with a tip stays where it is put: the tips' own rule would make it relative) */
+.hd-pill[data-tip] {
+  position: absolute;
 }
-.hd-size.busy .hd-label rect,
-.hd-label.move rect {
-  fill: rgb(var(--cyan-rgb) / 0.22);
-  stroke: var(--cyan);
+.hd-pill.size {
+  pointer-events: auto;
+  cursor: text;
 }
-.hd-x .hd-shaft {
-  stroke: #e5484d;
+.hd-pill.size:hover {
+  border-color: var(--cyan);
+  background: rgb(var(--cyan-rgb) / 0.16);
 }
-.hd-x .hd-head {
-  fill: #e5484d;
+.hd-pill.fixed {
+  color: var(--text-3);
+  border-color: var(--line-2);
+  border-style: dashed;
+  cursor: pointer;
 }
-.hd-y .hd-shaft {
-  stroke: #30a46c;
+.hd-pill.live {
+  z-index: 6;
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgb(var(--bg-1-rgb) / 0.94);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / 0.18), 0 4px 16px rgb(0 0 0 / 0.3);
 }
-.hd-y .hd-head {
-  fill: #30a46c;
-}
-.hd-z .hd-shaft {
-  stroke: #3e63dd;
-}
-.hd-z .hd-head {
-  fill: #3e63dd;
-}
-.hd-hub {
-  fill: rgb(var(--bg-1-rgb) / 0.9);
-  stroke: var(--text-3);
-  stroke-width: 1.2;
+.hd-edit-box {
+  position: absolute;
+  z-index: 7;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px 8px;
+  border-radius: 8px;
+  background: rgb(var(--bg-1-rgb) / 0.96);
+  border: 1px solid var(--line-2);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.35);
+  transform: translate(-50%, -50%);
+  font-size: 11px;
+  color: var(--text-3);
 }
 .hd-edit {
-  position: absolute;
-  z-index: 6;
-  width: 78px;
-  transform: translate(-50%, -50%);
+  width: 96px;
   text-align: center;
 }
 .vp-empty {

@@ -11,6 +11,7 @@ import { fmtNum } from "../lang/values";
 import { MATERIAL_DB } from "../library/materialDb";
 import type { EvalParam, EvalPart, Model } from "./model";
 import { formatParamValue, setBlockProps } from "./sourceEdit";
+import { applyXforms } from "../kernel/recipe";
 
 export type Vec3 = [number, number, number];
 
@@ -26,7 +27,11 @@ export type QuickCommand =
   | { k: "shell"; t?: number; open?: string | null; target?: string }
   | { k: "hole"; size?: string; d?: number; depth?: number; through?: boolean; fit?: "clearance" | "close" | "tap" | "insert" | "thread"; csink?: boolean; cbore?: boolean; target?: string }
   | { k: "move"; by: Vec3; target?: string }
-  | { k: "rotate"; angle: number; axis: 0 | 1 | 2; target?: string }
+  /**
+   * about X, Y or Z through the part's middle; or about `dir` (unit, assembly coordinates) when given, through
+   * `pivot` when given
+   */
+  | { k: "rotate"; angle: number; axis: 0 | 1 | 2; dir?: Vec3; pivot?: Vec3; target?: string }
   | { k: "param"; name: string; op: "set" | "add" | "mul"; value: number | string | boolean }
   | { k: "material"; material: string; target?: string }
   | { k: "color"; color: string; name: string; target?: string }
@@ -1063,6 +1068,19 @@ function axisRot(axis: 0 | 1 | 2, deg: number): M3 {
     [0, 0, 1],
   ];
 }
+/** A turn of `deg` about a unit axis through the origin (Rodrigues). */
+function dirRot(axis: Vec3, deg: number): M3 {
+  const l = Math.hypot(axis[0], axis[1], axis[2]) || 1;
+  const [x, y, z] = [axis[0] / l, axis[1] / l, axis[2] / l];
+  const c = Math.cos(rad(deg));
+  const s = Math.sin(rad(deg));
+  const t = 1 - c;
+  return [
+    [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+    [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+    [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+  ];
+}
 const mul = (a: M3, b: M3): M3 => a.map((row) => [0, 1, 2].map((j) => row[0] * b[0][j] + row[1] * b[1][j] + row[2] * b[2][j]));
 const apply3 = (m: M3, v: Vec3): Vec3 => [0, 1, 2].map((i) => m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]) as Vec3;
 /** rotate: (rx, ry, rz) as Kerf applies it: about X, then Y, then Z, all about the fixed axes. */
@@ -1095,12 +1113,22 @@ function applyRotate(cmd: Extract<QuickCommand, { k: "rotate" }>, stmt: PartStmt
   if (old === null) return fail(`${label}'s rotation is worked out from other values.`, true);
   const r0: Vec3 = old ?? [0, 0, 0];
   const R0 = eulerMatrix(r0);
-  const R1 = mul(axisRot(cmd.axis, cmd.angle), R0);
+  const Ra = cmd.dir ? dirRot(cmd.dir, cmd.angle) : axisRot(cmd.axis, cmd.angle);
+  const R1 = mul(Ra, R0);
   const r1 = eulerOf(R1);
-  // turn it where it is: keep the middle of the part in place
+  // turn it where it is: keep the middle of the part in place, or turn it about the pivot given
   const box = ctx.box?.(stmt.name);
   const props: Record<string, string | null> = { rotate: r1.every((v) => v === 0) ? null : vec(r1, 3) };
-  if (box) {
+  const part = cmd.pivot ? ctx.model.parts.find((p) => p.name === stmt.name) : undefined;
+  if (cmd.pivot && part) {
+    // where its own origin is now, turned about the pivot: at' = P + Ra (at - P)
+    const o = applyXforms([0, 0, 0], part.xf);
+    const P = cmd.pivot;
+    const d: Vec3 = [P[0] - o[0], P[1] - o[1], P[2] - o[2]];
+    const t = apply3(Ra, d);
+    const shift: Vec3 = [d[0] - t[0], d[1] - t[1], d[2] - t[2]];
+    if (shift.some((v) => Math.abs(v) > 1e-6)) props.at = shiftedAt(ctx.src, stmt, shift.map((v) => Math.round(v * 1000) / 1000) as Vec3);
+  } else if (box) {
     const c: Vec3 = [0, 1, 2].map((i) => (box[0][i] + box[1][i]) / 2) as Vec3;
     const a = apply3(R0, c);
     const b = apply3(R1, c);
@@ -1108,7 +1136,8 @@ function applyRotate(cmd: Extract<QuickCommand, { k: "rotate" }>, stmt: PartStmt
     if (shift.some((v) => Math.abs(v) > 1e-6)) props.at = shiftedAt(ctx.src, stmt, shift.map((v) => Math.round(v * 1000) / 1000) as Vec3);
   }
   const src = setBlockProps(ctx.src, stmt.name, props);
-  return { ok: true, src, title: `Turned ${label} ${f(Math.abs(cmd.angle), 1)}° ${cmd.angle < 0 ? "clockwise " : ""}about ${AXES[cmd.axis]}`, target: stmt.name };
+  const about = cmd.dir ? (cmd.pivot ? "about the axis picked" : "about its axis") : `about ${AXES[cmd.axis]}`;
+  return { ok: true, src, title: `Turned ${label} ${f(Math.abs(cmd.angle), 1)}° ${cmd.angle < 0 ? "clockwise " : ""}${about}`, target: stmt.name };
 }
 
 /** A name for a new block that nothing in the design uses yet: base1, base2… (never the bare word, which could hide a function such as box). */

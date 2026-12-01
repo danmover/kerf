@@ -20,6 +20,7 @@ import { useMarkup } from "./Markup";
 import { useContextMenu } from "./ContextMenu";
 import { useRadial } from "./RadialMenu";
 import { selectionBarItems } from "./viewport/contextMenus";
+import { useHandles } from "./viewport/HandlesLayer";
 import "../styles/selectionBar.css";
 
 /** The toolbar's keys: the arrows along it, Home and End to its ends, Esc back to the 3D view. */
@@ -52,7 +53,9 @@ export function SelectionBar() {
   // the items follow the parts (a lock, a rename) and what is hidden
   const model = useDesign((s) => s.model);
   const hidden = useView((s) => s.hiddenIds);
-  const wanted = on && selected.length > 0 && !tool && !measuring && !marking && !film && !!model;
+  // (a handle being dragged: the bar steps aside until it is let go)
+  const handleDrag = useHandles((s) => s.dragging);
+  const wanted = on && selected.length > 0 && !tool && !measuring && !marking && !film && !handleDrag && !!model;
   const items = wanted ? selectionBarItems(selected) : [];
 
   const ref = useRef<HTMLDivElement>(null);

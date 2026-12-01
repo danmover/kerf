@@ -409,6 +409,14 @@ export interface DisplayState {
   reduceMotion: boolean;
 }
 
+const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) => a === b || (a.size === b.size && [...a].every((x) => b.has(x)));
+
+/** Two displays that differ in nothing but what is hovered. */
+function sameButHover(a: DisplayState, b: DisplayState): boolean {
+  const flags = a.isolate === b.isolate && a.xray === b.xray && a.edges === b.edges && a.grid === b.grid && a.reduceMotion === b.reduceMotion;
+  return flags && sameSet(a.hidden, b.hidden) && sameSet(a.selected, b.selected) && sameSet(a.focus, b.focus);
+}
+
 export interface RenderSettings {
   lighting: string;
   /** degrees the lighting is turned about the vertical axis */
@@ -768,6 +776,12 @@ export class SceneController {
   private hoverAmt = 0;
   private selKey = "";
   private hoverKey = "";
+  /**
+   * Counts the changes to how parts are shown that the display does not hold (parts coming and going, overlays
+   * standing in for parts, the photo look), and the count the whole display was last put on the parts at.
+   */
+  private lookEpoch = 0;
+  private shownEpoch = -1;
   private overrides = new Map<string, AppearanceOverride>();
   private turntable = false;
   private lightDrag: { x: number; angle: number } | null = null;
@@ -1065,7 +1079,17 @@ export class SceneController {
       else if (still && e.button === 2) this.onContext(this.hitAt(e.clientX, e.clientY), e.clientX, e.clientY);
       down = null;
     });
+    // What the pointer is over is worked out in the event itself, so the frame drawn next shows it: the browser hands
+    // the pointer's moves over once a frame, just before the frame is drawn. A second move in one frame waits for the
+    // next one, so a burst of them costs one hit test a frame.
+    const hoverAt = (x: number, y: number) => {
+      const part = this.rayHit(x, y);
+      const over = this.overlayHit(x, y, part?.distance);
+      for (const o of this.overlays) o.hover?.(over?.o === o ? over.hit : null);
+      this.onHover(over ? null : (part?.object.userData.partId ?? null));
+    };
     let pending: PointerEvent | null = null;
+    let tested = false;
     el.addEventListener("pointermove", (e) => {
       if (this.lightDrag) {
         const deg = (((this.lightDrag.angle + (e.clientX - this.lightDrag.x) * 0.5) % 360) + 360) % 360;
@@ -1073,17 +1097,18 @@ export class SceneController {
         return;
       }
       if (e.buttons) return;
-      if (!pending)
-        requestAnimationFrame(() => {
-          if (pending) {
-            const part = this.rayHit(pending.clientX, pending.clientY);
-            const over = this.overlayHit(pending.clientX, pending.clientY, part?.distance);
-            for (const o of this.overlays) o.hover?.(over?.o === o ? over.hit : null);
-            this.onHover(over ? null : (part?.object.userData.partId ?? null));
-          }
-          pending = null;
-        });
-      pending = e;
+      if (tested) {
+        pending = e;
+        return;
+      }
+      tested = true;
+      hoverAt(e.clientX, e.clientY);
+      requestAnimationFrame(() => {
+        tested = false;
+        const p = pending;
+        pending = null;
+        if (p && !this.lightDrag) hoverAt(p.clientX, p.clientY);
+      });
     });
     el.addEventListener("pointerleave", () => {
       for (const o of this.overlays) o.hover?.(null);
@@ -1874,6 +1899,7 @@ export class SceneController {
    */
   setParts(parts: EvalPart[], meshes: Map<string, MeshEntry>, opts: { building?: boolean; quiet?: boolean } = {}) {
     this.lastMeshes = meshes;
+    this.lookEpoch++;
     const want = new Set<string>();
     const now = performance.now();
     // a part's real threads may have just arrived while the camera is close to it
@@ -2417,6 +2443,7 @@ export class SceneController {
     obj.edgeMat.dispose();
     this.release(obj.geoKey);
     this.parts.delete(obj.id);
+    this.lookEpoch++;
   }
 
   /** Keep the old geometry of a rebuilt part on screen, dissolving away. */
@@ -3160,8 +3187,20 @@ export class SceneController {
   }
 
   setDisplay(d: DisplayState) {
+    const was = this.display;
     this.display = d;
-    for (const obj of this.parts.values()) this.applyMaterial(obj);
+    // Only the hovered part changed, or nothing did (the view handing on a hover already shown): the parts it touches
+    // are looked at again, not all of them, which for a design of a few hundred parts is most of a frame.
+    if (this.shownEpoch === this.lookEpoch && sameButHover(was, d)) {
+      if (was.hovered !== d.hovered)
+        for (const id of [was.hovered, d.hovered]) {
+          const o = id ? this.parts.get(id) : undefined;
+          if (o) this.applyMaterial(o);
+        }
+    } else {
+      for (const obj of this.parts.values()) this.applyMaterial(obj);
+      this.shownEpoch = this.lookEpoch;
+    }
     const grid = d.grid && !this.photoLookOn;
     if (this.grid.visible !== grid) this.changed = true;
     this.grid.visible = grid;
@@ -3180,6 +3219,11 @@ export class SceneController {
       this.maskDirty = true;
     }
     this.needComposite = true;
+  }
+
+  /** Show a part as hovered at once, in the frame drawn next (the view's own state follows, from onHover). */
+  showHover(id: string | null) {
+    if (this.display.hovered !== id) this.setDisplay({ ...this.display, hovered: id });
   }
 
   setSection(s: { on: boolean; axis: "x" | "y" | "z"; t: number; flip: boolean }) {
@@ -3333,7 +3377,9 @@ export class SceneController {
   private syncOverlays() {
     this.decorHiddenDirty = false;
     this.replaced = new Set([...[...this.overlays].flatMap((o) => [...o.replaces]), ...this.decorHidden]);
+    this.lookEpoch++;
     this.ghosted = new Map([...this.overlays].flatMap((o) => [...(o.ghosts ?? [])]));
+    this.lookEpoch++;
     // applyMaterial restarts the accumulation for parts that appear or disappear
     for (const obj of this.parts.values()) this.applyMaterial(obj);
     this.clipOverlays();
@@ -4445,6 +4491,7 @@ export class SceneController {
     const look = this.render$.photoreal && !this.photoBlocked();
     if (look !== this.photoLookOn) {
       this.photoLookOn = look;
+      this.lookEpoch++;
       for (const o of this.parts.values()) this.applyMaterial(o);
       this.grid.visible = this.display.grid && !look;
       this.changed = true;
@@ -4974,12 +5021,14 @@ export class SceneController {
     if (hideOverlays) {
       for (const o of this.overlays) o.object.visible = false;
       this.replaced = new Set();
+      this.lookEpoch++;
       for (const obj of this.parts.values()) this.applyMaterial(obj);
     }
     for (const o of this.overlays) o.still?.();
     // captures are the interactive view, CAD edges and grid included (the next frame puts the photoreal look back)
     if (this.photoLookOn) {
       this.photoLookOn = false;
+      this.lookEpoch++;
       for (const obj of this.parts.values()) this.applyMaterial(obj);
       this.grid.visible = this.display.grid;
     }
@@ -5073,6 +5122,7 @@ export class SceneController {
       if (hideOverlays) {
         for (const o of this.overlays) o.object.visible = true;
         this.replaced = prev.replaced;
+        this.lookEpoch++;
       }
       this.clipOverlays();
       this.setDisplay(prev.display);
@@ -5361,6 +5411,7 @@ export class SceneController {
       this.applyLighting(false);
     }
     this.photoLookOn = true;
+    this.lookEpoch++;
     this.display = { ...this.display, selected: new Set(), hovered: null, focus: new Set(), isolate: false, xray: false };
     for (const o of this.parts.values()) this.applyMaterial(o);
     this.grid.visible = false;
@@ -5515,7 +5566,9 @@ export class SceneController {
       if (on) this.syncOverlays();
       else {
         this.replaced = new Set(this.decorHidden);
+        this.lookEpoch++;
         this.ghosted = new Map();
+        this.lookEpoch++;
         for (const o of this.parts.values()) this.applyMaterial(o);
       }
       focusKey = "\u0000";
@@ -5637,6 +5690,7 @@ export class SceneController {
           this.applyLighting(false);
         }
         this.photoLookOn = saved.photoLookOn;
+        this.lookEpoch++;
         this.filming = false;
         this.repickMeshes();
         this.layoutStage();

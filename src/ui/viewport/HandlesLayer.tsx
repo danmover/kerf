@@ -1,19 +1,25 @@
-// Drag handles in the 3D view. With one part selected, arrows sit on the
-// sizes of its body (a box's sides and top, a cylinder's side and end, an
-// extrusion's far face) with their values on the model: drag an arrow to
-// pull the face, or click the value to type a new one. Three axis arrows in
-// the part's middle slide it along X, Y or Z. The view follows while
-// dragging (snapped to a step that suits the zoom; Shift for finer) and
-// letting go records one undoable edit. A size given by a parameter moves
-// the parameter. H turns the handles off and on.
+// Drag handles in the 3D view, as real 3D objects drawn over the model (handleOverlay.ts). With parts selected, a
+// gizmo sits in their middle: arrows slide them along X, Y or Z, squares slide them on a plane, rings turn them, and
+// the ball in the middle is the pivot, to drag onto a hole's rim or an edge to turn about it. With one part, arrows
+// also sit on the sizes of its body (a box's sides and top, a cylinder's side and end, an extrusion's far face) with
+// their values: drag one to pull the face, or click its value to type a new one. A size given by a parameter moves
+// the parameter.
+//
+// Moving and turning show the parts where they go without building the model again (the view poses them), so a drag
+// runs at the screen's rate; letting go writes one undoable edit and the model is built once. While dragging, a faint
+// copy stays where the parts were, the drag snaps to steps that suit the zoom and catches on the faces, middles and
+// hole rims of the parts round them (Shift: finer steps; Ctrl: none), digits typed set the value exactly (Tab goes on
+// to the next axis, Enter finishes), Esc puts everything back, and parts that would run into others show it in red.
+// Clicking an arrow or a ring without dragging asks for the value. H turns the handles off and on.
 
-import { useEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { create } from "zustand";
 import { evaluateOnly, useDesign } from "../../core/engine";
-import type { Model } from "../../core/model";
+import type { EvalPart, Model } from "../../core/model";
 import { draggedValue, sizeHandles, type SizeHandle } from "../../core/handles";
-import { applyQuick, type Vec3 } from "../../core/quickCommands";
+import { applyQuick, type QuickCommand, type Vec3 } from "../../core/quickCommands";
+import { dragHow } from "../../core/mateDrag";
 import type { V3 } from "../../kernel/recipe";
 import { commitSource, endPreview, previewSource, realSource } from "../../app/project";
 import { revealSpan, useView } from "../../app/view";
@@ -21,24 +27,114 @@ import { toast, useUi } from "../../app/ui";
 import { isCommand } from "../../app/shortcuts";
 import { usePicks } from "../../app/picks";
 import { fmtNum } from "../../lang/values";
-import { niceStep } from "../sketch/geom";
+import { AXIS_COLOR, PIVOT_COLOR, SIZE_COLOR, axisParam, basisOf, evalTyped, planePoint, ringAngle, snapAngle, snapModeOf, snapValue, stepFor, turnCommand, typedKey, wrapAngle, type Catch, type SnapMode } from "../../app/handleMath";
 import { useSketch } from "../sketch/session";
 import { useMarkup } from "../Markup";
-import { partMeshes, useMeasure } from "./MeasureTool";
+import { meshData, partMeshes, snapAt, useMeasure } from "./MeasureTool";
 import { isTyping, type PickHost } from "./PickLayer";
+import { HandleOverlay, type Anchor, type HandleSpec } from "./handleOverlay";
+import { catchesAlong, nearestParts, type DragPart } from "./dragSnaps";
+import { ClashWatch } from "./dragClash";
+import { useDragPose } from "./DragLayer";
+import type { SceneOverlay } from "./scene";
 
-export const useHandles = create<{ on: boolean }>(() => ({ on: true }));
+/** What the handles need of the 3D view. */
+export interface HandleScene {
+  readonly camera: THREE.PerspectiveCamera;
+  readonly renderer: THREE.WebGLRenderer;
+  addOverlay(o: SceneOverlay): void;
+  removeOverlay(o: SceneOverlay): void;
+  invalidate(): void;
+  setPose(offsets: Map<string, [number, number, number] | THREE.Matrix4> | null): void;
+}
+
+/** A point to turn about other than the selection's middle: a hole's rim, an edge, a corner, with its axis. */
+interface Pivot {
+  at: V3;
+  dir?: V3;
+  what: string;
+  /** the selection it was set for */
+  key: string;
+}
+
+/** Whether the handles show, what the selection turns about, and whether a handle is being dragged (the bar beside
+ * the selection steps aside meanwhile). */
+export const useHandles = create<{ on: boolean; pivot: Pivot | null; dragging: boolean }>(() => ({ on: true, pivot: null, dragging: false }));
 export const toggleHandles = (on = !useHandles.getState().on) => useHandles.setState({ on });
 
-const AXES: { key: "x" | "y" | "z"; v: V3 }[] = [
-  { key: "x", v: [1, 0, 0] },
-  { key: "y", v: [0, 1, 0] },
-  { key: "z", v: [0, 0, 1] },
-];
+const AXES = ["X", "Y", "Z"] as const;
+const AXIS_V = [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)];
 const PREVIEW = "handle";
 const mm = (v: number) => `${fmtNum(v, 2)} mm`;
+const signed = (v: number, d = 2) => `${v >= 0 ? "+" : "−"}${fmtNum(Math.abs(v), d)}`;
+const v3 = (v: THREE.Vector3): Vec3 => [Math.round(v.x * 1000) / 1000, Math.round(v.y * 1000) / 1000, Math.round(v.z * 1000) / 1000];
 
-interface SizeDrag {
+/** A part the gizmo moves, with its mesh in the view. */
+interface Target {
+  part: EvalPart;
+  mesh: THREE.Mesh;
+}
+
+interface Common {
+  id: string;
+  x0: number;
+  y0: number;
+  moved: boolean;
+  typed: string;
+  /** the pointer's last place, to start again from on Tab */
+  x: number;
+  y: number;
+}
+interface AxisDrag extends Common {
+  kind: "axis";
+  axis: number;
+  D: THREE.Vector3;
+  A: THREE.Vector3;
+  s0: number;
+  step: number;
+  /** the other axes' values, set before Tab moved on from them */
+  fixed: [number, number, number];
+  value: number;
+  /** what the drag catches on along X, Y or Z (found when first wanted) */
+  catches: (axis: number) => Catch[];
+  caught: Catch | null;
+}
+interface PlaneDrag extends Common {
+  kind: "plane";
+  axes: [number, number];
+  n: THREE.Vector3;
+  A: THREE.Vector3;
+  p0: THREE.Vector3;
+  step: number;
+  /** which of the two the typed digits set (Tab swaps) */
+  which: 0 | 1;
+  vals: [number, number];
+  catches: (axis: number) => Catch[];
+  caught: Catch | null;
+}
+interface TurnDrag extends Common {
+  kind: "turn";
+  /** 0, 1, 2 for X, Y, Z; -1 for the pivot's own axis */
+  axis: number;
+  W: THREE.Vector3;
+  P: THREE.Vector3;
+  u: THREE.Vector3;
+  v: THREE.Vector3;
+  /** where on the ring the pointer was, and the turn so far (counted on round, past half a turn) */
+  prev: number | null;
+  total: number;
+  /** pixels the pointer moves along the ring per radian, seen edge on */
+  tangent: { x: number; y: number; per: number };
+  deg: number;
+  /** turns about the axes Tab moved on from */
+  done: { axis: number; W: THREE.Vector3; deg: number }[];
+}
+interface PivotDrag extends Common {
+  kind: "pivot";
+  to: Pivot | null;
+  at: THREE.Vector3;
+}
+interface SizeDrag extends Common {
   kind: "size";
   key: string;
   base: string;
@@ -48,98 +144,186 @@ interface SizeDrag {
   D: THREE.Vector3;
   s0: number;
   step: number;
-  x0: number;
-  y0: number;
-  moved: boolean;
   last: number;
 }
-interface MoveDrag {
-  kind: "move";
-  key: string;
+type Drag = AxisDrag | PlaneDrag | TurnDrag | PivotDrag | SizeDrag;
+
+/** What a move or turn drag works on: the parts, where it began, and its live clash test. */
+interface Moving {
+  targets: Target[];
+  /** their meshes */
+  moved: Set<THREE.Mesh>;
   base: string;
   model: Model;
-  block: string;
-  axis: V3;
-  A: THREE.Vector3;
-  D: THREE.Vector3;
-  s0: number;
-  step: number;
-  x0: number;
-  y0: number;
-  moved: boolean;
-  last: number;
-  next: { src: string; title: string } | null;
-}
-type Drag = SizeDrag | MoveDrag;
-
-/** The camera, the screen and a pixel's size there. */
-function view(h: PickHost) {
-  const rect = h.canvas.getBoundingClientRect();
-  const vp = h.canvas.closest(".viewport")?.getBoundingClientRect() ?? rect;
-  const cam = h.camera as THREE.PerspectiveCamera;
-  const camPos = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
-  const per = cam.isPerspectiveCamera && rect.height > 0 ? (2 * Math.tan(((cam.fov / cam.zoom) * Math.PI) / 360)) / rect.height : 0.002;
-  /** where a world point lands, in the viewport's own pixels */
-  const screen = (w: THREE.Vector3): [number, number, boolean] => {
-    const p = w.clone().project(cam);
-    return [rect.left - vp.left + (p.x * 0.5 + 0.5) * rect.width, rect.top - vp.top + (-p.y * 0.5 + 0.5) * rect.height, p.z > -1 && p.z < 1];
-  };
-  /** mm per pixel at a world point */
-  const mmPerPx = (w: THREE.Vector3) => Math.max(1e-6, w.distanceTo(camPos) * per);
-  return { rect, vp, cam, camPos, screen, mmPerPx };
-}
-
-/** How far along the line O + sD the pointer is: the point of the line nearest the ray under it. */
-function axisParam(h: PickHost, x: number, y: number, O: THREE.Vector3, D: THREE.Vector3): number | null {
-  const r = h.canvas.getBoundingClientRect();
-  const ray = new THREE.Raycaster();
-  ray.setFromCamera(new THREE.Vector2(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1), h.camera);
-  const rd = ray.ray.direction;
-  const w0 = O.clone().sub(ray.ray.origin);
-  const b = D.dot(rd);
-  const den = 1 - b * b;
-  if (den < 1e-4) return null;
-  return (b * rd.dot(w0) - D.dot(w0)) / den;
+  clash: ClashWatch;
 }
 
 /** A size handle's arrow in the world: on whichever side faces the viewer when it grows both ways. */
-function worldArrow(mesh: THREE.Mesh, hd: SizeHandle, camPos: THREE.Vector3) {
+function worldArrow(mesh: THREE.Mesh, hd: SizeHandle, eye: THREE.Vector3) {
   const A = new THREE.Vector3(...hd.at).applyMatrix4(mesh.matrixWorld);
   const D = new THREE.Vector3(...hd.dir).transformDirection(mesh.matrixWorld);
-  if (hd.back && D.dot(camPos.clone().sub(A)) < 0) {
+  if (hd.back && D.dot(eye.clone().sub(A)) < 0) {
     const B = new THREE.Vector3(...hd.back).applyMatrix4(mesh.matrixWorld);
-    if (D.dot(camPos.clone().sub(B)) < 0) return { A: B, D: D.negate() };
+    if (D.dot(eye.clone().sub(B)) < 0) return { A: B, D: D.negate() };
   }
   return { A, D };
 }
 
-/** The middle of a part's mesh, in the world. */
-function middleOf(mesh: THREE.Mesh) {
-  if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
-  return mesh.geometry.boundingBox!.getCenter(new THREE.Vector3()).applyMatrix4(mesh.matrixWorld);
+/** The middle of the meshes' boxes, in the world (where they are drawn now). */
+function middleOf(meshes: readonly THREE.Mesh[]): THREE.Vector3 {
+  const box = new THREE.Box3();
+  for (const m of meshes) {
+    const g = m.geometry;
+    if (!g.boundingBox) g.computeBoundingBox();
+    m.updateWorldMatrix(true, false);
+    box.union(g.boundingBox!.clone().applyMatrix4(m.matrixWorld));
+  }
+  return box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
 }
 
-export function HandlesLayer({ host }: { host: () => PickHost | null }) {
+/**
+ * A pivot from what is under the pointer: a round edge's centre and axis, a straight edge's middle and way, a corner.
+ */
+function pivotUnder(h: PickHost, x: number, y: number, key: string): { pivot: Pivot; at: THREE.Vector3 } | null {
+  const s = snapAt(h, x, y);
+  if (!s) return null;
+  const mesh = partMeshes(h.scene).get(s.partId);
+  const part = useDesign.getState().model?.parts.find((p) => p.id === s.partId);
+  if (!mesh || !part) return null;
+  mesh.updateWorldMatrix(true, false);
+  const W = (v: THREE.Vector3) => v.clone().applyMatrix4(mesh.matrixWorld);
+  const dirW = (v: THREE.Vector3) => v.clone().transformDirection(mesh.matrixWorld);
+  if (s.kind === "edge" && s.range) {
+    const E = s.data.edges;
+    const pts: THREE.Vector3[] = [];
+    for (let k = s.range[0]; k < s.range[0] + s.range[1]; k++) pts.push(new THREE.Vector3().fromArray(E, k * 3));
+    if (pts.length >= 2) {
+      const c = pts.reduce((a, p) => a.add(p), new THREE.Vector3()).multiplyScalar(1 / pts.length);
+      const rs = pts.map((p) => p.distanceTo(c));
+      const r = rs.reduce((a, b) => a + b, 0) / rs.length;
+      const q = Math.floor(pts.length / 4);
+      const n = pts[0].clone().sub(c).cross(pts[q].clone().sub(c));
+      const round = pts.length >= 12 && r > 1e-3 && rs.every((x) => Math.abs(x - r) < r * 0.03 + 1e-3) && n.lengthSq() > 1e-12;
+      if (round) {
+        const at = W(c);
+        const d = dirW(n.normalize());
+        return { pivot: { at: [at.x, at.y, at.z], dir: [d.x, d.y, d.z], what: `the Ø${fmtNum(r * 2, 1)} rim of ${part.label}`, key }, at };
+      }
+      const a = pts[0];
+      const b = pts[pts.length - 1];
+      if (a.distanceTo(b) > 1e-3) {
+        const at = W(a.clone().add(b).multiplyScalar(0.5));
+        const d = dirW(b.clone().sub(a).normalize());
+        return { pivot: { at: [at.x, at.y, at.z], dir: [d.x, d.y, d.z], what: `an edge of ${part.label}`, key }, at };
+      }
+    }
+  }
+  const at = W(s.local);
+  return { pivot: { at: [at.x, at.y, at.z], what: s.kind === "vertex" ? `a corner of ${part.label}` : `a point on ${part.label}`, key }, at };
+}
+
+export function HandlesLayer({ host, scene }: { host: () => PickHost | null; scene: HandleScene }) {
   const on = useHandles((s) => s.on);
+  const pivot = useHandles((s) => s.pivot);
   const selected = useView((s) => s.selected);
   const playing = useView((s) => s.playing);
+  const explode = useView((s) => s.explode);
   const model = useDesign((s) => s.model);
   const source = useDesign((s) => s.source);
+  const meshVersion = useDesign((s) => s.meshVersion);
   const filter = usePicks((s) => s.filter);
   const picking = usePicks((s) => s.picks.length > 0);
   const measureOn = useMeasure((s) => s.on);
   const sketching = useSketch((s) => !!s.active || s.picking);
   const markup = useMarkup((s) => s.on);
-  const [live, setLive] = useState<{ key: string; text: string } | null>(null);
-  const [edit, setEdit] = useState<{ key: string; text: string; x: number; y: number } | null>(null);
-  const [, setFrame] = useState(0);
+  const [pills, setPills] = useState<{ id: string; text: string; cls: string; tip?: string }[]>([]);
+  const [live, setLive] = useState<string | null>(null);
+  const [edit, setEdit] = useState<{ id: string; text: string; x: number; y: number; label: string } | null>(null);
+  const overlay = useRef<HandleOverlay | null>(null);
+  const pillEls = useRef(new Map<string, HTMLDivElement>());
+  const anchors = useRef(new Map<string, Anchor>());
   const drag = useRef<Drag | null>(null);
+  const moving = useRef<Moving | null>(null);
   const timer = useRef(0);
   const pending = useRef<string | null>(null);
+  const clashRaf = useRef(0);
+  /** where the ball is while it is dragged (null: where the pivot is) */
+  const ballAt = useRef<THREE.Vector3 | null>(null);
 
-  const part = selected.length === 1 ? model?.parts.find((p) => p.id === selected[0]) : undefined;
-  const shown = !!(on && model && part && part.kind === "part" && !part.locked && !part.hidden && filter === "part" && !picking && !measureOn && !sketching && !markup && !playing);
-  const handles = useMemo(() => (shown && part && model ? sizeHandles(source, model, part) : []), [shown, part, model, source]);
+  // the overlay lives as long as the view: made once, its handles set as the selection changes
+  useEffect(() => {
+    const o = new HandleOverlay({ camera: scene.camera, canvas: scene.renderer.domElement, invalidate: () => scene.invalidate() });
+    o.onAnchors = (a) => {
+      anchors.current = a;
+      for (const [id, el] of pillEls.current) {
+        const p = a.get(id);
+        if (!p || !p.on) {
+          el.style.visibility = "hidden";
+          continue;
+        }
+        el.style.visibility = "visible";
+        el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px) translate(-50%, -50%)`;
+      }
+    };
+    o.onHover = (id) => {
+      const c = scene.renderer.domElement;
+      c.style.cursor = id ? (id === "pivot" ? "move" : "grab") : "";
+    };
+    o.set([]);
+    scene.addOverlay(o);
+    overlay.current = o;
+    // (for the checks that drive the app, as the view's own controller is)
+    if (import.meta.env.DEV) Object.assign(window as unknown as Record<string, unknown>, { __kerfHandles: o, __kerfHandleState: useHandles });
+    return () => {
+      scene.removeOverlay(o);
+      o.dispose();
+      overlay.current = null;
+      scene.renderer.domElement.style.cursor = "";
+    };
+  }, [scene]);
+
+  const parts = useMemo(() => (model ? selected.map((id) => model.parts.find((p) => p.id === id)).filter((p): p is EvalPart => !!p) : []), [model, selected]);
+  const shown = !!(on && model && parts.length && filter === "part" && !picking && !measureOn && !sketching && !markup && !playing && explode === 0);
+  const selKey = selected.join("|");
+
+  // the parts the gizmo moves: free to move (not locked, not on mates or a mechanism, which drag their own way)
+  const movable = useMemo(() => {
+    if (!shown || !model) return { ok: [] as EvalPart[], why: "" };
+    const ok: EvalPart[] = [];
+    let why = "";
+    for (const p of parts) {
+      if (p.locked) why ||= `${p.label} is locked`;
+      else if (p.hidden) continue;
+      else if (dragHow(model, p).kind !== "none") why ||= `${p.label} moves on its mates: drag it on the model`;
+      else ok.push(p);
+    }
+    return { ok, why: ok.length ? "" : why };
+  }, [shown, model, parts]);
+
+  // whether the text of the design lets them move and turn (one worked out from other values can't)
+  const can = useMemo(() => {
+    if (!movable.ok.length || !model) return { move: null as string | null, turn: null as string | null };
+    let move: string | null = null;
+    let turn: string | null = null;
+    for (const p of movable.ok) {
+      const m = applyQuick({ k: "move", by: [1, 0, 0], target: p.name }, { src: source, model, target: p.name });
+      if (!m.ok) move ??= m.why;
+      const t = applyQuick({ k: "rotate", angle: 15, axis: 2, pivot: [0, 0, 0], target: p.name }, { src: source, model, target: p.name });
+      if (!t.ok) turn ??= t.why;
+    }
+    return { move, turn };
+  }, [movable, model, source]);
+
+  const sizeList = useMemo(() => {
+    const p = parts.length === 1 ? parts[0] : undefined;
+    return shown && p && p.kind === "part" && !p.locked && model ? sizeHandles(source, model, p) : [];
+  }, [shown, parts, model, source]);
+
+  // the pivot belongs to the selection it was set for
+  useEffect(() => {
+    const p = useHandles.getState().pivot;
+    if (p && p.key !== selKey) useHandles.setState({ pivot: null });
+  }, [selKey]);
 
   // H turns the handles off and on
   useEffect(() => {
@@ -149,307 +333,724 @@ export function HandlesLayer({ host }: { host: () => PickHost | null }) {
       const sk = useSketch.getState();
       if (ui.settingsOpen || ui.shortcutsOpen || ui.findOpen || ui.confirm || sk.active || sk.picking || useMarkup.getState().on || document.querySelector(".drawing-shell")) return;
       toggleHandles();
-      toast({ kind: "info", title: useHandles.getState().on ? "Drag handles on: select a part to pull its sizes or slide it" : "Drag handles off (H brings them back)" }, 2200);
+      toast({ kind: "info", title: useHandles.getState().on ? "Handles on: select a part to move, turn or pull its sizes" : "Handles off (H brings them back)" }, 2200);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // follow the camera, the viewport's size, rebuilt meshes and parts easing apart
+  // the handles for what is selected
+  useEffect(() => {
+    const o = overlay.current;
+    const h = host();
+    if (!o) return;
+    if (!shown || !h) {
+      o.set([]);
+      setPills([]);
+      return;
+    }
+    const byId = partMeshes(h.scene);
+    const targets: Target[] = movable.ok.map((p) => ({ part: p, mesh: byId.get(p.id)! })).filter((t) => !!t.mesh);
+    const meshes = targets.map((t) => t.mesh);
+    const eye = () => new THREE.Vector3().setFromMatrixPosition(scene.camera.matrixWorld);
+    const piv = pivot && pivot.key === selKey ? pivot : null;
+    const centre = () => (piv ? new THREE.Vector3(...piv.at) : meshes.length ? middleOf(meshes) : null);
+    const specs: HandleSpec[] = [];
+    const nextPills: { id: string; text: string; cls: string; tip?: string }[] = [];
+    if (targets.length) {
+      const place = () => {
+        const c = centre();
+        return c ? { at: c } : null;
+      };
+      for (let i = 0; i < 3; i++) {
+        specs.push({ id: `move:${i}`, kind: "arrow", at: new THREE.Vector3(), dir: AXIS_V[i].clone(), color: AXIS_COLOR[i], off: !!can.move, place });
+        const [a, b] = [(i + 1) % 3, (i + 2) % 3];
+        specs.push({ id: `slide:${i}`, kind: "plane", at: new THREE.Vector3(), dir: AXIS_V[i].clone(), u: AXIS_V[a].clone(), v: AXIS_V[b].clone(), color: AXIS_COLOR[i], off: !!can.move, place });
+        specs.push({ id: `turn:${i}`, kind: "ring", at: new THREE.Vector3(), dir: AXIS_V[i].clone(), color: AXIS_COLOR[i], off: !!can.turn, place });
+      }
+      // a ring of its own about the pivot's way, unless that is one of X, Y and Z, whose rings turn about it already
+      const own = piv?.dir && new THREE.Vector3(...piv.dir).normalize();
+      if (own && !AXIS_V.some((a) => Math.abs(a.dot(own)) > 0.9999)) specs.push({ id: "turn:axis", kind: "ring", at: new THREE.Vector3(), dir: own, color: PIVOT_COLOR, off: !!can.turn, place });
+      specs.push({ id: "pivot", kind: "ball", at: new THREE.Vector3(), dir: AXIS_V[2].clone(), color: piv ? PIVOT_COLOR : 0xd7dbe6, place: () => (ballAt.current ? { at: ballAt.current } : place()) });
+    }
+    const one = parts.length === 1 ? byId.get(parts[0].id) : undefined;
+    if (one)
+      for (const hd of sizeList) {
+        const id = `size:${hd.key}`;
+        const roomy = () => {
+          const g = one.geometry;
+          if (!g.boundingSphere) g.computeBoundingSphere();
+          const r = g.boundingSphere!.radius;
+          // a part smaller than about 90 pixels across gets only the gizmo
+          return (r * 2) / o.pxAt(new THREE.Vector3().setFromMatrixPosition(one.matrixWorld)) > 90;
+        };
+        specs.push({
+          id,
+          kind: "size",
+          at: new THREE.Vector3(),
+          dir: new THREE.Vector3(0, 0, 1),
+          color: SIZE_COLOR,
+          off: !hd.write,
+          place: () => {
+            if (!roomy()) return null;
+            const { A, D } = worldArrow(one, hd, eye());
+            return { at: A, dir: D };
+          },
+        });
+        const tip = hd.write ? `Drag to change the ${hd.name}${hd.via ? ` (moves the parameter ${hd.via})` : ""}; click the value to type it. Shift: finer steps.` : `The ${hd.name} is ${hd.why}. Click to see it in the design file.`;
+        nextPills.push({ id, text: `${hd.label} ${fmtNum(hd.value, 2)}`, cls: hd.write ? "size" : "size fixed", tip });
+        o.anchor(id, () => o.tipOf(id));
+      }
+    // anchors of handles gone
+    for (const p of pills) if (!nextPills.some((q) => q.id === p.id)) o.anchor(p.id, null);
+    o.set(specs);
+    setPills(nextPills);
+    // (pills come from these specs; the list itself is what is set)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shown, movable, can, sizeList, pivot, selKey, host, scene, meshVersion]);
+
+  // ---------- dragging ----------
+
+  // what the drag reads, as it is now: the drag goes on while a size it pulls is built again
+  const latest = useRef({ movable, can, parts, source, model });
+  latest.current = { movable, can, parts, source, model };
+
   useEffect(() => {
     const h = host();
-    if (!h || !shown) return;
-    const bump = () => setFrame((f) => f + 1);
-    h.controls?.addEventListener("change", bump);
-    const ro = new ResizeObserver(bump);
-    ro.observe(h.canvas);
-    const unMesh = useDesign.subscribe((s, p) => s.meshVersion !== p.meshVersion && bump());
-    let raf = 0;
-    let until = 0;
-    const tick = () => {
-      bump();
-      raf = performance.now() < until ? requestAnimationFrame(tick) : 0;
+    const o = overlay.current;
+    if (!shown || !h || !o) return;
+    const L = () => latest.current;
+    const el = h.canvas;
+    const eye = () => new THREE.Vector3().setFromMatrixPosition(scene.camera.matrixWorld);
+    const rayAt = (x: number, y: number) => {
+      const r = el.getBoundingClientRect();
+      const rc = new THREE.Raycaster();
+      rc.setFromCamera(new THREE.Vector2(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1), scene.camera);
+      return rc.ray;
     };
-    const unView = useView.subscribe((s, p) => {
-      if (s.explode === p.explode) return;
-      until = performance.now() + 1500;
-      if (!raf) raf = requestAnimationFrame(tick);
-    });
-    return () => {
-      h.controls?.removeEventListener("change", bump);
-      ro.disconnect();
-      unMesh();
-      unView();
-      cancelAnimationFrame(raf);
+    const byId = () => partMeshes(h.scene);
+    const targetsNow = (): Target[] => {
+      const m = byId();
+      return L().movable.ok.map((p) => ({ part: p, mesh: m.get(p.id)! })).filter((t) => !!t.mesh);
     };
-  }, [host, shown]);
+    const piv = () => {
+      const p = useHandles.getState().pivot;
+      return p && p.key === selKey ? p : null;
+    };
 
-  // a drag or a typed value left open when the handles go away
-  useEffect(() => {
-    if (shown) return;
-    setEdit(null);
-    if (drag.current) {
-      drag.current = null;
-      setLive(null);
-      endPreview(PREVIEW);
-    }
-  }, [shown]);
+    /** show a source while dragging a size, at most every 60 ms (it is built each time) */
+    const schedule = (src: string, label: string) => {
+      pending.current = src;
+      if (timer.current) return;
+      timer.current = window.setTimeout(() => {
+        timer.current = 0;
+        const next = pending.current;
+        pending.current = null;
+        if (next !== null && drag.current) previewSource({ key: PREVIEW, label: `Dragging ${label}`, quiet: true }, next);
+      }, 60);
+    };
 
-  // Esc lets go of a drag without changing anything
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || !drag.current) return;
-      e.stopPropagation();
+    const say = (text: string | null) => {
+      setLive(text);
+    };
+
+    // ----- the motion a move or turn drag shows, as one matrix in the world -----
+    const motionOf = (d: Drag): THREE.Matrix4 => {
+      if (d.kind === "axis") {
+        const v = new THREE.Vector3(...d.fixed);
+        v.setComponent(d.axis, d.value);
+        return new THREE.Matrix4().makeTranslation(v.x, v.y, v.z);
+      }
+      if (d.kind === "plane") {
+        const v = AXIS_V[d.axes[0]].clone().multiplyScalar(d.vals[0]).addScaledVector(AXIS_V[d.axes[1]], d.vals[1]);
+        return new THREE.Matrix4().makeTranslation(v.x, v.y, v.z);
+      }
+      if (d.kind === "turn") {
+        const m = new THREE.Matrix4();
+        const turn = (W: THREE.Vector3, deg: number) =>
+          new THREE.Matrix4()
+            .makeTranslation(d.P.x, d.P.y, d.P.z)
+            .multiply(new THREE.Matrix4().makeRotationAxis(W, THREE.MathUtils.degToRad(deg)))
+            .multiply(new THREE.Matrix4().makeTranslation(-d.P.x, -d.P.y, -d.P.z));
+        for (const t of d.done) m.premultiply(turn(t.W, t.deg));
+        m.premultiply(turn(d.W, d.deg));
+        return m;
+      }
+      return new THREE.Matrix4();
+    };
+
+    const pose = (d: Drag) => {
+      const mv = moving.current;
+      if (!mv) return;
+      const M = motionOf(d);
+      scene.setPose(new Map(mv.targets.map((t) => [t.part.id, M])));
+      mv.clash.setMotion(M);
+      kickClash();
+    };
+
+    // the clash test runs a slice a frame while it has pairs to test
+    const kickClash = () => {
+      if (clashRaf.current) return;
+      const step = () => {
+        clashRaf.current = 0;
+        const mv = moving.current;
+        if (!mv) return;
+        if (mv.clash.work(1.5)) o.showClash(mv.clash.clashing, mv.moved);
+        if (mv.clash.busy) clashRaf.current = requestAnimationFrame(step);
+      };
+      clashRaf.current = requestAnimationFrame(step);
+    };
+
+    const startMoving = (): Moving | string => {
+      const targets = targetsNow();
+      if (!targets.length) return "Nothing selected can move";
+      const base = realSource();
+      const { source, model } = L();
+      const m = base === source && model ? model : evaluateOnly(base);
+      // a pose left showing by a drag on mates goes: this drag poses the view itself
+      if (useDragPose.getState().held) useDragPose.setState({ held: null });
+      const moved = new Set(targets.map((t) => t.mesh));
+      const others = [...byId().values()].filter((x) => !moved.has(x) && x.visible);
+      o.showGhosts(targets.map((t) => t.mesh));
+      return { targets, moved, base, model: m, clash: new ClashWatch([...moved], others) };
+    };
+
+    const dragParts = (targets: Target[]): { moved: DragPart[]; others: DragPart[] } => {
+      const all = byId();
+      const mdl = useDesign.getState().model;
+      const moved = new Set(targets.map((t) => t.part.id));
+      const toDrag = (id: string, mesh: THREE.Mesh): DragPart => {
+        const p = mdl?.parts.find((q) => q.id === id);
+        return { mesh, data: p ? meshData(p, mesh) : undefined, label: p?.label ?? id };
+      };
+      const others = [...all].filter(([id, mesh]) => !moved.has(id) && mesh.visible).map(([id, mesh]) => toDrag(id, mesh));
+      const ms = targets.map((t) => toDrag(t.part.id, t.mesh));
+      return { moved: ms, others: nearestParts(ms, others, 40) };
+    };
+
+    // ----- starting a drag -----
+    const begin = (id: string, x: number, y: number, ray: THREE.Ray): Drag | string | null => {
+      const c: Common = { id, x0: x, y0: y, moved: false, typed: "", x, y };
+      const { parts, source, model, can } = L();
+      if (id.startsWith("size:")) {
+        const key = id.slice(5);
+        const part = parts[0];
+        const mesh = part && byId().get(part.id);
+        if (!part || !mesh) return null;
+        const base = realSource();
+        const m = base === source && model ? model : evaluateOnly(base);
+        const bp = m.parts.find((p) => p.id === part.id);
+        const bh = bp && sizeHandles(base, m, bp).find((q) => q.key === key);
+        if (!bh) return null;
+        if (!bh.write) {
+          revealSpan(bh.field.span);
+          return `${part.label}: the ${bh.name} is ${bh.why ?? "set in the design file"}`;
+        }
+        const { A, D } = worldArrow(mesh, bh, eye());
+        const s0 = axisParam(ray, A, D) ?? 0;
+        return { ...c, kind: "size", key, base, handle: bh, write: bh.write, A, D, s0, step: stepFor(o.pxAt(A)), last: bh.value };
+      }
+      if (id === "pivot") return { ...c, kind: "pivot", to: null, at: new THREE.Vector3() };
+      if (id.startsWith("move:") || id.startsWith("slide:")) {
+        if (can.move) return can.move;
+        const mv = startMoving();
+        if (typeof mv === "string") return mv;
+        moving.current = mv;
+        const A = middleOf(mv.targets.map((t) => t.mesh));
+        const step = stepFor(o.pxAt(A));
+        const { moved, others } = dragParts(mv.targets);
+        const found: Catch[][] = [];
+        const catches = (i: number) => (found[i] ??= catchesAlong(moved, others, AXIS_V[i]));
+        if (id.startsWith("move:")) {
+          const axis = Number(id.slice(5));
+          const D = AXIS_V[axis].clone();
+          return { ...c, kind: "axis", axis, D, A, s0: axisParam(ray, A, D) ?? 0, step, fixed: [0, 0, 0], value: 0, catches, caught: null };
+        }
+        const n = Number(id.slice(6));
+        const axes: [number, number] = [(n + 1) % 3, (n + 2) % 3];
+        const p0 = planePoint(ray, A, AXIS_V[n]) ?? A.clone();
+        return { ...c, kind: "plane", axes, n: AXIS_V[n].clone(), A, p0, step, which: 0, vals: [0, 0], catches, caught: null };
+      }
+      if (id.startsWith("turn:")) {
+        if (can.turn) return can.turn;
+        const mv = startMoving();
+        if (typeof mv === "string") return mv;
+        moving.current = mv;
+        const p = piv();
+        const axis = id === "turn:axis" ? -1 : Number(id.slice(5));
+        const W = axis < 0 && p?.dir ? new THREE.Vector3(...p.dir).normalize() : AXIS_V[Math.max(0, axis)].clone();
+        const P = p ? new THREE.Vector3(...p.at) : middleOf(mv.targets.map((t) => t.mesh));
+        const { u, v } = basisOf(W);
+        // seen edge on, the turn follows the pointer along the ring's direction on screen where it was grabbed
+        const a = ringAngle(ray, P, W, u, v);
+        const grab = o.hitHandle(ray)?.point ?? P.clone().addScaledVector(u, 70 * o.pxAt(P));
+        const t3 = W.clone().cross(grab.clone().sub(P)).normalize();
+        const s1 = grab.clone().project(scene.camera);
+        const s2 = grab.clone().addScaledVector(t3, o.pxAt(P) * 20).project(scene.camera);
+        const r = el.getBoundingClientRect();
+        let tx = ((s2.x - s1.x) * r.width) / 2;
+        let ty = (-(s2.y - s1.y) * r.height) / 2;
+        const l = Math.hypot(tx, ty) || 1;
+        tx /= l;
+        ty /= l;
+        return { ...c, kind: "turn", axis, W, P, u, v, prev: a, total: 0, tangent: { x: tx, y: ty, per: 70 }, deg: 0, done: [] };
+      }
+      return null;
+    };
+
+    // ----- following the pointer -----
+    const update = (d: Drag, x: number, y: number, mode: SnapMode) => {
+      d.x = x;
+      d.y = y;
+      const ray = rayAt(x, y);
+      const typed = d.typed ? evalTyped(d.typed) : null;
+      if (d.kind === "size") {
+        const s = axisParam(ray, d.A, d.D);
+        const val = typed ?? (s === null ? d.last : draggedValue(d.handle, d.handle.value, s - d.s0, mode === "fine" ? d.step / 10 : mode === "free" ? 0.01 : d.step));
+        if (val === d.last && !d.typed) return;
+        d.last = val;
+        say(`${d.handle.label} ${fmtNum(val, 2)}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
+        schedule(d.write(d.base, val), L().parts[0]?.label ?? "");
+        return;
+      }
+      if (d.kind === "pivot") {
+        const hit = pivotUnder(h, x, y, selKey);
+        if (hit) {
+          if (!d.to || hit.pivot.what !== d.to.what) o.flash(hit.at);
+          d.to = hit.pivot;
+          d.at.copy(hit.at);
+          ballAt.current = d.at;
+          say(`Turn about ${hit.pivot.what}`);
+        } else {
+          // off the parts: on the plane through the middle square to the view
+          const look = new THREE.Vector3(0, 0, -1).transformDirection(scene.camera.matrixWorld);
+          const A = piv() ? new THREE.Vector3(...piv()!.at) : middleOf(targetsNow().map((t) => t.mesh));
+          const p = planePoint(ray, A, look.negate());
+          if (p) d.at.copy(p);
+          ballAt.current = d.at;
+          d.to = null;
+          say("Drop it on a hole's rim, an edge or a corner to turn about it");
+        }
+        scene.invalidate();
+        return;
+      }
+      if (d.kind === "axis") {
+        const s = axisParam(ray, d.A, d.D);
+        const k = o.pxAt(d.A);
+        let caught: Catch | null = null;
+        if (typed !== null) d.value = typed;
+        else if (s !== null) {
+          const r = snapValue(s - d.s0 + d.fixed[d.axis], d.step, mode, d.catches(d.axis), 8 * k);
+          d.value = r.value;
+          caught = r.caught;
+        }
+        if (caught && caught !== d.caught && caught.at) o.flash(new THREE.Vector3(...caught.at));
+        d.caught = caught;
+        o.showAxis(d.A, d.D, d.value, d.step, AXIS_COLOR[d.axis]);
+        const others = d.fixed.map((v, i) => (i !== d.axis && v ? ` ${AXES[i]} ${signed(v)}` : "")).join("");
+        say(`${AXES[d.axis]} ${signed(d.value)} mm${others}${caught ? ` · ${caught.what}` : ""}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
+        pose(d);
+        return;
+      }
+      if (d.kind === "plane") {
+        const p = planePoint(ray, d.A, d.n);
+        const k = o.pxAt(d.A);
+        let caught: Catch | null = null;
+        if (p) {
+          const delta = p.sub(d.p0);
+          for (const j of [0, 1] as const) {
+            if (typed !== null && d.which === j) {
+              d.vals[j] = typed;
+              continue;
+            }
+            const r = snapValue(delta.dot(AXIS_V[d.axes[j]]), d.step, mode, d.catches(d.axes[j]), 8 * k);
+            d.vals[j] = r.value;
+            caught ??= r.caught;
+          }
+        }
+        if (caught && caught !== d.caught && caught.at) o.flash(new THREE.Vector3(...caught.at));
+        d.caught = caught;
+        say(`${AXES[d.axes[0]]} ${signed(d.vals[0])}  ${AXES[d.axes[1]]} ${signed(d.vals[1])} mm${caught ? ` · ${caught.what}` : ""}${d.typed ? `  ⌨ ${AXES[d.axes[d.which]]} ${d.typed}` : ""}`);
+        pose(d);
+        return;
+      }
+      // a turn: round the ring, counted on past half a turn
+      const a = ringAngle(ray, d.P, d.W, d.u, d.v);
+      if (a !== null && d.prev !== null) d.total += wrapAngle(a - d.prev);
+      else d.total = ((x - d.x0) * d.tangent.x + (y - d.y0) * d.tangent.y) / d.tangent.per;
+      if (a !== null) d.prev = a;
+      const deg = typed ?? snapAngle(THREE.MathUtils.radToDeg(d.total), mode);
+      d.deg = deg;
+      const from = d.prev !== null ? d.prev - d.total : 0;
+      o.showArc(d.P, d.W, d.u, d.v, from, from + THREE.MathUtils.degToRad(deg), d.axis < 0 ? PIVOT_COLOR : AXIS_COLOR[d.axis]);
+      const about = d.axis < 0 ? (piv()?.what ?? "the axis picked") : AXES[d.axis];
+      say(`${signed(deg, 1)}° about ${about}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
+      pose(d);
+    };
+
+    // ----- letting go -----
+    const settle = () => {
+      // the parts stay posed until the model built from the edit shows them there
+      const was = useDesign.getState().model;
+      let done = false;
+      const clear = () => {
+        if (done) return;
+        done = true;
+        unsub();
+        window.clearTimeout(t);
+        requestAnimationFrame(() => requestAnimationFrame(() => scene.setPose(null)));
+      };
+      const unsub = useDesign.subscribe((s) => s.model !== was && clear());
+      const t = window.setTimeout(clear, 4000);
+    };
+
+    const finish = (d: Drag) => {
       drag.current = null;
-      setLive(null);
+      ballAt.current = null;
+      useHandles.setState({ dragging: false });
+      o.setActive(null);
+      say(null);
       window.clearTimeout(timer.current);
       timer.current = 0;
+      pending.current = null;
+      cancelAnimationFrame(clashRaf.current);
+      clashRaf.current = 0;
+      if (h.orbit) h.orbit.enabled = true;
+      const mv = moving.current;
+      moving.current = null;
+      o.clearDrag();
+      if (d.kind === "size") {
+        if (!d.moved && !d.typed) {
+          endPreview(PREVIEW);
+          const a = anchors.current.get(d.id);
+          return setEdit({ id: d.id, text: fmtNum(d.handle.value, 3), x: a?.x ?? 0, y: a?.y ?? 0, label: d.handle.name });
+        }
+        if (d.last === d.handle.value) return endPreview(PREVIEW);
+        const part = L().parts[0];
+        return commitSource(d.write(d.base, d.last), "you", `${part?.label}: ${d.handle.name} ${mm(d.handle.value)} → ${mm(d.last)}${d.handle.via ? ` (parameter ${d.handle.via})` : ""}`);
+      }
+      if (d.kind === "pivot") {
+        if (!d.moved) {
+          if (piv()) {
+            useHandles.setState({ pivot: null });
+            toast({ kind: "info", title: "Turns about the middle of the selection again" }, 2400);
+          } else toast({ kind: "info", title: "Drag the ball onto a hole's rim, an edge or a corner to turn about it" }, 3200);
+          return;
+        }
+        if (d.to) useHandles.setState({ pivot: d.to });
+        return;
+      }
+      if (!mv) return;
+      const clickOnly = !d.moved && !d.typed;
+      const cmd = commandFor(d);
+      if (clickOnly || !cmd) {
+        scene.setPose(null);
+        if (clickOnly && (d.kind === "axis" || d.kind === "turn")) {
+          const a = anchors.current.get(d.id) ?? { x: d.x, y: d.y };
+          const r = el.getBoundingClientRect();
+          const vp = el.closest(".viewport")?.getBoundingClientRect() ?? r;
+          const label = d.kind === "axis" ? `Move along ${AXES[d.axis]}, mm` : `Turn about ${d.axis < 0 ? "the axis picked" : AXES[d.axis]}, degrees`;
+          setEdit({ id: d.id, text: "", x: a.x || d.x - vp.left, y: a.y || d.y - vp.top, label });
+        }
+        return;
+      }
+      // each part in turn, on the text so far (where each part is comes from the model as the drag began)
+      let src = mv.base;
+      const titles: string[] = [];
+      for (const t of mv.targets) {
+        const r = applyQuick({ ...cmd, target: t.part.name } as QuickCommand, { src, model: mv.model, target: t.part.name });
+        if (!r.ok) {
+          scene.setPose(null);
+          return toast({ kind: "warn", title: r.why }, 6000);
+        }
+        src = r.src;
+        titles.push(r.title);
+      }
+      const many = mv.targets.length > 1;
+      const title = many ? `${d.kind === "turn" ? "Turned" : "Moved"} ${mv.targets.length} parts: ${describe(d)}` : titles[0];
+      settle();
+      commitSource(src, "you", title);
+    };
+
+    const describe = (d: Drag): string => {
+      if (d.kind === "axis") return d.fixed.map((v, i) => (i === d.axis ? d.value : v)).map((v, i) => (v ? `${AXES[i]} ${signed(v)} mm` : "")).filter(Boolean).join(", ");
+      if (d.kind === "plane") return `${AXES[d.axes[0]]} ${signed(d.vals[0])} mm, ${AXES[d.axes[1]]} ${signed(d.vals[1])} mm`;
+      if (d.kind === "turn") return `${signed(d.deg, 1)}°`;
+      return "";
+    };
+
+    const commandFor = (d: Drag): QuickCommand | null => {
+      if (d.kind === "axis") {
+        const v: Vec3 = [...d.fixed];
+        v[d.axis] = d.value;
+        return v.some((x) => Math.abs(x) > 1e-9) ? { k: "move", by: v.map((x) => Math.round(x * 1000) / 1000) as Vec3 } : null;
+      }
+      if (d.kind === "plane") {
+        const v = AXIS_V[d.axes[0]].clone().multiplyScalar(d.vals[0]).addScaledVector(AXIS_V[d.axes[1]], d.vals[1]);
+        return v.lengthSq() > 1e-12 ? { k: "move", by: v3(v) } : null;
+      }
+      if (d.kind === "turn") return turnCommand([...d.done, { W: d.W, deg: d.deg }], d.P);
+      return null;
+    };
+
+    const cancel = () => {
+      const d = drag.current;
+      if (!d) return;
+      drag.current = null;
+      ballAt.current = null;
+      useHandles.setState({ dragging: false });
+      o.setActive(null);
+      say(null);
+      window.clearTimeout(timer.current);
+      timer.current = 0;
+      cancelAnimationFrame(clashRaf.current);
+      clashRaf.current = 0;
+      if (h.orbit) h.orbit.enabled = true;
+      moving.current = null;
+      o.clearDrag();
+      scene.setPose(null);
       endPreview(PREVIEW);
     };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, []);
 
-  const h = host();
-  if (!shown || !h || !part) return null;
-  const mesh = partMeshes(h.scene).get(part.id);
-  if (!mesh || !mesh.visible) return null;
-  const v = view(h);
-
-  /** show a source while dragging, at most every 60 ms */
-  const schedule = (src: string) => {
-    pending.current = src;
-    if (timer.current) return;
-    timer.current = window.setTimeout(() => {
-      timer.current = 0;
-      const next = pending.current;
-      pending.current = null;
-      if (next !== null && drag.current) previewSource({ key: PREVIEW, label: `Dragging ${part.label}`, quiet: true }, next);
-    }, 60);
-  };
-  const stepAt = (A: THREE.Vector3) => Math.max(0.1, niceStep(1 / v.mmPerPx(A) / 2));
-
-  const begin = (e: RPointerEvent, make: (base: string) => Drag | string | null) => {
-    if (e.button !== 0) return;
-    e.stopPropagation();
-    e.preventDefault();
-    const base = realSource();
-    const d = make(base);
-    if (typeof d === "string") return toast({ kind: "warn", title: d }, 4000);
-    if (!d) return;
-    (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
-    drag.current = d;
-    setEdit(null);
-  };
-
-  const startSize = (e: RPointerEvent, hd: SizeHandle) =>
-    begin(e, (base) => {
-      const m = base === source && model ? model : evaluateOnly(base);
-      const bp = m.parts.find((p) => p.id === part.id);
-      const bh = bp && sizeHandles(base, m, bp).find((q) => q.key === hd.key);
-      if (!bh) return null;
-      const { A, D } = worldArrow(mesh, bh, v.camPos);
-      const s0 = axisParam(h, e.clientX, e.clientY, A, D) ?? 0;
-      return { kind: "size", key: hd.key, base, handle: bh, write: bh.write ?? ((s) => s), A, D, s0, step: stepAt(A), x0: e.clientX, y0: e.clientY, moved: false, last: bh.value };
-    });
-
-  const startMove = (e: RPointerEvent, axis: V3, key: string) =>
-    begin(e, (base) => {
-      const m = base === source && model ? model : evaluateOnly(base);
-      const test = applyQuick({ k: "move", by: axis as Vec3, target: part.name }, { src: base, model: m, target: part.name });
-      if (!test.ok) return test.why;
-      const A = middleOf(mesh);
-      const D = new THREE.Vector3(...axis);
-      const s0 = axisParam(h, e.clientX, e.clientY, A, D) ?? 0;
-      return { kind: "move", key, base, model: m, block: part.name, axis, A, D, s0, step: stepAt(A), x0: e.clientX, y0: e.clientY, moved: false, last: 0, next: null };
-    });
-
-  const onMove = (e: RPointerEvent) => {
-    const d = drag.current;
-    if (!d) return;
-    if (!d.moved && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 3) return;
-    d.moved = true;
-    const s = axisParam(h, e.clientX, e.clientY, d.A, d.D);
-    if (s === null) return;
-    const step = e.shiftKey ? d.step / 10 : d.step;
-    if (d.kind === "size") {
-      if (!d.handle.write) return;
-      const val = draggedValue(d.handle, d.handle.value, s - d.s0, step);
-      if (val === d.last) return;
-      d.last = val;
-      setLive({ key: d.key, text: `${d.handle.label} ${fmtNum(val, 2)}` });
-      schedule(d.write(d.base, val));
-    } else {
-      const r = Math.round(Math.round((s - d.s0) / step) * step * 1e6) / 1e6;
-      if (r === d.last) return;
-      d.last = r;
-      const res = applyQuick({ k: "move", by: d.axis.map((c) => c * r) as Vec3, target: d.block }, { src: d.base, model: d.model, target: d.block });
-      if (!res.ok) return;
-      d.next = { src: res.src, title: res.title };
-      setLive({ key: d.key, text: `${r >= 0 ? "+" : "−"}${fmtNum(Math.abs(r), 2)} mm ${d.axis[0] ? "X" : d.axis[1] ? "Y" : "Z"}` });
-      schedule(res.src);
-    }
-  };
-
-  const onUp = (e: RPointerEvent) => {
-    const d = drag.current;
-    if (!d) return;
-    drag.current = null;
-    setLive(null);
-    window.clearTimeout(timer.current);
-    timer.current = 0;
-    pending.current = null;
-    (e.currentTarget as Element).releasePointerCapture?.(e.pointerId);
-    if (d.kind === "size") {
-      if (!d.moved) {
-        endPreview(PREVIEW);
-        const hd = d.handle;
-        if (!hd.write) {
-          revealSpan(hd.field.span);
-          return toast({ kind: "info", title: `${part.label}: the ${hd.name} is ${hd.why ?? "set in the design file"}` }, 4000);
-        }
-        const r = (e.currentTarget as Element).getBoundingClientRect();
-        return setEdit({ key: hd.key, text: fmtNum(hd.value, 3), x: r.left + r.width / 2 - v.vp.left, y: r.top + r.height / 2 - v.vp.top });
+    // ----- the pointer and the keys -----
+    let mode: SnapMode = "step";
+    const pd = (e: PointerEvent) => {
+      if (e.button !== 0 || drag.current || e.altKey) return;
+      if (e.target !== el) return;
+      const ray = rayAt(e.clientX, e.clientY);
+      const hit = o.hitHandle(ray);
+      if (!hit) return;
+      // this press is the handle's: the view doesn't turn, and nothing behind it is picked
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      setEdit(null);
+      mode = snapModeOf(e);
+      const d = begin(hit.id, e.clientX, e.clientY, ray);
+      if (typeof d === "string") {
+        moving.current = null;
+        o.clearDrag();
+        return toast({ kind: "warn", title: d }, 5000);
       }
-      if (d.last === d.handle.value) return endPreview(PREVIEW);
-      commitSource(d.write(d.base, d.last), "you", `${part.label}: ${d.handle.name} ${mm(d.handle.value)} → ${mm(d.last)}${d.handle.via ? ` (parameter ${d.handle.via})` : ""}`);
-    } else {
-      if (!d.moved || !d.last || !d.next) return endPreview(PREVIEW);
-      commitSource(d.next.src, "you", d.next.title);
-    }
-  };
+      if (!d) return;
+      if (h.orbit) h.orbit.enabled = false;
+      drag.current = d;
+      o.setActive(hit.id);
+    };
+    const pm = (e: PointerEvent) => {
+      const d = drag.current;
+      if (!d) return;
+      if (!d.moved && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 3) return;
+      if (!d.moved) useHandles.setState({ dragging: true });
+      d.moved = true;
+      mode = snapModeOf(e);
+      update(d, e.clientX, e.clientY, mode);
+    };
+    const pu = (e: PointerEvent) => {
+      const d = drag.current;
+      if (!d || e.button !== 0) return;
+      // a typed value waits for Enter
+      if (d.typed && evalTyped(d.typed) !== null) return finish(d);
+      finish(d);
+    };
+    const key = (e: KeyboardEvent) => {
+      const d = drag.current;
+      if (!d) return;
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        e.preventDefault();
+        return cancel();
+      }
+      if (e.key === "Enter") {
+        e.stopPropagation();
+        e.preventDefault();
+        return finish(d);
+      }
+      if (e.key === "Shift" || e.key === "Control" || e.key === "Meta") {
+        mode = snapModeOf(e);
+        if (d.moved) update(d, d.x, d.y, mode);
+        return;
+      }
+      if (e.key === "Tab") {
+        e.stopPropagation();
+        e.preventDefault();
+        if (d.kind === "axis") {
+          d.fixed[d.axis] = d.value;
+          d.axis = (d.axis + 1) % 3;
+          d.D = AXIS_V[d.axis].clone();
+          d.s0 = axisParam(rayAt(d.x, d.y), d.A, d.D) ?? 0;
+          d.value = d.fixed[d.axis];
+          d.typed = "";
+          o.setActive(`move:${d.axis}`);
+        } else if (d.kind === "plane") {
+          d.which = d.which ? 0 : 1;
+          d.typed = "";
+        } else if (d.kind === "turn" && d.axis >= 0) {
+          d.done.push({ axis: d.axis, W: d.W.clone(), deg: d.deg });
+          d.axis = (d.axis + 1) % 3;
+          d.W = AXIS_V[d.axis].clone();
+          ({ u: d.u, v: d.v } = basisOf(d.W));
+          d.prev = ringAngle(rayAt(d.x, d.y), d.P, d.W, d.u, d.v);
+          d.total = 0;
+          d.deg = 0;
+          d.x0 = d.x;
+          d.y0 = d.y;
+          d.typed = "";
+          o.setActive(`turn:${d.axis}`);
+        }
+        d.moved = true;
+        return update(d, d.x, d.y, mode);
+      }
+      const next = typedKey(d.typed, e.key);
+      if (next === null || d.kind === "pivot") return;
+      e.stopPropagation();
+      e.preventDefault();
+      d.typed = next;
+      d.moved = true;
+      update(d, d.x, d.y, mode);
+    };
 
+    parent.addEventListener("pointerdown", pd, true);
+    window.addEventListener("pointermove", pm);
+    window.addEventListener("pointerup", pu);
+    // Shift and Ctrl let go: back to the steps
+    const keyUp = (e: KeyboardEvent) => {
+      const d = drag.current;
+      if (!d || (e.key !== "Shift" && e.key !== "Control" && e.key !== "Meta")) return;
+      mode = snapModeOf(e);
+      if (d.moved) update(d, d.x, d.y, mode);
+    };
+    // (on the window, first of all: a press on a handle is not the start of a box or a turn of the view)
+    window.addEventListener("pointerdown", pd, true);
+    window.addEventListener("pointermove", pm);
+    window.addEventListener("pointerup", pu);
+    window.addEventListener("keydown", key, true);
+    window.addEventListener("keyup", keyUp, true);
+    return () => {
+      window.removeEventListener("pointerdown", pd, true);
+      window.removeEventListener("pointermove", pm);
+      window.removeEventListener("pointerup", pu);
+      window.removeEventListener("keydown", key, true);
+      window.removeEventListener("keyup", keyUp, true);
+      if (drag.current) cancel();
+    };
+  }, [shown, host, scene, selKey]);
+
+  // a value typed into the box an arrow or ring opened
   const typed = () => {
     if (!edit) return;
-    const hd = handles.find((q) => q.key === edit.key);
+    const e = edit;
     setEdit(null);
-    const val = Number(edit.text.replace(/mm\s*$/i, "").trim());
-    if (!hd || !Number.isFinite(val)) return;
-    if (val < hd.min || (hd.max !== undefined && val > hd.max)) return toast({ kind: "warn", title: `The ${hd.name} must be ${hd.max !== undefined ? `between ${fmtNum(hd.min, 2)} and ${fmtNum(hd.max, 2)}` : `more than ${fmtNum(hd.min, 2)}`} mm` });
-    if (val === hd.value) return;
+    const val = evalTyped(e.text);
+    if (val === null) return;
     const base = realSource();
     const m = base === source && model ? model : evaluateOnly(base);
-    const bp = m.parts.find((p) => p.id === part.id);
-    const bh = bp && sizeHandles(base, m, bp).find((q) => q.key === hd.key);
-    if (!bh?.write) return;
-    commitSource(bh.write(base, val), "you", `${part.label}: ${bh.name} ${mm(bh.value)} → ${mm(val)}${bh.via ? ` (parameter ${bh.via})` : ""}`);
+    if (e.id.startsWith("size:")) {
+      const part = parts[0];
+      const bp = part && m.parts.find((p) => p.id === part.id);
+      const hd = bp && sizeHandles(base, m, bp).find((q) => q.key === e.id.slice(5));
+      if (!hd?.write || !part) return;
+      if (val < hd.min || (hd.max !== undefined && val > hd.max)) return toast({ kind: "warn", title: `The ${hd.name} must be ${hd.max !== undefined ? `between ${fmtNum(hd.min, 2)} and ${fmtNum(hd.max, 2)}` : `more than ${fmtNum(hd.min, 2)}`} mm` });
+      if (val === hd.value) return;
+      return commitSource(hd.write(base, val), "you", `${part.label}: ${hd.name} ${mm(hd.value)} → ${mm(val)}${hd.via ? ` (parameter ${hd.via})` : ""}`);
+    }
+    if (!val) return;
+    const h = host();
+    const meshes = h ? partMeshes(h.scene) : new Map<string, THREE.Mesh>();
+    const piv = pivot && pivot.key === selKey ? pivot : null;
+    const P = piv ? new THREE.Vector3(...piv.at) : middleOf(movable.ok.map((p) => meshes.get(p.id)).filter((x): x is THREE.Mesh => !!x));
+    let cmd: QuickCommand | null = null;
+    if (e.id.startsWith("move:")) {
+      const by: Vec3 = [0, 0, 0];
+      by[Number(e.id.slice(5))] = val;
+      cmd = { k: "move", by };
+    } else if (e.id === "turn:axis" && piv?.dir) cmd = turnCommand([{ W: new THREE.Vector3(...piv.dir).normalize(), deg: val }], P);
+    else if (e.id.startsWith("turn:")) cmd = turnCommand([{ W: AXIS_V[Number(e.id.slice(5))], deg: val }], P);
+    if (!cmd) return;
+    let src = base;
+    const titles: string[] = [];
+    for (const p of movable.ok) {
+      const r = applyQuick({ ...cmd, target: p.name } as QuickCommand, { src, model: m, target: p.name });
+      if (!r.ok) return toast({ kind: "warn", title: r.why }, 6000);
+      src = r.src;
+      titles.push(r.title);
+    }
+    commitSource(src, "you", titles.length > 1 ? `${cmd.k === "rotate" ? "Turned" : "Moved"} ${titles.length} parts` : titles[0]);
   };
 
-  // the part's size on screen: small parts get only the move arrows
-  if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
-  const bb = mesh.geometry.boundingBox!;
-  const c1 = v.screen(bb.min.clone().applyMatrix4(mesh.matrixWorld));
-  const c2 = v.screen(bb.max.clone().applyMatrix4(mesh.matrixWorld));
-  const roomy = Math.hypot(c1[0] - c2[0], c1[1] - c2[1]) > 90;
-
-  const arrowPath = (a: [number, number, boolean], t: [number, number, boolean], head = 7) => {
-    const dx = t[0] - a[0];
-    const dy = t[1] - a[1];
-    const l = Math.hypot(dx, dy) || 1;
-    const ux = dx / l;
-    const uy = dy / l;
-    const tipX = t[0] + ux * head;
-    const tipY = t[1] + uy * head;
-    return {
-      shaft: `M${a[0].toFixed(1)},${a[1].toFixed(1)}L${t[0].toFixed(1)},${t[1].toFixed(1)}`,
-      head: `M${tipX.toFixed(1)},${tipY.toFixed(1)}L${(t[0] - uy * 5).toFixed(1)},${(t[1] + ux * 5).toFixed(1)}L${(t[0] + uy * 5).toFixed(1)},${(t[1] - ux * 5).toFixed(1)}Z`,
-      label: [tipX + ux * 14, tipY + uy * 14] as [number, number],
-    };
-  };
-  const pill = (x: number, y: number, text: string, cls: string) => {
-    const w = text.length * 6.7 + 12;
-    return (
-      <g className={`hd-label ${cls}`} transform={`translate(${(x - w / 2).toFixed(1)},${(y - 10).toFixed(1)})`}>
-        <rect width={w} height={20} rx={5} />
-        <text x={w / 2} y={14}>
-          {text}
-        </text>
-      </g>
-    );
-  };
-
-  const sizes = roomy
-    ? handles.map((hd) => {
-        const { A, D } = worldArrow(mesh, hd, v.camPos);
-        const T = A.clone().addScaledVector(D, 40 * v.mmPerPx(A));
-        const a = v.screen(A);
-        const t = v.screen(T);
-        if (!a[2] || !t[2]) return null;
-        const flat = Math.hypot(t[0] - a[0], t[1] - a[1]) < 14;
-        const p = arrowPath(a, t);
-        const at = flat ? ([a[0] + 16, a[1] - 16] as [number, number]) : p.label;
-        const busy = live?.key === hd.key;
-        const text = busy ? live.text : `${hd.label} ${fmtNum(hd.value, 2)}`;
-        const tip = hd.write ? `Drag to change the ${hd.name}${hd.via ? ` (moves the parameter ${hd.via})` : ""}; click the value to type it. Shift: finer steps.` : `The ${hd.name} is ${hd.why}. Click to see it in the design file.`;
-        return (
-          <g key={hd.key} className={`hd-size ${hd.write ? "" : "fixed"} ${busy ? "busy" : ""}`}>
-            {!flat && hd.write && (
-              <g className="hd-grip" onPointerDown={(e) => startSize(e, hd)} onPointerMove={onMove} onPointerUp={onUp}>
-                <title>{tip}</title>
-                <path className="hd-hit" d={p.shaft} />
-                <path className="hd-shaft" d={p.shaft} />
-                <path className="hd-head" d={p.head} />
-              </g>
-            )}
-            <g className="hd-grip" onPointerDown={(e) => startSize(e, hd)} onPointerMove={onMove} onPointerUp={onUp}>
-              <title>{tip}</title>
-              {pill(at[0], at[1], text, hd.write ? "" : "fixed")}
-            </g>
-          </g>
-        );
-      })
-    : [];
-
-  const mid = middleOf(mesh);
-  const m0 = v.screen(mid);
-  const triad = m0[2]
-    ? AXES.map((ax) => {
-        const D = new THREE.Vector3(...ax.v);
-        const L = 30 * v.mmPerPx(mid);
-        const a = v.screen(mid.clone().addScaledVector(D, 8 * v.mmPerPx(mid)));
-        const t = v.screen(mid.clone().addScaledVector(D, L));
-        if (!a[2] || !t[2] || Math.hypot(t[0] - m0[0], t[1] - m0[1]) < 12) return null;
-        const p = arrowPath(a, t, 6);
-        const key = `move:${ax.key}`;
-        const busy = live?.key === key;
-        return (
-          <g key={key} className={`hd-move hd-${ax.key} ${busy ? "busy" : ""}`}>
-            <g className="hd-grip" onPointerDown={(e) => startMove(e, ax.v, key)} onPointerMove={onMove} onPointerUp={onUp}>
-              <title>{`Drag to slide ${part.label} along ${ax.key.toUpperCase()}. Shift: finer steps.`}</title>
-              <path className="hd-hit" d={p.shaft} />
-              <path className="hd-shaft" d={p.shaft} />
-              <path className="hd-head" d={p.head} />
-            </g>
-            {busy && pill(p.label[0], p.label[1], live.text, "move")}
-          </g>
-        );
-      })
-    : [];
-
+  if (!shown) return null;
   return (
     <>
-      <svg className="measure-svg hd-svg">
-        {sizes}
-        {m0[2] && <circle className="hd-hub" cx={m0[0]} cy={m0[1]} r={3.5} />}
-        {triad}
-      </svg>
+      <div className={`hd-pills${live ? " dragging" : ""}`} aria-hidden={!pills.length}>
+        {pills.map((p) => (
+          <div
+            key={p.id}
+            ref={(el) => {
+              if (el) pillEls.current.set(p.id, el);
+              else pillEls.current.delete(p.id);
+            }}
+            className={`hd-pill ${p.cls}`}
+            style={{ visibility: "hidden" }}
+            data-tip={p.tip}
+            onClick={() => {
+              const a = anchors.current.get(p.id);
+              const hd = sizeList.find((q) => `size:${q.key}` === p.id);
+              if (!hd) return;
+              if (!hd.write) return revealSpan(hd.field.span);
+              setEdit({ id: p.id, text: fmtNum(hd.value, 3), x: a?.x ?? 0, y: a?.y ?? 0, label: hd.name });
+            }}
+          >
+            {p.text}
+          </div>
+        ))}
+      </div>
+      {live && <LivePill text={live} overlay={overlay.current} />}
       {edit && (
-        <input
-          className="input mono hd-edit"
-          style={{ left: edit.x, top: edit.y }}
-          autoFocus
-          value={edit.text}
-          onChange={(e) => setEdit({ ...edit, text: e.target.value })}
-          onFocus={(e) => e.target.select()}
-          onBlur={() => setEdit(null)}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Enter") typed();
-            if (e.key === "Escape") setEdit(null);
-          }}
-          aria-label="New value in mm"
-        />
+        <label className="hd-edit-box" style={{ left: edit.x, top: edit.y }}>
+          <span>{edit.label}</span>
+          <input
+            className="input mono hd-edit"
+            autoFocus
+            value={edit.text}
+            placeholder="0"
+            onChange={(e) => setEdit({ ...edit, text: e.target.value })}
+            onFocus={(e) => e.target.select()}
+            onBlur={() => setEdit(null)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") typed();
+              if (e.key === "Escape") setEdit(null);
+            }}
+            aria-label={edit.label}
+          />
+        </label>
       )}
     </>
+  );
+}
+
+/** The value of the drag going on, beside the pointer's handle. */
+function LivePill({ text, overlay }: { text: string; overlay: HandleOverlay | null }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const o = overlay;
+    if (!o) return;
+    // it follows the handle being dragged, as the pills do
+    let raf = 0;
+    const place = () => {
+      const el = ref.current;
+      const c = o.liveAnchor();
+      if (el && c) {
+        el.style.transform = `translate(${c.x.toFixed(1)}px, ${c.y.toFixed(1)}px) translate(-50%, -140%)`;
+        el.style.visibility = "visible";
+      }
+      raf = requestAnimationFrame(place);
+    };
+    raf = requestAnimationFrame(place);
+    return () => cancelAnimationFrame(raf);
+  }, [overlay]);
+  return (
+    <div ref={ref} className="hd-pill live" style={{ visibility: "hidden" }} role="status">
+      {text}
+    </div>
   );
 }

@@ -249,7 +249,12 @@ export function Viewport() {
     c.setDecorator(decor.current);
     mfgOverlay.current = new ProcessOverlay(c);
     // with the selection filter on faces, edges or corners, a click picks those (the pick layer does), not the part
-    c.onHover = (id) => useView.setState({ hovered: usePicks.getState().filter === "part" ? id : null });
+    c.onHover = (id) => {
+      const hovered = usePicks.getState().filter === "part" ? id : null;
+      // shown at once, in the frame drawn next; the view's state follows
+      c.showHover(hovered);
+      useView.setState({ hovered });
+    };
     c.onPick = (id, additive) => {
       if (measuring() || usePicks.getState().filter !== "part") return;
       const s = useView.getState();
@@ -706,7 +711,7 @@ export function Viewport() {
         <PickLayer host={pickHost} />
       </LayerBoundary>
       <LayerBoundary label="Handles" retry={model}>
-        <HandlesLayer host={pickHost} />
+        {scene && <HandlesLayer host={pickHost} scene={scene} />}
       </LayerBoundary>
       <LayerBoundary label="Dragging" retry={model}>
         {scene && !inSketch && <DragLayer host={pickHost} scene={scene} />}
