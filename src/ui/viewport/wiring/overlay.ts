@@ -913,10 +913,19 @@ export class WiringOverlay implements SceneOverlay {
     return o.origins[end].clone().applyMatrix4(o.plugFollows[end].delta);
   }
 
+  /**
+   * The cables waiting their turn, a few more this frame, and the wiring drawn together once it has stood still a
+   * moment: before the frame looks over what it is drawn with (SceneOverlay.prepare). Each cable has materials of its
+   * own, and a draw with a material a frame first meets in its drawing is left out of it: the frame was drawn again,
+   * the view's picture started again with its shadows and the floor's shades, at every frame cables were built in.
+   */
+  prepare(now = performance.now()) {
+    this.build(this.buildFrameMs);
+    if (!this.unplaced && this.settle(now)) this.host.requestRender();
+  }
+
   /** Follow the parts: plugs and headers move with them, cables stretch between their ends. */
   tick(now = performance.now()): boolean {
-    // cables waiting their turn: a few more this frame
-    const built = this.build(this.buildFrameMs);
     let moved = false;
     // a plug shown going home moves on every frame until it is seated
     for (const o of this.wires.values()) {
@@ -945,7 +954,7 @@ export class WiringOverlay implements SceneOverlay {
         moved = true;
       }
     }
-    if (!moved && !this.unplaced) return this.settle(now) || built;
+    if (!moved && !this.unplaced) return false;
     if (moved) {
       this.stillSince = now;
       this.unmerge();

@@ -371,6 +371,12 @@ export interface SceneOverlay {
   readonly object: THREE.Object3D;
   /** part ids the overlay draws instead of the normal solids */
   readonly replaces: ReadonlySet<string>;
+  /**
+   * Make what is new to draw, as work done a little each frame: early in the frame, before it is looked over for the
+   * shaders it is drawn with. A draw the shader gate first meets in the frame's drawing is left out of the frame, and
+   * the frame drawn again whole: the picture started again, the shadows and the floor's shades with it (ShaderGate).
+   */
+  prepare?(now: number): void;
   /** advance animations; return true while more frames are needed */
   tick?(now: number, dt: number): boolean;
   /** work it does a little each frame is waiting (the view keeps drawing frames while it is) */
@@ -654,6 +660,8 @@ export class SceneController {
   }
   /** this frame, something in the scene moved or played (not the camera): set by animate */
   private sceneMoved = false;
+  /** this frame, parts faded and nothing else of them changed: the picture starts again, the shadows as they are (animate) */
+  private partsFading = false;
   /** this frame, only the camera moved: the picture so far is carried on into the new view (RenderPipeline.moved) */
   private viewOnly = false;
   /** a turning view carries its picture on (off: each frame of it starts afresh, as before) */
@@ -4110,12 +4118,15 @@ export class SceneController {
     const stamp = this.quietStamp;
     const wasMoving = moving;
     let partsMoved = false;
+    // parts fading and nothing else (see the ghosting fades below)
+    let fading = false;
     moving = false;
     for (const obj of [...this.parts.values()]) {
       // a part with anything playing on it draws itself, and goes back to its copies once it is done
       const fx = !!(obj.reveal || obj.arrive || obj.dissolve || obj.flash || obj.change || obj.pulse || obj.ripple) || obj.u.uTrace.value.y !== 0;
       if (fx) this.batchesDirty = true;
       else if (obj.quiet === stamp) continue;
+      let faded = false;
       if (moving) partsMoved = true;
       moving = false;
       // a part made in place: its outline traces, then it fills the way it is made
@@ -4196,13 +4207,18 @@ export class SceneController {
         }
         moving = true;
       }
-      // ghosting fades
+      // Ghosting fades. A fading part is drawn afresh each frame, but it casts a shadow only while it is solid (and the
+      // contact shadow and the sky map leave it out from when it is to fade: applyMaterial), so they are drawn again
+      // only at the step where it stops or starts casting one, not at every step (the robot dog faded back as the
+      // wiring view opens: frames of up to 0.19 s on dan's PC, each drawing every shadow, while it faded).
       if (Math.abs(obj.opacity - obj.opacityTarget) > 1e-3) {
+        const cast = obj.mesh.castShadow;
         obj.opacity = rm ? obj.opacityTarget : obj.opacity + (obj.opacityTarget - obj.opacity) * Math.min(1, dt * 12);
         if (Math.abs(obj.opacity - obj.opacityTarget) < 0.01) obj.opacity = obj.opacityTarget;
         this.applyOpacity(obj);
         this.updateClipping(obj);
-        moving = true;
+        if (obj.mesh.castShadow !== cast) moving = true;
+        else faded = fading = true;
       }
 
       // explode target
@@ -4295,10 +4311,12 @@ export class SceneController {
         moving = true;
       }
       // settled where it is: passed over until something it is placed by changes
-      obj.quiet = !moving && !fx && !obj.part.chain ? stamp : -1;
+      obj.quiet = !moving && !faded && !fx && !obj.part.chain ? stamp : -1;
     }
     if (moving) partsMoved = true;
-    moving = wasMoving || partsMoved;
+    // (a fade alone starts the picture again each frame, the shadows as they are: see frame)
+    moving = wasMoving || partsMoved || fading;
+    this.partsFading = fading;
     if (partsMoved) this.sceneMoved = true;
     if (asm && assemblyDone) this.assembly = null;
     if ((this.ropes || this.hasRopeLines) && this.ropeLines()) {
@@ -4353,6 +4371,8 @@ export class SceneController {
     this.last = now;
     const controlsMoved = this.controls.update();
     const animating = this.animate(now, dt);
+    // what overlays make new this frame, before it is looked over (see SceneOverlay.prepare)
+    for (const o of this.overlays) o.prepare?.(now);
     const moving = animating || controlsMoved;
     this.frameMoving = moving;
     // Finer meshes came in place of coarser ones since the last frame (setParts): the picture starts again with them
@@ -4392,9 +4412,9 @@ export class SceneController {
     // Nothing changed since the last frame but where the camera is (a turn, a zoom, a glide): nothing new is drawn, so
     // the shaders it is drawn with need no looking over first, which on a large design is a walk of the whole scene
     // twice a frame (shadersBuilt). A draw the card turns out not to be ready for is still left out (ShaderGate).
-    let cameraOnly = moving && !this.changed && !this.sceneMoved && !this.needComposite && this.shadersHeld === null;
+    let cameraOnly = moving && !this.changed && !this.sceneMoved && !this.partsFading && !this.needComposite && this.shadersHeld === null;
     // nothing changed so far but where the camera is: the picture goes on in the new view instead of starting afresh
-    let viewOnly = this.taa && !this.changed && !this.sceneMoved;
+    let viewOnly = this.taa && !this.changed && !this.sceneMoved && !this.partsFading;
     if (import.meta.env.DEV && (moving || this.changed)) this.debugReason = `${moving ? "moving " : ""}${controlsMoved ? "controls " : ""}${this.changed ? "changed" : ""}`;
     if (moving) this.changed = true;
     this.camera.updateMatrixWorld();
@@ -4433,6 +4453,15 @@ export class SceneController {
       this.shadersHeld ??= now;
       if (!this.shadersTold && now - this.shadersHeld > SHADERS_TOLD_AFTER) this.onShaders((this.shadersTold = true));
       return;
+    }
+    // The parts at rest sorted into their copies now, when that is due, rather than in the frame's drawing
+    // (syncBatches), and what a new lot is drawn with handed to the card: a lot first met in the drawing has materials
+    // of its own the shader gate has not been handed, and is left out of the frame, which is then drawn again whole,
+    // the picture started again with its shadows and the floor's shades (as a design's parts fade back for the wiring
+    // view, and as its rounded edges come in after it is built).
+    if (this.batchesDirty) {
+      this.batchesDirty = false;
+      if (this.sortCopies() && (cameraOnly || !(this.changed || this.needComposite || this.shadersHeld !== null))) this.pipe.ready(this.scene, this.camera, this.overlay);
     }
     // What is new in the scene is built by the graphics card before it is drawn, and the picture stays as it is
     // until the card has finished: a draw with a shader it is still building stops the whole page until it is built,

@@ -31,6 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const { whyAwake } = require('./awake.cjs');
 const { busiest, busyEvents, busyOf, keyWindows } = require('./profile.cjs');
+const causes = require('./causes.cjs');
 
 const [url, file, outFile, label = ''] = process.argv.slice(2);
 if (!url || !file || !outFile) { console.error('usage: node bench/ui.cjs <url> <design.kerf> <out.json> [label]'); process.exit(1); }
@@ -44,6 +45,8 @@ const TRACING = process.env.TRACE !== '0';
 const PANELTRACE = process.env.PANELTRACE === '1';
 const TO_PROFILE = new Set((process.env.CPUPROFILE || '').split(',').map((s) => s.trim()).filter(Boolean));
 const REFINING = process.env.REFINING === '1';
+/** CAUSES=<panel ids>|all: under each of those panels, each time the 3D view's picture started again from its click to 2 s after, and why (causes.cjs) */
+const CAUSES = new Set((process.env.CAUSES || '').split(',').map((s) => s.trim()).filter(Boolean));
 /** REFINING: how long before each panel's click and each word the 3D view's picture is started again, ms */
 const REFINE_LEAD_MS = 400;
 
@@ -304,7 +307,11 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       await settle(800, 1000);
     }
     await refine();
+    const watched = CAUSES.has(id) || CAUSES.has('all');
+    if (watched) await page.evaluate(causes.install);
+    const t0 = await page.evaluate(() => performance.now());
     const m = await measure(() => page.click(`.dock [data-tab="${id}"]`), { profile: id });
+    if (watched) m.causes = causes.text(await page.evaluate(() => window.__causes), t0, 2000);
     out.panels.push({ id, from, ...m });
     console.log(`panel ${id} at ${at()}`);
   }
@@ -389,6 +396,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   for (const p of out.panels) {
     console.log(row(p.id, p));
     busyRow(p);
+    if (p.causes) console.log(`    the 3D view's picture started again (ms after the click: by what; what was marked changed since, and by whom):\n${p.causes.replace(/^/gm, '  ')}`);
   }
   if (out.settings) {
     console.log(row('settings', out.settings));

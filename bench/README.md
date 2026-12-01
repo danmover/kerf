@@ -118,6 +118,12 @@ busy stretches (`STRETCH=<ms>`, 30). Profiling slows the page: time without it. 
 typed and puts where the page's threads spent their time, by name, a key (script, laying out, painting and layering the
 page, the graphics card's threads), after the keys' timings.
 
+Why the 3D view's picture started again: `CAUSES=<a,b,...>` (tab ids, or `all`) in `ui.cjs`, from each of those tabs'
+click to 2 s after, and `CAUSES=1` in `photoreal.cjs`, over the first seconds after switching on (`ONSECS`, 8). Each
+time it started again it lists what was marked changed since, and by whom (`causes.cjs`: method names survive the
+minifying), the design's meshes and stage, rounded edges arriving, the sky map drawn, and frames with a draw left
+out of them because the shader gate met a material it had not been handed (what it was drawn with).
+
 ## What a shader costs to build
 
 `shadercost.cjs` finds which piece of the parts' shader a graphics card takes its time over. It opens a design in

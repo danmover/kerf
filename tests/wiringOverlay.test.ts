@@ -83,10 +83,15 @@ describe("the cables in the 3D view", () => {
       return n;
     };
     let t = performance.now();
-    const still = (frames: number) => {
-      for (let i = 0; i < frames && !together(); i++) o.tick((t += 16));
+    // a frame of the view: what is new made first, then the pieces placed (SceneController.frame)
+    const frame = (at: number) => {
+      o.prepare(at);
+      o.tick(at);
     };
-    o.tick(t);
+    const still = (frames: number) => {
+      for (let i = 0; i < frames && !together(); i++) frame((t += 16));
+    };
+    frame(t);
     const own = ownDraws();
     expect(own).toBeGreaterThan(h.wires.length);
     still(400);
@@ -119,7 +124,7 @@ describe("the cables in the 3D view", () => {
     const moved = groups.get(h.wires[0].ends[0].partId)!;
     moved.position.x += 10;
     moved.updateMatrixWorld();
-    o.tick((t += 16));
+    frame((t += 16));
     expect(together()).toBeUndefined();
     expect(ownDraws()).toBe(own);
     o.dispose();
@@ -139,7 +144,11 @@ describe("the cables in the 3D view", () => {
     expect(o.set(some, null, model.parts)).toBe(false);
     expect(o.waiting).toBe(some.wires.length - 1);
     let t = performance.now();
-    for (let k = 1; k < some.wires.length; k++) o.tick((t += 16));
+    const frame = (at: number) => {
+      o.prepare(at);
+      o.tick(at);
+    };
+    for (let k = 1; k < some.wires.length; k++) frame((t += 16));
     expect(o.waiting).toBe(0);
     const meshes = () => {
       const m = new Map<string, THREE.Object3D[]>();
@@ -162,7 +171,7 @@ describe("the cables in the 3D view", () => {
     expect(o.wireBox(last)).not.toBeNull();
     expect(meshes().has(last)).toBe(true);
     expect(o.waiting).toBe(others.length - 2);
-    while (o.waiting) o.tick((t += 16));
+    while (o.waiting) frame((t += 16));
     const all = meshes();
     expect(all.size).toBe(h.wires.length);
     // back to some (the wiring tab closed), and to all again: the others are kept aside meanwhile, and come back as they were

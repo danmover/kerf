@@ -19,7 +19,8 @@
 // model is taken in when it is switched on, not ahead). The page's stops while it rested before switching on are
 // given too; CPUPROFILE=rest: a CPU profile of that rest (where the tracer is made and takes the model in), saved
 // beside the results and put after them by function, with its stretches of STRETCH ms or more (50 here);
-// CPUPROFILE=on: one of the first ONSECS seconds (8) after switching on. Both: CPUPROFILE=rest,on.
+// CPUPROFILE=on: one of the first ONSECS seconds (8) after switching on. Both: CPUPROFILE=rest,on. CAUSES=1: each time
+// the live view's picture started again in those seconds, and why (causes.cjs).
 // On Windows it drives the installed Microsoft Edge in a window, as measure.cjs does; leave the window alone.
 const find = (name) => { try { return require(name); } catch { try { return require(require.resolve(name, { paths: [process.cwd()] })); } catch { return null; } } };
 const pw = find('playwright-core') ?? find('playwright');
@@ -28,6 +29,7 @@ const { chromium } = pw;
 const fs = require('fs');
 const { whyAwake } = require('./awake.cjs');
 const { busiest } = require('./profile.cjs');
+const causes = require('./causes.cjs');
 const path = require('path');
 const zlib = require('zlib');
 const { pathToFileURL } = require('url');
@@ -246,6 +248,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const cap = +(process.env.MAX || 0) || Infinity;
   const onProfile = profiled('on') ? await ctx.newCDPSession(page) : null;
   const onSecs = +(process.env.ONSECS || 8);
+  if (process.env.CAUSES === '1') await page.evaluate(causes.install);
   if (onProfile) {
     await onProfile.send('Profiler.enable');
     await onProfile.send('Profiler.setSamplingInterval', { interval: 500 });
@@ -312,6 +315,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     onText = busiest(profile, +(process.env.STRETCH || 50));
   }
   const run = await running;
+  if (process.env.CAUSES === '1') run.causes = causes.text(await page.evaluate(() => window.__causes), run.t0, onSecs * 1000);
   const longs = await page.evaluate(() => window.__m.longs);
   run.stops = longs.filter(([t, d]) => t + d >= run.t0 && t <= run.t0 + run.finishedMs).map(([t, d]) => [Math.round(t - run.t0), d]);
   res.restStops = longs.filter(([t, d]) => t + d >= restFrom && t < run.t0).map(([t, d]) => [Math.round(t - run.t0), d]);
@@ -422,6 +426,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   if (run.longFrames?.length) console.log(`  the first frames of 50 ms or more, and what ran (ms after switching on, ms, of it from the start of drawing, the longest scripts, Kerf's own work in it): ${JSON.stringify(run.longFrames)}`);
   console.log(`events (ms after switching on): ${JSON.stringify(run.events)}`);
   if (run.restarts) console.log(`the picture started again (ms after switching on, why): ${JSON.stringify(run.restarts.slice(0, 20))}`);
+  if (run.causes) console.log(`the live view's picture started again in the first ${onSecs} s (ms after switching on: by what; what was marked changed since, and by whom):\n${run.causes}`);
   console.log(`samples (count, ms, tiles across, tiles a frame): ${JSON.stringify(run.samples.slice(0, 24))}${run.samples.length > 24 ? ' ...' : ''}`);
   if (run.pace?.length) console.log(`the tracer's pace, ${run.pace.length} of its looks at the card, the first and those around each change of the tiles' size (ms after switching on, ms since the frame before, the page's own work before the tracer's turn, watched 1 or not 0, tiles the card had traced, their ms as seen, the page's own work taken off that, then tiles a frame, tiles across): ${JSON.stringify(run.pace)}`);
   if (errs.length) console.log(`errors: ${JSON.stringify(errs.slice(0, 10))}`);
