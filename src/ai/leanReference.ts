@@ -74,15 +74,15 @@ const CUTS = [/\n(?=## )/g, /\n(?=### )/g, /\n\n/g, /\n/g];
 /**
  * `text` cut into pieces of at most `limit` characters that give it back whole when put together: at its "## "
  * headings where they will do, then at "### " headings, blank lines and line ends, and through a line only when one
- * line is longer than `limit`. As much goes into each piece as fits.
+ * line is longer than `limit` (or at `cuts`, in their order). As much goes into each piece as fits.
  */
-export function pieces(text: string, limit: number, level = 0): string[] {
+export function pieces(text: string, limit: number, level = 0, cuts: RegExp[] = CUTS): string[] {
   if (text.length <= limit) return [text];
-  if (level >= CUTS.length) return Array.from({ length: Math.ceil(text.length / limit) }, (_, i) => text.slice(i * limit, (i + 1) * limit));
+  if (level >= cuts.length) return Array.from({ length: Math.ceil(text.length / limit) }, (_, i) => text.slice(i * limit, (i + 1) * limit));
   // the runs between cuts, each ending with its cut
   const runs: string[] = [];
   let from = 0;
-  for (const m of text.matchAll(CUTS[level])) {
+  for (const m of text.matchAll(cuts[level])) {
     const at = m.index + m[0].length;
     runs.push(text.slice(from, at));
     from = at;
@@ -98,7 +98,7 @@ export function pieces(text: string, limit: number, level = 0): string[] {
     if (piece) out.push(piece);
     piece = run;
     if (run.length > limit) {
-      const finer = pieces(run, limit, level + 1);
+      const finer = pieces(run, limit, level + 1, cuts);
       out.push(...finer.slice(0, -1));
       piece = finer[finer.length - 1];
     }

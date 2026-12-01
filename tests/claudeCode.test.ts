@@ -4,8 +4,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { createServer } from "node:net";
 import { startMcp, type McpBackend, type McpSeen, type RunningMcp } from "../desktop/mcp";
-import { PART_CHARS, callTool, mcpTools, toMcp, type McpToolResult } from "../src/ai/claudeCode";
-import { TOOL_DEFS } from "../src/ai/tools";
+import { PART_CHARS, SOURCE_PART_CHARS, callTool, mcpTools, toMcp, type McpToolResult } from "../src/ai/claudeCode";
+import { TOOL_DEFS, numbered } from "../src/ai/tools";
 import { systemPrompt } from "../src/ai/prompt";
 import { pieces, referenceText } from "../src/ai/leanReference";
 import { useProject } from "../src/app/project";
@@ -220,6 +220,35 @@ describe("Kerf's tools in Claude Code", () => {
     expect(textOf(await lookup())).toContain("changed the design");
     await callTool({ name: "get_design" }, signal);
     expect(textOf(await lookup())).not.toContain("changed the design");
+  });
+
+  it("gives a large design in parts that Claude Code keeps whole, the summary first", async () => {
+    const signal = new AbortController().signal;
+    const small = templateById("enclosure")!.source;
+    useProject.setState({ current: { id: "p3" } as never });
+    useDesign.setState({ source: small, model: evaluate(small) });
+    const whole = textOf(await callTool({ name: "get_design" }, signal));
+    expect(whole.startsWith(`<source>\n${numbered(small)}\n</source>`)).toBe(true);
+    expect((await callTool({ name: "get_design", arguments: { part: 2 } }, signal)).isError).toBe(true);
+
+    let big = "";
+    for (let i = 0; big.length < 90_000; i++) big += `// copy ${i}\n${small}\n`;
+    useDesign.setState({ source: big });
+    const first = textOf(await callTool({ name: "get_design" }, signal));
+    const total = Number(/comes in (\d+) parts/.exec(first)?.[1]);
+    expect(total).toBeGreaterThan(4);
+    expect(first).toContain(`call get_design for parts 2 to ${total} now, in one response`);
+    expect(first).toContain('Design "');
+    expect(first).not.toContain("<source>");
+    const rest: string[] = [];
+    for (let k = 2; k <= total; k++) rest.push(textOf(await callTool({ name: "get_design", arguments: { part: k } }, signal)));
+    for (const r of [first, ...rest]) expect(r.length).toBeLessThan(SOURCE_PART_CHARS + 300);
+    const bodies = rest.map((r) => /<source>\n([\s\S]*)\n<\/source>/.exec(r)![1]);
+    expect(bodies.join("\n")).toBe(numbered(big));
+    // each part says its lines, and starts a statement of its own
+    expect(rest[1]).toMatch(new RegExp(`part 3 of ${total}, lines \\d+ to \\d+:`));
+    for (const b of bodies.slice(1)) expect(b).toMatch(/^ *\d+\| [^\s)\]}]/);
+    expect((await callTool({ name: "get_design", arguments: { part: total + 1 } }, signal)).isError).toBe(true);
   });
 
   it("gives a review's materials only with a project open and a 3D view to render them in", async () => {

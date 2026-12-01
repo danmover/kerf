@@ -5,7 +5,7 @@
 // Kerf never sees those credentials.
 
 import { z } from "zod";
-import { TOOL_DEFS, briefSummary, runTool, type ToolResultContent } from "./tools";
+import { TOOL_DEFS, briefSummary, modelSummary, numbered, reportSummary, runTool, type ToolResultContent } from "./tools";
 import { systemPrompt } from "./prompt";
 import { lessonsPrompt } from "./lessons";
 import { DEFERRED, REFERENCE_TOOL, ReferenceInput, headingsIn, pieces, referenceText } from "./leanReference";
@@ -33,7 +33,7 @@ const GUIDE_TOOL = "kerf_instructions";
 const DESIGN_CHANGES = new Set(["edit_design", "write_design", "set_material", "place_fasteners", "group_parts", "set_option"]);
 
 const PREAMBLE = (clientName: string) => `You are working in Kerf through ${clientName}. Your tool calls run in Kerf, and the person watches the design change in Kerf's window. The guide below is written for Kerf's own chat, so read it with these differences:
-- There is no context note. Call get_design at the start of each task: it also says what the person has selected or picked in Kerf's window and the drawing they have open, which "this", "these" and "here" in their messages mean. A tool's answer says when the person changed the design in Kerf since you last read it: call get_design again before your next edit.
+- There is no context note. Call get_design at the start of each task: it also says what the person has selected or picked in Kerf's window and the drawing they have open, which "this", "these" and "here" in their messages mean. A large design comes in parts: read them all, in one response. A tool's answer says when the person changed the design in Kerf since you last read it: call get_design again before your next edit.
 - ask_user, suggest_next_steps and build_subassemblies are not available here. Ask questions and offer follow-ups in your reply, and build subassemblies one after another yourself.
 - review_design gives what Kerf's reviewer is shown instead of a review: the renders from 7 angles, the measurements of every custom part, the checks, the asks and what changed, with the reviewer's instructions. Where the guide says to call review_design, have a subagent call it and review what it returns, so that the review is independent; with no subagents, review it yourself as a separate pass, as strictly as its instructions say. Then fix what it finds, and review again with each finding and what you did about it in earlier.
 - update_plan shows your plan in Kerf's plan panel beside the design.
@@ -73,6 +73,43 @@ const REVIEW_MCP = {
 
 /** The source when Claude Code's work under review began, by project: the first change since the last review (see `review`). */
 const reviewFrom = new Map<string, string>();
+
+/**
+ * get_design in Claude Code: the design in parts it keeps whole. The robot dog's source alone is 172,000 characters,
+ * which Claude Code would have saved to a file to page through. A part of code is about 3 characters a token: 24,000
+ * keeps each under the 10,000 tokens Claude Code warns at.
+ */
+const DESIGN_MCP = {
+  name: "get_design",
+  description:
+    "Read the current design: the evaluated parameters, parts and requirements, the latest check results, what the person has chosen in Kerf's window, and the full source with line numbers (the numbers are not part of the text). A large design comes in parts: the first is the summary and says how many there are; read them all, in one response, before you edit. Call it at the start of each task and whenever the person may have changed the design.",
+  inputSchema: { type: "object", properties: { part: { type: "integer", minimum: 1, description: "Which part, from 1. Leave it out for the first, which says how many there are." } }, additionalProperties: false },
+};
+export const SOURCE_PART_CHARS = 24_000;
+/** Where a numbered source is cut: before a line that starts a statement of its own (not indented, not a closing bracket), then at any line. */
+const SOURCE_CUTS = [/\n(?= *\d+\| [^\s)\]}])/g, /\n/g];
+
+function designPart(args: unknown): McpToolResult {
+  const a = PartInput.safeParse(args ?? {});
+  if (!a.success) return refuse("part is a whole number from 1.");
+  const { source, model, report } = useDesign.getState();
+  const head = [modelSummary(model), briefSummary(), reportSummary(report), inKerf()].filter(Boolean).join("\n\n");
+  const body = numbered(source);
+  const n = a.data.part ?? 1;
+  if (head.length + body.length <= SOURCE_PART_CHARS) {
+    if (n > 1) return refuse("The design comes in one part.");
+    return { content: [{ type: "text", text: `<source>\n${body}\n</source>\n\n${head}` }] };
+  }
+  const src = pieces(body, SOURCE_PART_CHARS, 0, SOURCE_CUTS).map((p) => p.replace(/\n$/, ""));
+  const total = src.length + 1;
+  if (n > total) return refuse(`The design comes in ${total} parts.`);
+  const lines = (p: string) => `lines ${/^ *(\d+)\|/.exec(p)?.[1]} to ${/(?:^|\n) *(\d+)\|[^\n]*$/.exec(p)?.[1]}`;
+  if (n === 1) {
+    const list = src.map((p, i) => `part ${i + 2}, ${lines(p)}`).join("; ");
+    return { content: [{ type: "text", text: `The design is large, so it comes in ${total} parts: this summary, then its source (${list}). Read them all before you edit: call get_design for parts 2 to ${total} now, in one response.\n\n${head}` }] };
+  }
+  return { content: [{ type: "text", text: `The design's source, part ${n} of ${total}, ${lines(src[n - 2])}:\n<source>\n${src[n - 2]}\n</source>` }] };
+}
 
 /** The source as Claude Code last read or wrote it, by project: a change since was the person's (or Kerf's chat's). */
 const seenSource = new Map<string, string>();
@@ -159,7 +196,8 @@ function referencePart(args: unknown): McpToolResult {
 type McpContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string } | { type: "resource"; resource: { uri: string; mimeType: string; blob: string } };
 
 export function mcpTools() {
-  const tools = TOOL_DEFS.filter((t) => "input_schema" in t && !CHAT_ONLY.has(t.name)).map((t) => (t.name === REVIEW_MCP.name ? REVIEW_MCP : { name: t.name, description: t.description, inputSchema: t.input_schema }));
+  const own = new Map<string, { name: string; description: string; inputSchema: object }>([REVIEW_MCP, DESIGN_MCP].map((t) => [t.name, t]));
+  const tools = TOOL_DEFS.filter((t) => "input_schema" in t && !CHAT_ONLY.has(t.name)).map((t) => own.get(t.name) ?? { name: t.name, description: t.description, inputSchema: t.input_schema });
   return [
     {
       name: GUIDE_TOOL,
@@ -213,6 +251,11 @@ export async function callTool(params: { name?: unknown; arguments?: unknown }, 
         return refuse(e instanceof Error ? e.message : String(e));
       }
     }
+    if (name === DESIGN_MCP.name) {
+      const r = designPart(params.arguments);
+      if (!r.isError) seenSource.set(project, useDesign.getState().source);
+      return r;
+    }
     // the work a review looks at starts with its first change
     const before = useDesign.getState().source;
     if (DESIGN_CHANGES.has(name) && !reviewFrom.has(project)) reviewFrom.set(project, before);
@@ -220,12 +263,9 @@ export async function callTool(params: { name?: unknown; arguments?: unknown }, 
     const out = await runTool(name, params.arguments ?? {}, { signal, check: true });
     if (!out.isError && DESIGN_CHANGES.has(name)) toast({ kind: "info", title: `${clientName} changed the design`, detail: out.card.title });
     const content = toMcp(out.content);
-    if (name === "get_design" && !out.isError) {
-      const k = inKerf();
-      if (k) content.push({ type: "text", text: k });
-    } else if (seen !== undefined && seen !== before) content.push({ type: "text", text: "The person changed the design in Kerf's window since you last read it: call get_design before your next edit." });
+    if (seen !== undefined && seen !== before) content.push({ type: "text", text: "The person changed the design in Kerf's window since you last read it: call get_design before your next edit." });
     // (what this call changed it to, when Claude Code knew the design as it was; until get_design, once the person changed it)
-    if (!out.isError && (name === "get_design" || seen === before || (seen === undefined && DESIGN_CHANGES.has(name)))) seenSource.set(project, useDesign.getState().source);
+    if (!out.isError && (seen === before || (seen === undefined && DESIGN_CHANGES.has(name)))) seenSource.set(project, useDesign.getState().source);
     return { content, ...(out.isError ? { isError: true } : {}) };
   };
   const p = queue.then(run, run);
