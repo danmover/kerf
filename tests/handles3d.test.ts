@@ -257,4 +257,44 @@ describe("parts a drag runs into", () => {
     watch.setMotion(new THREE.Matrix4().makeTranslation(0, 0, 0.5));
     expect(settle(watch).size).toBe(0);
   });
+
+  it("tests two parts with large faces flush a piece at a time, and answers for where they are last", async () => {
+    await clashReady();
+    const { MeshBVH } = await import("three-mesh-bvh");
+    // 22,000 and 18,000 triangles, the plate resting flush on the base
+    const base = new THREE.Mesh(new THREE.BoxGeometry(40, 40, 10, 60, 60, 4));
+    base.position.set(0, 0, 5);
+    const plate = new THREE.Mesh(new THREE.BoxGeometry(40, 40, 3, 60, 60, 2));
+    plate.position.set(0, 0, 11.5);
+    for (const m of [base, plate]) {
+      m.updateMatrixWorld(true);
+      // (picking has built their trees already)
+      (m.geometry as THREE.BufferGeometry & { boundsTree?: unknown }).boundsTree = new MeshBVH(m.geometry);
+    }
+    const watch = new ClashWatch([plate], [base]);
+    let worst = 0;
+    let calls = 0;
+    const timed = () => {
+      for (let i = 0; i < 100_000 && (watch.busy || i === 0); i++) {
+        const t = performance.now();
+        watch.work(1);
+        worst = Math.max(worst, performance.now() - t);
+        calls++;
+      }
+      return watch.clashing;
+    };
+    // slid across it, still resting on it: every triangle of the faces that touch is looked at, and none crosses
+    watch.setMotion(new THREE.Matrix4().makeTranslation(0.3, 0, 0));
+    expect(timed().size).toBe(0);
+    // (in one go it was 70 ms and more here)
+    expect(worst).toBeLessThan(25);
+    expect(calls).toBeGreaterThan(5);
+    // moved on while a test is under way: that one is finished, then the latest motion is tested
+    watch.setMotion(new THREE.Matrix4().makeTranslation(0.6, 0, 0));
+    watch.work(1);
+    watch.setMotion(new THREE.Matrix4().makeTranslation(0.6, 0, -2));
+    expect([...timed()].sort((p, q) => p.id - q.id)).toEqual([base, plate]);
+    watch.setMotion(new THREE.Matrix4().makeTranslation(0, 0, 0.5));
+    expect(timed().size).toBe(0);
+  });
 });
