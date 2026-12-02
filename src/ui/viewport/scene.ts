@@ -5625,12 +5625,14 @@ export class SceneController {
         } finally {
           for (const o of over) o.object.visible = true;
         }
-        // read back in the card's own time; the next in line is drawn meanwhile
+        // read back in the card's own time, and encoded off the page's turn; the next in line is drawn meanwhile
         this.shots.splice(this.shots.indexOf(t), 1);
-        readPixelsLater(r, t.width, t.height, px).then(
-          () => t.done(during("3D view: a picture drawn between frames, encoded", () => toDataUrl(px, t.width, t.height, t.mime, t.quality))),
-          () => t.done(null),
-        );
+        readPixelsLater(r, t.width, t.height, px)
+          .then(() => toDataUrlSoon(px, t.width, t.height, t.mime, t.quality))
+          .then(
+            (url) => t.done(url),
+            () => t.done(null),
+          );
       } finally {
         out.dispose();
       }
@@ -6272,6 +6274,27 @@ function slerpDir(a: THREE.Vector3, b: THREE.Vector3, t: number): THREE.Vector3 
 
 /** Pixels read back from WebGL are bottom-up; flip them into a canvas and encode. */
 function toDataUrl(px: Uint8Array, w: number, h: number, mime: string, quality: number): string {
+  return pictureCanvas(px, w, h).toDataURL(mime, quality);
+}
+
+/**
+ * As toDataUrl, encoded off the page's turn (a canvas's toBlob encodes in pieces, or on a thread of its own): encoded
+ * at once, the picture a drag's edit takes for its version held the page up for tens of milliseconds after letting go.
+ */
+async function toDataUrlSoon(px: Uint8Array, w: number, h: number, mime: string, quality: number): Promise<string> {
+  const canvas = pictureCanvas(px, w, h);
+  const blob = await new Promise<Blob | null>((ok) => canvas.toBlob(ok, mime, quality));
+  if (!blob) return canvas.toDataURL(mime, quality);
+  return await new Promise<string>((ok, no) => {
+    const read = new FileReader();
+    read.onload = () => ok(read.result as string);
+    read.onerror = () => no(read.error);
+    read.readAsDataURL(blob);
+  });
+}
+
+/** A canvas with pixels read back from the card (rows bottom up) on it. */
+function pictureCanvas(px: Uint8Array, w: number, h: number): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
   canvas.width = w;
   canvas.height = h;
@@ -6280,7 +6303,7 @@ function toDataUrl(px: Uint8Array, w: number, h: number, mime: string, quality: 
   const row = w * 4;
   for (let y = 0; y < h; y++) img.data.set(px.subarray((h - 1 - y) * row, (h - y) * row), y * row);
   ctx.putImageData(img, 0, 0);
-  return canvas.toDataURL(mime, quality);
+  return canvas;
 }
 
 function gridMaterial() {
