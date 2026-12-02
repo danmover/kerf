@@ -5,7 +5,7 @@
 
 import { CORNERS, constitutive, principal, vonMises, elementMatrices, elementMatricesFor, layeredConstitutive, type ElementMatrices } from "./element";
 import { infillStiffness, infillStrength, layerStiffness, type InfillPattern } from "../../mfg/infill";
-import { applyK, buildHierarchy, coarseningPlan, coreStress, dropHierarchy, makeLevel, pcg, restiffen, withFeModels, withFine, type Hierarchy, type NodeSprings } from "./solver";
+import { applyK, applyKAt, buildHierarchy, coarseningPlan, coreStress, dropHierarchy, makeLevel, pcg, restiffen, withFeModels, withFine, type Hierarchy, type NodeSprings } from "./solver";
 import { AXES, frictionStress, holdLoose, OPEN, OPEN_E, SLIP_G, STICK, touchLayer, touchResults, touchStates, type TouchLayer } from "./touching";
 import { boltLayout, boltStress, type BoltInfo, type BoltWant } from "./bolts";
 import { jacobiEigen } from "./dense";
@@ -2452,13 +2452,16 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   }
   progress("Recovering stresses", 0.92);
 
-  // reactions: full K·u at held dofs (with large deflection, the force the turned elements push back with)
+  // reactions: K·u at the held dofs, the only ones read (with large deflection, the force the turned elements push
+  // back with): the sums the whole product makes there, from just the elements round them
+  const held = heldDofs(bc);
+  const heldNodes = nodesOf(held);
   const Ku = large ? internalForce(H, u) : new Float64Array(3 * nn);
-  if (!large) applyK(fine, u, Ku, false);
+  if (!large) applyKAt(fine, u, Ku, heldNodes);
   // the friction sliding faces carry pushes on the nodes too
-  if (fT) for (let i = 0; i < Ku.length; i++) Ku[i] -= fT[i];
+  if (fT) for (let q = 0; q < held.length; q++) Ku[held[q]] -= fT[held[q]];
   // and the tightened bolts' prestress, which pulls on the nodes inside them
-  if (fB) for (let i = 0; i < Ku.length; i++) Ku[i] -= fB[i];
+  if (fB) for (let q = 0; q < held.length; q++) Ku[held[q]] -= fB[held[q]];
   const reaction: V3 = [0, 0, 0];
   /** the force springs push back on the body with */
   const springPush: V3 = [0, 0, 0];
@@ -2523,7 +2526,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
     const ct = sp.contact;
     if (ct) info.contact = contactCheck(sp, ct, sel, Ku, f, bc, nodePos);
   });
-  addHeldReaction(reaction, bc, fine.free, Ku, f, nn);
+  addHeldReaction(reaction, held, fine.free, Ku, f);
   for (let d = 0; d < 3; d++) reaction[d] += springPush[d];
   // the bolts' tension loads the parts too (inside them, so it adds nothing to the balance but what the solve leaves)
   const appliedMag = Math.hypot(...applied) + bolts.reduce((t, b) => t + (b.p !== 0 ? b.target : 0), 0) || 1;
@@ -2850,10 +2853,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
         for (let b = Math.max(0, j - R); b <= Math.min(NY - 1, j + R); b++)
           for (let a = Math.max(0, i - R); a <= Math.min(NX - 1, i + R); a++) nearBC[a + NX * (b + NY * c)] = 1;
     };
-    const markHeld = () => {
-      for (let n = 0; n < nn; n++) if (bc[3 * n] | bc[3 * n + 1] | bc[3 * n + 2]) mark(n);
-    };
-    markHeld();
+    for (let q = 0; q < heldNodes.length; q++) mark(heldNodes[q]);
     for (const n of loadNodes) mark(n);
   }
 
@@ -3272,7 +3272,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
 
   const tEnd = now();
   progress("Done", 1);
-  return {
+  const result: StructuralResult = {
     label: inp.label,
     ...(probes ? { probes } : {}),
     ...(topology ? { topology } : {}),
@@ -3315,6 +3315,9 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
     ...(largeResult ? { large: largeResult } : {}),
     ...(vib ? { vibration: vibrationOf(vib, vibCycles) } : {}),
   };
+  // the core's stresses were read where it left them: they go back now
+  byCore?.release();
+  return result;
 
   // ----- helpers that need the closure -----
   /** the stress on a node's print layers: the pull across them (n·σ·n along the build direction) and the slide along them */
@@ -4658,8 +4661,29 @@ function onFree(v: Float64Array, free: Uint8Array): Float64Array {
   return o;
 }
 /** Adds, per direction, what the held dofs left out of the solve push back with (K·u − f there) to r. */
-function addHeldReaction(r: V3, bc: Uint8Array, free: Uint8Array, Ku: Float64Array, f: Float64Array, nn: number) {
-  for (let n = 0; n < nn; n++) for (let d = 0; d < 3; d++) if (bc[3 * n + d] && free[3 * n + d] === 0 && Ku[3 * n + d] !== 0) r[d] += Ku[3 * n + d] - f[3 * n + d];
+function addHeldReaction(r: V3, held: Int32Array, free: Uint8Array, Ku: Float64Array, f: Float64Array) {
+  for (let q = 0; q < held.length; q++) {
+    const i = held[q];
+    if (free[i] === 0 && Ku[i] !== 0) r[i % 3] += Ku[i] - f[i];
+  }
+}
+/** The held dofs (bc set), in order. */
+function heldDofs(bc: Uint8Array): Int32Array {
+  let m = 0;
+  for (let i = 0; i < bc.length; i++) m += bc[i] ? 1 : 0;
+  const out = new Int32Array(m);
+  m = 0;
+  for (let i = 0; i < bc.length; i++) if (bc[i]) out[m++] = i;
+  return out;
+}
+/** The nodes of a list of dofs in order, each once. */
+function nodesOf(dofs: Int32Array): Int32Array {
+  const out: number[] = [];
+  for (let q = 0; q < dofs.length; q++) {
+    const n = (dofs[q] / 3) | 0;
+    if (out[out.length - 1] !== n) out.push(n);
+  }
+  return Int32Array.from(out);
 }
 /** How many entries of a 0/1 mask are 1. */
 function countSet(a: Uint8Array): number {

@@ -98,6 +98,8 @@ export interface StressOutput {
   part: Int16Array;
   cellList: Int32Array | null;
   cellStress: Float64Array | null;
+  /** Gives back the module's memory the numbers above lie in, where they were left there (see FeCore.stress). */
+  release(): void;
 }
 
 /**
@@ -207,7 +209,12 @@ export class FeCore {
     }
   }
 
-  /** Stress recovery (structural.ts's stress loop), sum for sum, on the core's threads. */
+  /**
+   * Stress recovery (structural.ts's stress loop), sum for sum, on the core's threads. Where the module's memory is
+   * shared (the core with threads), the answers stay in it and are read there, not copied out (a few hundred
+   * megabytes on a big model, a tenth of a second): it stays put when it grows, and release() gives them back once
+   * they are no longer read. Elsewhere they are copied out, as growing would leave them behind.
+   */
   stress(i: StressInput): StressOutput {
     const x = this.x;
     const nn = (i.n[0] + 1) * (i.n[1] + 1) * (i.n[2] + 1);
@@ -226,10 +233,14 @@ export class FeCore {
     const headAt = this.put(head);
     const at = new Uint32Array([...inAt, ...outAt]);
     const atAt = this.put(at);
+    let kept = false;
     try {
       if (!x.fe_stress(headAt, atAt)) throw new Error("the finite element core did not recover the stresses");
       const buf = x.memory.buffer;
-      const f64 = (k: number, n: number) => (outAt[k] ? new Float64Array(buf, outAt[k], n).slice() : null);
+      kept = typeof SharedArrayBuffer === "function" && buf instanceof SharedArrayBuffer;
+      const own = <A extends Numbers>(a: A): A => (kept ? a : (a.slice() as A));
+      const f64 = (k: number, n: number) => (outAt[k] ? own(new Float64Array(buf, outAt[k], n)) : null);
+      let given = !kept;
       return {
         s: f64(0, 6 * nn)!,
         e: f64(1, 6 * nn)!,
@@ -237,15 +248,20 @@ export class FeCore {
         strength: f64(3, nn)!,
         we: f64(4, nn),
         ee: f64(5, nn),
-        matW: new Float32Array(buf, outAt[6], nn).slice(),
-        mat: new Int16Array(buf, outAt[7], nn).slice(),
-        part: new Int16Array(buf, outAt[8], nn).slice(),
-        cellList: outAt[9] ? new Int32Array(buf, outAt[9], i.cells).slice() : null,
+        matW: own(new Float32Array(buf, outAt[6], nn)),
+        mat: own(new Int16Array(buf, outAt[7], nn)),
+        part: own(new Int16Array(buf, outAt[8], nn)),
+        cellList: outAt[9] ? own(new Int32Array(buf, outAt[9], i.cells)) : null,
         cellStress: f64(10, 6 * i.cells),
+        release: () => {
+          if (given) return;
+          given = true;
+          outs.forEach((b, k) => outAt[k] && x.kerf_free(outAt[k], b));
+        },
       };
     } finally {
       ins.forEach((a, k) => this.free(inAt[k], a));
-      outs.forEach((b, k) => outAt[k] && x.kerf_free(outAt[k], b));
+      if (!kept) outs.forEach((b, k) => outAt[k] && x.kerf_free(outAt[k], b));
       this.free(headAt, head);
       this.free(atAt, at);
     }

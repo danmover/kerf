@@ -42,7 +42,7 @@ fn main() {
     let (mut ns, mut ne, mut w, mut st, mut mw, mut mt, mut pt) = (vec![0.0; 6 * nn], vec![0.0; 6 * nn], vec![0.0; nn], vec![0.0; nn], vec![0f32; nn], vec![0i16; nn], vec![0i16; nn]);
     let cells = active.iter().filter(|&&x| x != 0).count();
     let (mut list, mut cs) = (vec![0i32; cells], vec![0.0; 6 * cells]);
-    for rep in 0..3 {
+    for rep in 0..std::env::var("REPS").map_or(3, |s| s.parse().unwrap()) {
         let t = Instant::now();
         let mut out = Nodal { s: &mut ns, e: &mut ne, w: &mut w, we: None, ee: None, strength: &mut st, mat_w: &mut mw, mat: &mut mt, part: &mut pt, cells: Some((&mut list, &mut cs)) };
         recover(&c, &s, &u, &mut out);

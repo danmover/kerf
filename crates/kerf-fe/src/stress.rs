@@ -157,12 +157,17 @@ impl Job<'_> {
         let l = &self.laid[c.cls[e] as usize];
         let eth = c.eth.map_or(0.0, |t| t[e]);
         // strains at the Gauss points: eg[6g + r] = Σ_j strain_gauss[g][r·24 + j]·ue[j], j in order
+        // (in blocks of twelve sums, which stay in registers)
         let mut eg = [0.0; 48];
-        for (j, &v) in ue.iter().enumerate() {
-            let row: &[f64; 48] = l.t[48 * j..48 * j + 48].try_into().unwrap();
-            for q in 0..48 {
-                eg[q] += row[q] * v;
+        for b in 0..4 {
+            let mut acc = [0.0; 12];
+            for (j, &v) in ue.iter().enumerate() {
+                let row: &[f64; 12] = l.t[48 * j + 12 * b..48 * j + 12 * b + 12].try_into().unwrap();
+                for q in 0..12 {
+                    acc[q] += row[q] * v;
+                }
             }
+            eg[12 * b..12 * b + 12].copy_from_slice(&acc);
         }
         for g in 0..8 {
             for r in 0..3 {
@@ -214,14 +219,17 @@ impl Job<'_> {
         }
         // the corners: Σ_g extrap[a·8 + g]·(value at g), g in order
         let (mut cs, mut ct) = ([0.0; 48], [0.0; 48]);
-        for g in 0..8 {
-            for a in 0..8 {
+        for a in 0..8 {
+            let (mut s6, mut t6) = ([0.0; 6], [0.0; 6]);
+            for g in 0..8 {
                 let x = self.extrap[a * 8 + g];
                 for r in 0..6 {
-                    cs[6 * a + r] += x * sg[6 * g + r];
-                    ct[6 * a + r] += x * eg[6 * g + r];
+                    s6[r] += x * sg[6 * g + r];
+                    t6[r] += x * eg[6 * g + r];
                 }
             }
+            cs[6 * a..6 * a + 6].copy_from_slice(&s6);
+            ct[6 * a..6 * a + 6].copy_from_slice(&t6);
         }
         let loose = c.loose.is_some_and(|l| l[e] != 0);
         let sp = c.sprint[e] as f64;

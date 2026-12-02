@@ -291,6 +291,34 @@ export function applyK(L: Level, x: Float64Array, y: Float64Array, masked = true
   springsAndMask(L, x, y, masked);
 }
 
+/**
+ * K x at the dofs of the given nodes alone, number for number what applyK(L, x, y, false) leaves there: the elements
+ * round them in the same order, then the springs. y must start zeroed; its other dofs are left partly summed. Far
+ * cheaper than the whole product when few nodes are wanted (the supports' reactions).
+ */
+export function applyKAt(L: Level, x: Float64Array, y: Float64Array, nodes: ArrayLike<number>) {
+  const NX = L.NX,
+    NXY = L.NX * L.NY;
+  // the cells, by their first corner, with one of the nodes among their corners
+  const near = new Uint8Array(y.length / 3);
+  const corners = [0, 1, NX, NX + 1, NXY, NXY + 1, NXY + NX, NXY + NX + 1];
+  for (let q = 0; q < nodes.length; q++) for (const o of corners) if (nodes[q] >= o) near[nodes[q] - o] = 1;
+  for (const g of groups(L)) {
+    let m = 0;
+    for (let e = 0; e < g.act.length; e++) m += near[g.act[e]];
+    const act = new Int32Array(m),
+      stiff = new Float64Array(m);
+    m = 0;
+    for (let e = 0; e < g.act.length; e++)
+      if (near[g.act[e]]) {
+        act[m] = g.act[e];
+        stiff[m++] = g.stiff[e];
+      }
+    ebeProduct(g.K, act, stiff, NX, NXY, x, y);
+  }
+  springsAndMask(L, x, y, false);
+}
+
 /** y = K x on the V-cycle's vectors, in their precision (masked). */
 function applyKV(L: Level, x: Vec, y: Vec) {
   if (x instanceof Float32Array) applyK32(L, x, y as Float32Array);
