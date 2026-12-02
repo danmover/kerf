@@ -81,6 +81,11 @@ pub struct Level {
     pub shift: [u32; 3],
     /// how its work is split across the pool's threads
     pub split: Split,
+    /// the dofs in use (on a node of an element in use, or of a spring) as ranges of dofs, in order, merged where they
+    /// meet; every vector of the solve is 0 elsewhere, so the steps on single dofs run over these alone
+    pub runs: Vec<[usize; 2]>,
+    /// how many dofs in use come before each run
+    pub run_at: Vec<usize>,
     // scratch
     pub r: Vec<f64>,
     pub x: Vec<f64>,
@@ -152,6 +157,67 @@ impl Level {
     pub fn dofs(&self) -> usize {
         3 * self.nodes()
     }
+    /// How many dofs are in use.
+    pub fn in_use(&self) -> usize {
+        self.runs.last().map_or(0, |r| self.run_at[self.run_at.len() - 1] + r[1] - r[0])
+    }
+    /// Piece p of n of the dofs, as a range of dofs with about as many in use as each other piece's.
+    pub fn piece(&self, p: usize, n: usize) -> (usize, usize) {
+        let total = self.in_use();
+        let at = |s: usize| {
+            if s >= total {
+                return self.dofs();
+            }
+            let i = self.run_at.partition_point(|&c| c <= s) - 1;
+            self.runs[i][0] + (s - self.run_at[i])
+        };
+        (if p == 0 { 0 } else { at(total * p / n) }, if p + 1 >= n { self.dofs() } else { at(total * (p + 1) / n) })
+    }
+    /// f(a, b) for each run of dofs in use, in order: on the pool's threads (a piece each) where the level is split for
+    /// them, for steps on single dofs, whose order does not matter.
+    pub fn each_run(&self, f: &(dyn Fn(usize, usize) + Sync)) {
+        let pieces = if threaded(self) { self.split.pieces() } else { 1 };
+        if pieces > 1 {
+            pool::each(pieces, &|p| {
+                let (lo, hi) = self.piece(p, pieces);
+                for (a, b) in runs_in(&self.runs, lo, hi) {
+                    f(a, b);
+                }
+            });
+        } else {
+            for r in &self.runs {
+                f(r[0], r[1]);
+            }
+        }
+    }
+}
+
+/// The parts of `runs` inside dofs lo..hi, in order.
+#[inline]
+pub fn runs_in(runs: &[[usize; 2]], lo: usize, hi: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let first = runs.partition_point(|r| r[1] <= lo);
+    runs[first..].iter().take_while(move |r| r[0] < hi).map(move |r| (r[0].max(lo), r[1].min(hi)))
+}
+
+/// The runs of dofs of the nodes marked in `on`, and how many dofs in use come before each.
+fn runs_of(on: &[u8]) -> (Vec<[usize; 2]>, Vec<usize>) {
+    let mut runs: Vec<[usize; 2]> = Vec::new();
+    let mut at = Vec::new();
+    let mut count = 0;
+    for (n, &o) in on.iter().enumerate() {
+        if o == 0 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(r) if r[1] == 3 * n => r[1] += 3,
+            _ => {
+                at.push(count);
+                runs.push([3 * n, 3 * n + 3]);
+            }
+        }
+        count += 3;
+    }
+    (runs, at)
 }
 
 /// A grid level (makeLevel). Classes, where given, apply to this level only: coarser levels re-discretise every
@@ -217,6 +283,13 @@ pub fn make_level(nx: usize, ny: usize, nz: usize, dims: [f64; 3], nu: f64, dens
     }
     let nd = 3 * nn;
     let split = split_for(nz, nxn * nyn, &groups, pool::threads());
+    let springs = springs.filter(|s| !s.node.is_empty());
+    if let Some(sp) = &springs {
+        for &n in &sp.node {
+            node_on[n as usize] = 1;
+        }
+    }
+    let (runs, run_at) = runs_of(&node_on);
     Level {
         nx,
         ny,
@@ -229,7 +302,9 @@ pub fn make_level(nx: usize, ny: usize, nz: usize, dims: [f64; 3], nu: f64, dens
         groups,
         dense,
         bc,
-        springs: springs.filter(|s| !s.node.is_empty()),
+        springs,
+        runs,
+        run_at,
         block_node: Vec::new(),
         block_inv: Vec::new(),
         free,
@@ -354,11 +429,12 @@ fn ebe_threads(l: &Level, x: &[f64], y: &mut [f64]) {
         let (r, a) = (&sp.ranges[gi], &at[gi]);
         pool::each(n, &|s| unsafe {
             if gi == 0 {
-                // y starts at 0: each slab clears the node planes it writes first (the lowest slab, plane 0 too)
+                // y starts at 0: each slab clears the node planes it writes first (the lowest slab, plane 0 too), where
+                // they are in use (y is 0 elsewhere already)
                 let from = if s == 0 { 0 } else { sp.planes[s] + 1 };
                 let to = sp.planes[s + 1] + 1;
-                if to > from {
-                    std::ptr::write_bytes(yo.at().add(from * plane), 0, (to - from) * plane);
+                for (a, b) in runs_in(&l.runs, from * plane, to * plane) {
+                    std::ptr::write_bytes(yo.at().add(a), 0, b - a);
                 }
             }
             let [lo, mid, hi] = r[s];
@@ -425,10 +501,29 @@ fn threaded(l: &Level) -> bool {
 
 /// y = K x (zeroed on held dofs when masked). x must be zero on held dofs.
 pub fn apply_k(l: &Level, x: &[f64], y: &mut [f64], masked: bool) {
+    zero_gaps(l, y);
+    product(l, x, y, masked);
+}
+
+/// Zeroes y where the level has no dof in use.
+pub fn zero_gaps(l: &Level, y: &mut [f64]) {
+    assert!(y.len() >= l.dofs());
+    let mut end = 0;
+    for r in &l.runs {
+        y[end..r[0]].fill(0.0);
+        end = r[1];
+    }
+    y[end..].fill(0.0);
+}
+
+/// apply_k on the dofs in use alone: y must be 0 elsewhere already (as every vector of the solve is).
+pub fn product(l: &Level, x: &[f64], y: &mut [f64], masked: bool) {
     if threaded(l) && !l.groups.is_empty() {
         ebe_threads(l, x, y);
     } else {
-        y.fill(0.0);
+        for r in &l.runs {
+            y[r[0]..r[1]].fill(0.0);
+        }
         let nxy = l.nxn * l.nyn;
         for g in &l.groups {
             ebe(g, l.nxn, nxy, x, y);
@@ -586,52 +681,43 @@ fn block_smoother(l: &mut Level) {
 }
 
 /// out = ω·D⁻¹·(r − t), or with t None out = ω·D⁻¹·r (added to out when `add`): one damped Jacobi step, by blocks
-/// where springs couple a node.
+/// where springs couple a node. On the dofs in use alone: out must be 0 elsewhere already, and r and t are.
 pub fn jacobi(l: &Level, r: &[f64], t: Option<&[f64]>, out: &mut [f64], add: bool, w: f64) {
     let inv = &l.inv_diag;
-    let n = out.len();
-    assert!(inv.len() >= n && r.len() >= n && t.is_none_or(|t| t.len() >= n));
-    // each dof on its own: on the pool's threads, a run of dofs each
-    let pieces = if threaded(l) { l.split.pieces() } else { 1 };
+    let n = l.dofs();
+    assert!(inv.len() >= n && r.len() >= n && out.len() >= n && t.is_none_or(|t| t.len() >= n));
     let o = Out(out.as_mut_ptr());
-    let part = |p: usize| {
-        let (a, b) = (n * p / pieces, n * (p + 1) / pieces);
-        // SAFETY: a..b is inside every vector (asserted above), and no other piece writes it
-        unsafe {
-            let out = std::slice::from_raw_parts_mut(o.at().add(a), b - a);
-            let (inv, r) = (&inv[a..b], &r[a..b]);
-            match t {
-                Some(t) => {
-                    let t = &t[a..b];
-                    if add {
-                        for i in 0..b - a {
-                            out[i] += w * inv[i] * (r[i] - t[i]);
-                        }
-                    } else {
-                        for i in 0..b - a {
-                            out[i] = w * inv[i] * (r[i] - t[i]);
-                        }
+    // each dof on its own
+    l.each_run(&|a, b| {
+        // SAFETY: a..b is inside every vector (asserted above), and nothing else writes it meanwhile
+        let out = unsafe { std::slice::from_raw_parts_mut(o.at().add(a), b - a) };
+        let (inv, r) = (&inv[a..b], &r[a..b]);
+        match t {
+            Some(t) => {
+                let t = &t[a..b];
+                if add {
+                    for i in 0..b - a {
+                        out[i] += w * inv[i] * (r[i] - t[i]);
+                    }
+                } else {
+                    for i in 0..b - a {
+                        out[i] = w * inv[i] * (r[i] - t[i]);
                     }
                 }
-                None => {
-                    if add {
-                        for i in 0..b - a {
-                            out[i] += w * inv[i] * r[i];
-                        }
-                    } else {
-                        for i in 0..b - a {
-                            out[i] = w * inv[i] * r[i];
-                        }
+            }
+            None => {
+                if add {
+                    for i in 0..b - a {
+                        out[i] += w * inv[i] * r[i];
+                    }
+                } else {
+                    for i in 0..b - a {
+                        out[i] = w * inv[i] * r[i];
                     }
                 }
             }
         }
-    };
-    if pieces > 1 {
-        pool::each(pieces, &part);
-    } else {
-        part(0);
-    }
+    });
     let bn = &l.block_node;
     if bn.is_empty() {
         return;
@@ -665,13 +751,16 @@ pub fn estimate_lambda(l: &mut Level) -> f64 {
     let mut lam = 1.0;
     let mut out = None;
     for _ in 0..10 {
-        apply_k(l, &x, &mut z, true);
+        product(l, &x, &mut z, true);
         jacobi(l, &z, None, &mut y, false, 1.0);
         let mut nx = 0.0;
         let mut ny = 0.0;
-        for i in 0..x.len() {
-            nx += x[i] * x[i];
-            ny += y[i] * y[i];
+        // (the dofs not in use add nothing: 0 in every vector)
+        for r in &l.runs {
+            for i in r[0]..r[1] {
+                nx += x[i] * x[i];
+                ny += y[i] * y[i];
+            }
         }
         if ny == 0.0 || nx == 0.0 {
             out = Some(1.0);
@@ -679,8 +768,10 @@ pub fn estimate_lambda(l: &mut Level) -> f64 {
         }
         lam = (ny / nx).sqrt();
         let inv = 1.0 / ny.sqrt();
-        for i in 0..x.len() {
-            x[i] = y[i] * inv;
+        for r in &l.runs {
+            for i in r[0]..r[1] {
+                x[i] = y[i] * inv;
+            }
         }
     }
     l.r = x;
@@ -835,42 +926,49 @@ pub fn split(i: usize, s: u32, idx: &mut [usize; 2], w: &mut [f64; 2]) -> usize 
     2
 }
 
-/// Restriction (the transpose of trilinear prolongation) from fine f to coarse c.
+/// Restriction (the transpose of trilinear prolongation) from fine f to coarse c, on the dofs in use (rc must be 0
+/// elsewhere already, and rf is).
 pub fn restrict(f: &Level, c: &Level, rf: &[f64], rc: &mut [f64]) {
     if threaded(f) {
         return restrict_threads(f, c, rf, rc);
     }
-    rc.fill(0.0);
+    for r in &c.runs {
+        rc[r[0]..r[1]].fill(0.0);
+    }
     let [sx, sy, sz] = c.shift;
     let (mut ix, mut iw, mut jx, mut jw, mut kx, mut kw) = ([0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2]);
-    for k in 0..f.nzn {
-        let nk = split(k, sz, &mut kx, &mut kw);
-        for j in 0..f.nyn {
+    // the fine nodes in order (those not in use hold 0, which adds nothing); each scatters to coarse nodes in use
+    for run in &f.runs {
+        for node in run[0] / 3..run[1] / 3 {
+            let fi = 3 * node;
+            let (a, b, cc) = (rf[fi], rf[fi + 1], rf[fi + 2]);
+            if a == 0.0 && b == 0.0 && cc == 0.0 {
+                continue;
+            }
+            let i = node % f.nxn;
+            let j = (node / f.nxn) % f.nyn;
+            let k = node / (f.nxn * f.nyn);
+            let nk = split(k, sz, &mut kx, &mut kw);
             let nj = split(j, sy, &mut jx, &mut jw);
-            for i in 0..f.nxn {
-                let fi = 3 * (i + f.nxn * (j + f.nyn * k));
-                let (a, b, cc) = (rf[fi], rf[fi + 1], rf[fi + 2]);
-                if a == 0.0 && b == 0.0 && cc == 0.0 {
-                    continue;
-                }
-                let ni = split(i, sx, &mut ix, &mut iw);
-                for p in 0..nk {
-                    for q in 0..nj {
-                        for r in 0..ni {
-                            let w = kw[p] * jw[q] * iw[r];
-                            let cn = 3 * (ix[r] + c.nxn * (jx[q] + c.nyn * kx[p]));
-                            rc[cn] += w * a;
-                            rc[cn + 1] += w * b;
-                            rc[cn + 2] += w * cc;
-                        }
+            let ni = split(i, sx, &mut ix, &mut iw);
+            for p in 0..nk {
+                for q in 0..nj {
+                    for r in 0..ni {
+                        let w = kw[p] * jw[q] * iw[r];
+                        let cn = 3 * (ix[r] + c.nxn * (jx[q] + c.nyn * kx[p]));
+                        rc[cn] += w * a;
+                        rc[cn + 1] += w * b;
+                        rc[cn + 2] += w * cc;
                     }
                 }
             }
         }
     }
-    for (v, &fr) in rc.iter_mut().zip(&c.free) {
-        if fr == 0 {
-            *v = 0.0;
+    for r in &c.runs {
+        for i in r[0]..r[1] {
+            if c.free[i] == 0 {
+                rc[i] = 0.0;
+            }
         }
     }
 }
@@ -901,38 +999,41 @@ fn restrict_threads(f: &Level, c: &Level, rf: &[f64], rc: &mut [f64]) {
     let pieces = f.split.pieces();
     assert!(rf.len() >= f.dofs() && rc.len() >= c.dofs() && c.free.len() >= c.dofs());
     let o = Out(rc.as_mut_ptr());
+    let cplane = 3 * c.nxn * c.nyn;
     pool::each(pieces, &|p| {
         let (k0, k1) = (c.nzn * p / pieces, c.nzn * (p + 1) / pieces);
         let (mut ix, mut iw, mut jx, mut jw, mut kx, mut kw) = ([0usize; 3], [0.0f64; 3], [0usize; 3], [0.0f64; 3], [0usize; 3], [0.0f64; 3]);
-        for kc in k0..k1 {
-            let nk = gather(kc, sz, f.nzn, &mut kx, &mut kw);
-            for jc in 0..c.nyn {
+        // the coarse nodes in use on these planes (the others stay 0)
+        for (lo, hi) in runs_in(&c.runs, k0 * cplane, k1 * cplane) {
+            for node in lo / 3..hi / 3 {
+                let ic = node % c.nxn;
+                let jc = (node / c.nxn) % c.nyn;
+                let kc = node / (c.nxn * c.nyn);
+                let nk = gather(kc, sz, f.nzn, &mut kx, &mut kw);
                 let nj = gather(jc, sy, f.nyn, &mut jx, &mut jw);
-                for ic in 0..c.nxn {
-                    let ni = gather(ic, sx, f.nxn, &mut ix, &mut iw);
-                    let cn = 3 * (ic + c.nxn * (jc + c.nyn * kc));
-                    let (mut a, mut b, mut cc) = (0.0f64, 0.0f64, 0.0f64);
-                    for p in 0..nk {
-                        for q in 0..nj {
-                            for r in 0..ni {
-                                let fi = 3 * (ix[r] + f.nxn * (jx[q] + f.nyn * kx[p]));
-                                let (x, y, z) = (rf[fi], rf[fi + 1], rf[fi + 2]);
-                                if x == 0.0 && y == 0.0 && z == 0.0 {
-                                    continue;
-                                }
-                                let w = kw[p] * jw[q] * iw[r];
-                                a += w * x;
-                                b += w * y;
-                                cc += w * z;
+                let ni = gather(ic, sx, f.nxn, &mut ix, &mut iw);
+                let cn = 3 * node;
+                let (mut a, mut b, mut cc) = (0.0f64, 0.0f64, 0.0f64);
+                for p in 0..nk {
+                    for q in 0..nj {
+                        for r in 0..ni {
+                            let fi = 3 * (ix[r] + f.nxn * (jx[q] + f.nyn * kx[p]));
+                            let (x, y, z) = (rf[fi], rf[fi + 1], rf[fi + 2]);
+                            if x == 0.0 && y == 0.0 && z == 0.0 {
+                                continue;
                             }
+                            let w = kw[p] * jw[q] * iw[r];
+                            a += w * x;
+                            b += w * y;
+                            cc += w * z;
                         }
                     }
-                    // SAFETY: cn + 2 < c.dofs() ≤ rc.len(), and only this piece writes coarse plane kc
-                    unsafe {
-                        *o.at().add(cn) = if c.free[cn] != 0 { a } else { 0.0 };
-                        *o.at().add(cn + 1) = if c.free[cn + 1] != 0 { b } else { 0.0 };
-                        *o.at().add(cn + 2) = if c.free[cn + 2] != 0 { cc } else { 0.0 };
-                    }
+                }
+                // SAFETY: cn + 2 < c.dofs() ≤ rc.len(), and only this piece writes coarse plane kc
+                unsafe {
+                    *o.at().add(cn) = if c.free[cn] != 0 { a } else { 0.0 };
+                    *o.at().add(cn + 1) = if c.free[cn + 1] != 0 { b } else { 0.0 };
+                    *o.at().add(cn + 2) = if c.free[cn + 2] != 0 { cc } else { 0.0 };
                 }
             }
         }
@@ -958,37 +1059,40 @@ pub fn prolong_add(f: &Level, c: &Level, ec: &[f64], ef: &mut [f64]) {
 fn prolong_planes(f: &Level, c: &Level, ec: &[f64], ef: &mut [f64], k0: usize, k1: usize) {
     let [sx, sy, sz] = c.shift;
     let (mut ix, mut iw, mut jx, mut jw, mut kx, mut kw) = ([0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2]);
-    for k in k0..k1 {
-        let nk = split(k, sz, &mut kx, &mut kw);
-        for j in 0..f.nyn {
+    let plane = 3 * f.nxn * f.nyn;
+    // the fine nodes in use on these planes (no other is free)
+    for (lo, hi) in runs_in(&f.runs, k0 * plane, k1 * plane) {
+        for node in lo / 3..hi / 3 {
+            let fi = 3 * node;
+            if (f.free[fi] | f.free[fi + 1] | f.free[fi + 2]) == 0 {
+                continue;
+            }
+            let i = node % f.nxn;
+            let j = (node / f.nxn) % f.nyn;
+            let k = node / (f.nxn * f.nyn);
+            let nk = split(k, sz, &mut kx, &mut kw);
             let nj = split(j, sy, &mut jx, &mut jw);
-            for i in 0..f.nxn {
-                let fi = 3 * (i + f.nxn * (j + f.nyn * k));
-                if (f.free[fi] | f.free[fi + 1] | f.free[fi + 2]) == 0 {
-                    continue;
-                }
-                let ni = split(i, sx, &mut ix, &mut iw);
-                let (mut a, mut b, mut cc) = (0.0, 0.0, 0.0);
-                for p in 0..nk {
-                    for q in 0..nj {
-                        for r in 0..ni {
-                            let w = kw[p] * jw[q] * iw[r];
-                            let cn = 3 * (ix[r] + c.nxn * (jx[q] + c.nyn * kx[p]));
-                            a += w * ec[cn];
-                            b += w * ec[cn + 1];
-                            cc += w * ec[cn + 2];
-                        }
+            let ni = split(i, sx, &mut ix, &mut iw);
+            let (mut a, mut b, mut cc) = (0.0, 0.0, 0.0);
+            for p in 0..nk {
+                for q in 0..nj {
+                    for r in 0..ni {
+                        let w = kw[p] * jw[q] * iw[r];
+                        let cn = 3 * (ix[r] + c.nxn * (jx[q] + c.nyn * kx[p]));
+                        a += w * ec[cn];
+                        b += w * ec[cn + 1];
+                        cc += w * ec[cn + 2];
                     }
                 }
-                if f.free[fi] != 0 {
-                    ef[fi] += a;
-                }
-                if f.free[fi + 1] != 0 {
-                    ef[fi + 1] += b;
-                }
-                if f.free[fi + 2] != 0 {
-                    ef[fi + 2] += cc;
-                }
+            }
+            if f.free[fi] != 0 {
+                ef[fi] += a;
+            }
+            if f.free[fi + 1] != 0 {
+                ef[fi + 1] += b;
+            }
+            if f.free[fi + 2] != 0 {
+                ef[fi + 2] += cc;
             }
         }
     }

@@ -2,7 +2,8 @@
 //! The solve runs a step at a time (Pcg::step), so a caller can show progress and stop it between iterations.
 
 use crate::band::BandCholesky;
-use crate::grid::{apply_k, coarsen, compute_diag, estimate_lambda, jacobi, prolong_add, restrict, Level};
+use crate::grid::{apply_k, coarsen, compute_diag, estimate_lambda, jacobi, product, prolong_add, restrict, zero_gaps, Level};
+use crate::pool::Out;
 
 pub struct Hierarchy {
     pub levels: Vec<Level>,
@@ -94,7 +95,8 @@ pub fn restiffen(h: &mut Hierarchy, dense: &[f64], refresh: bool) {
     }
 }
 
-/// One symmetric V-cycle: out ≈ K⁻¹ r on levels[0] of the slice given.
+/// One symmetric V-cycle: out ≈ K⁻¹ r on levels[0] of the slice given. On the dofs in use: out must be 0 elsewhere
+/// already, as r is.
 fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f64], out: &mut [f64]) {
     if levels.len() == 1 {
         coarse.solve(&levels[0], r, out);
@@ -107,13 +109,20 @@ fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f
     let w = l.omega;
     jacobi(l, r, None, out, false, w);
     for _ in 1..smooth {
-        apply_k(l, out, &mut t, true);
+        product(l, out, &mut t, true);
         jacobi(l, r, Some(&t), out, true, w);
     }
-    apply_k(l, out, &mut t, true);
-    for i in 0..out.len() {
-        res[i] = r[i] - t[i];
-    }
+    product(l, out, &mut t, true);
+    assert!(res.len() >= l.dofs() && r.len() >= l.dofs() && t.len() >= l.dofs());
+    let ro = Out(res.as_mut_ptr());
+    let tv = &t;
+    l.each_run(&|a, b| {
+        // SAFETY: a..b is inside res (asserted), and no other run writes it
+        let res = unsafe { std::slice::from_raw_parts_mut(ro.at().add(a), b - a) };
+        for i in 0..b - a {
+            res[i] = r[a + i] - tv[a + i];
+        }
+    });
     let mut cr = std::mem::take(&mut rest[0].r);
     let mut cx = std::mem::take(&mut rest[0].x);
     restrict(l, &rest[0], &res, &mut cr);
@@ -122,7 +131,7 @@ fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f
     rest[0].r = cr;
     rest[0].x = cx;
     for _ in 0..smooth {
-        apply_k(l, out, &mut t, true);
+        product(l, out, &mut t, true);
         jacobi(l, r, Some(&t), out, true, w);
     }
     l.t = t;
@@ -130,7 +139,9 @@ fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f
 }
 
 /// out ≈ K⁻¹ r by one V-cycle on the fine level: the preconditioner, for other iterative solvers (the modal one).
+/// r must be 0 on the dofs not in use (it is on every dof not free, in the solves).
 pub fn precondition(h: &mut Hierarchy, r: &[f64], out: &mut [f64]) {
+    zero_gaps(&h.levels[0], out);
     let smooth = h.smooth;
     vcycle(&mut h.levels, &mut h.coarse, smooth, r, out);
 }
@@ -205,36 +216,48 @@ impl Pcg {
         if self.iterations >= self.max_iter {
             return self.finish();
         }
-        let n = self.u.len();
-        apply_k(&h.levels[0], &self.p, &mut self.q, true);
+        // every vector is 0 on the dofs not in use, which add nothing to a sum (each sum starts at +0, so it never
+        // becomes −0) and stay 0: so only the runs of dofs in use are worked, in order, as the TypeScript's sums run
+        let l = &h.levels[0];
+        product(l, &self.p, &mut self.q, true);
         let mut pq = 0.0;
-        for i in 0..n {
-            pq += self.p[i] * self.q[i];
+        for run in &l.runs {
+            for i in run[0]..run[1] {
+                pq += self.p[i] * self.q[i];
+            }
         }
         if !(pq > 0.0) {
             return self.finish();
         }
         let alpha = self.rz / pq;
         let mut rr = 0.0;
-        for i in 0..n {
-            self.u[i] += alpha * self.p[i];
-            self.r[i] -= alpha * self.q[i];
-            rr += self.r[i] * self.r[i];
+        for run in &l.runs {
+            for i in run[0]..run[1] {
+                self.u[i] += alpha * self.p[i];
+                self.r[i] -= alpha * self.q[i];
+                rr += self.r[i] * self.r[i];
+            }
         }
         self.iterations += 1;
         self.residual = rr.sqrt() / self.fnorm;
         if self.residual < self.tol {
             return self.finish();
         }
-        precondition(h, &self.r, &mut self.z);
+        let smooth = h.smooth;
+        vcycle(&mut h.levels, &mut h.coarse, smooth, &self.r, &mut self.z);
+        let l = &h.levels[0];
         let mut rz_new = 0.0;
-        for i in 0..n {
-            rz_new += self.r[i] * self.z[i];
+        for run in &l.runs {
+            for i in run[0]..run[1] {
+                rz_new += self.r[i] * self.z[i];
+            }
         }
         let beta = rz_new / self.rz;
         self.rz = rz_new;
-        for i in 0..n {
-            self.p[i] = self.z[i] + beta * self.p[i];
+        for run in &l.runs {
+            for i in run[0]..run[1] {
+                self.p[i] = self.z[i] + beta * self.p[i];
+            }
         }
         true
     }
