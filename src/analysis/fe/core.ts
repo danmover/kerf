@@ -5,6 +5,7 @@
 
 import type { ElementMatrices } from "./element";
 import type { NodeSprings, SolveStats } from "./solver";
+import { instantiateThreaded, type ThreadStart } from "./threads";
 
 interface Exports {
   memory: WebAssembly.Memory;
@@ -20,6 +21,7 @@ interface Exports {
   fe_pcg_state(h: number, out: number, u: number): number;
   fe_info(h: number, out: number): number;
   fe_drop(h: number): void;
+  fe_threads(n: number): number;
 }
 
 /** A fine level as makeLevel takes it. */
@@ -70,6 +72,9 @@ export function coreFor(mod: WebAssembly.Module | null): FeCore | null {
 }
 
 export class FeCore {
+  /** how many threads the solve runs on, the caller's included */
+  threads = 1;
+
   private constructor(readonly x: Exports) {}
 
   /** Compiles the module. Synchronous: call it in a worker (or Node), not on the page. */
@@ -80,6 +85,30 @@ export class FeCore {
   /** A core of its own from a compiled module: its memory goes when it does. */
   static of(mod: WebAssembly.Module): FeCore {
     return new FeCore(new WebAssembly.Instance(mod, {}).exports as unknown as Exports);
+  }
+
+  /**
+   * A core of its own from the module built with threads (threads.ts), solving on `threads` threads (the caller's
+   * included), each started by `start` in a helper already running. Null where shared memory cannot be had; with
+   * fewer threads where some did not start. close() ends them, then calls `ended` (once).
+   */
+  static threaded(mod: WebAssembly.Module, wanted: { initial: number; maximum: number }, threads: number, start: (t: ThreadStart) => boolean, opts: { log?: (s: string) => void; ended?: () => void } = {}): FeCore | null {
+    const inst = instantiateThreaded(mod, wanted, start, opts.log);
+    if (!inst) return null;
+    const c = new FeCore(inst.exports as unknown as Exports);
+    c.ended = opts.ended;
+    c.threads = c.x.fe_threads(threads);
+    return c;
+  }
+
+  private ended?: () => void;
+
+  /** Ends the core's threads: their helpers are free again (or can be ended) once this returns. */
+  close() {
+    if (this.threads > 1) this.threads = this.x.fe_threads(1);
+    const ended = this.ended;
+    this.ended = undefined;
+    ended?.();
   }
 
   /** Copies `a` into the module; returns where (0 for null), to be given back with free(). */
@@ -153,6 +182,11 @@ export class FeModel {
   ) {
     this.a = core.x.kerf_alloc(8 * dofs);
     this.b = core.x.kerf_alloc(8 * dofs);
+  }
+
+  /** how many threads its core solves on, the caller's included */
+  get threads(): number {
+    return this.core.threads;
   }
 
   /** false once given back (drop) */

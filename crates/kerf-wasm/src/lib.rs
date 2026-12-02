@@ -16,6 +16,25 @@ thread_local! {
     static GEOMS: RefCell<Vec<Option<Geom>>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(target_os = "wasi")]
+extern "C" {
+    fn __wasi_init_tp();
+    fn __wasm_call_ctors();
+}
+
+/// In the build with threads (wasm32-wasip1-threads, kerf_threads.wasm): makes the calling thread the module's main one
+/// and runs its start-up code. Called once, first, on the instance the page calls (not on the threads' own ones). Does
+/// nothing in the build without threads.
+#[no_mangle]
+pub extern "C" fn kerf_init() {
+    #[cfg(target_os = "wasi")]
+    // SAFETY: wasi-libc's own start-up for a module's main thread (as its _initialize does), run once
+    unsafe {
+        __wasi_init_tp();
+        __wasm_call_ctors();
+    }
+}
+
 /// Memory for the caller to fill: `bytes` long, good for 8-byte numbers.
 #[no_mangle]
 pub extern "C" fn kerf_alloc(bytes: usize) -> *mut u8 {

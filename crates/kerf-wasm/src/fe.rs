@@ -210,6 +210,13 @@ pub unsafe extern "C" fn fe_info(handle: u32, out: *mut f64) -> u32 {
     .unwrap_or(0)
 }
 
+/// Runs the solve on `n` threads from now on, the caller's included (1: on the caller alone, ending any others), and
+/// returns how many it has: 1 in the build without threads. Models built before keep the split they were built with.
+#[no_mangle]
+pub extern "C" fn fe_threads(n: u32) -> u32 {
+    kerf_fe::pool::set_threads(n as usize) as u32
+}
+
 #[no_mangle]
 pub extern "C" fn fe_drop(handle: u32) {
     MODELS.with(|all| {

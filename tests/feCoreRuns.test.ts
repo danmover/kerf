@@ -2,15 +2,16 @@
 // same studies solved by the TypeScript: every number of the answer the same, through each way a study uses the
 // solver (natural frequencies and buckling on the same grids, a pin with clearance that rebuilds them, parts that
 // touch and change the fine grid, a shape the topology optimiser restiffens, large deflection), and nothing left in
-// the core afterwards.
+// the core afterwards; and the same with the core built with threads, solving on three.
 
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FeCore } from "../src/analysis/fe/core";
 import { feModelsLive, useFeCore } from "../src/analysis/fe/solver";
 import { runStructural, type FeaPart, type StructuralInput, type StructuralResult } from "../src/analysis/fe/structural";
 import type { TriMesh, V3 } from "../src/analysis/fe/voxel";
 import { mechMaterial } from "../src/analysis/materials";
+import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
 
 const wasm = readFileSync(new URL("../src/geom/kerf_geom.wasm", import.meta.url));
 const mod = new WebAssembly.Module(wasm);
@@ -104,7 +105,7 @@ const study = (over: Partial<StructuralInput>): StructuralInput => ({
 function answer(r: StructuralResult): unknown {
   const strip = (v: unknown): unknown => {
     if (Array.isArray(v)) return v.map(strip);
-    if (v && typeof v === "object" && !ArrayBuffer.isView(v)) return Object.fromEntries(Object.entries(v).filter(([k]) => k !== "ms" && k !== "time" && k !== "core").map(([k, x]) => [k, strip(x)]));
+    if (v && typeof v === "object" && !ArrayBuffer.isView(v)) return Object.fromEntries(Object.entries(v).filter(([k]) => k !== "ms" && k !== "time" && k !== "core" && k !== "threads").map(([k, x]) => [k, strip(x)]));
     return v;
   };
   return strip(r);
@@ -130,24 +131,34 @@ function differences(a: unknown, b: unknown, at = "", out: string[] = []): strin
   return out;
 }
 
-/** The study solved by the TypeScript, then by the core: the same answer, the core used, and nothing left in it. */
+/**
+ * The study solved by the TypeScript, then by the core, then by the core on three threads: the same answer each time,
+ * the core used, and nothing left in it.
+ */
 function both(inp: () => StructuralInput): { ts: StructuralResult; rs: StructuralResult } {
   useFeCore(null);
   const ts = runStructural(inp());
-  useFeCore(FeCore.of(mod));
-  try {
-    const rs = runStructural(inp());
-    expect(feModelsLive()).toBe(0);
-    expect(rs.solve.core).toBe(true);
-    expect(ts.solve.core).toBeUndefined();
-    expect(differences(answer(rs), answer(ts))).toEqual([]);
-    return { ts, rs };
-  } finally {
-    useFeCore(null);
+  expect(ts.solve.core).toBeUndefined();
+  let rs: StructuralResult | undefined;
+  for (const [what, core, threads] of [["the core", () => FeCore.of(mod), undefined], ["the core on 3 threads", () => threadedCore(3), 3]] as const) {
+    useFeCore(core());
+    try {
+      rs = runStructural(inp());
+      expect(feModelsLive(), what).toBe(0);
+      expect(rs.solve.core, what).toBe(true);
+      expect(rs.solve.threads, what).toBe(threads);
+      expect(differences(answer(rs), answer(ts)), what).toEqual([]);
+    } finally {
+      useFeCore(null);
+    }
   }
+  return { ts, rs: rs! };
 }
 
 describe("strength studies on the finite element core in Rust", { timeout: 180000 }, () => {
+  beforeAll(() => startHelpers(2));
+  afterAll(stopHelpers);
+
   const bracket = (over: Partial<StructuralInput>) => () =>
     study({
       parts: [part("upright", gridBox([0, 0, 0], [20, 40, 100], [4, 8, 20])), part("foot", gridBox([20, 0, 0], [120, 40, 20], [20, 8, 4]))],

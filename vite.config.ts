@@ -41,6 +41,9 @@ export const FITS_CSP = "default-src 'none'; script-src 'self'";
  */
 export const FEA_CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'";
 
+/** A thread of the finite element core runs the module the analysis worker compiled, on memory they share: no eval, no network. */
+export const FE_THREAD_CSP = "default-src 'none'; script-src 'self'";
+
 /** The circuit render and board routing workers are plain arithmetic too: no eval, no network. */
 export const CIRCUIT_CSP = "default-src 'none'; script-src 'self'";
 /** The simulation worker runs the firmware as compiled closures on a virtual chip: no eval, no network. */
@@ -75,7 +78,9 @@ const COMMON_HEADERS: Record<string, string> = {
   "Referrer-Policy": "no-referrer",
   // the microphone is for voice input and the camera for an app's camera panel, only on Kerf's own page
   "Permissions-Policy": "camera=(self), microphone=(self), geolocation=(), payment=(), usb=()",
+  // isolated from other sites' pages, so workers can share memory (the finite element core's threads)
   "Cross-Origin-Opener-Policy": "same-origin",
+  "Cross-Origin-Embedder-Policy": "require-corp",
 };
 
 /** The CSP goes into built pages as a meta tag so it applies on any static host. The dev server skips it because hot reload injects inline scripts. */
@@ -95,6 +100,7 @@ function securityPolicy(): Plugin {
         else if (/^\/assets\/solver\.worker-[\w-]+\.js$/.test(path)) res.setHeader("Content-Security-Policy", SOLVER_CSP);
         else if (/^\/assets\/fits\.worker-[\w-]+\.js$/.test(path)) res.setHeader("Content-Security-Policy", FITS_CSP);
         else if (/^\/assets\/(fea|verify)\.worker-[\w-]+\.js$/.test(path)) res.setHeader("Content-Security-Policy", FEA_CSP);
+        else if (/^\/assets\/feThread\.worker-[\w-]+\.js$/.test(path)) res.setHeader("Content-Security-Policy", FE_THREAD_CSP);
         else if (/^\/assets\/(render|route)\.worker-[\w-]+\.js$/.test(path)) res.setHeader("Content-Security-Policy", CIRCUIT_CSP);
         else if (/^\/assets\/sim\.worker-[\w-]+\.js$/.test(path)) res.setHeader("Content-Security-Policy", SIM_CSP);
         else if (/^\/assets\/(bvh|bevel)\.worker-[\w-]+\.js$/.test(path)) res.setHeader("Content-Security-Policy", BVH_CSP);
@@ -134,7 +140,8 @@ export default defineConfig({
     chunkSizeWarningLimit: 4000,
   },
   server: {
-    headers: { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" },
+    // isolated as the build is, so the finite element core gets its threads here too
+    headers: { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp" },
     // `npm run dev:full` sets KERF_API so the app talks to a local Kerf server
     proxy: API_PROXY,
   },

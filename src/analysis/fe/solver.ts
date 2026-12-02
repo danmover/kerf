@@ -105,6 +105,7 @@ const live = new Set<FeModel>();
 export function useFeCore(c: FeCore | null) {
   for (const m of live) m.drop();
   live.clear();
+  if (core && core !== c) core.close();
   core = c;
 }
 

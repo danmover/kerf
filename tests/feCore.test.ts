@@ -2,15 +2,16 @@
 // (src/analysis/fe/solver.ts): the same grids, smoothers, coarse factor and solve must give the same numbers to the
 // last bit, on a model with every feature the solver has (cells part full, two layered materials, held faces, springs
 // that couple a node's directions, several grid levels), and after each way a model changes (new element matrices,
-// new stiffnesses).
+// new stiffnesses); and the same built with threads, solving on several.
 
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FeCore, type FineInput } from "../src/analysis/fe/core";
 import { elementMatricesFor, layeredConstitutive } from "../src/analysis/fe/element";
 import { applyK, buildHierarchy, coarseningPlan, makeLevel, pcg, precondition, restiffen, withFine, type NodeSprings } from "../src/analysis/fe/solver";
+import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
 
-const core = FeCore.load(readFileSync(new URL("../src/geom/kerf_geom.wasm", import.meta.url)));
+const single = FeCore.load(readFileSync(new URL("../src/geom/kerf_geom.wasm", import.meta.url)));
 
 /** Where two vectors first differ, and by how much at most (-1 and 0 when they are the same, number for number). */
 function differ(a: ArrayLike<number>, b: ArrayLike<number>): { first: number; most: number } {
@@ -71,7 +72,24 @@ function bracket(seed = 7) {
   return { nu, plan, nx, ny, nz, dims, dense, cls, mats, bc, springs, f, rnd };
 }
 
-describe("the finite element core in Rust", () => {
+beforeAll(() => startHelpers(6));
+afterAll(() => stopHelpers());
+
+describe.each([
+  ["", () => single],
+  [" on 4 threads", () => threadedCore(4)],
+  [" on 3 threads", () => threadedCore(3)],
+])("the finite element core in Rust%s", (_, make) => {
+  let core: FeCore;
+  beforeAll(() => {
+    core = make();
+  });
+  afterAll(() => core.close());
+
+  it("runs on the threads asked for", () => {
+    expect(core.threads).toBe(_ ? +_.replace(/\D/g, "") : 1);
+  });
+
   it("builds the same hierarchy and solves to the same numbers as the TypeScript", () => {
     const B = bracket();
     const { nu, plan, nx, ny, nz, dims, bc, springs } = B;

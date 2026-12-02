@@ -7,6 +7,7 @@
 //! cells (they only precondition).
 
 use crate::element::element;
+use crate::pool::{self, Out};
 
 /// Elements of a level that share one element matrix.
 #[derive(Clone, Debug)]
@@ -78,11 +79,64 @@ pub struct Level {
     pub omega: f64,
     /// how this level was made from the finer one: 1 = cells merged in pairs along that axis
     pub shift: [u32; 3],
+    /// how its work is split across the pool's threads
+    pub split: Split,
     // scratch
     pub r: Vec<f64>,
     pub x: Vec<f64>,
     pub t: Vec<f64>,
     pub s: Vec<f64>,
+}
+
+/// How a level's work is split across the pool's threads (pool.rs): slabs of whole cell planes with about as many
+/// elements each, and where each group's elements start and end in each slab.
+#[derive(Clone, Debug, Default)]
+pub struct Split {
+    /// slab s is cell planes planes[s]..planes[s + 1] (perhaps none)
+    pub planes: Vec<usize>,
+    /// per group, per slab: its first element, the first past the slab's first cell plane, and the first past the slab
+    pub ranges: Vec<Vec<[usize; 3]>>,
+}
+
+impl Split {
+    /// How many pieces the level's work is split into (1: not split).
+    pub fn pieces(&self) -> usize {
+        self.planes.len().saturating_sub(1).max(1)
+    }
+}
+
+/// The split of nz cell planes for n threads: each slab's planes hold about 1/n of the elements.
+pub fn split_for(nz: usize, nxy: usize, groups: &[Group], n: usize) -> Split {
+    if n <= 1 || nz == 0 {
+        return Split::default();
+    }
+    let mut per = vec![0usize; nz];
+    for g in groups {
+        for &n0 in &g.act {
+            per[(n0 as usize / nxy).min(nz - 1)] += 1;
+        }
+    }
+    let total: usize = per.iter().sum();
+    let mut planes = vec![0];
+    let mut acc = 0;
+    for (k, &c) in per.iter().enumerate() {
+        acc += c;
+        while planes.len() < n && acc * n >= total * planes.len() && k + 1 < nz {
+            planes.push(k + 1);
+        }
+    }
+    while planes.len() < n {
+        planes.push(nz);
+    }
+    planes.push(nz);
+    let ranges = groups
+        .iter()
+        .map(|g| {
+            let at = |k: usize| g.act.partition_point(|&n0| (n0 as usize) < k * nxy);
+            (0..n).map(|t| [at(planes[t]), at((planes[t] + 1).min(planes[t + 1])), at(planes[t + 1])]).collect()
+        })
+        .collect();
+    Split { planes, ranges }
 }
 
 /// Corner offsets in node index for corner a = dx + 2dy + 4dz.
@@ -162,6 +216,7 @@ pub fn make_level(nx: usize, ny: usize, nz: usize, dims: [f64; 3], nu: f64, dens
         }
     }
     let nd = 3 * nn;
+    let split = split_for(nz, nxn * nyn, &groups, pool::threads());
     Level {
         nx,
         ny,
@@ -170,6 +225,7 @@ pub fn make_level(nx: usize, ny: usize, nz: usize, dims: [f64; 3], nu: f64, dens
         nyn,
         nzn,
         dims,
+        split,
         groups,
         dense,
         bc,
@@ -191,25 +247,129 @@ pub fn make_level(nx: usize, ny: usize, nz: usize, dims: [f64; 3], nu: f64, dens
 /// y += stiff[e] · K · x over every element of the group (ebeProduct). Each row's sum runs over the columns in order,
 /// with each product rounded before it is added, as the generated TypeScript has it.
 pub fn ebe(g: &Group, nxn: usize, nxy: usize, x: &[f64], y: &mut [f64]) {
-    let o = [0, 3, 3 * nxn, 3 * nxn + 3, 3 * nxy, 3 * nxy + 3, 3 * (nxy + nxn), 3 * (nxy + nxn) + 3];
+    check(g, nxn, nxy, x.len().min(y.len()));
+    // SAFETY: checked just above
+    unsafe { ebe_part(g, nxn, nxy, 0, 0, g.act.len(), x, y.as_mut_ptr(), std::ptr::null_mut()) };
+}
+
+/// Corner offsets in dofs for corner a = dx + 2dy + 4dz.
+fn dof_offsets(nxn: usize, nxy: usize) -> [usize; 8] {
+    [0, 3, 3 * nxn, 3 * nxn + 3, 3 * nxy, 3 * nxy + 3, 3 * (nxy + nxn), 3 * (nxy + nxn) + 3]
+}
+
+/// Every corner of every element of g lies inside vectors of `len` numbers: checked once for a whole product, not at
+/// each of an element's 48 reads and writes (which took almost half the product's time).
+fn check(g: &Group, nxn: usize, nxy: usize, len: usize) {
+    assert!(g.kt.len() >= 576 && g.stiff.len() == g.act.len());
+    if let Some(top) = g.act.iter().copied().max() {
+        assert!(3 * top as usize + dof_offsets(nxn, nxy)[7] + 2 < len);
+    }
+}
+
+/// The product over elements lo..hi of g, added into y. Of those before `mid`, the contributions to their bottom four
+/// corners go to `held` instead (12 an element, in element order), when it is not null: `release` adds them later.
+///
+/// # Safety
+/// `check` has passed for g and vectors as long as x and y; y and held are not written by anything else meanwhile
+/// (except y where no element of this range has a corner); held has room for 12·(mid − lo) numbers.
+#[allow(clippy::too_many_arguments)]
+unsafe fn ebe_part(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[f64], y: *mut f64, held: *mut f64) {
+    let o = dof_offsets(nxn, nxy);
     let kt = &g.kt[..576];
     let mut u = [0.0f64; 24];
-    for (&n0, &s) in g.act.iter().zip(&g.stiff) {
-        let d = 3 * n0 as usize;
+    let mut t = [0.0f64; 24];
+    for q in lo..hi {
+        let d = 3 * *g.act.get_unchecked(q) as usize;
+        let s = *g.stiff.get_unchecked(q);
         for a in 0..8 {
             let b = d + o[a];
-            u[3 * a] = x[b];
-            u[3 * a + 1] = x[b + 1];
-            u[3 * a + 2] = x[b + 2];
+            u[3 * a] = *x.get_unchecked(b);
+            u[3 * a + 1] = *x.get_unchecked(b + 1);
+            u[3 * a + 2] = *x.get_unchecked(b + 2);
         }
-        let mut t = [0.0f64; 24];
         rows(kt, &u, &mut t);
-        for a in 0..8 {
+        let first = if q < mid && !held.is_null() {
+            let h = held.add(12 * (q - lo));
+            for r in 0..12 {
+                *h.add(r) = s * t[r];
+            }
+            4
+        } else {
+            0
+        };
+        for a in first..8 {
             let b = d + o[a];
-            y[b] += s * t[3 * a];
-            y[b + 1] += s * t[3 * a + 1];
-            y[b + 2] += s * t[3 * a + 2];
+            *y.add(b) += s * t[3 * a];
+            *y.add(b + 1) += s * t[3 * a + 1];
+            *y.add(b + 2) += s * t[3 * a + 2];
         }
+    }
+}
+
+/// Adds what ebe_part held back for elements lo..mid, in element order.
+///
+/// # Safety
+/// As ebe_part's, for the same range and held.
+unsafe fn release(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, y: *mut f64, held: *const f64) {
+    let o = dof_offsets(nxn, nxy);
+    for q in lo..mid {
+        let d = 3 * *g.act.get_unchecked(q) as usize;
+        let h = held.add(12 * (q - lo));
+        for a in 0..4 {
+            let b = d + o[a];
+            *y.add(b) += *h.add(3 * a);
+            *y.add(b + 1) += *h.add(3 * a + 1);
+            *y.add(b + 2) += *h.add(3 * a + 2);
+        }
+    }
+}
+
+/// y = Σ over the groups of the element product, on the pool's threads. Each thread takes one slab of cell planes,
+/// in order. A node on the plane between two slabs gets the lower slab's elements and then the upper's, in that
+/// order, in the single-threaded sum; so the upper slab holds back what its first plane gives those nodes, and adds
+/// it once every slab is done: every number of y is then the same sum, in the same order, as ebe's.
+fn ebe_threads(l: &Level, x: &[f64], y: &mut [f64]) {
+    let sp = &l.split;
+    let n = sp.pieces();
+    let nxy = l.nxn * l.nyn;
+    assert!(x.len() == l.dofs() && y.len() == l.dofs() && sp.ranges.len() == l.groups.len());
+    for g in &l.groups {
+        check(g, l.nxn, nxy, l.dofs());
+    }
+    // where each group's and slab's held numbers go
+    let mut at = Vec::with_capacity(l.groups.len());
+    let mut total = 0;
+    for r in &sp.ranges {
+        let mut a = vec![0; n];
+        for s in 1..n {
+            a[s] = total;
+            total += 12 * (r[s][1] - r[s][0]);
+        }
+        at.push(a);
+    }
+    let mut held = vec![0.0; total];
+    let (yo, ho) = (Out(y.as_mut_ptr()), Out(held.as_mut_ptr()));
+    let plane = 3 * nxy;
+    for (gi, g) in l.groups.iter().enumerate() {
+        let (r, a) = (&sp.ranges[gi], &at[gi]);
+        pool::each(n, &|s| unsafe {
+            if gi == 0 {
+                // y starts at 0: each slab clears the node planes it writes first (the lowest slab, plane 0 too)
+                let from = if s == 0 { 0 } else { sp.planes[s] + 1 };
+                let to = sp.planes[s + 1] + 1;
+                if to > from {
+                    std::ptr::write_bytes(yo.at().add(from * plane), 0, (to - from) * plane);
+                }
+            }
+            let [lo, mid, hi] = r[s];
+            ebe_part(g, l.nxn, nxy, lo, mid, hi, x, yo.at(), if s > 0 { ho.at().add(a[s]) } else { std::ptr::null_mut() });
+        });
+        pool::each(n, &|s| unsafe {
+            if s > 0 {
+                let [lo, mid, _] = r[s];
+                release(g, l.nxn, nxy, lo, mid, yo.at(), ho.at().add(a[s]));
+            }
+        });
     }
 }
 
@@ -257,12 +417,22 @@ fn rows(kt: &[f64], u: &[f64; 24], t: &mut [f64; 24]) {
     }
 }
 
+/// The level's work is split for the pool as it is now (else it runs on the caller).
+fn threaded(l: &Level) -> bool {
+    let n = l.split.pieces();
+    n > 1 && pool::threads() == n
+}
+
 /// y = K x (zeroed on held dofs when masked). x must be zero on held dofs.
 pub fn apply_k(l: &Level, x: &[f64], y: &mut [f64], masked: bool) {
-    y.fill(0.0);
-    let nxy = l.nxn * l.nyn;
-    for g in &l.groups {
-        ebe(g, l.nxn, nxy, x, y);
+    if threaded(l) && !l.groups.is_empty() {
+        ebe_threads(l, x, y);
+    } else {
+        y.fill(0.0);
+        let nxy = l.nxn * l.nyn;
+        for g in &l.groups {
+            ebe(g, l.nxn, nxy, x, y);
+        }
     }
     if let Some(sp) = &l.springs {
         let k = &sp.k;
@@ -420,29 +590,47 @@ fn block_smoother(l: &mut Level) {
 pub fn jacobi(l: &Level, r: &[f64], t: Option<&[f64]>, out: &mut [f64], add: bool, w: f64) {
     let inv = &l.inv_diag;
     let n = out.len();
-    match t {
-        Some(t) => {
-            if add {
-                for i in 0..n {
-                    out[i] += w * inv[i] * (r[i] - t[i]);
+    assert!(inv.len() >= n && r.len() >= n && t.is_none_or(|t| t.len() >= n));
+    // each dof on its own: on the pool's threads, a run of dofs each
+    let pieces = if threaded(l) { l.split.pieces() } else { 1 };
+    let o = Out(out.as_mut_ptr());
+    let part = |p: usize| {
+        let (a, b) = (n * p / pieces, n * (p + 1) / pieces);
+        // SAFETY: a..b is inside every vector (asserted above), and no other piece writes it
+        unsafe {
+            let out = std::slice::from_raw_parts_mut(o.at().add(a), b - a);
+            let (inv, r) = (&inv[a..b], &r[a..b]);
+            match t {
+                Some(t) => {
+                    let t = &t[a..b];
+                    if add {
+                        for i in 0..b - a {
+                            out[i] += w * inv[i] * (r[i] - t[i]);
+                        }
+                    } else {
+                        for i in 0..b - a {
+                            out[i] = w * inv[i] * (r[i] - t[i]);
+                        }
+                    }
                 }
-            } else {
-                for i in 0..n {
-                    out[i] = w * inv[i] * (r[i] - t[i]);
+                None => {
+                    if add {
+                        for i in 0..b - a {
+                            out[i] += w * inv[i] * r[i];
+                        }
+                    } else {
+                        for i in 0..b - a {
+                            out[i] = w * inv[i] * r[i];
+                        }
+                    }
                 }
             }
         }
-        None => {
-            if add {
-                for i in 0..n {
-                    out[i] += w * inv[i] * r[i];
-                }
-            } else {
-                for i in 0..n {
-                    out[i] = w * inv[i] * r[i];
-                }
-            }
-        }
+    };
+    if pieces > 1 {
+        pool::each(pieces, &part);
+    } else {
+        part(0);
     }
     let bn = &l.block_node;
     if bn.is_empty() {
@@ -649,6 +837,9 @@ pub fn split(i: usize, s: u32, idx: &mut [usize; 2], w: &mut [f64; 2]) -> usize 
 
 /// Restriction (the transpose of trilinear prolongation) from fine f to coarse c.
 pub fn restrict(f: &Level, c: &Level, rf: &[f64], rc: &mut [f64]) {
+    if threaded(f) {
+        return restrict_threads(f, c, rf, rc);
+    }
     rc.fill(0.0);
     let [sx, sy, sz] = c.shift;
     let (mut ix, mut iw, mut jx, mut jw, mut kx, mut kw) = ([0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2]);
@@ -684,11 +875,90 @@ pub fn restrict(f: &Level, c: &Level, rf: &[f64], rc: &mut [f64]) {
     }
 }
 
+/// The fine nodes along one axis that a coarse node at index `i` gathers from (shift s), with their weights, in order:
+/// the transpose of `split`.
+fn gather(i: usize, s: u32, n: usize, idx: &mut [usize; 3], w: &mut [f64; 3]) -> usize {
+    if s == 0 {
+        idx[0] = i;
+        w[0] = 1.0;
+        return 1;
+    }
+    let mut m = 0;
+    for (f, wt) in [(2 * i as isize - 1, 0.5), (2 * i as isize, 1.0), (2 * i as isize + 1, 0.5)] {
+        if f >= 0 && (f as usize) < n {
+            idx[m] = f as usize;
+            w[m] = wt;
+            m += 1;
+        }
+    }
+    m
+}
+
+/// restrict, on the pool's threads: each coarse node gathers from the fine nodes that the single-threaded code
+/// scatters to it, in the same order (fine nodes in order) with the same weights, so it gets the same sum.
+fn restrict_threads(f: &Level, c: &Level, rf: &[f64], rc: &mut [f64]) {
+    let [sx, sy, sz] = c.shift;
+    let pieces = f.split.pieces();
+    assert!(rf.len() >= f.dofs() && rc.len() >= c.dofs() && c.free.len() >= c.dofs());
+    let o = Out(rc.as_mut_ptr());
+    pool::each(pieces, &|p| {
+        let (k0, k1) = (c.nzn * p / pieces, c.nzn * (p + 1) / pieces);
+        let (mut ix, mut iw, mut jx, mut jw, mut kx, mut kw) = ([0usize; 3], [0.0f64; 3], [0usize; 3], [0.0f64; 3], [0usize; 3], [0.0f64; 3]);
+        for kc in k0..k1 {
+            let nk = gather(kc, sz, f.nzn, &mut kx, &mut kw);
+            for jc in 0..c.nyn {
+                let nj = gather(jc, sy, f.nyn, &mut jx, &mut jw);
+                for ic in 0..c.nxn {
+                    let ni = gather(ic, sx, f.nxn, &mut ix, &mut iw);
+                    let cn = 3 * (ic + c.nxn * (jc + c.nyn * kc));
+                    let (mut a, mut b, mut cc) = (0.0f64, 0.0f64, 0.0f64);
+                    for p in 0..nk {
+                        for q in 0..nj {
+                            for r in 0..ni {
+                                let fi = 3 * (ix[r] + f.nxn * (jx[q] + f.nyn * kx[p]));
+                                let (x, y, z) = (rf[fi], rf[fi + 1], rf[fi + 2]);
+                                if x == 0.0 && y == 0.0 && z == 0.0 {
+                                    continue;
+                                }
+                                let w = kw[p] * jw[q] * iw[r];
+                                a += w * x;
+                                b += w * y;
+                                cc += w * z;
+                            }
+                        }
+                    }
+                    // SAFETY: cn + 2 < c.dofs() ≤ rc.len(), and only this piece writes coarse plane kc
+                    unsafe {
+                        *o.at().add(cn) = if c.free[cn] != 0 { a } else { 0.0 };
+                        *o.at().add(cn + 1) = if c.free[cn + 1] != 0 { b } else { 0.0 };
+                        *o.at().add(cn + 2) = if c.free[cn + 2] != 0 { cc } else { 0.0 };
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Trilinear prolongation from coarse c to fine f, added into ef.
 pub fn prolong_add(f: &Level, c: &Level, ec: &[f64], ef: &mut [f64]) {
+    if threaded(f) {
+        let pieces = f.split.pieces();
+        assert!(ef.len() >= f.dofs());
+        let o = Out(ef.as_mut_ptr());
+        // each fine node takes its own sum: a run of node planes each
+        return pool::each(pieces, &|p| {
+            // SAFETY: only this piece writes these planes' dofs, all inside ef (asserted)
+            let ef = unsafe { std::slice::from_raw_parts_mut(o.at(), f.dofs()) };
+            prolong_planes(f, c, ec, ef, f.nzn * p / pieces, f.nzn * (p + 1) / pieces);
+        });
+    }
+    prolong_planes(f, c, ec, ef, 0, f.nzn);
+}
+
+fn prolong_planes(f: &Level, c: &Level, ec: &[f64], ef: &mut [f64], k0: usize, k1: usize) {
     let [sx, sy, sz] = c.shift;
     let (mut ix, mut iw, mut jx, mut jw, mut kx, mut kw) = ([0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2]);
-    for k in 0..f.nzn {
+    for k in k0..k1 {
         let nk = split(k, sz, &mut kx, &mut kw);
         for j in 0..f.nyn {
             let nj = split(j, sy, &mut jx, &mut jw);

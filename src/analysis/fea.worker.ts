@@ -1,23 +1,23 @@
 /// <reference lib="webworker" />
 // Runs structural analyses off the UI thread: plain arithmetic, and the finite element core in Rust as WebAssembly
-// fetched from Kerf's own files (src/analysis/fe/core.ts). No eval, no other network.
+// fetched from Kerf's own files (src/analysis/fe/core.ts), on threads of its own where the page allows
+// (fe/coreWorker.ts). No eval, no other network.
 
-import feUrl from "../geom/kerf_geom.wasm?url";
 import { FeaError, runStructural } from "./fe/structural";
 import { runConverged } from "./fe/convergence";
-import { compileCore, coreFor } from "./fe/core";
+import { coreLoader } from "./fe/coreWorker";
 import { useFeCore } from "./fe/solver";
 import type { FeaRequest, FeaResponse } from "./protocol";
 
 const post = (msg: FeaResponse, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
 
-// compiled once; each run has a core of its own, so what a big model took goes back when it ends
-const feModule = compileCore(feUrl);
+// loaded once; each run has a core of its own, so what a big model took goes back when it ends
+const core = coreLoader();
 
 self.onmessage = async (ev: MessageEvent<FeaRequest>) => {
   const { id, input } = ev.data;
   let last = 0;
-  useFeCore(coreFor(await feModule));
+  useFeCore(await core());
   try {
     const result = (input.converge ? runConverged : runStructural)(input, (stage, frac, info) => {
       const t = performance.now();

@@ -472,6 +472,8 @@ export interface StructuralResult {
     ms: { mesh: number; setup: number; solve: number; post: number; total: number };
     /** solved by the finite element core in Rust (WebAssembly), not the TypeScript */
     core?: boolean;
+    /** how many threads the core solved on, when more than one */
+    threads?: number;
   };
   maxDisp: Located;
   maxStress: Located & { nearBoundary: boolean; away: Located | null };
@@ -3255,7 +3257,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
       converged: stats.converged,
       history: stats.history,
       ms: { mesh: tMesh - t0, setup: tSetup - tMesh, solve: tSolve - tSetup, post: tEnd - tSolve, total: tEnd - t0 },
-      ...(H.fe ? { core: true } : {}),
+      ...(H.fe ? { core: true, ...(H.fe.threads > 1 ? { threads: H.fe.threads } : {}) } : {}),
     },
     maxDisp: { value: dMax, at: pos(iD) },
     maxStress: { value: iS >= 0 ? vm[iS] : 0, at: pos(iS), nearBoundary: iS >= 0 && !!nearBC[iS], away: iA >= 0 ? { value: vm[iA], at: pos(iA) } : null },

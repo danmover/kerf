@@ -8,4 +8,5 @@
 pub mod band;
 pub mod element;
 pub mod grid;
+pub mod pool;
 pub mod solve;

@@ -1,7 +1,7 @@
 // `Kerf --smoke-test` opens a template, waits for its geometry and checks,
 // prints what happened (and writes it to $KERF_SMOKE_OUT) and exits: 0 when
 // everything worked. CI runs it on the
-// packaged Windows app, which proves the protocol, security headers, workers,
+// packaged Windows app, which proves the protocol, security headers (and the isolation they give), workers,
 // OpenCASCADE and WebGL all work there, not just in a browser.
 
 import { app, type BrowserWindow } from "electron";
@@ -61,11 +61,13 @@ export function runSmokeTest(win: BrowserWindow) {
       const d = g && g.getExtension("WEBGL_debug_renderer_info");
       return g ? (d ? g.getParameter(d.UNMASKED_RENDERER_WEBGL) : g.getParameter(g.RENDERER)) : "no WebGL2";
     })()`);
+    // isolated from other sites' pages, as the headers ask: the finite element core's threads need it
+    const isolated = await js<boolean>("crossOriginIsolated");
     // let the viewport draw its first frames before the picture
     await sleep(5000);
     const shot = process.env.KERF_SMOKE_SHOT;
     if (shot) writeFileSync(shot, (await wc.capturePage()).toPNG());
-    return { ok: !/fail/i.test(topbar) && !errors.length, homeMs: home, checksMs: checks, topbar: topbar.slice(-80), gl, errors };
+    return { ok: !/fail/i.test(topbar) && !errors.length && isolated, homeMs: home, checksMs: checks, topbar: topbar.slice(-80), gl, isolated, errors };
   };
   const report = (r: { ok: boolean; [k: string]: unknown }) => {
     const line = JSON.stringify(r);
