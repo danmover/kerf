@@ -122,6 +122,13 @@ pub trait Real: Copy + Default + PartialEq + Send + Sync + 'static + std::ops::A
     fn kt(g: &Group) -> &[Self];
     /// the group's element matrix as mirror-symmetry blocks (Group::blocks), in this precision, if it has them
     fn blocks(g: &Group) -> Option<&[Self; 72]>;
+    /// ebe_part's work by the blocks m from element lo on, as far as it goes in explicit WebAssembly vectors (four
+    /// single-precision or two double-precision elements a vector); the first element it left. (Elsewhere none.)
+    ///
+    /// # Safety
+    /// As ebe_part's.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn blocks_simd(m: &[Self; 72], g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[Self], y: *mut Self, held: *mut Self) -> usize;
     /// t = K·u for one element, each row's sum taken left to right in this precision, each product rounded before it
     /// is added
     fn rows(kt: &[Self], u: &[Self; 24], t: &mut [Self; 24]);
@@ -146,6 +153,16 @@ impl Real for f64 {
         g.blocks.as_ref()
     }
     #[inline(always)]
+    unsafe fn blocks_simd(m: &[f64; 72], g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[f64], y: *mut f64, held: *mut f64) -> usize {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        return simd::blocks64(m, g, nxn, nxy, lo, mid, hi, x, y, held);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let _ = (m, g, nxn, nxy, mid, hi, x, y, held);
+            lo
+        }
+    }
+    #[inline(always)]
     fn rows(kt: &[f64], u: &[f64; 24], t: &mut [f64; 24]) {
         rows64(kt, u, t)
     }
@@ -168,6 +185,16 @@ impl Real for f32 {
     #[inline(always)]
     fn blocks(g: &Group) -> Option<&[f32; 72]> {
         g.blocks32.as_ref()
+    }
+    #[inline(always)]
+    unsafe fn blocks_simd(m: &[f32; 72], g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[f32], y: *mut f32, held: *mut f32) -> usize {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        return simd::blocks32(m, g, nxn, nxy, lo, mid, hi, x, y, held);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let _ = (m, g, nxn, nxy, mid, hi, x, y, held);
+            lo
+        }
     }
     #[inline(always)]
     fn rows(kt: &[f32], u: &[f32; 24], t: &mut [f32; 24]) {
@@ -414,8 +441,9 @@ pub fn make_level(nx: usize, ny: usize, nz: usize, dims: [f64; 3], nu: f64, dens
 /// it; then y adds stiff[e] (rounded to y's precision) times it, each step rounded to y's precision too.
 pub fn ebe<T: Real>(g: &Group, nxn: usize, nxy: usize, x: &[T], y: &mut [T]) {
     check::<T>(g, nxn, nxy, x.len().min(y.len()));
-    // SAFETY: checked just above
-    unsafe { ebe_part(g, nxn, nxy, 0, 0, g.act.len(), x, y.as_mut_ptr(), std::ptr::null_mut()) };
+    let n = x.len().min(y.len());
+    // SAFETY: checked just above (and x no longer than y, as the products' wide reads want)
+    unsafe { ebe_part(g, nxn, nxy, 0, 0, g.act.len(), &x[..n], y.as_mut_ptr(), std::ptr::null_mut()) };
 }
 
 /// Corner offsets in dofs for corner a = dx + 2dy + 4dz.
@@ -442,8 +470,14 @@ fn check<T: Real>(g: &Group, nxn: usize, nxy: usize, len: usize) {
 unsafe fn ebe_part<T: Real>(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[T], y: *mut T, held: *mut T) {
     match T::blocks(g) {
         // four single-precision elements side by side, or two double (a 128-bit vector's lanes)
-        Some(m) if std::mem::size_of::<T>() == 4 => ebe_blocks::<T, 4>(m, g, nxn, nxy, lo, mid, hi, x, y, held),
-        Some(m) => ebe_blocks::<T, 2>(m, g, nxn, nxy, lo, mid, hi, x, y, held),
+        Some(m) => {
+            let from = T::blocks_simd(m, g, nxn, nxy, lo, mid, hi, x, y, held);
+            if std::mem::size_of::<T>() == 4 {
+                ebe_blocks::<T, 4>(m, g, nxn, nxy, from, mid, hi, x, y, held, lo)
+            } else {
+                ebe_blocks::<T, 2>(m, g, nxn, nxy, from, mid, hi, x, y, held, lo)
+            }
+        }
         None => {
             let kt = &T::kt(g)[..576];
             ebe_with(g, nxn, nxy, lo, mid, hi, x, y, held, |u, t| T::rows(kt, u, t), lo)
@@ -453,15 +487,16 @@ unsafe fn ebe_part<T: Real>(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: u
 
 /// ebe_part by the blocks m, W elements at a time, each lane of the arithmetic one element's (the compiler makes the
 /// lanes vector lanes): every element's numbers come out as fac gives them, and each adds into y in element order, so
-/// y gets the same sums as one element at a time. The last few go one at a time.
+/// y gets the same sums as one element at a time. The last few go one at a time. From element `from` on (held counted
+/// from lo).
 ///
 /// # Safety
 /// As ebe_part's.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn ebe_blocks<T: Real, const W: usize>(m: &[T; 72], g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[T], y: *mut T, held: *mut T) {
+unsafe fn ebe_blocks<T: Real, const W: usize>(m: &[T; 72], g: &Group, nxn: usize, nxy: usize, from: usize, mid: usize, hi: usize, x: &[T], y: *mut T, held: *mut T, lo: usize) {
     let o = dof_offsets(nxn, nxy);
-    let mut q0 = lo;
+    let mut q0 = from;
     while q0 + W <= hi {
         let d: [usize; W] = std::array::from_fn(|e| 3 * *g.act.get_unchecked(q0 + e) as usize);
         let s: [T; W] = std::array::from_fn(|e| T::of(*g.stiff.get_unchecked(q0 + e)));
@@ -665,6 +700,190 @@ fn wht<T: Real>(v: &mut [T; 24]) {
                 }
             }
         }
+    }
+}
+
+/// The block products in explicit WebAssembly vectors, each lane one element's: the same steps as fac in the same
+/// order, so the same numbers, with the elements' displacements turned into lanes and back by shuffles (the
+/// compiler's own vectors of ebe_blocks did that one number at a time).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd {
+    use super::{dof_offsets, Group};
+    use core::arch::wasm32::*;
+
+    #[inline(always)]
+    fn wht32(v: &mut [v128; 24]) {
+        for h in [1, 2, 4] {
+            for a in 0..8 {
+                if a & h == 0 {
+                    for c in 0..3 {
+                        let (p, q) = (v[3 * a + c], v[3 * (a + h) + c]);
+                        v[3 * a + c] = f32x4_add(p, q);
+                        v[3 * (a + h) + c] = f32x4_sub(p, q);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn wht64(v: &mut [v128; 24]) {
+        for h in [1, 2, 4] {
+            for a in 0..8 {
+                if a & h == 0 {
+                    for c in 0..3 {
+                        let (p, q) = (v[3 * a + c], v[3 * (a + h) + c]);
+                        v[3 * a + c] = f64x2_add(p, q);
+                        v[3 * (a + h) + c] = f64x2_sub(p, q);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Four single-precision elements a vector. Each corner's three numbers are read four wide (one past them), so it
+    /// stops where that would leave x (x no longer than y); y takes three lanes back.
+    ///
+    /// # Safety
+    /// As ebe_part's.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn blocks32(m: &[f32; 72], g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[f32], y: *mut f32, held: *mut f32) -> usize {
+        let o = dof_offsets(nxn, nxy);
+        let mv: [v128; 72] = std::array::from_fn(|i| f32x4_splat(m[i]));
+        let xp = x.as_ptr();
+        let zero = f32x4_splat(0.0);
+        let mut q0 = lo;
+        while q0 + 4 <= hi {
+            let d: [usize; 4] = std::array::from_fn(|e| 3 * *g.act.get_unchecked(q0 + e) as usize);
+            // the elements go up through the grid, so the fourth's last corner is the furthest read
+            if d[3] + o[7] + 4 > x.len() {
+                break;
+            }
+            let st = g.stiff.get_unchecked(q0..q0 + 4);
+            let sv = f32x4(st[0] as f32, st[1] as f32, st[2] as f32, st[3] as f32);
+            let mut v = [zero; 24];
+            for a in 0..8 {
+                let r0 = v128_load(xp.add(d[0] + o[a]) as *const v128);
+                let r1 = v128_load(xp.add(d[1] + o[a]) as *const v128);
+                let r2 = v128_load(xp.add(d[2] + o[a]) as *const v128);
+                let r3 = v128_load(xp.add(d[3] + o[a]) as *const v128);
+                let t0 = i32x4_shuffle::<0, 4, 1, 5>(r0, r1);
+                let t1 = i32x4_shuffle::<0, 4, 1, 5>(r2, r3);
+                let t2 = i32x4_shuffle::<2, 6, 3, 7>(r0, r1);
+                let t3 = i32x4_shuffle::<2, 6, 3, 7>(r2, r3);
+                v[3 * a] = i32x4_shuffle::<0, 1, 4, 5>(t0, t1);
+                v[3 * a + 1] = i32x4_shuffle::<2, 3, 6, 7>(t0, t1);
+                v[3 * a + 2] = i32x4_shuffle::<0, 1, 4, 5>(t2, t3);
+            }
+            wht32(&mut v);
+            let mut t = [zero; 24];
+            for l in 0..8 {
+                let (g0, g1, g2) = (v[3 * (l ^ 1)], v[3 * (l ^ 2) + 1], v[3 * (l ^ 4) + 2]);
+                let b = &mv[9 * l..9 * l + 9];
+                t[3 * (l ^ 1)] = f32x4_add(f32x4_add(f32x4_mul(b[0], g0), f32x4_mul(b[1], g1)), f32x4_mul(b[2], g2));
+                t[3 * (l ^ 2) + 1] = f32x4_add(f32x4_add(f32x4_mul(b[3], g0), f32x4_mul(b[4], g1)), f32x4_mul(b[5], g2));
+                t[3 * (l ^ 4) + 2] = f32x4_add(f32x4_add(f32x4_mul(b[6], g0), f32x4_mul(b[7], g1)), f32x4_mul(b[8], g2));
+            }
+            wht32(&mut t);
+            // per corner, each element's (x, y, z, 0), times its stiffness
+            let mut c = [[zero; 4]; 8];
+            for a in 0..8 {
+                let (cx, cy, cz) = (f32x4_mul(sv, t[3 * a]), f32x4_mul(sv, t[3 * a + 1]), f32x4_mul(sv, t[3 * a + 2]));
+                let u0 = i32x4_shuffle::<0, 4, 1, 5>(cx, cy);
+                let u1 = i32x4_shuffle::<2, 6, 3, 7>(cx, cy);
+                let w0 = i32x4_shuffle::<0, 4, 1, 5>(cz, zero);
+                let w1 = i32x4_shuffle::<2, 6, 3, 7>(cz, zero);
+                c[a][0] = i32x4_shuffle::<0, 1, 4, 5>(u0, w0);
+                c[a][1] = i32x4_shuffle::<2, 3, 6, 7>(u0, w0);
+                c[a][2] = i32x4_shuffle::<0, 1, 4, 5>(u1, w1);
+                c[a][3] = i32x4_shuffle::<2, 3, 6, 7>(u1, w1);
+            }
+            // element by element, as ebe_with adds them
+            for e in 0..4 {
+                let q = q0 + e;
+                let first = if q < mid && !held.is_null() {
+                    let h = held.add(12 * (q - lo));
+                    for a in 0..4 {
+                        v128_store64_lane::<0>(c[a][e], h.add(3 * a) as *mut u64);
+                        v128_store32_lane::<2>(c[a][e], h.add(3 * a + 2) as *mut u32);
+                    }
+                    4
+                } else {
+                    0
+                };
+                for a in first..8 {
+                    let p = y.add(d[e] + o[a]);
+                    let r = f32x4_add(v128_load(p as *const v128), c[a][e]);
+                    v128_store64_lane::<0>(r, p as *mut u64);
+                    v128_store32_lane::<2>(r, p.add(2) as *mut u32);
+                }
+            }
+            q0 += 4;
+        }
+        q0
+    }
+
+    /// Two double-precision elements a vector.
+    ///
+    /// # Safety
+    /// As ebe_part's.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn blocks64(m: &[f64; 72], g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[f64], y: *mut f64, held: *mut f64) -> usize {
+        let o = dof_offsets(nxn, nxy);
+        let mv: [v128; 72] = std::array::from_fn(|i| f64x2_splat(m[i]));
+        let xp = x.as_ptr();
+        let zero = f64x2_splat(0.0);
+        let mut q0 = lo;
+        while q0 + 2 <= hi {
+            let d = [3 * *g.act.get_unchecked(q0) as usize, 3 * *g.act.get_unchecked(q0 + 1) as usize];
+            let sv = f64x2(*g.stiff.get_unchecked(q0), *g.stiff.get_unchecked(q0 + 1));
+            let mut v = [zero; 24];
+            for a in 0..8 {
+                let (p0, p1) = (xp.add(d[0] + o[a]), xp.add(d[1] + o[a]));
+                let (r0, r1) = (v128_load(p0 as *const v128), v128_load(p1 as *const v128));
+                v[3 * a] = i64x2_shuffle::<0, 2>(r0, r1);
+                v[3 * a + 1] = i64x2_shuffle::<1, 3>(r0, r1);
+                v[3 * a + 2] = f64x2(*p0.add(2), *p1.add(2));
+            }
+            wht64(&mut v);
+            let mut t = [zero; 24];
+            for l in 0..8 {
+                let (g0, g1, g2) = (v[3 * (l ^ 1)], v[3 * (l ^ 2) + 1], v[3 * (l ^ 4) + 2]);
+                let b = &mv[9 * l..9 * l + 9];
+                t[3 * (l ^ 1)] = f64x2_add(f64x2_add(f64x2_mul(b[0], g0), f64x2_mul(b[1], g1)), f64x2_mul(b[2], g2));
+                t[3 * (l ^ 2) + 1] = f64x2_add(f64x2_add(f64x2_mul(b[3], g0), f64x2_mul(b[4], g1)), f64x2_mul(b[5], g2));
+                t[3 * (l ^ 4) + 2] = f64x2_add(f64x2_add(f64x2_mul(b[6], g0), f64x2_mul(b[7], g1)), f64x2_mul(b[8], g2));
+            }
+            wht64(&mut t);
+            // per corner, each element's (x, y) and z, times its stiffness
+            let mut c = [[zero; 2]; 8];
+            let mut z = [[0.0f64; 2]; 8];
+            for a in 0..8 {
+                let (cx, cy, cz) = (f64x2_mul(sv, t[3 * a]), f64x2_mul(sv, t[3 * a + 1]), f64x2_mul(sv, t[3 * a + 2]));
+                c[a] = [i64x2_shuffle::<0, 2>(cx, cy), i64x2_shuffle::<1, 3>(cx, cy)];
+                z[a] = [f64x2_extract_lane::<0>(cz), f64x2_extract_lane::<1>(cz)];
+            }
+            for e in 0..2 {
+                let q = q0 + e;
+                let first = if q < mid && !held.is_null() {
+                    let h = held.add(12 * (q - lo));
+                    for a in 0..4 {
+                        v128_store(h.add(3 * a) as *mut v128, c[a][e]);
+                        *h.add(3 * a + 2) = z[a][e];
+                    }
+                    4
+                } else {
+                    0
+                };
+                for a in first..8 {
+                    let p = y.add(d[e] + o[a]);
+                    v128_store(p as *mut v128, f64x2_add(v128_load(p as *const v128), c[a][e]));
+                    *p.add(2) += z[a][e];
+                }
+            }
+            q0 += 2;
+        }
+        q0
     }
 }
 
