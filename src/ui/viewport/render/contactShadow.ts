@@ -124,7 +124,8 @@ export class ContactShadow {
    */
   private kept: { rt: THREE.WebGLRenderTarget; stamp: number; ok: boolean } | null = null;
   private lastStamp = NaN;
-  /** the moving parts, as the children of a scene of their own drawn with the heights' material (they stay where they hang) */
+  /** the moving parts, as the children of a scene of their own drawn with the heights' material (they stay where they
+   * hang), beside the scene's lights (see drawMoving) */
   private readonly movingRoot = new THREE.Scene();
   /** the model changed since the shadow was drawn */
   dirty = true;
@@ -236,7 +237,7 @@ export class ContactShadow {
     const steady = !!moving && stamp === this.lastStamp;
     this.lastStamp = moving ? stamp : NaN;
     const k = this.kept;
-    if (moving && k?.ok && k.stamp === stamp && copyTarget(r, k.rt, this.raw)) this.drawMoving(moving);
+    if (moving && k?.ok && k.stamp === stamp && copyTarget(r, k.rt, this.raw)) this.drawMoving(moving, scene);
     else {
       r.setRenderTarget(this.raw);
       r.setClearColor(0x000000, 0);
@@ -253,7 +254,7 @@ export class ContactShadow {
         this.kept ??= { rt: new THREE.WebGLRenderTarget(SIZE, SIZE, { type: THREE.UnsignedByteType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true }), stamp: NaN, ok: false };
         this.kept.ok = copyTarget(r, this.raw, this.kept.rt);
         this.kept.stamp = stamp;
-        this.drawMoving(moving);
+        this.drawMoving(moving, scene);
       } else r.render(scene, this.cam);
       scene.overrideMaterial = null;
     }
@@ -273,15 +274,22 @@ export class ContactShadow {
     this.dirty = false;
   }
 
-  /** the moving parts over the heights in the raw map, its depth kept (the camera's layers and clipping as set) */
-  private drawMoving(moving: THREE.Object3D[]) {
+  /**
+   * The moving parts over the heights in the raw map, its depth kept (the camera's layers and clipping as set), under
+   * the scene's lights: the shader a material is drawn with is the one for the lights it is drawn under, lit or not
+   * (see ShaderGate), so drawn under none the heights took a shader of their own, built at a drag's first move (the
+   * one shader built while dragging in the cloud's runs; on dan's PC a frame left out for it).
+   */
+  private drawMoving(moving: THREE.Object3D[], scene: THREE.Scene) {
     const r = this.r;
     r.setRenderTarget(this.raw);
-    this.movingRoot.children = moving;
+    const lights = scene.children.filter((c) => (c as THREE.Light).isLight);
+    this.movingRoot.children = [...lights, ...moving];
     try {
       r.render(this.movingRoot, this.cam);
     } finally {
-      this.movingRoot.children = [];
+      // (the lights stay: a draw met unbuilt has its shader built after the frame under the lights its root has then)
+      this.movingRoot.children = lights;
     }
   }
 

@@ -157,12 +157,117 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     out.phases[name] = { ...r, ...(await settle()) };
     await page.waitForTimeout(2500);
   };
-  // frames while something moves: how long between one and the next
-  const frames = async (name, move) => {
+  // frames while something moves: how long between one and the next (each frame's own time kept too, to line them up
+  // with the view's frames, and with `mark` marked in a trace as kerf-frame)
+  const frames = async (name, move, mark = false) => {
     await phase(name);
-    await page.evaluate(() => { const F = (window.__frames = { on: true, gaps: [] }); let last = performance.now(); const f = () => { const n = performance.now(); F.gaps.push(n - last); last = n; if (F.on) requestAnimationFrame(f); }; requestAnimationFrame(f); });
+    await page.evaluate((mark) => { const F = (window.__frames = { on: true, gaps: [], ts: [], mark }); let last = performance.now(); const f = (ts) => { const n = performance.now(); if (F.mark) console.timeStamp('kerf-frame'); F.gaps.push(n - last); F.ts.push(ts); last = n; if (F.on) requestAnimationFrame(f); }; requestAnimationFrame(f); }, mark);
     await move();
     out.phases[name] = await page.evaluate(() => { const F = window.__frames; F.on = false; const g = F.gaps.slice(1).sort((a, b) => a - b); const q = (p) => Math.round(g[Math.min(g.length - 1, Math.floor(g.length * p))] * 10) / 10; return { frames: g.length, medianMs: q(0.5), p95Ms: q(0.95), p99Ms: q(0.99), worstMs: q(1) }; });
+  };
+
+  // DRAGTRACE=1 (or names of the drags, 'move drag,turn drag'): a trace of the drag, for where its frames' time went
+  const dragTraces = new Set(process.env.DRAGTRACE === '1' ? ['move drag'] : (process.env.DRAGTRACE || '').split(',').map((s) => s.trim()).filter(Boolean));
+  /**
+   * A logged drag's frames lined up (see handles): each gap between frames with the view's frame it began with (what
+   * that drew, how long it took, the graphics card's time for its draws, all the callbacks of that frame), the
+   * pointer events the page handled before the frame that ended it, and the rest of the gap (the browser's own work,
+   * and waits for the card). The gaps over 8.4 ms (a frame at 120 Hz) beside the others, the gaps after the frames
+   * that drew a new pose of the dragged parts, and the 12 longest.
+   */
+  const byFrame = (d) => {
+    if (!d.log || !d.log.length) return { error: 'no frames logged' };
+    const recs = new Map(d.log.map((r) => [r.ts, r]));
+    const js = new Map(d.js);
+    const first = d.log[0].ts;
+    const last = d.log[d.log.length - 1].ts;
+    const rows = [];
+    for (let i = 1; i < d.gaps.length; i++) {
+      const t0 = d.ts[i - 1];
+      if (t0 < first || t0 > last) continue;
+      const b = recs.get(t0) ?? null;
+      const n = recs.get(d.ts[i]) ?? null;
+      const all = js.get(t0) ?? null;
+      const input = n ? n.input : 0;
+      rows.push({ gap: d.gaps[i], b, all, input, inputs: n ? n.inputs : 0, rest: d.gaps[i] - (all ?? 0) - input });
+    }
+    const r1 = (x) => (x == null ? null : Math.round(x * 10) / 10);
+    const at = (list, p) => { const g = list.filter((x) => x != null).sort((a, b) => a - b); return g.length ? r1(g[Math.min(g.length - 1, Math.floor(g.length * p))]) : null; };
+    const what = (b) => (b ? `${b.kind}${b.posed ? ' posed' : ''}${b.mask ? ' +mask' : ''}` : 'no view frame');
+    const sum = (list) => {
+      const before = {};
+      for (const x of list) before[what(x.b)] = (before[what(x.b)] ?? 0) + 1;
+      const m = (f) => ({ median: at(list.map(f), 0.5), p90: at(list.map(f), 0.9) });
+      return { frames: list.length, gapMs: m((x) => x.gap), before, workMs: m((x) => x.b?.work), modelMs: m((x) => x.b?.model), overlayMs: m((x) => x.b?.overlay), cardMs: m((x) => x.b?.gpu), callbacksMs: m((x) => x.all), inputMs: m((x) => x.input), restMs: m((x) => x.rest), modelDraws: m((x) => x.b?.draws?.[0]), otherDraws: m((x) => x.b?.draws?.[1]), overlayDraws: m((x) => x.b?.draws?.[2]) };
+    };
+    const slow = rows.filter((x) => x.gap > 8.4);
+    const posed = rows.filter((x) => x.b && x.b.posed && x.b.kind === 'first');
+    return {
+      cardTimer: d.gpuTimer,
+      frames: rows.length,
+      over8_4ms: slow.length,
+      slow: sum(slow),
+      others: sum(rows.filter((x) => x.gap <= 8.4)),
+      afterAPose: { over8_4ms: posed.filter((x) => x.gap > 8.4).length, ...sum(posed) },
+      slowest: rows.slice().sort((a, b) => b.gap - a.gap).slice(0, 12).map((x) => [r1(x.gap), what(x.b), r1(x.b?.work), r1(x.b?.model), r1(x.b?.overlay), r1(x.b?.other), r1(x.b?.gpu), r1(x.all), `${r1(x.input)} (${x.inputs})`, r1(x.rest), (x.b?.draws ?? []).join('/')]),
+    };
+  };
+  // a trace ended, its events read as they come (the whole trace is more than one string can hold)
+  const traceRead = async (t) => {
+    const done = new Promise((ok) => t.once('Tracing.tracingComplete', ok));
+    await t.send('Tracing.end');
+    const { stream } = await done;
+    const { events, read } = busyEvents();
+    for (;;) {
+      const c = await t.send('IO.read', { handle: stream, size: 1 << 22 });
+      read(c.base64Encoded ? Buffer.from(c.data, 'base64').toString() : c.data);
+      if (c.eof) break;
+    }
+    await t.send('IO.close', { handle: stream });
+    return events;
+  };
+  // every thread's busy time within the windows, a window: the six busiest (by name, process and thread)
+  const threadsBusy = (events, windows) => {
+    const names = new Map();
+    for (const e of events) if (e.ph === 'M' && e.name === 'thread_name') names.set(`${e.pid}:${e.tid}`, e.args?.name ?? '');
+    const w = windows.slice().sort((a, b) => a[0] - b[0]);
+    const spans = new Map();
+    for (const e of events) {
+      if (e.ph !== 'X' || !(e.dur > 0)) continue;
+      const a = e.ts;
+      const b = e.ts + e.dur;
+      let lo = 0;
+      let hi = w.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (w[mid][1] <= a) lo = mid + 1; else hi = mid; }
+      for (let i = lo; i < w.length && w[i][0] < b; i++) {
+        const k = `${e.pid}:${e.tid}`;
+        if (!spans.has(k)) spans.set(k, []);
+        spans.get(k).push([Math.max(a, w[i][0]), Math.min(b, w[i][1])]);
+      }
+    }
+    const union = (s) => {
+      s.sort((x, y) => x[0] - y[0]);
+      let total = 0, start = 0, end = -Infinity;
+      for (const [a, b] of s) { if (a > end) { if (end > start) total += end - start; start = a; end = b; } else if (b > end) end = b; }
+      if (end > start) total += end - start;
+      return total / 1000;
+    };
+    return Object.fromEntries([...spans].map(([k, s]) => [`${names.get(k) || 'thread'} ${k}`, +(union(s) / Math.max(1, w.length)).toFixed(2)]).sort((x, y) => y[1] - x[1]).slice(0, 6));
+  };
+  // a drag's trace: its frames as the page marked them (kerf-frame), where the main threads' time went in the gaps
+  // over 8.4 ms and in the others, a gap (busyOf), and the busiest threads of all
+  const framesTraced = (events) => {
+    const marks = events.filter((e) => e.name === 'TimeStamp' && e.args?.message === 'kerf-frame').map((e) => e.ts).sort((a, b) => a - b);
+    const slow = [];
+    const others = [];
+    for (let i = 1; i < marks.length; i++) ((marks[i] - marks[i - 1]) / 1000 > 8.4 ? slow : others).push([marks[i - 1], marks[i]]);
+    const of = (w) => {
+      if (!w.length) return null;
+      const b = busyOf(events, 0, w);
+      if (b.CrRendererMain) { delete b.CrRendererMain.styles; delete b.CrRendererMain.layouts; }
+      return { ...b, threads: threadsBusy(events, w) };
+    };
+    return { frames: Math.max(0, marks.length - 1), over8_4ms: slow.length, slow: of(slow), others: of(others) };
   };
 
   /**
@@ -178,7 +283,54 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     // the view's frames timed (the work in each, by phase), and the hover each one drew
     await page.evaluate(() => {
       const v = window.__kerfViewport;
-      const W = (window.__work = { by: {}, split: {}, cur: null, hover: null });
+      const W = (window.__work = { by: {}, split: {}, cur: null, hover: null, log: null });
+      // While a drag is logged (W.log), each of the view's frames: the frame's own time (the one every callback of the
+      // frame is given, to line it up with frames()), its work and what it drew, the graphics card's time for its
+      // draws (a timer query, read back a few frames later), and the pointer events the page handled since the frame
+      // before (from the first listener on the window to the last); and each frame's callbacks' time in all (the
+      // view's frame, the clash test's slice, the others), kept by the frame's time.
+      const R = (W.raf = { ts: -1, js: 0, byTs: [] });
+      const raf = window.requestAnimationFrame;
+      window.requestAnimationFrame = function (cb) {
+        return raf.call(window, (ts) => {
+          if (ts !== R.ts) { if (W.log) R.byTs.push([R.ts, R.js]); R.ts = ts; R.js = 0; }
+          const t = performance.now();
+          try { return cb(ts); } finally { R.js += performance.now() - t; }
+        });
+      };
+      const I = (W.input = { t0: 0, ms: 0, n: 0, ends: false });
+      for (const type of ['pointermove', 'pointerdown', 'pointerup']) window.addEventListener(type, () => { I.t0 = performance.now(); }, { capture: true });
+      // (the listener that ends one is added when a drag starts: after the handles' own, which come with the selection)
+      W.inputEnds = () => {
+        if (I.ends) return;
+        I.ends = true;
+        for (const type of ['pointermove', 'pointerdown', 'pointerup']) window.addEventListener(type, () => { if (I.t0) { I.ms += performance.now() - I.t0; I.n++; I.t0 = 0; } });
+      };
+      const gl = v.renderer.getContext();
+      const tq = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+      W.gpuTimer = !!tq;
+      const queued = [];
+      const pollGpu = () => {
+        if (!queued.length) return;
+        const disjoint = gl.getParameter(tq.GPU_DISJOINT_EXT);
+        while (queued.length) {
+          const [q, rec] = queued[0];
+          if (!disjoint && !gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE)) break;
+          rec.gpu = disjoint ? null : gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6;
+          gl.deleteQuery(q);
+          queued.shift();
+        }
+      };
+      W.pollGpu = () => tq && pollGpu();
+      // what a frame drew: a picture's first sample, a sample making it finer, the picture put on screen again
+      // without one (the overlay or the outlines changed), or nothing; and whether the outlines' mask was drawn
+      const pipe = v.pipe;
+      const sample = pipe.renderSample;
+      pipe.renderSample = function () { if (W.cur) W.cur.kind = this.samples === 0 ? 'first' : 'finer'; return sample.apply(this, arguments); };
+      const mask = v.renderMask;
+      v.renderMask = function () { if (W.cur) W.cur.mask = true; return mask.apply(this, arguments); };
+      const present = v.present;
+      v.present = function () { if (W.cur && W.cur.kind === 'none') W.cur.kind = 'shown'; return present.apply(this, arguments); };
       const own = v.frame;
       v.frame = function () {
         const a = performance.now();
@@ -188,11 +340,34 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
         if (H && shown !== H.known) { H.known = shown; H.cause = H.last; H.handlerOf = 0; }
         // (what the frame had waiting: a picture started again, rounded edges or finer meshes that came, or none)
         const why = this.changed ? 'changed' : this.edgesCame ? 'edges' : this.finerCame ? 'meshes' : this.pipe.samples === 0 ? 'new' : 'finer';
-        W.cur = { model: 0, overlay: 0, other: 0, overlayDraws: 0 };
+        W.cur = { model: 0, overlay: 0, other: 0, overlayDraws: 0, modelDraws: 0, otherDraws: 0, kind: 'none', mask: false };
+        const L = W.log;
+        let rec = null;
+        let q = null;
+        if (L) {
+          // (posed: nothing but the dragged parts' pose changed since the frame before)
+          rec = { ts: R.ts, work: 0, kind: 'none', posed: !!this.changed && !this.changedElse, mask: false, model: 0, overlay: 0, other: 0, input: I.ms, inputs: I.n, gpu: undefined };
+          I.ms = 0;
+          I.n = 0;
+          if (tq) {
+            pollGpu();
+            q = gl.createQuery();
+            gl.beginQuery(tq.TIME_ELAPSED_EXT, q);
+          }
+        }
         try {
           return own.call(this);
         } finally {
           const b = performance.now();
+          if (q) {
+            gl.endQuery(tq.TIME_ELAPSED_EXT);
+            queued.push([q, rec]);
+          }
+          if (rec) {
+            const c = W.cur;
+            Object.assign(rec, { work: b - a, kind: c.kind, mask: c.mask, model: c.model, overlay: c.overlay, other: c.other, draws: [c.modelDraws, c.otherDraws, c.overlayDraws] });
+            L.push(rec);
+          }
           (W.by[window.__m.phase] ??= []).push(b - a);
           (W.split[window.__m.phase] ??= []).push(W.cur);
           W.cur = null;
@@ -218,7 +393,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
         } finally {
           const k = scene === v.overlay ? 'overlay' : scene === v.scene ? 'model' : 'other';
           c[k] += performance.now() - t;
-          if (k === 'overlay') c.overlayDraws += this.info.render.calls;
+          c[`${k}Draws`] += this.info.render.calls;
         }
       };
     });
@@ -283,7 +458,17 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     await page.waitForTimeout(1500);
 
     // 2. a part near the middle of the view picked: its move arrows and turn rings
-    const part = await page.evaluate(([x, y]) => window.__kerfViewport.rayHit(x, y)?.object.userData.partId ?? null, [view.x + view.w / 2, view.y + view.h / 2]);
+    // (the part at the middle, or where there is none, the nearest found going out from it: the robot dog has one
+    // there, the arm not)
+    const part = await page.evaluate(([x, y]) => {
+      const v = window.__kerfViewport;
+      for (let k = 0; k <= 40; k++)
+        for (const [dx, dy] of k ? [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]] : [[0, 0]]) {
+          const id = v.rayHit(x + dx * k * 8, y + dy * k * 8)?.object.userData.partId ?? null;
+          if (id) return id;
+        }
+      return null;
+    }, [view.x + view.w / 2, view.y + view.h / 2]);
     if (!part) { out.phases['move drag'] = { error: 'no part at the middle of the view' }; return; }
     // picking it, and what follows (its handles made and shown) has a phase of its own
     await phase('select');
@@ -343,6 +528,10 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
         let during = null;
         let work = null;
         let drawing = null;
+        // each frame of the drag logged (see the view's frame above), and with DRAGTRACE a trace of it
+        await page.evaluate(() => { const W = window.__work; W.inputEnds(); W.raf.byTs = []; W.log = []; });
+        const trace = dragTraces.has(name) ? (cdp ??= await ctx.newCDPSession(page)) : null;
+        if (trace) await trace.send('Tracing.start', { traceConfig: { includedCategories: ['-*', 'toplevel', 'devtools.timeline', 'disabled-by-default-devtools.timeline', 'gpu', 'viz'], recordMode: 'recordAsMuchAsPossible' }, transferMode: 'ReturnAsStream' });
         await frames(name, async () => {
           await page.mouse.down();
           for (let i = 1; i <= (few || 240); i++) {
@@ -356,6 +545,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
             }
             await page.waitForTimeout(8);
           }
+          // (the log and the trace's frames end here, before letting go)
+          await page.evaluate(() => { const W = window.__work; W.logged = W.log; W.log = null; window.__frames.mark = false; });
           during = await page.evaluate(() => ({ sources: window.__drag.sources, models: window.__drag.models }));
           work = await workIn(name);
           drawing = await drawingIn(name);
@@ -363,7 +554,10 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
           // stops are listed under it; no comma in its name, so CPUPROFILE can name it)
           await phase(`${name} let go`);
           await page.mouse.up();
-        });
+        }, !!trace);
+        const logged = await page.evaluate(() => { const F = window.__frames, W = window.__work; W.pollGpu(); return { gaps: F.gaps, ts: F.ts, log: W.logged, js: W.raf.byTs, gpuTimer: W.gpuTimer }; });
+        const each = byFrame(logged);
+        const traced = trace ? framesTraced(await traceRead(trace)) : undefined;
         // (the edit's build and checks start a moment after the drag is let go)
         await page.waitForTimeout(500);
         const after = await settle();
@@ -375,6 +569,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
           drawing,
           whileDragging: { textChanges: during.sources - d0.sources, modelChanges: during.models - d0.models },
           afterLettingGo: { textChanges: d1.sources - during.sources, modelChanges: d1.models - during.models, checkedAfterMs: after.checkedAfterMs },
+          byFrame: each,
+          traced,
         };
         await page.waitForTimeout(2500);
         return;
@@ -530,7 +726,16 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const line = (k) => p[k] && p[k].timings ? `${k}: checks ${Math.round(p[k].timings.checksMs)} ms, build ${Math.round(p[k].timings.buildMs)} ms, read ${Math.round(p[k].timings.evalMs)} ms; checked ${p[k].checkedAfterMs} ms after, all settled ${p[k].refinedAfterMs} ms after; counts ${JSON.stringify(p[k].counts)}${p[k].timings.checkSteps ? `; the checks' time by step (kernel, of it the kernel's own work, making checks, fits, holds, report): ${['kernel', 'kernelOwn', 'process', 'fits', 'holds', 'report'].map((x) => Math.round(p[k].timings.checkSteps[x] ?? 0)).join(', ')} ms` : ''}` : `${k}: ${JSON.stringify(p[k])}`;
   console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}${out.floorGloss ? '' : ', no floor mirror (GLOSS=0)'}`);
   for (const k of ['open', 'edit one part', 'edit it back', 'edit 14 parts']) if (p[k]) console.log(line(k));
-  for (const k of ['orbit', 'section orbit', 'orbit during checks', 'hover', 'move drag', 'turn drag']) if (p[k]) console.log(`${k}: ${JSON.stringify(p[k])}`);
+  for (const k of ['orbit', 'section orbit', 'orbit during checks', 'hover', 'move drag', 'turn drag']) if (p[k]) { const { byFrame: _f, traced: _t, ...rest } = p[k]; console.log(`${k}: ${JSON.stringify(rest)}`); }
+  for (const k of ['move drag', 'turn drag']) {
+    const f = p[k]?.byFrame;
+    if (f && !f.error) {
+      const { slowest, ...rest } = f;
+      console.log(`${k}, frame by frame (gaps over 8.4 ms beside the others; "before": what the view's frame that began each gap drew): ${JSON.stringify(rest)}`);
+      console.log(`${k}, the 12 longest gaps (ms; the frame that began it: what it drew, its work, model, overlay, other ms, the card's ms; all callbacks of that frame ms; pointer events handled in the gap ms (how many); the rest of the gap ms; that frame's draws of the model, other passes and the overlay): ${JSON.stringify(slowest)}`);
+    } else if (f) console.log(`${k}, frame by frame: ${f.error}`);
+    if (p[k]?.traced) console.log(`${k}, traced (ms a gap, of the gaps over 8.4 ms and of the others): ${JSON.stringify(p[k].traced)}`);
+  }
   const tv = p.orbit?.view;
   if (tv) {
     const yes = (x) => (x ? 'yes' : 'no');

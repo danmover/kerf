@@ -58,6 +58,65 @@ describe("the floor's mirror image", () => {
     expect(m.uniforms.tMirror.value).toBe(half.texture);
   });
 
+  it("draws a few dragged parts over the image of the rest kept, once the rest has stood still a frame", () => {
+    // (enough of WebGL 2 for a copy of one target into another: copyTarget)
+    const g = globalThis as unknown as { WebGL2RenderingContext?: unknown };
+    const had = g.WebGL2RenderingContext;
+    class GL2 {}
+    g.WebGL2RenderingContext = GL2;
+    try {
+      const { r, drawn } = fakeRenderer();
+      const copies: number[] = [];
+      const gl = Object.assign(Object.create(GL2.prototype), { READ_FRAMEBUFFER: 1, DRAW_FRAMEBUFFER: 2, COLOR_BUFFER_BIT: 4, DEPTH_BUFFER_BIT: 8, NEAREST: 9, blitFramebuffer: () => copies.push(drawn.length) });
+      Object.assign(r, { getContext: () => gl, properties: { get: () => ({ __webglFramebuffer: {} }) }, state: { bindFramebuffer: () => {}, setScissorTest: () => {} } });
+      const part = new THREE.Group();
+      const seen: boolean[] = [];
+      const own = r.render.bind(r);
+      r.render = ((s: THREE.Scene, c: THREE.Camera) => {
+        seen.push(part.visible);
+        own(s, c);
+      }) as typeof r.render;
+      const moved: number[] = [];
+      const dragged = (stamp: number, lit = 0) => ({ groups: [part], stamp, lit, draw: () => moved.push(drawn.length) });
+      const m = new FloorMirror(r);
+      // the first frame of the drag: drawn whole, into an image without multisampling (one kept is copied back)
+      m.render(scene, camera, 0, 1, 400, 300, false, dragged(7));
+      const img = drawn[0]!;
+      expect([img.width, img.height, img.samples]).toEqual([200, 150, 0]);
+      expect(m.uniforms.tMirror.value).toBe(img.texture);
+      expect([seen, moved, copies]).toEqual([[true], [], []]);
+      // the next: the rest drawn without the part and kept, the part drawn over it
+      m.render(scene, camera, 0, 1, 400, 300, false, dragged(7));
+      expect([seen, moved, copies]).toEqual([[true, false], [2], [2]]);
+      expect(part.visible).toBe(true);
+      // and after: the rest put back from the image kept, the part drawn over it, nothing else drawn
+      m.render(scene, camera, 0, 1, 400, 300, false, dragged(7));
+      m.render(scene, camera, 0, 1, 400, 300, false, dragged(7));
+      expect([seen.length, moved, copies]).toEqual([2, [2, 2, 2], [2, 2, 2]]);
+      // the rest changed (another stamp), or they are lit anew (the sky map drawn): drawn whole, then kept again
+      m.render(scene, camera, 0, 1, 400, 300, false, dragged(8));
+      expect([seen.slice(2), moved.length]).toEqual([[true], 3]);
+      m.render(scene, camera, 0, 1, 400, 300, false, dragged(8, 1));
+      expect([seen.slice(2), moved.length]).toEqual([[true, false], 4]);
+      // the view moved: the image kept is of another view
+      camera.position.x += 10;
+      camera.updateMatrixWorld();
+      m.render(scene, camera, 0, 1, 400, 300, false, dragged(8, 1));
+      expect(seen.slice(2)).toEqual([true, false, false]);
+      // forgotten (other parts dragged): drawn whole first
+      m.forget();
+      m.render(scene, camera, 0, 1, 400, 300, false, dragged(8, 1));
+      expect(seen.slice(5)).toEqual([true]);
+      // the drag over: the multisampled half-size image as before
+      m.render(scene, camera, 0, 1, 400, 300);
+      expect(drawn[drawn.length - 1]!.samples).toBe(2);
+      expect(m.uniforms.tMirror.value).toBe(drawn[drawn.length - 1]!.texture);
+      m.release();
+    } finally {
+      g.WebGL2RenderingContext = had;
+    }
+  });
+
   it("frees both images when the floor stops mirroring", () => {
     const { r } = fakeRenderer();
     const m = new FloorMirror(r);

@@ -675,8 +675,13 @@ export class SceneController {
   private outlinesAt = 0;
   /** the selection's mask is being drawn: a hovered part draws itself, not with its copies (syncBatches) */
   private masking = false;
-  /** what a pass of the selection's mask draws, put in it for the pass and placed already (see maskList) */
+  /** the scene's lights, and for a pass of the selection's mask what it draws, placed already (see maskList) */
   private maskScene = Object.assign(new THREE.Scene(), { matrixAutoUpdate: false, matrixWorldAutoUpdate: false });
+  /** the scene's lights, and while the dragged parts are drawn alone over a kept image of the rest, those parts
+   * (placed already; see mirrorMoving) */
+  private movingScene = Object.assign(new THREE.Scene(), { matrixAutoUpdate: false, matrixWorldAutoUpdate: false });
+  /** counts each sky map drawn: what the parts are lit with changed (the floor's mirror image kept of them is old) */
+  private skyDrawn = 0;
   private changeDepth: ChangeDepth | null = null;
   /** where the camera is drawing back to, to keep a design's arriving parts in view (see growView) */
   private growTo: { pos: THREE.Vector3; target: THREE.Vector3; at: number } | null = null;
@@ -1675,6 +1680,7 @@ export class SceneController {
       const shadowsOld = [this.key, ...this.casters].some((l) => l.visible && (!l.shadow.map || l.userData.shadowStamp !== this.shadowStamp));
       const heights = this.sky.dirty;
       this.sky.render(this.scene, L_OPAQUE, this.sectionAnim.on ? [this.sectionPlane] : [], SCREEN_AO.amount, !shadowsOld);
+      this.skyDrawn++;
       if (heights) {
         this.skyAt = performance.now();
         if (cam === this.camera) this.skyOwed = false;
@@ -1726,15 +1732,20 @@ export class SceneController {
    * the rest with these over it (StillShadows). Null: drawn whole.
    */
   private stillMoving(): THREE.Object3D[] | null {
+    return this.stillMovingParts()?.map((o) => o.group) ?? null;
+  }
+
+  /** the parts whose groups stillMoving gives */
+  private stillMovingParts(): PartObj[] | null {
     const pose = this.pose;
     if (!pose || pose.size > POSED_ALONE || this.sampleNow !== 0 || this.filming || this.ghosts.length || this.ropes) return null;
-    const out: THREE.Object3D[] = [];
+    const out: PartObj[] = [];
     for (const id of pose.keys()) {
       const o = this.parts.get(id);
       if (!o || o.removing || !o.group.visible) continue;
       // drawn with its copies, it would be in their map
       if (o.batched) return null;
-      out.push(o.group);
+      out.push(o);
     }
     return out.length ? out : null;
   }
@@ -1781,7 +1792,9 @@ export class SceneController {
       this.mirrorPx = (0.5 * heightPx) / (2 * d * Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2));
     }
     try {
-      this.mirror.render(this.scene, cam, this.floorZ, L_OPAQUE, width, heightPx, full);
+      // (a frame that moves a few dragged parts draws them over the image of the rest kept: see FloorMirror.render)
+      const dragged = !full && cam === this.camera ? this.stillMovingParts() : null;
+      this.mirror.render(this.scene, cam, this.floorZ, L_OPAQUE, width, heightPx, full, dragged && { groups: dragged.map((o) => o.group), stamp: this.stillStamp, lit: this.skyDrawn, draw: (c) => this.mirrorMoving(dragged, c) });
       // a turning view's frame takes no picture from before where the mirror shows a part (see the pipeline's TAA)
       this.pipe.mirror.tex = this.mirror.uniforms.tMirror.value;
       this.pipe.mirror.vp.copy(this.mirror.uniforms.uMirrorVP.value);
@@ -1790,6 +1803,33 @@ export class SceneController {
     } finally {
       this.mirroring = false;
       this.mirrorPx = 0;
+    }
+  }
+
+  /**
+   * The dragged parts (their groups) alone in the floor's mirror image, as the scene's own draw of it has them, over
+   * the image of the rest kept (FloorMirror.render): under the scene's lights and surroundings, with the lamps' gloss
+   * the scene's draws take, and without what the mirror image leaves out (hideFromMirror).
+   */
+  private mirrorMoving(parts: PartObj[], cam: THREE.Camera) {
+    const ms = this.movingScene;
+    const lights = this.scene.children.filter((c) => (c as THREE.Light).isLight);
+    ms.environment = this.scene.environment;
+    ms.fog = this.scene.fog;
+    const limit = this.mirrorLimit();
+    for (const o of parts) {
+      if (o.decor) this.hideNow(o.decor.d.object);
+      if ((o.mesh.geometry.boundingSphere?.radius ?? Infinity) < limit) this.hideNow(o.mesh);
+    }
+    ms.children = [...lights, ...parts.map((o) => o.group)];
+    LAMP_GLOSS.value.copy(this.lampGloss);
+    try {
+      this.renderer.render(ms, cam);
+    } finally {
+      // (the lights stay: a draw met unbuilt has its shader built after the frame under the lights its scene has then)
+      ms.children = lights;
+      LAMP_GLOSS.value.set(1, 1, 1, 1);
+      this.showHidden();
     }
   }
 
@@ -2800,8 +2840,7 @@ export class SceneController {
    * there; while the view moves, also what its half-size image would show under MIRROR_MOVING_PX across (mirrorPx).
    */
   private hideFromMirror() {
-    let limit = this.bounds.isEmpty() ? 0 : this.bounds.getSize(this.mirrorSize).length() * 0.5 * MIRROR_SMALL;
-    if (this.mirrorPx > 0) limit = Math.max(limit, (0.5 * MIRROR_MOVING_PX) / this.mirrorPx);
+    const limit = this.mirrorLimit();
     const small = (g: THREE.BufferGeometry) => (g.boundingSphere?.radius ?? Infinity) < limit;
     for (const o of this.parts.values()) {
       if (o.decor) this.hideNow(o.decor.d.object);
@@ -2809,6 +2848,11 @@ export class SceneController {
     }
     for (const e of this.batches.values()) if (e.b.count && small(e.b.mesh.geometry)) this.hideNow(e.b.mesh);
     for (const m of this.decorTogether.meshes) this.hideNow(m);
+  }
+  /** the size under which a part is left out of the floor's mirror image (its bounding sphere's radius) */
+  private mirrorLimit(): number {
+    const limit = this.bounds.isEmpty() ? 0 : this.bounds.getSize(this.mirrorSize).length() * 0.5 * MIRROR_SMALL;
+    return this.mirrorPx > 0 ? Math.max(limit, (0.5 * MIRROR_MOVING_PX) / this.mirrorPx) : limit;
   }
   private readonly mirrorSize = new THREE.Vector3();
   /** while a moving view's mirror image is drawn: its pixels to a unit of length at the model, else 0 (hideFromMirror) */
@@ -3550,6 +3594,7 @@ export class SceneController {
       this.batchesDirty = true;
       this.still.forget();
       this.contact.forget();
+      this.mirror.forget();
     }
     const was = this.pose;
     this.pose = offsets;
@@ -4944,6 +4989,13 @@ export class SceneController {
       this.draw(now, dt);
     } finally {
       partial = this.pipe.frameDrawn();
+      // the images kept of the still parts drawn in it (their shadows, their heights for the floor, their mirror
+      // image) may lack what it left out: none is drawn over again (see StillShadows.render)
+      if (partial) {
+        this.still.forget();
+        this.contact.forget();
+        this.mirror.forget();
+      }
     }
     return !partial;
   }
@@ -5361,6 +5413,10 @@ export class SceneController {
       const ms = this.maskScene;
       const lights = this.scene.children.filter((c) => (c as THREE.Light).isLight);
       ms.environment = this.scene.environment;
+      // The lights stay in it between passes: a draw met unbuilt has its shader built after the frame under the lights
+      // the scene has then (ShaderGate.handMet). Left empty, it built one for no lights, and the draw after it stopped
+      // to build the right one (round s45: the first selection and hover passes of a drag, on dan's PC).
+      ms.children = lights;
       // one pass of the mask over these parts, what they have on its layer: the selection (red in front, blue
       // behind), the hover (green) or the hover before (alpha)
       const pass = (objs: PartObj[], layer: number, kind: "sel" | "hover" | "before", amt = 1) => {
@@ -5387,7 +5443,7 @@ export class SceneController {
           m.depthFunc = THREE.GreaterDepth;
           r.render(ms, cam);
         } finally {
-          ms.children = [];
+          ms.children = lights;
         }
       };
       // parts on their own in a pass: each on the fading layer for it

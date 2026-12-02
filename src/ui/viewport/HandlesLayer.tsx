@@ -64,6 +64,12 @@ interface Pivot {
 /** Whether the handles show, what the selection turns about, and whether a handle is being dragged (the bar beside
  * the selection steps aside meanwhile). */
 export const useHandles = create<{ on: boolean; pivot: Pivot | null; dragging: boolean }>(() => ({ on: true, pivot: null, dragging: false }));
+/**
+ * What a drag says as it goes (its value, what it caught, the steps), shown by the handle: a store of its own (one for
+ * each view's handles), so a move of a drag draws that one pill again, not the whole layer of handles.
+ */
+const saidStore = () => create<{ text: string | null }>(() => ({ text: null }));
+type SaidStore = ReturnType<typeof saidStore>;
 export const toggleHandles = (on = !useHandles.getState().on) => useHandles.setState({ on });
 
 const AXES = ["X", "Y", "Z"] as const;
@@ -72,6 +78,15 @@ const PREVIEW = "handle";
 const mm = (v: number) => `${fmtNum(v, 2)} mm`;
 const signed = (v: number, d = 2) => `${v >= 0 ? "+" : "−"}${fmtNum(Math.abs(v), d)}`;
 const v3 = (v: THREE.Vector3): Vec3 => [Math.round(v.x * 1000) / 1000, Math.round(v.y * 1000) / 1000, Math.round(v.z * 1000) / 1000];
+/** a pill at its handle's tip on the page, or hidden where that is off the view */
+const placePill = (el: HTMLDivElement, p: Anchor | undefined) => {
+  if (!p || !p.on) {
+    el.style.visibility = "hidden";
+    return;
+  }
+  el.style.visibility = "visible";
+  el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px) translate(-50%, -50%)`;
+};
 /**
  * How much of a frame the live clash test may take: what is left of CLASH_FRAME_SHARE of a frame from its start once
  * the pointer's move and the view's drawing are done (they go first), up to CLASH_MAX_MS; a frame with less than
@@ -261,7 +276,8 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
   const toolOpen = useModelTool((s) => !!s.tool);
   const markup = useMarkup((s) => s.on);
   const [pills, setPills] = useState<{ id: string; text: string; cls: string; tip?: string }[]>([]);
-  const [live, setLive] = useState<string | null>(null);
+  const [said] = useState(saidStore);
+  const live = said((s) => s.text !== null);
   const [edit, setEdit] = useState<{ id: string; text: string; x: number; y: number; label: string } | null>(null);
   const overlay = useRef<HandleOverlay | null>(null);
   const pillEls = useRef(new Map<string, HTMLDivElement>());
@@ -279,15 +295,7 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
     const o = new HandleOverlay({ camera: scene.camera, canvas: scene.renderer.domElement, invalidate: () => scene.invalidate() });
     o.onAnchors = (a) => {
       anchors.current = a;
-      for (const [id, el] of pillEls.current) {
-        const p = a.get(id);
-        if (!p || !p.on) {
-          el.style.visibility = "hidden";
-          continue;
-        }
-        el.style.visibility = "visible";
-        el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px) translate(-50%, -50%)`;
-      }
+      for (const [id, el] of pillEls.current) placePill(el, a.get(id));
     };
     o.onHover = (id) => {
       const c = scene.renderer.domElement;
@@ -486,7 +494,7 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
     };
 
     const say = (text: string | null) => {
-      setLive(text);
+      said.setState({ text });
     };
 
     // ----- the motion a move or turn drag shows, as one matrix in the world -----
@@ -1058,8 +1066,12 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
           <div
             key={p.id}
             ref={(el) => {
-              if (el) pillEls.current.set(p.id, el);
-              else pillEls.current.delete(p.id);
+              // (placed at once: the overlay places the pills again only when their handles move, see placeAnchors)
+              if (el) {
+                pillEls.current.set(p.id, el);
+                const a = anchors.current.get(p.id);
+                if (a) placePill(el, a);
+              } else pillEls.current.delete(p.id);
             }}
             className={`hd-pill ${p.cls}`}
             style={{ visibility: "hidden" }}
@@ -1076,7 +1088,7 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
           </div>
         ))}
       </div>
-      {live && <LivePill text={live} overlay={overlay.current} />}
+      {live && <Said said={said} overlay={overlay.current} />}
       {edit && (
         <label className="hd-edit-box" style={{ left: edit.x, top: edit.y }}>
           <span>{edit.label}</span>
@@ -1102,6 +1114,12 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
 }
 
 /** The value of the drag going on, beside the pointer's handle. */
+/** the drag's words (saidStore) in their pill */
+function Said({ said, overlay }: { said: SaidStore; overlay: HandleOverlay | null }) {
+  const text = said((s) => s.text);
+  return text === null ? null : <LivePill text={text} overlay={overlay} />;
+}
+
 export function LivePill({ text, overlay }: { text: string; overlay: HandleOverlay | null }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {

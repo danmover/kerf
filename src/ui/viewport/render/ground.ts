@@ -10,6 +10,7 @@
 import * as THREE from "three";
 import { FLOOR_STENCIL } from "./partShader";
 import { SKY_PARS, skyUniforms } from "./skyMap";
+import { copyTarget } from "./stillShadows";
 import type { GroundLook } from "./studio";
 
 /**
@@ -89,6 +90,21 @@ vec4 kMirror(vec3 world, float blur) {
   return s;
 }`;
 
+/**
+ * A few parts dragged, for the mirror image of a frame that moves them: drawn alone over the image of the rest, kept
+ * as it was while nothing else changes (FloorMirror.render).
+ */
+export interface MirrorDragged {
+  /** the dragged parts' groups (all of them shown): left out of the image kept of the rest */
+  groups: THREE.Object3D[];
+  /** the scene's stamp of the parts that stand still, and of how they are lit (the sky map drawn): the image kept is
+   * of the rest as they were at these */
+  stamp: number;
+  lit: number;
+  /** draws the dragged parts alone, as the scene's draw has them, with `camera` into the target set, over what it holds */
+  draw(camera: THREE.Camera): void;
+}
+
 /** Draws the parts mirrored in the floor, for the floors to show. */
 export class FloorMirror {
   readonly uniforms: MirrorUniforms = { tMirror: { value: null }, uMirrorVP: { value: new THREE.Matrix4() }, uMirror: { value: new THREE.Vector2() } };
@@ -96,6 +112,15 @@ export class FloorMirror {
   /** the same at the view's full size, for a view standing still: drawn once, so without multisampling (the floor's
    * taps smooth its edges) */
   private rtFull: THREE.WebGLRenderTarget | null = null;
+  /**
+   * While a few parts are dragged: the half-size image they are drawn into (without multisampling: an image kept is
+   * put back by a copy, which a multisampled one cannot take; the floor's taps smooth its edges), and that image of
+   * the rest kept, with what it is of. The parts' mirror image was a third of a dragged frame's drawing on dan's PC
+   * (round s45, the robot dog): drawn whole at every move, of every part.
+   */
+  private drag: { rt: THREE.WebGLRenderTarget; kept: THREE.WebGLRenderTarget; ok: boolean; stamp: number; lit: number; view: THREE.Matrix4; proj: THREE.Matrix4 } | null = null;
+  /** the stamp of the still parts the last image was drawn at, while parts were dragged (NaN otherwise) */
+  private lastStamp = NaN;
   private cam = new THREE.PerspectiveCamera();
   private bias = new THREE.Matrix4().set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
   /** the floor showed the mirror image when last drawn */
@@ -105,16 +130,36 @@ export class FloorMirror {
 
   constructor(private r: THREE.WebGLRenderer) {}
 
-  /** Draw the parts on `layer` as the floor at height `z` mirrors them for `camera`, at half the view's size (`full`: at its full size). */
-  render(scene: THREE.Scene, camera: THREE.PerspectiveCamera, z: number, layer: number, width: number, height: number, full = false) {
+  /**
+   * Draw the parts on `layer` as the floor at height `z` mirrors them for `camera`, at half the view's size (`full`: at
+   * its full size). `dragged`: a frame that moves a few parts, at half size: they are drawn over the image of the rest
+   * kept, of the still parts as they were at its stamp; with none kept, the rest are drawn and kept once they have
+   * stood still a frame, then those parts over them.
+   */
+  render(scene: THREE.Scene, camera: THREE.PerspectiveCamera, z: number, layer: number, width: number, height: number, full = false, dragged: MirrorDragged | null = null) {
     const w = Math.max(1, Math.round(full ? width : width / 2));
     const h = Math.max(1, Math.round(full ? height : height / 2));
-    let rt = full ? this.rtFull : this.rt;
+    const drag = full ? null : dragged;
+    const steady = !!drag && drag.stamp === this.lastStamp;
+    this.lastStamp = drag ? drag.stamp : NaN;
+    let rt = full ? this.rtFull : drag ? (this.drag?.rt ?? null) : this.rt;
     if (!rt) {
-      rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: full ? 0 : 2, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
-      if (full) this.rtFull = rt;
-      else this.rt = rt;
-    } else if (rt.width !== w || rt.height !== h) rt.setSize(w, h);
+      if (drag) {
+        const made = () => new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: 0, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: true });
+        this.drag = { rt: made(), kept: made(), ok: false, stamp: NaN, lit: NaN, view: new THREE.Matrix4(), proj: new THREE.Matrix4() };
+        rt = this.drag.rt;
+      } else {
+        rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: full ? 0 : 2, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+        if (full) this.rtFull = rt;
+        else this.rt = rt;
+      }
+    } else if (rt.width !== w || rt.height !== h) {
+      rt.setSize(w, h);
+      if (drag && this.drag) {
+        this.drag.kept.setSize(w, h);
+        this.drag.ok = false;
+      }
+    }
     this.uniforms.tMirror.value = rt.texture;
     this.full = full;
     const cam = this.cam;
@@ -142,16 +187,52 @@ export class FloorMirror {
     r.shadowMap.autoUpdate = false;
     r.autoClear = false;
     scene.background = null;
-    r.setRenderTarget(rt);
-    r.setClearColor(0x000000, 0);
-    r.clear(true, true, false);
-    r.render(scene, cam);
-    scene.background = prevBg;
-    r.setRenderTarget(prevTarget);
-    r.setClearColor(prevColor, prevAlpha);
-    r.autoClear = prevAuto;
-    r.shadowMap.autoUpdate = prevShadow;
+    try {
+      const d = drag ? this.drag : null;
+      const fresh = !!d && d.ok && d.stamp === drag!.stamp && d.lit === drag!.lit && d.view.equals(cam.matrixWorld) && d.proj.equals(cam.projectionMatrix);
+      if (fresh) {
+        // (the scene's matrices brought up to date as its own draw would: the moving parts' new places among them)
+        scene.updateMatrixWorld();
+      }
+      if (fresh && copyTarget(r, d!.kept, rt)) drag!.draw(cam);
+      else {
+        r.setRenderTarget(rt);
+        r.setClearColor(0x000000, 0);
+        r.clear(true, true, false);
+        if (d && steady) {
+          // the rest, kept, then the dragged parts over them
+          for (const g of drag!.groups) g.visible = false;
+          try {
+            r.render(scene, cam);
+          } finally {
+            for (const g of drag!.groups) g.visible = true;
+          }
+          d.ok = copyTarget(r, rt, d.kept);
+          d.stamp = drag!.stamp;
+          d.lit = drag!.lit;
+          d.view.copy(cam.matrixWorld);
+          d.proj.copy(cam.projectionMatrix);
+          r.setRenderTarget(rt);
+          drag!.draw(cam);
+        } else {
+          r.render(scene, cam);
+          if (d) d.ok = false;
+        }
+      }
+    } finally {
+      scene.background = prevBg;
+      r.setRenderTarget(prevTarget);
+      r.setClearColor(prevColor, prevAlpha);
+      r.autoClear = prevAuto;
+      r.shadowMap.autoUpdate = prevShadow;
+    }
     this.ready = true;
+  }
+
+  /** The image kept of the rest is of nothing that will be drawn again (other parts dragged). */
+  forget() {
+    if (this.drag) this.drag.ok = false;
+    this.lastStamp = NaN;
   }
 
   /** Free the image (glossy floors off). */
@@ -160,6 +241,10 @@ export class FloorMirror {
     this.rt = null;
     this.rtFull?.dispose();
     this.rtFull = null;
+    this.drag?.rt.dispose();
+    this.drag?.kept.dispose();
+    this.drag = null;
+    this.lastStamp = NaN;
     this.uniforms.tMirror.value = null;
     this.ready = false;
     this.full = false;

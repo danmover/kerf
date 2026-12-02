@@ -195,6 +195,13 @@ export function ghostMaterial(color = 0x9fb4ff, alpha = 0.22) {
 /** the least strength a handle's glow is drawn at (added to what is under it: under it, a few levels of 255 at most) */
 const HALO_SHOWS = 0.02;
 
+/**
+ * The clash's pulse steps at most this often (ms). Each step is a frame of the picture put together and shown again,
+ * and stepped at every frame of a 240 Hz screen those frames came between a drag's own, four to one (round s45).
+ * Its slow swell (a second round) looks the same at 30 steps a second.
+ */
+const PULSE_STEP_MS = 33;
+
 /** Drawn after the model, rings first, then squares, arrows and the ball, so the small ones stay on top. */
 const ORDER: Record<HandleKind, number> = { ring: 900, plane: 902, size: 904, arrow: 904, ball: 906 };
 
@@ -258,6 +265,8 @@ export class HandleOverlay implements SceneOverlay {
   /** the parts run into: fainter than the ones moved */
   private clashOtherMat = ghostMaterial(0xff3b4a, 0.3);
   private clashes = new Map<THREE.Mesh, THREE.Mesh>();
+  /** when the clash's pulse last stepped (see PULSE_STEP_MS) */
+  private pulsedAt = -Infinity;
   private flashes: { mesh: THREE.Mesh; t0: number; at: THREE.Vector3 }[] = [];
   private flashGeo = new THREE.RingGeometry(0.72, 1, 40);
   private flashMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthTest: false, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true });
@@ -323,6 +332,11 @@ export class HandleOverlay implements SceneOverlay {
     for (const l of this.leaving) this.drop(l.it);
     this.leaving = [];
     this.object.visible = this.items.size > 0 || this.extras.children.length > 0;
+  }
+
+  /** a clash showing pulses: the view keeps its frames coming between the pulse's steps (see tick) */
+  busy(): boolean {
+    return this.object.visible && this.clashes.size > 0;
   }
 
   /** Where pills go: at a handle's tip (by its id) or at a point that may move. */
@@ -671,12 +685,15 @@ export class HandleOverlay implements SceneOverlay {
       copy.matrix.copy(src.matrixWorld);
       copy.matrixWorld.copy(src.matrixWorld);
     }
-    // the clash pulses gently
-    if (this.clashes.size) {
+    // the clash pulses gently, a step every PULSE_STEP_MS (a frame between them shows nothing new: the picture is
+    // not put together again for it)
+    let pulsed = false;
+    if (this.clashes.size && !(now - this.pulsedAt < PULSE_STEP_MS)) {
+      this.pulsedAt = now;
       const pulse = Math.sin(now / 160);
       this.clashMat.uniforms.uAlpha.value = 0.42 + 0.2 * pulse;
       this.clashOtherMat.uniforms.uAlpha.value = 0.24 + 0.1 * pulse;
-      busy = true;
+      pulsed = true;
     }
     this.drawAxis(cam);
     this.drawArc();
@@ -714,7 +731,7 @@ export class HandleOverlay implements SceneOverlay {
     this.placeAnchors();
     const was = this.moving;
     this.moving = busy;
-    return busy || was;
+    return busy || was || pulsed;
   }
 
   private drawAxis(cam: THREE.Camera) {
@@ -880,8 +897,15 @@ export class HandleOverlay implements SceneOverlay {
       p.copy(q).project(cam);
       out.set(id, { x: (p.x * 0.5 + 0.5) * w, y: (-p.y * 0.5 + 0.5) * h, on: p.z > -1 && p.z < 1 });
     }
+    // (where none moved from where it was put, the page's pills are left as they are: every frame of a drag, most
+    // with nothing moved)
+    const was = this.anchorsShown;
+    if (was && was.size === out.size && [...out].every(([id, a]) => { const b = was.get(id); return !!b && b.on === a.on && Math.abs(b.x - a.x) < 0.05 && Math.abs(b.y - a.y) < 0.05; })) return;
+    this.anchorsShown = out;
     this.onAnchors(out);
   }
+  /** where the pills were put last (placeAnchors) */
+  private anchorsShown: Map<string, Anchor> | null = null;
 
   /**
    * One of each thing the handles draw with, never drawn itself: the view has the card build their shaders while it
