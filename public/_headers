@@ -24,13 +24,14 @@
 /assets/solver.worker-*
   Content-Security-Policy: default-src 'none'; script-src 'self'
 
-# The stress analysis worker: plain arithmetic on meshes, no network.
+# The stress analysis worker: plain arithmetic on meshes, and the finite element core as WebAssembly from Kerf's own
+# files; no eval, no other network.
 /assets/fea.worker-*
-  Content-Security-Policy: default-src 'none'; script-src 'self'
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'
 
-# The verification worker: the benchmark cases on the solvers, plain arithmetic, no network.
+# The verification worker: the benchmark cases on the solvers, as the stress analysis worker runs them.
 /assets/verify.worker-*
-  Content-Security-Policy: default-src 'none'; script-src 'self'
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'
 
 # The airflow worker: WebGPU compute or plain arithmetic, no network.
 /assets/aero.worker-*

@@ -2,7 +2,7 @@
 # loads them as WebAssembly (crates/kerf-wasm), so the same code runs in both.
 [workspace]
 resolver = "2"
-members = ["crates/kerf-geom", "crates/kerf-wasm"]
+members = ["crates/kerf-fe", "crates/kerf-geom", "crates/kerf-wasm"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,324 @@
+//! The multigrid hierarchy and the preconditioned conjugate gradient solve, as src/analysis/fe/solver.ts has them.
+//! The solve runs a step at a time (Pcg::step), so a caller can show progress and stop it between iterations.
+
+use crate::band::BandCholesky;
+use crate::grid::{apply_k, coarsen, compute_diag, estimate_lambda, jacobi, prolong_add, restrict, Level};
+
+pub struct Hierarchy {
+    pub levels: Vec<Level>,
+    pub coarse: BandCholesky,
+    pub smooth: usize,
+}
+
+/// ω = 4 / (3 · 1.1 λ), the Jacobi damping from the largest eigenvalue of D⁻¹K.
+fn damping(l: &mut Level) -> f64 {
+    let lam = estimate_lambda(l) * 1.1;
+    4.0 / (3.0 * js_max(lam, 1e-12))
+}
+
+pub fn build_hierarchy(fine: Level, shifts: &[[u32; 3]], nu: f64, smooth: usize) -> Hierarchy {
+    let mut levels = vec![fine];
+    for &s in shifts {
+        let c = coarsen(levels.last().unwrap(), s, nu);
+        levels.push(c);
+    }
+    let last = levels.len() - 1;
+    for l in levels.iter_mut().take(last) {
+        compute_diag(l);
+        l.omega = damping(l);
+    }
+    let coarse = BandCholesky::new(&levels[last]);
+    Hierarchy { levels, coarse, smooth }
+}
+
+/// The hierarchy with a new fine level over the same cells, supports and springs, whose elements differ only in their
+/// element matrices (contacts that slide or part): the coarser grids are kept, the fine level's smoother redone.
+pub fn with_fine(h: Hierarchy, mut fine: Level, nu: f64) -> Hierarchy {
+    if h.levels.len() == 1 {
+        return build_hierarchy(fine, &[], nu, h.smooth);
+    }
+    compute_diag(&mut fine);
+    fine.omega = damping(&mut fine);
+    let mut levels = h.levels;
+    levels[0] = fine;
+    Hierarchy { levels, coarse: h.coarse, smooth: h.smooth }
+}
+
+/// Each active element's stiffness from its cell in l.dense (the same cells in use).
+fn restiff(l: &mut Level) {
+    let nxy = l.nxn * l.nyn;
+    for g in l.groups.iter_mut() {
+        for q in 0..g.act.len() {
+            let n0 = g.act[q] as usize;
+            let k = n0 / nxy;
+            let r = n0 - k * nxy;
+            let j = r / l.nxn;
+            g.stiff[q] = l.dense[r - j * l.nxn + l.nx * (j + l.ny * k)];
+        }
+    }
+}
+
+/// New element stiffnesses on the same grids (the same cells in use): every level takes them and its smoother follows;
+/// the coarsest grid's factorisation and the damping are only redone when `refresh` is set.
+pub fn restiffen(h: &mut Hierarchy, dense: &[f64], refresh: bool) {
+    h.levels[0].dense.copy_from_slice(dense);
+    restiff(&mut h.levels[0]);
+    for l in 1..h.levels.len() {
+        let (fine, coarse) = h.levels.split_at_mut(l);
+        let f = &fine[l - 1];
+        let c = &mut coarse[0];
+        let [sx, sy, sz] = c.shift;
+        let children = ((1u32 << sx) * (1u32 << sy) * (1u32 << sz)) as f64;
+        c.dense.fill(0.0);
+        for k in 0..f.nz {
+            for j in 0..f.ny {
+                for i in 0..f.nx {
+                    let v = f.dense[i + f.nx * (j + f.ny * k)];
+                    if v > 0.0 {
+                        c.dense[(i >> sx) + c.nx * ((j >> sy) + c.ny * (k >> sz))] += v / children;
+                    }
+                }
+            }
+        }
+        restiff(c);
+    }
+    let last = h.levels.len() - 1;
+    for l in h.levels.iter_mut().take(last) {
+        compute_diag(l);
+        if refresh {
+            l.omega = damping(l);
+        }
+    }
+    if refresh {
+        h.coarse = BandCholesky::new(&h.levels[last]);
+    }
+}
+
+/// One symmetric V-cycle: out ≈ K⁻¹ r on levels[0] of the slice given.
+fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f64], out: &mut [f64]) {
+    if levels.len() == 1 {
+        coarse.solve(&levels[0], r, out);
+        return;
+    }
+    let (head, rest) = levels.split_at_mut(1);
+    let l = &mut head[0];
+    let mut t = std::mem::take(&mut l.t);
+    let mut res = std::mem::take(&mut l.s);
+    let w = l.omega;
+    jacobi(l, r, None, out, false, w);
+    for _ in 1..smooth {
+        apply_k(l, out, &mut t, true);
+        jacobi(l, r, Some(&t), out, true, w);
+    }
+    apply_k(l, out, &mut t, true);
+    for i in 0..out.len() {
+        res[i] = r[i] - t[i];
+    }
+    let mut cr = std::mem::take(&mut rest[0].r);
+    let mut cx = std::mem::take(&mut rest[0].x);
+    restrict(l, &rest[0], &res, &mut cr);
+    vcycle(rest, coarse, smooth, &cr, &mut cx);
+    prolong_add(l, &rest[0], &cx, out);
+    rest[0].r = cr;
+    rest[0].x = cx;
+    for _ in 0..smooth {
+        apply_k(l, out, &mut t, true);
+        jacobi(l, r, Some(&t), out, true, w);
+    }
+    l.t = t;
+    l.s = res;
+}
+
+/// out ≈ K⁻¹ r by one V-cycle on the fine level: the preconditioner, for other iterative solvers (the modal one).
+pub fn precondition(h: &mut Hierarchy, r: &[f64], out: &mut [f64]) {
+    let smooth = h.smooth;
+    vcycle(&mut h.levels, &mut h.coarse, smooth, r, out);
+}
+
+/// Preconditioned conjugate gradients on the fine level, an iteration at a time. f must be zero on dofs not free.
+pub struct Pcg {
+    pub u: Vec<f64>,
+    r: Vec<f64>,
+    z: Vec<f64>,
+    p: Vec<f64>,
+    q: Vec<f64>,
+    fnorm: f64,
+    rz: f64,
+    tol: f64,
+    max_iter: usize,
+    pub iterations: usize,
+    /// |r| / |f| after the last iteration (1 before the first)
+    pub residual: f64,
+    pub done: bool,
+    pub converged: bool,
+}
+
+impl Pcg {
+    pub fn start(h: &mut Hierarchy, f: &[f64], tol: f64, max_iter: usize, x0: Option<&[f64]>) -> Pcg {
+        let n = f.len();
+        let mut s = Pcg { u: vec![0.0; n], r: f.to_vec(), z: vec![0.0; n], p: vec![0.0; n], q: vec![0.0; n], fnorm: 0.0, rz: 0.0, tol, max_iter, iterations: 0, residual: 1.0, done: false, converged: false };
+        let mut fnorm = 0.0;
+        for &v in f {
+            fnorm += v * v;
+        }
+        s.fnorm = fnorm.sqrt();
+        if s.fnorm == 0.0 {
+            s.residual = 0.0;
+            s.done = true;
+            s.converged = true;
+            return s;
+        }
+        // a warm start (the last solve of a problem that has changed a little): carry on from it
+        if let Some(x0) = x0 {
+            let l = &h.levels[0];
+            for i in 0..n {
+                s.u[i] = if l.free[i] != 0 { x0[i] } else { 0.0 };
+            }
+            apply_k(l, &s.u, &mut s.q, true);
+            let mut rr = 0.0;
+            for i in 0..n {
+                s.r[i] -= s.q[i];
+                rr += s.r[i] * s.r[i];
+            }
+            if rr.sqrt() / s.fnorm < tol {
+                s.residual = rr.sqrt() / s.fnorm;
+                s.done = true;
+                s.converged = true;
+                return s;
+            }
+        }
+        precondition(h, &s.r, &mut s.z);
+        s.p.copy_from_slice(&s.z);
+        let mut rz = 0.0;
+        for i in 0..n {
+            rz += s.r[i] * s.z[i];
+        }
+        s.rz = rz;
+        s
+    }
+
+    /// One iteration; false once the solve has ended (converged, out of iterations, or broken down).
+    pub fn step(&mut self, h: &mut Hierarchy) -> bool {
+        if self.done {
+            return false;
+        }
+        if self.iterations >= self.max_iter {
+            return self.finish();
+        }
+        let n = self.u.len();
+        apply_k(&h.levels[0], &self.p, &mut self.q, true);
+        let mut pq = 0.0;
+        for i in 0..n {
+            pq += self.p[i] * self.q[i];
+        }
+        if !(pq > 0.0) {
+            return self.finish();
+        }
+        let alpha = self.rz / pq;
+        let mut rr = 0.0;
+        for i in 0..n {
+            self.u[i] += alpha * self.p[i];
+            self.r[i] -= alpha * self.q[i];
+            rr += self.r[i] * self.r[i];
+        }
+        self.iterations += 1;
+        self.residual = rr.sqrt() / self.fnorm;
+        if self.residual < self.tol {
+            return self.finish();
+        }
+        precondition(h, &self.r, &mut self.z);
+        let mut rz_new = 0.0;
+        for i in 0..n {
+            rz_new += self.r[i] * self.z[i];
+        }
+        let beta = rz_new / self.rz;
+        self.rz = rz_new;
+        for i in 0..n {
+            self.p[i] = self.z[i] + beta * self.p[i];
+        }
+        true
+    }
+
+    fn finish(&mut self) -> bool {
+        self.done = true;
+        self.converged = self.residual < self.tol * 10.0;
+        false
+    }
+}
+
+/// Math.max of two numbers, NaN and all.
+fn js_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::{coarsening_plan, make_level};
+
+    /// A cantilever: a bar of cells held at x = 0, pulled down at its far end.
+    fn cantilever(nx: usize, ny: usize, nz: usize) -> (Level, Vec<f64>, Vec<[u32; 3]>) {
+        let dims = [1.0, 1.0, 1.0];
+        let (shifts, padded) = coarsening_plan([nx, ny, nz], dims, 2e3, 8);
+        let [px, py, pz] = padded;
+        let mut dense = vec![0.0; px * py * pz];
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    dense[i + px * (j + py * k)] = 2e5;
+                }
+            }
+        }
+        let (nxn, nyn, nzn) = (px + 1, py + 1, pz + 1);
+        let mut bc = vec![0u8; 3 * nxn * nyn * nzn];
+        for k in 0..nzn {
+            for j in 0..nyn {
+                let n = nxn * (j + nyn * k);
+                bc[3 * n] = 1;
+                bc[3 * n + 1] = 1;
+                bc[3 * n + 2] = 1;
+            }
+        }
+        let fine = make_level(px, py, pz, dims, 0.3, dense, bc, [0, 0, 0], None, None);
+        let mut f = vec![0.0; fine.dofs()];
+        for k in 0..=nz {
+            for j in 0..=ny {
+                let n = nx + nxn * (j + nyn * k);
+                if fine.free[3 * n + 2] != 0 {
+                    f[3 * n + 2] = -1.0;
+                }
+            }
+        }
+        (fine, f, shifts)
+    }
+
+    #[test]
+    fn a_cantilever_converges_and_its_answer_holds() {
+        let (fine, f, shifts) = cantilever(24, 4, 4);
+        assert!(!shifts.is_empty(), "the test wants more than one level");
+        let mut h = build_hierarchy(fine, &shifts, 0.3, 2);
+        let mut s = Pcg::start(&mut h, &f, 1e-10, 400, None);
+        while s.step(&mut h) {}
+        assert!(s.converged, "residual {} after {}", s.residual, s.iterations);
+        assert!(s.iterations < 60, "{} iterations", s.iterations);
+        // K u = f to the tolerance asked
+        let mut ku = vec![0.0; f.len()];
+        apply_k(&h.levels[0], &s.u, &mut ku, true);
+        let (mut e, mut fn2) = (0.0, 0.0);
+        for i in 0..f.len() {
+            e += (ku[i] - f[i]).powi(2);
+            fn2 += f[i] * f[i];
+        }
+        assert!((e / fn2).sqrt() < 1e-9);
+        // it bends down, most at the free end
+        let l = &h.levels[0];
+        let tip = s.u[3 * (24 + l.nxn * (2 + l.nyn * 2)) + 2];
+        assert!(tip < 0.0);
+    }
+}

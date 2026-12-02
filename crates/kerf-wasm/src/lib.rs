@@ -1,9 +1,12 @@
 //! The geometry core as a WebAssembly module, for today's app.
 //!
 //! A plain C interface (numbers and pointers into the module's memory), so it needs no glue code: the page copies a
-//! part's mesh and faces in once, gets a handle back, and asks about pairs of handles.
+//! part's mesh and faces in once, gets a handle back, and asks about pairs of handles. The finite element core is in
+//! the same module (fe.rs).
 
 use std::cell::RefCell;
+
+mod fe;
 
 use kerf_geom::clash;
 use kerf_geom::mesh::Geom;

@@ -10,4 +10,5 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+kerf-fe = { path = "../kerf-fe" }
 kerf-geom = { path = "../kerf-geom" }

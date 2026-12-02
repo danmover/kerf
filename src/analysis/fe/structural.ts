@@ -5,7 +5,7 @@
 
 import { CORNERS, constitutive, principal, vonMises, elementMatrices, elementMatricesFor, layeredConstitutive, type ElementMatrices } from "./element";
 import { infillStiffness, infillStrength, layerStiffness, type InfillPattern } from "../../mfg/infill";
-import { applyK, buildHierarchy, coarseningPlan, makeLevel, pcg, restiffen, withFine, type Hierarchy, type NodeSprings } from "./solver";
+import { applyK, buildHierarchy, coarseningPlan, dropHierarchy, makeLevel, pcg, restiffen, withFeModels, withFine, type Hierarchy, type NodeSprings } from "./solver";
 import { AXES, frictionStress, holdLoose, OPEN, OPEN_E, SLIP_G, STICK, touchLayer, touchResults, touchStates, type TouchLayer } from "./touching";
 import { boltLayout, boltStress, type BoltInfo, type BoltWant } from "./bolts";
 import { jacobiEigen } from "./dense";
@@ -464,7 +464,15 @@ export interface Located {
 export interface StructuralResult {
   label: string;
   mesh: { h: number; cell: V3; grid: V3; elements: number; nodes: number; dofs: number; levels: number; partial: number };
-  solve: { iterations: number; residual: number; converged: boolean; history: number[]; ms: { mesh: number; setup: number; solve: number; post: number; total: number } };
+  solve: {
+    iterations: number;
+    residual: number;
+    converged: boolean;
+    history: number[];
+    ms: { mesh: number; setup: number; solve: number; post: number; total: number };
+    /** solved by the finite element core in Rust (WebAssembly), not the TypeScript */
+    core?: boolean;
+  };
   maxDisp: Located;
   maxStress: Located & { nearBoundary: boolean; away: Located | null };
   maxStrain: Located;
@@ -705,6 +713,11 @@ export function sizeGrid(ext: V3, volume: number, target: number, h?: number): {
 }
 
 export function runStructural(inp: StructuralInput, progress: Progress = () => undefined): StructuralResult {
+  // what the finite element core in Rust holds for the run's grids goes back when it ends
+  return withFeModels(() => structural(inp, progress));
+}
+
+function structural(inp: StructuralInput, progress: Progress): StructuralResult {
   if (!inp.parts.length) throw new FeaError("Nothing to analyse: the analysis names no parts with built geometry.");
   if (inp.inputWarnings?.length) {
     const r = runStructural({ ...inp, inputWarnings: undefined }, progress);
@@ -2184,6 +2197,7 @@ export function runStructural(inp: StructuralInput, progress: Progress = () => u
         fine = makeLevel(nx, ny, nz, hv, nu, dense, bc, [0, 0, 0], { cls, mats: classMats }, springs);
       }
       // the springs changed: the coarse grids and smoothers follow them; contacts change only the fine grid's elements
+      if (pinChange) dropHierarchy(H);
       H = pinChange ? buildHierarchy(fine, plan.shifts, nu) : withFine(H, fine, nu);
       // the last few switches go into the final solve
       if (creeping && !pinChange) {
@@ -3234,8 +3248,15 @@ export function runStructural(inp: StructuralInput, progress: Progress = () => u
     ...(probes ? { probes } : {}),
     ...(topology ? { topology } : {}),
     interior,
-    mesh: { h, cell: hv, grid: [nx, ny, nz], elements: nActive, nodes: fine.free.length / 3, dofs: fine.free.reduce((s, v) => s + v, 0), levels: H.levels.length, partial: partialShare },
-    solve: { iterations: stats.iterations, residual: stats.residual, converged: stats.converged, history: stats.history, ms: { mesh: tMesh - t0, setup: tSetup - tMesh, solve: tSolve - tSetup, post: tEnd - tSolve, total: tEnd - t0 } },
+    mesh: { h, cell: hv, grid: [nx, ny, nz], elements: nActive, nodes: fine.free.length / 3, dofs: fine.free.reduce((s, v) => s + v, 0), levels: H.depth, partial: partialShare },
+    solve: {
+      iterations: stats.iterations,
+      residual: stats.residual,
+      converged: stats.converged,
+      history: stats.history,
+      ms: { mesh: tMesh - t0, setup: tSetup - tMesh, solve: tSolve - tSetup, post: tEnd - tSolve, total: tEnd - t0 },
+      ...(H.fe ? { core: true } : {}),
+    },
     maxDisp: { value: dMax, at: pos(iD) },
     maxStress: { value: iS >= 0 ? vm[iS] : 0, at: pos(iS), nearBoundary: iS >= 0 && !!nearBC[iS], away: iA >= 0 ? { value: vm[iA], at: pos(iA) } : null },
     maxStrain: { value: iE >= 0 ? strainN[iE] : 0, at: pos(iE) },

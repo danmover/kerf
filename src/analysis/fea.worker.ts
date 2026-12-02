@@ -1,16 +1,23 @@
 /// <reference lib="webworker" />
-// Runs structural analyses off the UI thread. Plain arithmetic only: no eval,
-// no WebAssembly, no network.
+// Runs structural analyses off the UI thread: plain arithmetic, and the finite element core in Rust as WebAssembly
+// fetched from Kerf's own files (src/analysis/fe/core.ts). No eval, no other network.
 
+import feUrl from "../geom/kerf_geom.wasm?url";
 import { FeaError, runStructural } from "./fe/structural";
 import { runConverged } from "./fe/convergence";
+import { compileCore, coreFor } from "./fe/core";
+import { useFeCore } from "./fe/solver";
 import type { FeaRequest, FeaResponse } from "./protocol";
 
 const post = (msg: FeaResponse, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
 
-self.onmessage = (ev: MessageEvent<FeaRequest>) => {
+// compiled once; each run has a core of its own, so what a big model took goes back when it ends
+const feModule = compileCore(feUrl);
+
+self.onmessage = async (ev: MessageEvent<FeaRequest>) => {
   const { id, input } = ev.data;
   let last = 0;
+  useFeCore(coreFor(await feModule));
   try {
     const result = (input.converge ? runConverged : runStructural)(input, (stage, frac, info) => {
       const t = performance.now();
@@ -31,5 +38,7 @@ self.onmessage = (ev: MessageEvent<FeaRequest>) => {
     post({ id, type: "done", result }, [...buffers]);
   } catch (e) {
     post({ id, type: "error", message: e instanceof Error ? e.message : String(e), setup: e instanceof FeaError });
+  } finally {
+    useFeCore(null);
   }
 };

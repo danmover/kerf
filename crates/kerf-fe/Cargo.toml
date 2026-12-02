@@ -1,0 +1,9 @@
+[package]
+name = "kerf-fe"
+description = "Kerf's finite element core: the voxel element, its multigrid hierarchy and the conjugate gradient solve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

@@ -5,9 +5,14 @@
 // Cholesky factorisation. Multigrid keeps the iteration count roughly
 // independent of the element count, which is what makes a 100k-element
 // model practical in a browser worker.
+//
+// A worker that has the finite element core in Rust (./core, useFeCore) hands the hierarchy and the solve to it: the
+// same sums in the same order, so the same numbers to the last bit, about twice as fast. The fine level stays here
+// too, for the analyses that read its elements; the coarser grids then live only in the core.
 
 import { elementMatrices, type ElementMatrices } from "./element";
 import { ebeProduct } from "./ebe.gen";
+import type { FeCore, FeModel, FineInput } from "./core";
 
 /** Elements of a level that use another element matrix (a printed plastic, stiffer along its layers than across). */
 export interface ElemClass {
@@ -38,6 +43,8 @@ export interface Level {
   NZ: number;
   /** element side lengths */
   dims: [number, number, number];
+  /** Poisson's ratio the element matrix is made for */
+  nu: number;
   /** 24×24 element stiffness for E = 1 at these side lengths, and its diagonal */
   K: Float64Array;
   Kdiag: Float64Array;
@@ -49,6 +56,8 @@ export interface Level {
   stiff: Float64Array;
   /** elements with their own element matrices (fine level only); act and stiff above hold the rest */
   extra: ElemClass[];
+  /** the cells' classes and their matrices as makeLevel was given them */
+  classes?: { cls: Uint8Array; mats: ElementMatrices[] };
   /** per dof: 1 when held by a support (kept apart from activity so it can be carried to coarser grids) */
   bc: Uint8Array;
   /** springs to the ground, or null */
@@ -63,17 +72,80 @@ export interface Level {
   omega: number;
   /** how this level was made from the finer one: 1 = cells merged in pairs along that axis */
   shift: [number, number, number];
-  // scratch
+  // scratch (with invDiag, left empty while the core in Rust solves the level: see scratch())
   r: Float64Array;
   x: Float64Array;
   t: Float64Array;
   s: Float64Array;
+  /** the level's model in the core in Rust, which then solves it */
+  fe?: FeModel;
 }
 
 export interface Hierarchy {
+  /** the grids, finest first; only the fine one when the core in Rust holds the hierarchy */
   levels: Level[];
-  coarse: BandCholesky;
+  /** the coarsest grid's factorisation, or null when the core in Rust holds it */
+  coarse: BandCholesky | null;
   smooth: number;
+  /** how many grids the hierarchy has, wherever they are */
+  depth: number;
+  /** the core in Rust's model of the whole hierarchy, when it solves it */
+  fe?: FeModel;
+}
+
+// ---------- the core in Rust ----------
+
+let core: FeCore | null = null;
+const live = new Set<FeModel>();
+
+/**
+ * Solve with the finite element core in Rust from now on (a worker sets it when the module loads), or with the
+ * TypeScript here again (null). The models the last core made are given back.
+ */
+export function useFeCore(c: FeCore | null) {
+  for (const m of live) m.drop();
+  live.clear();
+  core = c;
+}
+
+/** Runs f, then gives back every model of the core in Rust it made and left (a run's grids go with the run). */
+export function withFeModels<T>(f: () => T): T {
+  const before = new Set(live);
+  try {
+    return f();
+  } finally {
+    for (const m of [...live])
+      if (!before.has(m)) {
+        m.drop();
+        live.delete(m);
+      }
+  }
+}
+
+/** How many models the core in Rust holds (for the tests: none once a run has ended). */
+export const feModelsLive = () => live.size;
+
+/** Gives back what a hierarchy holds in the core in Rust now, before one built in its place takes as much again. */
+export function dropHierarchy(H: Hierarchy) {
+  if (!H.fe) return;
+  H.fe.drop();
+  live.delete(H.fe);
+}
+
+/** The model of L when the core in Rust holds one for it. */
+const model = (L: Level): FeModel | null => (L.fe && L.fe.alive ? L.fe : null);
+
+const fineInput = (L: Level, smooth: number): FineInput => ({ nx: L.nx, ny: L.ny, nz: L.nz, dims: L.dims, nu: L.nu, dense: L.dense, bc: L.bc, classes: L.classes, springs: L.springs, smooth });
+
+/** The smoother's and the V-cycle's vectors, which makeLevel leaves empty while the core in Rust solves. */
+function scratch(L: Level) {
+  const nd = 3 * L.NX * L.NY * L.NZ;
+  if (L.r.length === nd) return;
+  L.invDiag = new Float64Array(nd);
+  L.r = new Float64Array(nd);
+  L.x = new Float64Array(nd);
+  L.t = new Float64Array(nd);
+  L.s = new Float64Array(nd);
 }
 
 /** Corner offsets in node index for corner a = dx + 2dy + 4dz. */
@@ -136,7 +208,8 @@ export function makeLevel(
     }
   }
   const em = elementMatrices(nu, dims[0], dims[1], dims[2]);
-  const nd = 3 * nn;
+  // the core in Rust keeps its own; scratch() makes these if the TypeScript solves the level after all
+  const nd = core ? 0 : 3 * nn;
   return {
     nx,
     ny,
@@ -145,12 +218,14 @@ export function makeLevel(
     NY,
     NZ,
     dims,
+    nu,
     K: em.K,
     Kdiag: em.diag,
     dense,
     act,
     stiff,
     extra,
+    ...(classes ? { classes } : {}),
     bc,
     springs: springs && springs.node.length ? springs : null,
     blockNode: new Int32Array(0),
@@ -169,6 +244,8 @@ export function makeLevel(
 
 /** y = K x (zeroed on held dofs unless masked is false). x must be zero on held dofs. */
 export function applyK(L: Level, x: Float64Array, y: Float64Array, masked = true) {
+  const fe = model(L);
+  if (fe) return fe.applyK(x, y, masked);
   y.fill(0);
   ebeProduct(L.K, L.act, L.stiff, L.NX, L.NX * L.NY, x, y);
   for (const c of L.extra) ebeProduct(c.K, c.act, c.stiff, L.NX, L.NX * L.NY, x, y);
@@ -700,15 +777,40 @@ export class BandCholesky {
 // ---------- hierarchy and PCG ----------
 
 export function buildHierarchy(fine: Level, shifts: [number, number, number][], nu: number, smooth = 2): Hierarchy {
+  if (core) {
+    // a level has one model: a hierarchy built again on it replaces the last
+    if (fine.fe) {
+      fine.fe.drop();
+      live.delete(fine.fe);
+      fine.fe = undefined;
+    }
+    let fe: FeModel | null = null;
+    try {
+      fe = core.build(fineInput(fine, smooth), shifts);
+    } catch {
+      // out of the core's memory, most likely, which leaves it unusable: the TypeScript solves the rest of the run, as
+      // it did before there was a core
+      core = null;
+    }
+    if (fe) {
+      live.add(fe);
+      fine.fe = fe;
+      const info = fe.info();
+      fine.omega = info.omega[0];
+      return { levels: [fine], coarse: null, smooth, depth: info.levels, fe };
+    }
+  }
   const out: Level[] = [fine];
   for (const s of shifts) out.push(coarsen(out[out.length - 1], s, nu));
   for (let l = 0; l < out.length - 1; l++) {
+    scratch(out[l]);
     computeDiag(out[l]);
     const lam = estimateLambda(out[l]) * 1.1;
     out[l].omega = 4 / (3 * Math.max(lam, 1e-12));
   }
+  scratch(out[out.length - 1]);
   const coarse = new BandCholesky(out[out.length - 1]);
-  return { levels: out, coarse, smooth };
+  return { levels: out, coarse, smooth, depth: out.length };
 }
 
 /**
@@ -717,10 +819,19 @@ export function buildHierarchy(fine: Level, shifts: [number, number, number][], 
  * kept, and only the fine level's smoother is redone. With no coarser grid the direct solve is redone too.
  */
 export function withFine(H: Hierarchy, fine: Level, nu: number): Hierarchy {
+  if (H.fe) {
+    const old = H.levels[0];
+    H.fe.withFine(fineInput(fine, H.smooth));
+    if (old !== fine) old.fe = undefined;
+    fine.fe = H.fe;
+    fine.omega = H.fe.info().omega[0];
+    return { levels: [fine], coarse: null, smooth: H.smooth, depth: H.depth, fe: H.fe };
+  }
   if (H.levels.length === 1) return buildHierarchy(fine, [], nu, H.smooth);
+  scratch(fine);
   computeDiag(fine);
   fine.omega = 4 / (3 * Math.max(estimateLambda(fine) * 1.1, 1e-12));
-  return { levels: [fine, ...H.levels.slice(1)], coarse: H.coarse, smooth: H.smooth };
+  return { levels: [fine, ...H.levels.slice(1)], coarse: H.coarse, smooth: H.smooth, depth: H.depth };
 }
 
 /** Each active element's stiffness from its cell in L.dense (after L.dense has changed; the same cells active). */
@@ -748,6 +859,11 @@ export function restiffen(H: Hierarchy, dense: Float64Array, refresh = false) {
   let F = H.levels[0];
   if (dense !== F.dense) F.dense.set(dense);
   restiff(F);
+  if (H.fe) {
+    // (the fine level here keeps step for the analyses that read its elements)
+    H.fe.restiffen(F.dense, refresh);
+    return;
+  }
   for (let l = 1; l < H.levels.length; l++) {
     const C = H.levels[l];
     const [sx, sy, sz] = C.shift;
@@ -775,7 +891,7 @@ export function restiffen(H: Hierarchy, dense: Float64Array, refresh = false) {
 function vcycle(H: Hierarchy, l: number, r: Float64Array, out: Float64Array) {
   const L = H.levels[l];
   if (l === H.levels.length - 1) {
-    H.coarse.solve(L, r, out);
+    H.coarse!.solve(L, r, out);
     return;
   }
   const t = L.t,
@@ -800,7 +916,8 @@ function vcycle(H: Hierarchy, l: number, r: Float64Array, out: Float64Array) {
 
 /** out ≈ K⁻¹ r by one V-cycle on the fine level: the preconditioner, for other iterative solvers (the modal one). */
 export function precondition(H: Hierarchy, r: Float64Array, out: Float64Array) {
-  vcycle(H, 0, r, out);
+  if (H.fe) H.fe.precondition(r, out);
+  else vcycle(H, 0, r, out);
 }
 
 export interface SolveStats {
@@ -816,6 +933,7 @@ export function pcg(
   f: Float64Array,
   opts: { tol?: number; maxIter?: number; onIter?: (it: number, rel: number) => void; x0?: Float64Array } = {},
 ): { u: Float64Array; stats: SolveStats } {
+  if (H.fe) return H.fe.pcg(f, opts);
   const L = H.levels[0];
   const n = f.length;
   const tol = opts.tol ?? 1e-6;

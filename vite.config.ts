@@ -35,8 +35,11 @@ export const SOLVER_CSP = "default-src 'none'; script-src 'self'";
 /** The fit check's worker is plain arithmetic on the design's parts: no eval, no network. */
 export const FITS_CSP = "default-src 'none'; script-src 'self'";
 
-/** The stress analysis worker is plain arithmetic on meshes: no eval, no network. */
-export const FEA_CSP = "default-src 'none'; script-src 'self'";
+/**
+ * The stress analysis and verification workers are plain arithmetic on meshes, and the finite element core in Rust
+ * as WebAssembly fetched from Kerf's own files: no eval, no other network.
+ */
+export const FEA_CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'";
 
 /** The circuit render and board routing workers are plain arithmetic too: no eval, no network. */
 export const CIRCUIT_CSP = "default-src 'none'; script-src 'self'";

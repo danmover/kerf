@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "kerf-fe"
+version = "0.1.0"
+
+[[package]]
 name = "kerf-geom"
 version = "0.1.0"
 
@@ -10,5 +14,6 @@ version = "0.1.0"
 name = "kerf-wasm"
 version = "0.1.0"
 dependencies = [
+ "kerf-fe",
  "kerf-geom",
 ]
