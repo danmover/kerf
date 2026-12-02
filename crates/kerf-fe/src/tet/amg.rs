@@ -586,8 +586,8 @@ fn aggregate(a: &Csr, node: &[u32], nodes: usize, theta: f64) -> (Vec<u32>, usiz
     }
     let own = &own;
     // the nodes' neighbours, from the matrix's entries, each node's in order: each piece of nodes into lists of its
-    // own, then joined. With theta, only the strong ties: a block of ties to a neighbour at least theta of the mean
-    // of the two nodes' own blocks (Frobenius norms; theta 0 keeps every tie).
+    // own, then joined. With theta, only the strong ties: a block of ties to a neighbour at least theta of the
+    // geometric mean of the two nodes' own blocks (Frobenius norms; theta 0 keeps every tie).
     let p = par::pieces_for(nodes);
     let mut outs: Vec<(Vec<u32>, Vec<u32>)> = vec![(Vec::new(), Vec::new()); p];
     let oo = Out(outs.as_mut_ptr());

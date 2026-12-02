@@ -135,7 +135,12 @@ impl Tet10 {
         let mut tri = m.tri.clone();
         let mut mid: FxMap<(u32, u32), u32> = map(3 * m.tets.len() / 2 + 16);
         let mut el = Vec::with_capacity(m.tets.len());
-        for t in &m.tets {
+        // the elements in slabs, near ones together in each, and the middle nodes numbered as they are met in that
+        // order: what a product of the stiffness reads and adds to is then close by in memory
+        let (order, slabs) = slabs_of(&m.nodes, &m.tets);
+        let e: Vec<f64> = order.iter().map(|&k| e[k as usize]).collect();
+        let nu: Vec<f64> = order.iter().map(|&k| nu[k as usize]).collect();
+        for t in order.iter().map(|&k| &m.tets[k as usize]) {
             let mut q = [0u32; 10];
             q[..4].copy_from_slice(t);
             for (k, &(i, j)) in EDGES.iter().enumerate() {
@@ -149,7 +154,6 @@ impl Tet10 {
             }
             el.push(q);
         }
-        let (el, e, nu, slabs) = slabs_of(&x, el, e, nu);
         let mut grad = Vec::with_capacity(el.len());
         let mut vol = Vec::with_capacity(el.len());
         for q in &el {
@@ -655,13 +659,13 @@ fn cholesky_solve(a: &mut [[f64; 10]; 10], r: &mut [[f64; 6]; 10], n: usize) -> 
     Some(*r)
 }
 
-/// The elements sorted into slabs across the mesh's longest side (see Tet10::slabs), with their moduli and Poisson's
-/// ratios in the same order: each slab about a sixty-fourth of the elements, and wider than twice the widest element.
-#[allow(clippy::type_complexity)]
-fn slabs_of(x: &[[f64; 3]], el: Vec<[u32; 10]>, e: Vec<f64>, nu: Vec<f64>) -> (Vec<[u32; 10]>, Vec<f64>, Vec<f64>, Vec<u32>) {
-    let n = el.len();
+/// The elements' order (`tets`, a corner mesh's) in slabs across the mesh's longest side (see Tet10::slabs), and where
+/// each slab starts: each slab about a sixty-fourth of the elements and wider than twice the widest element, its
+/// elements in Morton order of their middles (a curve through space that keeps near ones near in the order).
+fn slabs_of(x: &[[f64; 3]], tets: &[[u32; 4]]) -> (Vec<u32>, Vec<u32>) {
+    let n = tets.len();
     if n == 0 {
-        return (el, e, nu, vec![0, 0]);
+        return (Vec::new(), vec![0, 0]);
     }
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
@@ -673,50 +677,65 @@ fn slabs_of(x: &[[f64; 3]], el: Vec<[u32; 10]>, e: Vec<f64>, nu: Vec<f64>) -> (V
     }
     let axis = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap();
     let mut widest: f64 = 0.0;
-    let mid: Vec<f64> = el
+    let mid: Vec<[f64; 3]> = tets
         .iter()
         .map(|q| {
-            let c: Vec<f64> = q[..4].iter().map(|&v| x[v as usize][axis]).collect();
+            let c = q.map(|v| x[v as usize][axis]);
             let (a, b) = (c.iter().cloned().fold(f64::INFINITY, f64::min), c.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
             widest = widest.max(b - a);
-            (c[0] + c[1] + c[2] + c[3]) / 4.0
+            [0, 1, 2].map(|d| (x[q[0] as usize][d] + x[q[1] as usize][d] + x[q[2] as usize][d] + x[q[3] as usize][d]) / 4.0)
         })
         .collect();
     let mut order: Vec<u32> = (0..n as u32).collect();
-    order.sort_by(|&a, &b| mid[a as usize].total_cmp(&mid[b as usize]).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| mid[a as usize][axis].total_cmp(&mid[b as usize][axis]).then(a.cmp(&b)));
     // cut where a slab has its share of elements and is wider than two of the widest (by its middles' spread)
+    let at = |i: usize| mid[order[i] as usize][axis];
     let share = (n / 64).max(1);
     let gap = 2.0 * widest * (1.0 + 1e-9) + 1e-12;
     let mut slabs = vec![0u32];
     let mut from = 0usize;
     for i in 1..n {
-        if i - from >= share && mid[order[i - 1] as usize] - mid[order[from] as usize] > gap && mid[order[i] as usize] > mid[order[i - 1] as usize] {
+        if i - from >= share && at(i - 1) - at(from) > gap && at(i) > at(i - 1) {
             slabs.push(i as u32);
             from = i;
         }
     }
     // the last slab too narrow: into the one before
-    if slabs.len() > 1 && mid[order[n - 1] as usize] - mid[order[from] as usize] <= gap {
+    if slabs.len() > 1 && at(n - 1) - at(from) <= gap {
         slabs.pop();
     }
     slabs.push(n as u32);
-    let el2: Vec<[u32; 10]> = order.iter().map(|&k| el[k as usize]).collect();
-    let e2: Vec<f64> = order.iter().map(|&k| e[k as usize]).collect();
-    let nu2: Vec<f64> = order.iter().map(|&k| nu[k as usize]).collect();
-    // no node in two slabs of the same parity (else one slab for all)
+    // no corner in two slabs of the same parity (else one slab for all); nor then a middle node, whose elements all
+    // have both its edge's corners
     let mut last = vec![[u32::MAX; 2]; x.len()];
-    for s in 0..slabs.len() - 1 {
-        for q in &el2[slabs[s] as usize..slabs[s + 1] as usize] {
-            for &v in q {
+    'check: for s in 0..slabs.len() - 1 {
+        for &k in &order[slabs[s] as usize..slabs[s + 1] as usize] {
+            for &v in &tets[k as usize] {
                 let l = &mut last[v as usize][s % 2];
                 if *l != u32::MAX && *l != s as u32 {
-                    return (el2, e2, nu2, vec![0, n as u32]);
+                    slabs = vec![0, n as u32];
+                    break 'check;
                 }
                 *l = s as u32;
             }
         }
     }
-    (el2, e2, nu2, slabs)
+    // each slab's elements in Morton order: the bits of the middle's three coordinates (on the mesh's box) interleaved
+    let key = |c: [f64; 3]| -> u64 {
+        let q = [0, 1, 2].map(|a| ((c[a] - lo[a]) / (hi[a] - lo[a]).max(1e-300) * 1_048_575.0).clamp(0.0, 1_048_575.0) as u64);
+        let mut k = 0u64;
+        for b in (0..20).rev() {
+            for v in q {
+                k = (k << 1) | ((v >> b) & 1);
+            }
+        }
+        k
+    };
+    let keys: Vec<u64> = mid.iter().map(|&c| key(c)).collect();
+    for s in 0..slabs.len() - 1 {
+        order[slabs[s] as usize..slabs[s + 1] as usize].sort_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]).then(a.cmp(&b)));
+    }
+    (order, slabs)
 }
 
 #[inline]
