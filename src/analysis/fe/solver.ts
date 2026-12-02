@@ -69,6 +69,7 @@ export interface Level {
   free: Uint8Array;
   fixedList: Int32Array;
   invDiag: Float64Array;
+  /** 4/(3b), b = 1.1 λ: the top of D⁻¹K's spectrum, which the smoother works over (as a Jacobi damping) */
   omega: number;
   /** how this level was made from the finer one: 1 = cells merged in pairs along that axis */
   shift: [number, number, number];
@@ -86,6 +87,7 @@ export interface Hierarchy {
   levels: Level[];
   /** the coarsest grid's factorisation, or null when the core in Rust holds it */
   coarse: BandCholesky | null;
+  /** the smoother's degree: products of K in a smoothing */
   smooth: number;
   /** how many grids the hierarchy has, wherever they are */
   depth: number;
@@ -383,8 +385,8 @@ function blockSmoother(L: Level) {
   L.blockInv = inv.slice(0, 9 * kept);
 }
 
-/** out = ω·D⁻¹·(r − t), or with t null out = ω·D⁻¹·r: one damped Jacobi step, by blocks where springs couple a node. */
-function jacobi(L: Level, r: Float64Array, t: Float64Array | null, out: Float64Array, add: boolean, w = L.omega) {
+/** out = w·D⁻¹·(r − t), or with t null out = w·D⁻¹·r: one damped Jacobi step, by blocks where springs couple a node. */
+function jacobi(L: Level, r: Float64Array, t: Float64Array | null, out: Float64Array, add: boolean, w: number) {
   const inv = L.invDiag,
     n = out.length;
   if (t) {
@@ -407,7 +409,82 @@ function jacobi(L: Level, r: Float64Array, t: Float64Array | null, out: Float64A
   }
 }
 
-/** Largest eigenvalue of D⁻¹K by power iteration, for the Jacobi damping factor. */
+/**
+ * One step of the Chebyshev smoother (chebyshev below): e = a·d + c·D⁻¹(r − t), then d = e and x += e. The first step
+ * has no step before it (a = 0): e = c·D⁻¹(r − t), or with t null (x zero) e = c·D⁻¹r, which sets x. By blocks where
+ * springs couple a node, as jacobi: the dofs one at a time first (a block node's inverse diagonal is 0), then each
+ * block's part added to d and x. (The core in Rust has it as grid.rs cheb_step, to the last bit.)
+ */
+function chebStep(L: Level, r: Float64Array, t: Float64Array | null, d: Float64Array, x: Float64Array, a: number, c: number) {
+  const inv = L.invDiag,
+    n = x.length;
+  if (!t)
+    for (let i = 0; i < n; i++) {
+      const e = c * inv[i] * r[i];
+      d[i] = e;
+      x[i] = e;
+    }
+  else if (a === 0)
+    for (let i = 0; i < n; i++) {
+      const e = c * inv[i] * (r[i] - t[i]);
+      d[i] = e;
+      x[i] += e;
+    }
+  else
+    for (let i = 0; i < n; i++) {
+      const e = a * d[i] + c * inv[i] * (r[i] - t[i]);
+      d[i] = e;
+      x[i] += e;
+    }
+  const bn = L.blockNode,
+    B = L.blockInv;
+  for (let q = 0; q < bn.length; q++) {
+    const k = 3 * bn[q],
+      o = 9 * q;
+    const u = t ? r[k] - t[k] : r[k],
+      v = t ? r[k + 1] - t[k + 1] : r[k + 1],
+      w = t ? r[k + 2] - t[k + 2] : r[k + 2];
+    const e0 = c * (B[o] * u + B[o + 1] * v + B[o + 2] * w),
+      e1 = c * (B[o + 3] * u + B[o + 4] * v + B[o + 5] * w),
+      e2 = c * (B[o + 6] * u + B[o + 7] * v + B[o + 8] * w);
+    d[k] += e0;
+    x[k] += e0;
+    d[k + 1] += e1;
+    x[k + 1] += e1;
+    d[k + 2] += e2;
+    x[k + 2] += e2;
+  }
+}
+
+/**
+ * Chebyshev smoothing of K x = r on level L, `degree` steps, from x = 0 when `zero`: the polynomial in D⁻¹K that is
+ * smallest over [b/30, b], b the top of D⁻¹K's spectrum (1.1 λ, which the damping ω = 4/(3b) was made from). For as
+ * many products of K as Jacobi sweeps, it damps the upper part of the spectrum evenly, where Jacobi damps its top
+ * hard and its middle little: a third fewer iterations on a large part. L.s holds the step, L.t K·x.
+ */
+function chebyshev(L: Level, r: Float64Array, x: Float64Array, zero: boolean, degree: number) {
+  const b = 4 / (3 * L.omega),
+    a = b / 30;
+  const theta = (b + a) / 2,
+    delta = (b - a) / 2,
+    sigma = theta / delta;
+  let rho = 1 / sigma;
+  const d = L.s,
+    t = L.t;
+  if (zero) chebStep(L, r, null, d, x, 0, 1 / theta);
+  else {
+    applyK(L, x, t);
+    chebStep(L, r, t, d, x, 0, 1 / theta);
+  }
+  for (let k = 1; k < degree; k++) {
+    const next = 1 / (2 * sigma - rho);
+    applyK(L, x, t);
+    chebStep(L, r, t, d, x, next * rho, (2 * next) / delta);
+    rho = next;
+  }
+}
+
+/** Largest eigenvalue of D⁻¹K by power iteration, for the smoother's interval. */
 function estimateLambda(L: Level): number {
   const x = L.r,
     y = L.t;
@@ -897,11 +974,7 @@ function vcycle(H: Hierarchy, l: number, r: Float64Array, out: Float64Array) {
   }
   const t = L.t,
     n = out.length;
-  jacobi(L, r, null, out, false);
-  for (let s = 1; s < H.smooth; s++) {
-    applyK(L, out, t);
-    jacobi(L, r, t, out, true);
-  }
+  chebyshev(L, r, out, true, H.smooth);
   applyK(L, out, t);
   const res = L.s;
   for (let i = 0; i < n; i++) res[i] = r[i] - t[i];
@@ -909,10 +982,7 @@ function vcycle(H: Hierarchy, l: number, r: Float64Array, out: Float64Array) {
   restrict(L, C, res, C.r);
   vcycle(H, l + 1, C.r, C.x);
   prolongAdd(L, C, C.x, out);
-  for (let s = 0; s < H.smooth; s++) {
-    applyK(L, out, t);
-    jacobi(L, r, t, out, true);
-  }
+  chebyshev(L, r, out, false, H.smooth);
 }
 
 /** out ≈ K⁻¹ r by one V-cycle on the fine level: the preconditioner, for other iterative solvers (the modal one). */

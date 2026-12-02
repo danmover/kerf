@@ -2,16 +2,18 @@
 //! The solve runs a step at a time (Pcg::step), so a caller can show progress and stop it between iterations.
 
 use crate::band::BandCholesky;
-use crate::grid::{apply_k, coarsen, compute_diag, estimate_lambda, jacobi, product, prolong_add, restrict, zero_gaps, Level};
+use crate::grid::{apply_k, cheb_step, coarsen, compute_diag, estimate_lambda, product, prolong_add, restrict, zero_gaps, Level};
 use crate::pool::Out;
 
 pub struct Hierarchy {
     pub levels: Vec<Level>,
     pub coarse: BandCholesky,
+    /// the smoother's degree: products of K in a smoothing
     pub smooth: usize,
 }
 
-/// ω = 4 / (3 · 1.1 λ), the Jacobi damping from the largest eigenvalue of D⁻¹K.
+/// ω = 4 / (3 · 1.1 λ), λ the largest eigenvalue of D⁻¹K: the top of the smoother's interval, 1.1 λ, as a Jacobi
+/// damping (as solver.ts keeps it).
 fn damping(l: &mut Level) -> f64 {
     let lam = estimate_lambda(l) * 1.1;
     4.0 / (3.0 * js_max(lam, 1e-12))
@@ -95,6 +97,30 @@ pub fn restiffen(h: &mut Hierarchy, dense: &[f64], refresh: bool) {
     }
 }
 
+/// Chebyshev smoothing of K x = r on level l, `degree` steps, from x = 0 when `zero` (as solver.ts chebyshev): the
+/// polynomial in D⁻¹K that is smallest over [b/30, b], b the top of D⁻¹K's spectrum (1.1 λ, which the damping ω =
+/// 4/(3b) was made from). d holds the step, t K·x.
+fn chebyshev(l: &Level, r: &[f64], x: &mut [f64], zero: bool, degree: usize, d: &mut [f64], t: &mut [f64]) {
+    let b = 4.0 / (3.0 * l.omega);
+    let a = b / 30.0;
+    let theta = (b + a) / 2.0;
+    let delta = (b - a) / 2.0;
+    let sigma = theta / delta;
+    let mut rho = 1.0 / sigma;
+    if zero {
+        cheb_step(l, r, None, d, x, 0.0, 1.0 / theta);
+    } else {
+        product(l, x, t, true);
+        cheb_step(l, r, Some(t), d, x, 0.0, 1.0 / theta);
+    }
+    for _ in 1..degree {
+        let next = 1.0 / (2.0 * sigma - rho);
+        product(l, x, t, true);
+        cheb_step(l, r, Some(t), d, x, next * rho, 2.0 * next / delta);
+        rho = next;
+    }
+}
+
 /// One symmetric V-cycle: out ≈ K⁻¹ r on levels[0] of the slice given. On the dofs in use: out must be 0 elsewhere
 /// already, as r is.
 fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f64], out: &mut [f64]) {
@@ -106,12 +132,7 @@ fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f
     let l = &mut head[0];
     let mut t = std::mem::take(&mut l.t);
     let mut res = std::mem::take(&mut l.s);
-    let w = l.omega;
-    jacobi(l, r, None, out, false, w);
-    for _ in 1..smooth {
-        product(l, out, &mut t, true);
-        jacobi(l, r, Some(&t), out, true, w);
-    }
+    chebyshev(l, r, out, true, smooth, &mut res, &mut t);
     product(l, out, &mut t, true);
     assert!(res.len() >= l.dofs() && r.len() >= l.dofs() && t.len() >= l.dofs());
     let ro = Out(res.as_mut_ptr());
@@ -130,10 +151,7 @@ fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f
     prolong_add(l, &rest[0], &cx, out);
     rest[0].r = cr;
     rest[0].x = cx;
-    for _ in 0..smooth {
-        product(l, out, &mut t, true);
-        jacobi(l, r, Some(&t), out, true, w);
-    }
+    chebyshev(l, r, out, false, smooth, &mut res, &mut t);
     l.t = t;
     l.s = res;
 }

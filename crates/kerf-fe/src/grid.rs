@@ -76,6 +76,7 @@ pub struct Level {
     pub free: Vec<u8>,
     pub fixed: Vec<u32>,
     pub inv_diag: Vec<f64>,
+    /// 4/(3b), b = 1.1 λ: the top of D⁻¹K's spectrum, which the smoother works over (as a Jacobi damping)
     pub omega: f64,
     /// how this level was made from the finer one: 1 = cells merged in pairs along that axis
     pub shift: [u32; 3],
@@ -736,7 +737,64 @@ pub fn jacobi(l: &Level, r: &[f64], t: Option<&[f64]>, out: &mut [f64], add: boo
     }
 }
 
-/// Largest eigenvalue of D⁻¹K by power iteration, for the Jacobi damping factor (from the same pseudo-random start
+/// One step of the Chebyshev smoother (solve.rs): e = a·d + c·D⁻¹(r − t), then d = e and x += e. The first step has
+/// no step before it (a = 0): e = c·D⁻¹(r − t), or with t None (x zero) e = c·D⁻¹r, which sets x. By blocks where
+/// springs couple a node, as jacobi: the dofs one at a time first (a block node's inverse diagonal is 0), then each
+/// block's part added to d and x.
+pub fn cheb_step(l: &Level, r: &[f64], t: Option<&[f64]>, d: &mut [f64], x: &mut [f64], a: f64, c: f64) {
+    let inv = &l.inv_diag;
+    let n = l.dofs();
+    assert!(inv.len() >= n && r.len() >= n && d.len() >= n && x.len() >= n && t.is_none_or(|t| t.len() >= n));
+    let (dp, xp) = (Out(d.as_mut_ptr()), Out(x.as_mut_ptr()));
+    l.each_run(&|lo, hi| {
+        // SAFETY: lo..hi is inside every vector (asserted above), and nothing else writes it meanwhile
+        let d = unsafe { std::slice::from_raw_parts_mut(dp.at().add(lo), hi - lo) };
+        let x = unsafe { std::slice::from_raw_parts_mut(xp.at().add(lo), hi - lo) };
+        let (inv, r) = (&inv[lo..hi], &r[lo..hi]);
+        match t {
+            None => {
+                for i in 0..hi - lo {
+                    let e = c * inv[i] * r[i];
+                    d[i] = e;
+                    x[i] = e;
+                }
+            }
+            Some(t) => {
+                let t = &t[lo..hi];
+                if a == 0.0 {
+                    for i in 0..hi - lo {
+                        let e = c * inv[i] * (r[i] - t[i]);
+                        d[i] = e;
+                        x[i] += e;
+                    }
+                } else {
+                    for i in 0..hi - lo {
+                        let e = a * d[i] + c * inv[i] * (r[i] - t[i]);
+                        d[i] = e;
+                        x[i] += e;
+                    }
+                }
+            }
+        }
+    });
+    let bn = &l.block_node;
+    let bi = &l.block_inv;
+    for (q, &node) in bn.iter().enumerate() {
+        let k = 3 * node as usize;
+        let o = 9 * q;
+        let (u, v, w) = match t {
+            Some(t) => (r[k] - t[k], r[k + 1] - t[k + 1], r[k + 2] - t[k + 2]),
+            None => (r[k], r[k + 1], r[k + 2]),
+        };
+        let e = [c * (bi[o] * u + bi[o + 1] * v + bi[o + 2] * w), c * (bi[o + 3] * u + bi[o + 4] * v + bi[o + 5] * w), c * (bi[o + 6] * u + bi[o + 7] * v + bi[o + 8] * w)];
+        for j in 0..3 {
+            d[k + j] += e[j];
+            x[k + j] += e[j];
+        }
+    }
+}
+
+/// Largest eigenvalue of D⁻¹K by power iteration, for the smoother's interval (from the same pseudo-random start
 /// as the TypeScript: its seed is worked in doubles, then cut to 31 bits).
 pub fn estimate_lambda(l: &mut Level) -> f64 {
     let mut x = std::mem::take(&mut l.r);

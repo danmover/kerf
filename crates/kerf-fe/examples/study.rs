@@ -2,7 +2,8 @@
 //! (the fine level as fe_new takes it: head.f64, dense.f64, bc.u8, cls.u8 + mats.f64, spr_node.u32 + spr_k.f64,
 //! shifts.u32; and the solve's f.f64 and opts.f64), and shows where an iteration's time goes:
 //!   cargo run --release -p kerf-fe --example study -- <folder> [threads]
-use kerf_fe::grid::{apply_k, jacobi, make_level, prolong_add, restrict, Classes, Springs};
+use kerf_fe::band::BandCholesky;
+use kerf_fe::grid::{apply_k, coarsen, compute_diag, estimate_lambda, jacobi, make_level, prolong_add, restrict, Classes, Springs};
 use kerf_fe::pool::set_threads;
 use kerf_fe::solve::{build_hierarchy, precondition, Hierarchy, Pcg};
 use std::time::Instant;
@@ -30,7 +31,8 @@ fn main() {
     let h = f64s(&read(dir, "head.f64").unwrap());
     let (nx, ny, nz) = (h[0] as usize, h[1] as usize, h[2] as usize);
     let dims = [h[3], h[4], h[5]];
-    let (nu, n_mats, smooth) = (h[6], h[7] as usize, h[9] as usize);
+    let (nu, n_mats) = (h[6], h[7] as usize);
+    let smooth = std::env::var("SMOOTH").ok().map_or(h[9] as usize, |s| s.parse().unwrap());
     let dense = f64s(&read(dir, "dense.f64").unwrap());
     let bc = read(dir, "bc.u8").unwrap();
     let cls = read(dir, "cls.u8");
@@ -45,6 +47,29 @@ fn main() {
     let classes = cls.as_ref().map(|c| Classes { cls: c, mats: (0..n_mats).map(|m| (mats.as_ref().unwrap()[600 * m..600 * m + 576].to_vec(), mats.as_ref().unwrap()[600 * m + 576..600 * m + 600].to_vec())).collect() });
     let fine = make_level(nx, ny, nz, dims, nu, dense, bc, [0, 0, 0], classes, springs);
     let t_level = ms(t0);
+    // the hierarchy's parts, as build_hierarchy makes them (then the real thing, timed whole)
+    {
+        let t = Instant::now();
+        let mut levels = vec![fine.clone()];
+        for &s in &shifts {
+            let c = coarsen(levels.last().unwrap(), s, nu);
+            levels.push(c);
+        }
+        let t_coarsen = ms(t);
+        let (mut t_diag, mut t_lambda) = (0.0, 0.0);
+        let last = levels.len() - 1;
+        for l in levels.iter_mut().take(last) {
+            let t = Instant::now();
+            compute_diag(l);
+            t_diag += ms(t);
+            let t = Instant::now();
+            estimate_lambda(l);
+            t_lambda += ms(t);
+        }
+        let t = Instant::now();
+        let _ = BandCholesky::new(&levels[last]);
+        println!("hierarchy parts: coarsen {t_coarsen:.0} ms, diagonals {t_diag:.0} ms, damping estimates {t_lambda:.0} ms, coarse factor {:.0} ms", ms(t));
+    }
     let t1 = Instant::now();
     let mut hier = build_hierarchy(fine, &shifts, nu, smooth);
     let t_hier = ms(t1);

@@ -550,9 +550,11 @@ export function touchStates(T: TouchLayer, S: Float64Array, E: Float64Array): { 
       continue;
     }
     if (pr.mu === 0) continue;
-    // sliding: the friction follows the pressure and the way it slides; sliding back against it sticks
+    // sliding: the friction follows the pressure and the way it slides; sliding back against it sticks. Back is turned
+    // more than 120° from the friction: a slip that has only turned (as the pressures shift from round to round) turns
+    // the friction with it, where sticking would flip the cell to and fro round after round
     const sm = Math.hypot(...f.slip);
-    const back = sm > 0 && f.slip[0] * T.dir[3 * c] + f.slip[1] * T.dir[3 * c + 1] + f.slip[2] * T.dir[3 * c + 2] < 0;
+    const back = sm > 0 && f.slip[0] * T.dir[3 * c] + f.slip[1] * T.dir[3 * c + 1] + f.slip[2] * T.dir[3 * c + 2] < -0.5 * sm;
     if (back) {
       T.state[c] = STICK;
       T.tau[c] = 0;
