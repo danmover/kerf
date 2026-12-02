@@ -123,9 +123,10 @@ fn chebyshev(l: &Level, r: &[f32], x: &mut [f32], zero: bool, degree: usize, d: 
     }
 }
 
-/// One symmetric V-cycle: out ≈ K⁻¹ r on levels[0] of the slice given. On the dofs in use: out must be 0 elsewhere
-/// already, as r is.
-fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f32], out: &mut [f32]) {
+/// One symmetric V-cycle: out ≈ K⁻¹ r on levels[0] of the slice given, smoothing `smooth` steps there and one more on
+/// every coarser level (cheap there, and the better coarse correction saves an iteration or two). On the dofs in use:
+/// out must be 0 elsewhere already, as r is.
+fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, finest: bool, r: &[f32], out: &mut [f32]) {
     if levels.len() == 1 {
         coarse.solve(&levels[0], r, out);
         return;
@@ -134,7 +135,8 @@ fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f
     let l = &mut head[0];
     let mut t = std::mem::take(&mut l.t);
     let mut res = std::mem::take(&mut l.s);
-    chebyshev(l, r, out, true, smooth, &mut res, &mut t);
+    let degree = if finest { smooth } else { smooth + 1 };
+    chebyshev(l, r, out, true, degree, &mut res, &mut t);
     product(l, out, &mut t, true);
     assert!(res.len() >= l.dofs() && r.len() >= l.dofs() && t.len() >= l.dofs());
     let ro = Out(res.as_mut_ptr());
@@ -149,11 +151,11 @@ fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f
     let mut cr = std::mem::take(&mut rest[0].r);
     let mut cx = std::mem::take(&mut rest[0].x);
     restrict(l, &rest[0], &res, &mut cr);
-    vcycle(rest, coarse, smooth, &cr, &mut cx);
+    vcycle(rest, coarse, smooth, false, &cr, &mut cx);
     prolong_add(l, &rest[0], &cx, out);
     rest[0].r = cr;
     rest[0].x = cx;
-    chebyshev(l, r, out, false, smooth, &mut res, &mut t);
+    chebyshev(l, r, out, false, degree, &mut res, &mut t);
     l.t = t;
     l.s = res;
 }
@@ -183,7 +185,7 @@ fn widened(h: &mut Hierarchy, r: &[f64], out: &mut [f64]) {
         }
     });
     let smooth = h.smooth;
-    vcycle(&mut h.levels, &mut h.coarse, smooth, &r32, &mut x32);
+    vcycle(&mut h.levels, &mut h.coarse, smooth, true, &r32, &mut x32);
     let l = &mut h.levels[0];
     let o = Out(out.as_mut_ptr());
     let x = &x32;

@@ -1028,7 +1028,10 @@ export function restiffen(H: Hierarchy, dense: Float64Array, refresh = false) {
   if (refresh) H.coarse = new BandCholesky(H.levels[H.levels.length - 1]);
 }
 
-/** One symmetric V-cycle: out ≈ K⁻¹ r on level l. */
+/**
+ * One symmetric V-cycle: out ≈ K⁻¹ r on level l, smoothing H.smooth steps on the fine level and one more on every
+ * coarser one (cheap there, and the better coarse correction saves an iteration or two).
+ */
 function vcycle(H: Hierarchy, l: number, r: Vec, out: Vec) {
   const L = H.levels[l];
   if (l === H.levels.length - 1) {
@@ -1037,7 +1040,8 @@ function vcycle(H: Hierarchy, l: number, r: Vec, out: Vec) {
   }
   const t = L.t,
     n = out.length;
-  chebyshev(L, r, out, true, H.smooth);
+  const degree = l === 0 ? H.smooth : H.smooth + 1;
+  chebyshev(L, r, out, true, degree);
   applyKV(L, out, t);
   const res = L.s;
   for (let i = 0; i < n; i++) res[i] = r[i] - t[i];
@@ -1045,7 +1049,7 @@ function vcycle(H: Hierarchy, l: number, r: Vec, out: Vec) {
   restrict(L, C, res, C.r);
   vcycle(H, l + 1, C.r, C.x);
   prolongAdd(L, C, C.x, out);
-  chebyshev(L, r, out, false, H.smooth);
+  chebyshev(L, r, out, false, degree);
 }
 
 /**
