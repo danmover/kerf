@@ -419,6 +419,12 @@ struct Level {
     r: Csr,
 }
 
+/// How strong a tie between two nodes must be, below the finest level, to put them in one aggregate (see aggregate
+/// and Amg::new).
+const STRONG: f64 = 0.04;
+/// The most unknowns a level may have to be the coarsest, solved exactly.
+const COARSEST: usize = 400;
+
 /// A smoothed aggregation hierarchy, its coarsest level factored.
 pub struct Amg {
     levels: Vec<Level>,
@@ -444,13 +450,24 @@ impl Amg {
     pub fn new(a: Csr, node: Vec<u32>, nodes: usize, b: Vec<[f64; 6]>, degree: usize) -> Amg {
         let mut levels = Vec::new();
         let (mut a, mut node, mut nodes, mut b) = (a, node, nodes, b);
+        let mut strong = false;
         loop {
             let n = a.rows;
-            if n <= 400 || levels.len() >= 12 {
+            if n <= COARSEST || levels.len() >= 12 {
                 break;
             }
-            let (agg, count) = aggregate(&a, &node, nodes);
-            let (pt, cnode, cb) = tentative(&node, &agg, count, &b);
+            let (agg, mut count) = aggregate(&a, &node, nodes, if strong { STRONG } else { 0.0 });
+            let (mut pt, mut cnode, mut cb) = tentative(&node, &agg, count, &b);
+            // A coarse level's ties reach two rings out, and aggregates of all of them take some forty nodes. Where
+            // that makes the next level the coarsest (solved exactly) it does no harm, but where the next would be
+            // coarsened again the levels shrink too fast: a bar of 565,000 elements took 34 iterations where 150,000
+            // took 16. From there on only the strong ties make aggregates (15 iterations).
+            if !levels.is_empty() && !strong && pt.cols > COARSEST {
+                strong = true;
+                let agg;
+                (agg, count) = aggregate(&a, &node, nodes, STRONG);
+                (pt, cnode, cb) = tentative(&node, &agg, count, &b);
+            }
             if pt.cols as f64 > 0.8 * n as f64 {
                 break;
             }
@@ -531,8 +548,9 @@ impl Amg {
 }
 
 /// Nodes into aggregates (each a node and the nodes next to it, then the rest joined to a neighbour's): each node's
-/// aggregate and how many. The neighbours are found on the threads; the grouping, in order, on one.
-fn aggregate(a: &Csr, node: &[u32], nodes: usize) -> (Vec<u32>, usize) {
+/// aggregate and how many. With theta, a node's neighbours are those it is strongly tied to (see below). The
+/// neighbours are found on the threads; the grouping, in order, on one.
+fn aggregate(a: &Csr, node: &[u32], nodes: usize, theta: f64) -> (Vec<u32>, usize) {
     // each node's rows
     let mut first = vec![0u32; nodes + 1];
     for &n in node {
@@ -547,13 +565,36 @@ fn aggregate(a: &Csr, node: &[u32], nodes: usize) -> (Vec<u32>, usize) {
         rows_of[fill[n as usize] as usize] = r as u32;
         fill[n as usize] += 1;
     }
+    // each node's own block's size (its squared Frobenius norm), for how strong its ties are
+    let mut own = vec![0.0f64; nodes];
+    if theta > 0.0 {
+        par::chunks(&mut own, &|o, c| {
+            for (i, s) in c.iter_mut().enumerate() {
+                let v = o + i;
+                let mut t = 0.0;
+                for &r in &rows_of[first[v] as usize..first[v + 1] as usize] {
+                    let r = r as usize;
+                    for k in a.ptr[r] as usize..a.ptr[r + 1] as usize {
+                        if node[a.col[k] as usize] as usize == v {
+                            t += a.val[k] * a.val[k];
+                        }
+                    }
+                }
+                *s = t;
+            }
+        });
+    }
+    let own = &own;
     // the nodes' neighbours, from the matrix's entries, each node's in order: each piece of nodes into lists of its
-    // own, then joined
+    // own, then joined. With theta, only the strong ties: a block of ties to a neighbour at least theta of the mean
+    // of the two nodes' own blocks (Frobenius norms; theta 0 keeps every tie).
     let p = par::pieces_for(nodes);
     let mut outs: Vec<(Vec<u32>, Vec<u32>)> = vec![(Vec::new(), Vec::new()); p];
     let oo = Out(outs.as_mut_ptr());
     par::each_piece(p, &|t| {
         let (mut len, mut list, mut nb) = (Vec::new(), Vec::new(), Vec::new());
+        // each neighbour's ties summed in a row as long as the nodes (its entries marked, so cleared as used)
+        let (mut tie, mut met) = (vec![0.0f64; nodes], vec![false; nodes]);
         par::blocks(nodes * t / p, nodes * (t + 1) / p, 1024, &mut |v0, v1| {
             for v in v0..v1 {
                 nb.clear();
@@ -562,14 +603,26 @@ fn aggregate(a: &Csr, node: &[u32], nodes: usize) -> (Vec<u32>, usize) {
                     for k in a.ptr[r] as usize..a.ptr[r + 1] as usize {
                         let w = node[a.col[k] as usize];
                         if w as usize != v && a.val[k] != 0.0 {
-                            nb.push(w);
+                            let w = w as usize;
+                            if !met[w] {
+                                met[w] = true;
+                                tie[w] = 0.0;
+                                nb.push(w as u32);
+                            }
+                            tie[w] += a.val[k] * a.val[k];
                         }
                     }
                 }
                 nb.sort_unstable();
-                nb.dedup();
-                len.push(nb.len() as u32);
-                list.extend_from_slice(&nb);
+                let before = list.len();
+                for &w in &nb {
+                    let w = w as usize;
+                    met[w] = false;
+                    if theta == 0.0 || tie[w] >= theta * theta * (own[v] * own[w]).sqrt() {
+                        list.push(w as u32);
+                    }
+                }
+                len.push((list.len() - before) as u32);
             }
         });
         // SAFETY: piece t writes only its own entry
