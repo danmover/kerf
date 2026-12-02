@@ -24,15 +24,61 @@ export interface GridSpec {
 /** Per-cell fill fraction (0..1) of one mesh on a grid. */
 export function voxelizeMesh(mesh: TriMesh, g: GridSpec, samples = 3): Float32Array {
   const [nx, ny, nz] = g.n;
+  const fill = new Float32Array(nx * ny * nz);
+  const b = voxelizeBox(mesh, g, samples);
+  for (let k = 0; k < b.n[2]; k++)
+    for (let j = 0; j < b.n[1]; j++)
+      fill.set(b.fill.subarray(b.n[0] * (j + b.n[1] * k), b.n[0] * (j + 1 + b.n[1] * k)), b.lo[0] + nx * (b.lo[1] + j + ny * (b.lo[2] + k)));
+  return fill;
+}
+
+/** A mesh's box of cells on a grid: its first cell on each axis and how many. */
+export interface CellBox {
+  lo: V3;
+  n: V3;
+}
+
+/**
+ * voxelizeMesh over the mesh's box of cells alone (a cell more each way: the grid's own cells outside it are empty),
+ * cell (i, j, k) of the grid at fill[(i − lo[0]) + n[0]·((j − lo[1]) + n[1]·(k − lo[2]))]: a part of an assembly
+ * takes the room and the time of its own size, not the whole grid's. Every number is voxelizeMesh's to the last bit
+ * (each column's samples add up in the same order, in single precision).
+ */
+export function voxelizeBox(mesh: TriMesh, g: GridSpec, samples = 3): CellBox & { fill: Float32Array } {
+  const [nx, ny, nz] = g.n;
   const [hx, hy, hz] = typeof g.h === "number" ? [g.h, g.h, g.h] : g.h;
   const [ox, oy, oz] = g.origin;
-  const fill = new Float32Array(nx * ny * nz);
   const P = mesh.positions;
   const I = mesh.indices;
   const nt = I.length / 3;
 
+  // the box: the cells under the mesh's bounds, a cell more each way (a hit can round a little past the bounds)
+  const at = (v: number, o: number, h: number, n: number) => Math.min(n - 1, Math.max(0, Math.floor((v - o) / h)));
+  const lo: V3 = [nx, ny, nz],
+    hi: V3 = [-1, -1, -1];
+  for (let q = 0; q < nt; q++)
+    for (let c = 0; c < 3; c++) {
+      const v = 3 * I[3 * q + c];
+      const ix = at(P[v], ox, hx, nx),
+        iy = at(P[v + 1], oy, hy, ny),
+        iz = at(P[v + 2], oz, hz, nz);
+      if (ix < lo[0]) lo[0] = ix;
+      if (ix > hi[0]) hi[0] = ix;
+      if (iy < lo[1]) lo[1] = iy;
+      if (iy > hi[1]) hi[1] = iy;
+      if (iz < lo[2]) lo[2] = iz;
+      if (iz > hi[2]) hi[2] = iz;
+    }
+  if (hi[0] < 0) return { lo: [0, 0, 0], n: [0, 0, 0], fill: new Float32Array(0) };
+  for (let a = 0; a < 3; a++) {
+    lo[a] = Math.max(0, lo[a] - 1);
+    hi[a] = Math.min(g.n[a] - 1, hi[a] + 1);
+  }
+  const bn: V3 = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
+  const fill = new Float32Array(bn[0] * bn[1] * bn[2]);
+
   // bin triangles by the grid columns their XY footprint overlaps
-  const bins: number[][] = new Array(nx * ny);
+  const bins: number[][] = new Array(bn[0] * bn[1]);
   for (let t = 0; t < nt; t++) {
     const a = I[3 * t] * 3,
       b = I[3 * t + 1] * 3,
@@ -50,7 +96,7 @@ export function voxelizeMesh(mesh: TriMesh, g: GridSpec, samples = 3): Float32Ar
       j1 = Math.min(ny - 1, Math.floor((y1 - oy) / hy));
     for (let j = j0; j <= j1; j++)
       for (let i = i0; i <= i1; i++) {
-        const k = i + nx * j;
+        const k = i - lo[0] + bn[0] * (j - lo[1]);
         (bins[k] ??= []).push(t);
       }
   }
@@ -61,10 +107,14 @@ export function voxelizeMesh(mesh: TriMesh, g: GridSpec, samples = 3): Float32Ar
   const jx = 0.01371 * hx,
     jy = 0.02917 * hy;
   const hits: number[] = [];
-  for (let j = 0; j < ny; j++)
-    for (let i = 0; i < nx; i++) {
-      const tris = bins[i + nx * j];
+  // a column's sums, as its cells take them (single precision, each sample's share added in turn)
+  const col = new Float32Array(bn[2]);
+  for (let j = lo[1]; j <= hi[1]; j++)
+    for (let i = lo[0]; i <= hi[0]; i++) {
+      const tris = bins[i - lo[0] + bn[0] * (j - lo[1])];
       if (!tris) continue;
+      let kMin = bn[2],
+        kMax = -1;
       for (let sy = 0; sy < s; sy++)
         for (let sx = 0; sx < s; sx++) {
           const x = ox + (i + (sx + 0.5) / s) * hx + jx / s;
@@ -89,7 +139,7 @@ export function voxelizeMesh(mesh: TriMesh, g: GridSpec, samples = 3): Float32Ar
             hits.push((w0 * P[a + 2] + w1 * P[b + 2] + w2 * P[c + 2]) / sum);
           }
           if (hits.length < 2) continue;
-          hits.sort((p, q) => p - q);
+          sortSmall(hits);
           // even-odd rule: inside between consecutive pairs (an odd leftover means an open mesh; ignore it)
           for (let m = 0; m + 1 < hits.length; m += 2) {
             const z0 = hits[m] - oz,
@@ -98,15 +148,36 @@ export function voxelizeMesh(mesh: TriMesh, g: GridSpec, samples = 3): Float32Ar
             const k0 = Math.max(0, Math.floor(z0 / hz)),
               k1 = Math.min(nz - 1, Math.floor(z1 / hz));
             for (let k = k0; k <= k1; k++) {
-              const lo = Math.max(z0, k * hz),
-                hi = Math.min(z1, (k + 1) * hz);
-              if (hi > lo) fill[i + nx * (j + ny * k)] += (hi - lo) * w;
+              const lo_ = Math.max(z0, k * hz),
+                hi_ = Math.min(z1, (k + 1) * hz);
+              if (hi_ > lo_) {
+                const kk = k - lo[2];
+                col[kk] += (hi_ - lo_) * w;
+                if (kk < kMin) kMin = kk;
+                if (kk > kMax) kMax = kk;
+              }
             }
           }
         }
+      for (let kk = kMin, e = i - lo[0] + bn[0] * (j - lo[1] + bn[1] * kMin); kk <= kMax; kk++, e += bn[0] * bn[1]) {
+        fill[e] = col[kk] > 1 ? 1 : col[kk];
+        col[kk] = 0;
+      }
     }
-  for (let e = 0; e < fill.length; e++) if (fill[e] > 1) fill[e] = 1;
-  return fill;
+  return { lo, n: bn, fill };
+}
+
+/** Sorts a few numbers in place, ascending (the order Array.prototype.sort with (p, q) => p − q gives them). */
+function sortSmall(a: number[]) {
+  for (let i = 1; i < a.length; i++) {
+    const v = a[i];
+    let j = i - 1;
+    while (j >= 0 && a[j] > v) {
+      a[j + 1] = a[j];
+      j--;
+    }
+    a[j + 1] = v;
+  }
 }
 
 /** Enclosed volume of a closed mesh (divergence theorem); orientation-independent. */

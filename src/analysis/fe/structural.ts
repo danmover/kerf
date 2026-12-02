@@ -9,7 +9,7 @@ import { applyK, applyKAt, buildHierarchy, coarseningPlan, coreStress, dropHiera
 import { AXES, frictionStress, holdLoose, OPEN, OPEN_E, SLIP_G, STICK, touchLayer, touchResults, touchStates, type TouchLayer } from "./touching";
 import { boltLayout, boltStress, type BoltInfo, type BoltWant } from "./bolts";
 import { jacobiEigen } from "./dense";
-import { meshBounds, meshVolume, nearTriangles, voxelizeMesh, type TriMesh, type V3 } from "./voxel";
+import { meshBounds, meshVolume, nearTriangles, voxelizeBox, type TriMesh, type V3 } from "./voxel";
 import { sampleInterior, type ResultVolume } from "./volume";
 import { joulePower, solveCurrent, type CurrentGrid, type CurrentSolve } from "./electric";
 import { rhoAt, type ElectricMaterial } from "../electricMaterials";
@@ -837,30 +837,35 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
    */
   const areaScale = new Float64Array(inp.parts.length).fill(1);
   inp.parts.forEach((p, pi) => {
-    const f = voxelizeMesh(p.mesh, grid, 3);
+    // the part's own box of cells (the grid's others are empty of it)
+    const { fill: f, lo, n: bn } = voxelizeBox(p.mesh, grid, 3);
+    const [bx, by, bz] = bn;
     if (inp.thermal) {
       let vox = 0;
       const A = [hy * hz, hy * hz, hx * hz, hx * hz, hx * hy, hx * hy];
-      for (let k = 0; k < nz; k++)
-        for (let j = 0; j < ny; j++)
-          for (let i = 0; i < nx; i++) {
-            const e = i + nx * (j + ny * k);
+      // (a neighbour outside the box is empty, as one outside the grid is)
+      for (let k = 0; k < bz; k++)
+        for (let j = 0; j < by; j++)
+          for (let i = 0; i < bx; i++) {
+            const e = i + bx * (j + by * k);
             if (f[e] < FILL_MIN) continue;
-            const nb = [i > 0 ? e - 1 : -1, i < nx - 1 ? e + 1 : -1, j > 0 ? e - nx : -1, j < ny - 1 ? e + nx : -1, k > 0 ? e - nx * ny : -1, k < nz - 1 ? e + nx * ny : -1];
+            const nb = [i > 0 ? e - 1 : -1, i < bx - 1 ? e + 1 : -1, j > 0 ? e - bx : -1, j < by - 1 ? e + bx : -1, k > 0 ? e - bx * by : -1, k < bz - 1 ? e + bx * by : -1];
             for (let d = 0; d < 6; d++) if (nb[d] < 0 || f[nb[d]] < FILL_MIN) vox += A[d];
           }
       const true_ = meshArea(p.mesh);
       if (vox > 0 && true_ > 0) areaScale[pi] = Math.min(1.5, Math.max(0.25, true_ / vox));
     }
-    for (let e = 0; e < ne; e++) {
-      const v = f[e];
-      if (v <= 0) continue;
-      fill[e] += v;
-      if (v > best[e]) {
-        best[e] = v;
-        owner[e] = pi;
-      }
-    }
+    for (let k = 0; k < bz; k++)
+      for (let j = 0; j < by; j++)
+        for (let i = 0, b = bx * (j + by * k), e = lo[0] + nx * (lo[1] + j + ny * (lo[2] + k)); i < bx; i++, b++, e++) {
+          const v = f[b];
+          if (v <= 0) continue;
+          fill[e] += v;
+          if (v > best[e]) {
+            best[e] = v;
+            owner[e] = pi;
+          }
+        }
     progress("Meshing", 0.02 + (0.18 * (pi + 1)) / inp.parts.length);
   });
   const active = new Uint8Array(ne);

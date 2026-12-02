@@ -68,7 +68,10 @@ const ENOSYS = 52;
  * returns the thread's id, or a negative number where it cannot.
  */
 export function imports(memory: WebAssembly.Memory, spawn: (arg: number) => number, log: (s: string) => void): WebAssembly.Imports {
-  const view = () => new DataView(memory.buffer);
+  // (kept, as the pool's threads read the clock often: a shared memory's buffers stay good as it grows, so a new view
+  // is wanted only for an address past the end of the one kept)
+  let kept = new DataView(memory.buffer);
+  const view = (end = 0) => (end <= kept.byteLength ? kept : (kept = new DataView(memory.buffer)));
   let text = "";
   const decoder = new TextDecoder();
   return {
@@ -77,12 +80,17 @@ export function imports(memory: WebAssembly.Memory, spawn: (arg: number) => numb
     wasi_snapshot_preview1: {
       environ_get: () => 0,
       environ_sizes_get: (count: number, size: number) => {
-        view().setUint32(count, 0, true);
-        view().setUint32(size, 0, true);
+        view(count + 4).setUint32(count, 0, true);
+        view(size + 4).setUint32(size, 0, true);
         return 0;
       },
       clock_time_get: (_id: number, _precision: bigint, out: number) => {
-        view().setBigUint64(out, BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6)), true);
+        // nanoseconds, written as two 32-bit halves (no BigInt to make each time)
+        const ns = Math.round((performance.timeOrigin + performance.now()) * 1e6);
+        const hi = Math.floor(ns / 4294967296);
+        const v = view(out + 8);
+        v.setUint32(out, ns - hi * 4294967296, true);
+        v.setUint32(out + 4, hi, true);
         return 0;
       },
       random_get: (buf: number, len: number) => {
@@ -93,7 +101,7 @@ export function imports(memory: WebAssembly.Memory, spawn: (arg: number) => numb
         return 0;
       },
       fd_write: (_fd: number, iovs: number, n: number, written: number) => {
-        const v = view();
+        const v = view(Math.max(iovs + 8 * n, written + 4));
         let total = 0;
         for (let i = 0; i < n; i++) {
           const ptr = v.getUint32(iovs + 8 * i, true);

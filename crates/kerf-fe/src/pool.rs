@@ -43,6 +43,14 @@ const WITHIN: u64 = 50_000;
 const OFF_MIN: u64 = 50_000;
 const OFF_MAX: u64 = 1_000_000;
 
+/// How many checks between readings of the clock while waiting awake: in WebAssembly a reading is a call out to the
+/// page (a microsecond or so) and a check a few nanoseconds, so tens of microseconds apart; elsewhere a check waits a
+/// while for the core (x86's pause) and the clock is cheap.
+#[cfg(target_arch = "wasm32")]
+const CHECKS: usize = 16384;
+#[cfg(not(target_arch = "wasm32"))]
+const CHECKS: usize = 1024;
+
 /// Whether `ready` holds within `spin` microseconds (read as it goes), checked over and over (the clock only now and
 /// then); with `spin` 0, whether it holds now.
 #[inline]
@@ -58,7 +66,7 @@ fn spin_until(spin: &AtomicU32, ready: impl Fn() -> bool) -> bool {
     }
     let start = Instant::now();
     loop {
-        for _ in 0..1024 {
+        for _ in 0..CHECKS {
             if ready() {
                 return true;
             }
