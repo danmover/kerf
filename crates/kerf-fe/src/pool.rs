@@ -179,16 +179,21 @@ pub fn each(n: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// A pointer to numbers that the threads of one job write, each to its own part (shared to make that possible).
-#[derive(Clone, Copy)]
-pub struct Out(pub *mut f64);
+pub struct Out<T = f64>(pub *mut T);
+impl<T> Clone for Out<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Out<T> {}
 // SAFETY: the parallel code below writes through it only where no other thread of the same job reads or writes
-unsafe impl Send for Out {}
-unsafe impl Sync for Out {}
+unsafe impl<T> Send for Out<T> {}
+unsafe impl<T> Sync for Out<T> {}
 
-impl Out {
+impl<T> Out<T> {
     /// (a method, so a closure takes the whole Out, which may be shared, not just its pointer)
     #[inline(always)]
-    pub fn at(&self) -> *mut f64 {
+    pub fn at(&self) -> *mut T {
         self.0
     }
 }

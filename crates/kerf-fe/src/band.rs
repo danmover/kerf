@@ -1,7 +1,7 @@
 //! The coarsest grid's direct solve: a banded Cholesky factorisation, as src/analysis/fe/solver.ts's BandCholesky
 //! makes it, sum for sum.
 
-use crate::grid::{offsets, Level};
+use crate::grid::{offsets, Level, Real};
 
 pub struct BandCholesky {
     pub n: usize,
@@ -129,8 +129,9 @@ impl BandCholesky {
         }
     }
 
-    /// Solve on a natural-order vector b; entries that are not free come back as 0.
-    pub fn solve(&mut self, l: &Level, b: &[f64], out: &mut [f64]) {
+    /// Solve on a natural-order vector b; entries that are not free come back as 0. The solve works in f64 whatever
+    /// the vectors' precision.
+    pub fn solve<T: Real>(&mut self, l: &Level, b: &[T], out: &mut [T]) {
         let (n, bw) = (self.n, self.bw);
         let w = bw + 1;
         let a = &self.band;
@@ -138,7 +139,7 @@ impl BandCholesky {
         y.fill(0.0);
         for i in 0..n {
             if l.free[i] != 0 {
-                y[self.perm[i] as usize] = b[i];
+                y[self.perm[i] as usize] = b[i].wide();
             }
         }
         for i in 0..n {
@@ -156,7 +157,7 @@ impl BandCholesky {
             }
         }
         for i in 0..n {
-            out[i] = if l.free[i] != 0 { y[self.perm[i] as usize] } else { 0.0 };
+            out[i] = if l.free[i] != 0 { T::of(y[self.perm[i] as usize]) } else { T::ZERO };
         }
     }
 }

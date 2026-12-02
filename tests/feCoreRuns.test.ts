@@ -7,7 +7,7 @@
 import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FeCore } from "../src/analysis/fe/core";
-import { feModelsLive, useFeCore } from "../src/analysis/fe/solver";
+import { feModelsLive, singleVcycle, useFeCore } from "../src/analysis/fe/solver";
 import { runStructural, type FeaPart, type StructuralInput, type StructuralResult } from "../src/analysis/fe/structural";
 import type { TriMesh, V3 } from "../src/analysis/fe/voxel";
 import { mechMaterial } from "../src/analysis/materials";
@@ -158,8 +158,15 @@ function both(inp: () => StructuralInput): { ts: StructuralResult; rs: Structura
 }
 
 describe("strength studies on the finite element core in Rust", { timeout: 180000 }, () => {
-  beforeAll(() => startHelpers(2));
-  afterAll(stopHelpers);
+  // the TypeScript's V-cycle in single precision, as the core's is, so the two give the same numbers to the last bit
+  beforeAll(() => {
+    singleVcycle(true);
+    return startHelpers(2);
+  });
+  afterAll(() => {
+    singleVcycle(false);
+    return stopHelpers();
+  });
 
   const bracket = (over: Partial<StructuralInput>) => () =>
     study({

@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FeCore, type FineInput } from "../src/analysis/fe/core";
 import { elementMatricesFor, layeredConstitutive } from "../src/analysis/fe/element";
-import { applyK, buildHierarchy, coarseningPlan, makeLevel, pcg, precondition, restiffen, withFine, type NodeSprings } from "../src/analysis/fe/solver";
+import { applyK, buildHierarchy, coarseningPlan, makeLevel, pcg, precondition, restiffen, singleVcycle, withFine, type NodeSprings } from "../src/analysis/fe/solver";
 import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
 
 const single = FeCore.load(readFileSync(new URL("../src/geom/kerf_geom.wasm", import.meta.url)));
@@ -72,8 +72,15 @@ function bracket(seed = 7) {
   return { nu, plan, nx, ny, nz, dims, dense, cls, mats, bc, springs, f, rnd };
 }
 
-beforeAll(() => startHelpers(6));
-afterAll(() => stopHelpers());
+// the TypeScript's V-cycle in single precision, as the core's is, so the two give the same numbers to the last bit
+beforeAll(() => {
+  singleVcycle(true);
+  return startHelpers(6);
+});
+afterAll(() => {
+  singleVcycle(false);
+  return stopHelpers();
+});
 
 describe.each([
   ["", () => single],

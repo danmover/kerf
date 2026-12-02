@@ -1,9 +1,11 @@
 //! The multigrid hierarchy and the preconditioned conjugate gradient solve, as src/analysis/fe/solver.ts has them.
-//! The solve runs a step at a time (Pcg::step), so a caller can show progress and stop it between iterations.
+//! The solve runs a step at a time (Pcg::step), so a caller can show progress and stop it between iterations. The
+//! conjugate gradients work in f64; the V-cycle that preconditions them works on single-precision vectors (grid.rs
+//! Real), taking the residual rounded to f32 and giving back its answer widened.
 
 use crate::band::BandCholesky;
-use crate::grid::{apply_k, cheb_step, coarsen, compute_diag, estimate_lambda, product, prolong_add, restrict, zero_gaps, Level};
-use crate::pool::Out;
+use crate::grid::{apply_k, cheb_step, coarsen, compute_diag, estimate_lambda, product, prolong_add, restrict, runs_in, zero_gaps, Level};
+use crate::pool::{self, Out};
 
 pub struct Hierarchy {
     pub levels: Vec<Level>,
@@ -100,7 +102,7 @@ pub fn restiffen(h: &mut Hierarchy, dense: &[f64], refresh: bool) {
 /// Chebyshev smoothing of K x = r on level l, `degree` steps, from x = 0 when `zero` (as solver.ts chebyshev): the
 /// polynomial in D⁻¹K that is smallest over [b/30, b], b the top of D⁻¹K's spectrum (1.1 λ, which the damping ω =
 /// 4/(3b) was made from). d holds the step, t K·x.
-fn chebyshev(l: &Level, r: &[f64], x: &mut [f64], zero: bool, degree: usize, d: &mut [f64], t: &mut [f64]) {
+fn chebyshev(l: &Level, r: &[f32], x: &mut [f32], zero: bool, degree: usize, d: &mut [f32], t: &mut [f32]) {
     let b = 4.0 / (3.0 * l.omega);
     let a = b / 30.0;
     let theta = (b + a) / 2.0;
@@ -123,7 +125,7 @@ fn chebyshev(l: &Level, r: &[f64], x: &mut [f64], zero: bool, degree: usize, d: 
 
 /// One symmetric V-cycle: out ≈ K⁻¹ r on levels[0] of the slice given. On the dofs in use: out must be 0 elsewhere
 /// already, as r is.
-fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f64], out: &mut [f64]) {
+fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f32], out: &mut [f32]) {
     if levels.len() == 1 {
         coarse.solve(&levels[0], r, out);
         return;
@@ -141,7 +143,7 @@ fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f
         // SAFETY: a..b is inside res (asserted), and no other run writes it
         let res = unsafe { std::slice::from_raw_parts_mut(ro.at().add(a), b - a) };
         for i in 0..b - a {
-            res[i] = r[a + i] - tv[a + i];
+            res[i] = (r[a + i] as f64 - tv[a + i] as f64) as f32;
         }
     });
     let mut cr = std::mem::take(&mut rest[0].r);
@@ -156,12 +158,81 @@ fn vcycle(levels: &mut [Level], coarse: &mut BandCholesky, smooth: usize, r: &[f
     l.s = res;
 }
 
-/// out ≈ K⁻¹ r by one V-cycle on the fine level: the preconditioner, for other iterative solvers (the modal one).
-/// r must be 0 on the dofs not in use (it is on every dof not free, in the solves).
+/// out ≈ K⁻¹ r by one V-cycle on the fine level: the preconditioner, for the conjugate gradients and other iterative
+/// solvers (the modal one). r must be 0 on the dofs not in use (it is on every dof not free, in the solves). The
+/// V-cycle takes r rounded to single precision, in the fine level's r (which it does not use otherwise), and works out
+/// its answer in the fine level's x (0 on the dofs not in use, as every vector of the V-cycle is), widened into out.
 pub fn precondition(h: &mut Hierarchy, r: &[f64], out: &mut [f64]) {
     zero_gaps(&h.levels[0], out);
+    widened(h, r, out);
+}
+
+/// precondition on the dofs in use alone (out is 0 elsewhere already, as the conjugate gradients keep their vectors).
+fn widened(h: &mut Hierarchy, r: &[f64], out: &mut [f64]) {
+    let l = &mut h.levels[0];
+    let n = l.dofs();
+    assert!(r.len() >= n && out.len() >= n && l.r.len() >= n && l.x.len() >= n);
+    let mut r32 = std::mem::take(&mut l.r);
+    let mut x32 = std::mem::take(&mut l.x);
+    let o = Out(r32.as_mut_ptr());
+    l.each_run(&|a, b| {
+        // SAFETY: a..b is inside r32 (asserted), and no other run writes it
+        let d = unsafe { std::slice::from_raw_parts_mut(o.at().add(a), b - a) };
+        for (v, &w) in d.iter_mut().zip(&r[a..b]) {
+            *v = w as f32;
+        }
+    });
     let smooth = h.smooth;
-    vcycle(&mut h.levels, &mut h.coarse, smooth, r, out);
+    vcycle(&mut h.levels, &mut h.coarse, smooth, &r32, &mut x32);
+    let l = &mut h.levels[0];
+    let o = Out(out.as_mut_ptr());
+    let x = &x32;
+    l.each_run(&|a, b| {
+        // SAFETY: a..b is inside out (asserted), and no other run writes it
+        let d = unsafe { std::slice::from_raw_parts_mut(o.at().add(a), b - a) };
+        for (v, &w) in d.iter_mut().zip(&x[a..b]) {
+            *v = w as f64;
+        }
+    });
+    l.r = r32;
+    l.x = x32;
+}
+
+/// The conjugate gradients' sums over the dofs are taken by blocks of this many: each block's sum from 0, in order,
+/// then the blocks' sums in order. The pool's threads each take some blocks, and every sum comes out the same however
+/// many there are (solver.ts sums by the same blocks).
+pub const BLOCK: usize = 1 << 13;
+
+/// The sums f gives over the dofs in use, by blocks (BLOCK): f(a, b, sums) adds the terms of dofs a..b, all in one
+/// block, to that block's sums. On the pool's threads where the level is split for them, each taking whole blocks.
+fn block_sums(l: &Level, part: &mut Vec<[f64; 2]>, f: &(dyn Fn(usize, usize, &mut [f64; 2]) + Sync)) -> [f64; 2] {
+    let n = l.dofs();
+    let nb = n.div_ceil(BLOCK);
+    part.clear();
+    part.resize(nb, [0.0; 2]);
+    let pieces = l.pieces_now();
+    let edge = |p: usize| if p == 0 { 0 } else if p >= pieces { nb } else { l.piece(p, pieces).0 / BLOCK };
+    let po = Out(part.as_mut_ptr());
+    let work = |p: usize| {
+        for k in edge(p)..edge(p + 1) {
+            // SAFETY: k < nb = part.len(), and only this piece takes block k
+            let sums = unsafe { &mut *po.at().add(k) };
+            for (a, b) in runs_in(&l.runs, k * BLOCK, ((k + 1) * BLOCK).min(n)) {
+                f(a, b, sums);
+            }
+        }
+    };
+    if pieces > 1 {
+        pool::each(pieces, &work);
+    } else {
+        work(0);
+    }
+    let mut s = [0.0; 2];
+    for b in part.iter() {
+        s[0] += b[0];
+        s[1] += b[1];
+    }
+    s
 }
 
 /// Preconditioned conjugate gradients on the fine level, an iteration at a time. f must be zero on dofs not free.
@@ -171,6 +242,8 @@ pub struct Pcg {
     z: Vec<f64>,
     p: Vec<f64>,
     q: Vec<f64>,
+    /// each block's sums (block_sums)
+    part: Vec<[f64; 2]>,
     fnorm: f64,
     rz: f64,
     tol: f64,
@@ -185,7 +258,8 @@ pub struct Pcg {
 impl Pcg {
     pub fn start(h: &mut Hierarchy, f: &[f64], tol: f64, max_iter: usize, x0: Option<&[f64]>) -> Pcg {
         let n = f.len();
-        let mut s = Pcg { u: vec![0.0; n], r: f.to_vec(), z: vec![0.0; n], p: vec![0.0; n], q: vec![0.0; n], fnorm: 0.0, rz: 0.0, tol, max_iter, iterations: 0, residual: 1.0, done: false, converged: false };
+        assert!(n >= h.levels[0].dofs());
+        let mut s = Pcg { u: vec![0.0; n], r: f.to_vec(), z: vec![0.0; n], p: vec![0.0; n], q: vec![0.0; n], part: Vec::new(), fnorm: 0.0, rz: 0.0, tol, max_iter, iterations: 0, residual: 1.0, done: false, converged: false };
         let mut fnorm = 0.0;
         for &v in f {
             fnorm += v * v;
@@ -235,48 +309,57 @@ impl Pcg {
             return self.finish();
         }
         // every vector is 0 on the dofs not in use, which add nothing to a sum (each sum starts at +0, so it never
-        // becomes −0) and stay 0: so only the runs of dofs in use are worked, in order, as the TypeScript's sums run
+        // becomes −0) and stay 0: so only the runs of dofs in use are worked, by blocks in order, as the TypeScript's
+        // sums run (vectors at least l.dofs() long: asserted in start)
         let l = &h.levels[0];
         product(l, &self.p, &mut self.q, true);
-        let mut pq = 0.0;
-        for run in &l.runs {
-            for i in run[0]..run[1] {
-                pq += self.p[i] * self.q[i];
+        let (p, q) = (&self.p, &self.q);
+        let [pq, _] = block_sums(l, &mut self.part, &|a, b, s| {
+            for i in a..b {
+                s[0] += p[i] * q[i];
             }
-        }
+        });
         if !(pq > 0.0) {
             return self.finish();
         }
         let alpha = self.rz / pq;
-        let mut rr = 0.0;
-        for run in &l.runs {
-            for i in run[0]..run[1] {
-                self.u[i] += alpha * self.p[i];
-                self.r[i] -= alpha * self.q[i];
-                rr += self.r[i] * self.r[i];
+        let (uo, ro) = (Out(self.u.as_mut_ptr()), Out(self.r.as_mut_ptr()));
+        let z = &self.z;
+        let [rr, rz_old] = block_sums(l, &mut self.part, &|a, b, s| {
+            // SAFETY: a..b is inside u and r, and only this block's piece writes it
+            let (u, r) = unsafe { (std::slice::from_raw_parts_mut(uo.at().add(a), b - a), std::slice::from_raw_parts_mut(ro.at().add(a), b - a)) };
+            for i in 0..b - a {
+                u[i] += alpha * p[a + i];
+                r[i] -= alpha * q[a + i];
+                s[0] += r[i] * r[i];
+                s[1] += r[i] * z[a + i];
             }
-        }
+        });
         self.iterations += 1;
         self.residual = rr.sqrt() / self.fnorm;
         if self.residual < self.tol {
             return self.finish();
         }
-        let smooth = h.smooth;
-        vcycle(&mut h.levels, &mut h.coarse, smooth, &self.r, &mut self.z);
+        widened(h, &self.r, &mut self.z);
         let l = &h.levels[0];
-        let mut rz_new = 0.0;
-        for run in &l.runs {
-            for i in run[0]..run[1] {
-                rz_new += self.r[i] * self.z[i];
+        let (r, z) = (&self.r, &self.z);
+        let [rz_new, _] = block_sums(l, &mut self.part, &|a, b, s| {
+            for i in a..b {
+                s[0] += r[i] * z[i];
             }
-        }
-        let beta = rz_new / self.rz;
+        });
+        // (rᵢ₊₁·zᵢ is 0 for a preconditioner that is exactly linear; the V-cycle in single precision is not quite, and
+        // this form of β, flexible CG's, keeps the directions conjugate all the same)
+        let beta = (rz_new - rz_old) / self.rz;
         self.rz = rz_new;
-        for run in &l.runs {
-            for i in run[0]..run[1] {
-                self.p[i] = self.z[i] + beta * self.p[i];
+        let po = Out(self.p.as_mut_ptr());
+        l.each_run(&|a, b| {
+            // SAFETY: a..b is inside p, and no other run writes it
+            let p = unsafe { std::slice::from_raw_parts_mut(po.at().add(a), b - a) };
+            for i in 0..b - a {
+                p[i] = z[a + i] + beta * p[i];
             }
-        }
+        });
         true
     }
 

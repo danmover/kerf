@@ -61,3 +61,222 @@ export function ebeProduct(K: Float64Array, act: Int32Array, stiff: Float64Array
     y[d + o7 + 2] += s * (K[552] * u0 + K[553] * u1 + K[554] * u2 + K[555] * u3 + K[556] * u4 + K[557] * u5 + K[558] * u6 + K[559] * u7 + K[560] * u8 + K[561] * u9 + K[562] * u10 + K[563] * u11 + K[564] * u12 + K[565] * u13 + K[566] * u14 + K[567] * u15 + K[568] * u16 + K[569] * u17 + K[570] * u18 + K[571] * u19 + K[572] * u20 + K[573] * u21 + K[574] * u22 + K[575] * u23);
   }
 }
+
+/**
+ * ebeProduct in single precision: each row of K·x summed in float arithmetic (Math.fround after every product and
+ * every sum), then y adds fround(stiff[e])·row, rounded to float again (y's store rounds the sum). K holds the
+ * element matrix rounded to float. The core in Rust gives the same numbers (grid.rs rows32). About four times as
+ * slow as ebeProduct here, as JavaScript has no float arithmetic of its own.
+ */
+export function ebeProduct32(K: Float32Array, act: Int32Array, stiff: Float64Array, NX: number, NXY: number, x: Float32Array, y: Float32Array): void {
+  const fr = Math.fround;
+  const o0 = 0, o1 = 3, o2 = 3 * NX, o3 = 3 * NX + 3, o4 = 3 * NXY, o5 = 3 * NXY + 3, o6 = 3 * (NXY + NX), o7 = 3 * (NXY + NX) + 3;
+  for (let e = 0; e < act.length; e++) {
+    const d = 3 * act[e];
+    const s = fr(stiff[e]);
+    const u0 = x[d + o0 + 0];
+    const u1 = x[d + o0 + 1];
+    const u2 = x[d + o0 + 2];
+    const u3 = x[d + o1 + 0];
+    const u4 = x[d + o1 + 1];
+    const u5 = x[d + o1 + 2];
+    const u6 = x[d + o2 + 0];
+    const u7 = x[d + o2 + 1];
+    const u8 = x[d + o2 + 2];
+    const u9 = x[d + o3 + 0];
+    const u10 = x[d + o3 + 1];
+    const u11 = x[d + o3 + 2];
+    const u12 = x[d + o4 + 0];
+    const u13 = x[d + o4 + 1];
+    const u14 = x[d + o4 + 2];
+    const u15 = x[d + o5 + 0];
+    const u16 = x[d + o5 + 1];
+    const u17 = x[d + o5 + 2];
+    const u18 = x[d + o6 + 0];
+    const u19 = x[d + o6 + 1];
+    const u20 = x[d + o6 + 2];
+    const u21 = x[d + o7 + 0];
+    const u22 = x[d + o7 + 1];
+    const u23 = x[d + o7 + 2];
+    {
+      let t0 = fr(K[0] * u0), t1 = fr(K[24] * u0), t2 = fr(K[48] * u0), t3 = fr(K[72] * u0);
+      t0 = fr(t0 + fr(K[1] * u1)); t1 = fr(t1 + fr(K[25] * u1)); t2 = fr(t2 + fr(K[49] * u1)); t3 = fr(t3 + fr(K[73] * u1));
+      t0 = fr(t0 + fr(K[2] * u2)); t1 = fr(t1 + fr(K[26] * u2)); t2 = fr(t2 + fr(K[50] * u2)); t3 = fr(t3 + fr(K[74] * u2));
+      t0 = fr(t0 + fr(K[3] * u3)); t1 = fr(t1 + fr(K[27] * u3)); t2 = fr(t2 + fr(K[51] * u3)); t3 = fr(t3 + fr(K[75] * u3));
+      t0 = fr(t0 + fr(K[4] * u4)); t1 = fr(t1 + fr(K[28] * u4)); t2 = fr(t2 + fr(K[52] * u4)); t3 = fr(t3 + fr(K[76] * u4));
+      t0 = fr(t0 + fr(K[5] * u5)); t1 = fr(t1 + fr(K[29] * u5)); t2 = fr(t2 + fr(K[53] * u5)); t3 = fr(t3 + fr(K[77] * u5));
+      t0 = fr(t0 + fr(K[6] * u6)); t1 = fr(t1 + fr(K[30] * u6)); t2 = fr(t2 + fr(K[54] * u6)); t3 = fr(t3 + fr(K[78] * u6));
+      t0 = fr(t0 + fr(K[7] * u7)); t1 = fr(t1 + fr(K[31] * u7)); t2 = fr(t2 + fr(K[55] * u7)); t3 = fr(t3 + fr(K[79] * u7));
+      t0 = fr(t0 + fr(K[8] * u8)); t1 = fr(t1 + fr(K[32] * u8)); t2 = fr(t2 + fr(K[56] * u8)); t3 = fr(t3 + fr(K[80] * u8));
+      t0 = fr(t0 + fr(K[9] * u9)); t1 = fr(t1 + fr(K[33] * u9)); t2 = fr(t2 + fr(K[57] * u9)); t3 = fr(t3 + fr(K[81] * u9));
+      t0 = fr(t0 + fr(K[10] * u10)); t1 = fr(t1 + fr(K[34] * u10)); t2 = fr(t2 + fr(K[58] * u10)); t3 = fr(t3 + fr(K[82] * u10));
+      t0 = fr(t0 + fr(K[11] * u11)); t1 = fr(t1 + fr(K[35] * u11)); t2 = fr(t2 + fr(K[59] * u11)); t3 = fr(t3 + fr(K[83] * u11));
+      t0 = fr(t0 + fr(K[12] * u12)); t1 = fr(t1 + fr(K[36] * u12)); t2 = fr(t2 + fr(K[60] * u12)); t3 = fr(t3 + fr(K[84] * u12));
+      t0 = fr(t0 + fr(K[13] * u13)); t1 = fr(t1 + fr(K[37] * u13)); t2 = fr(t2 + fr(K[61] * u13)); t3 = fr(t3 + fr(K[85] * u13));
+      t0 = fr(t0 + fr(K[14] * u14)); t1 = fr(t1 + fr(K[38] * u14)); t2 = fr(t2 + fr(K[62] * u14)); t3 = fr(t3 + fr(K[86] * u14));
+      t0 = fr(t0 + fr(K[15] * u15)); t1 = fr(t1 + fr(K[39] * u15)); t2 = fr(t2 + fr(K[63] * u15)); t3 = fr(t3 + fr(K[87] * u15));
+      t0 = fr(t0 + fr(K[16] * u16)); t1 = fr(t1 + fr(K[40] * u16)); t2 = fr(t2 + fr(K[64] * u16)); t3 = fr(t3 + fr(K[88] * u16));
+      t0 = fr(t0 + fr(K[17] * u17)); t1 = fr(t1 + fr(K[41] * u17)); t2 = fr(t2 + fr(K[65] * u17)); t3 = fr(t3 + fr(K[89] * u17));
+      t0 = fr(t0 + fr(K[18] * u18)); t1 = fr(t1 + fr(K[42] * u18)); t2 = fr(t2 + fr(K[66] * u18)); t3 = fr(t3 + fr(K[90] * u18));
+      t0 = fr(t0 + fr(K[19] * u19)); t1 = fr(t1 + fr(K[43] * u19)); t2 = fr(t2 + fr(K[67] * u19)); t3 = fr(t3 + fr(K[91] * u19));
+      t0 = fr(t0 + fr(K[20] * u20)); t1 = fr(t1 + fr(K[44] * u20)); t2 = fr(t2 + fr(K[68] * u20)); t3 = fr(t3 + fr(K[92] * u20));
+      t0 = fr(t0 + fr(K[21] * u21)); t1 = fr(t1 + fr(K[45] * u21)); t2 = fr(t2 + fr(K[69] * u21)); t3 = fr(t3 + fr(K[93] * u21));
+      t0 = fr(t0 + fr(K[22] * u22)); t1 = fr(t1 + fr(K[46] * u22)); t2 = fr(t2 + fr(K[70] * u22)); t3 = fr(t3 + fr(K[94] * u22));
+      t0 = fr(t0 + fr(K[23] * u23)); t1 = fr(t1 + fr(K[47] * u23)); t2 = fr(t2 + fr(K[71] * u23)); t3 = fr(t3 + fr(K[95] * u23));
+      y[d + o0 + 0] += fr(s * t0);
+      y[d + o0 + 1] += fr(s * t1);
+      y[d + o0 + 2] += fr(s * t2);
+      y[d + o1 + 0] += fr(s * t3);
+    }
+    {
+      let t4 = fr(K[96] * u0), t5 = fr(K[120] * u0), t6 = fr(K[144] * u0), t7 = fr(K[168] * u0);
+      t4 = fr(t4 + fr(K[97] * u1)); t5 = fr(t5 + fr(K[121] * u1)); t6 = fr(t6 + fr(K[145] * u1)); t7 = fr(t7 + fr(K[169] * u1));
+      t4 = fr(t4 + fr(K[98] * u2)); t5 = fr(t5 + fr(K[122] * u2)); t6 = fr(t6 + fr(K[146] * u2)); t7 = fr(t7 + fr(K[170] * u2));
+      t4 = fr(t4 + fr(K[99] * u3)); t5 = fr(t5 + fr(K[123] * u3)); t6 = fr(t6 + fr(K[147] * u3)); t7 = fr(t7 + fr(K[171] * u3));
+      t4 = fr(t4 + fr(K[100] * u4)); t5 = fr(t5 + fr(K[124] * u4)); t6 = fr(t6 + fr(K[148] * u4)); t7 = fr(t7 + fr(K[172] * u4));
+      t4 = fr(t4 + fr(K[101] * u5)); t5 = fr(t5 + fr(K[125] * u5)); t6 = fr(t6 + fr(K[149] * u5)); t7 = fr(t7 + fr(K[173] * u5));
+      t4 = fr(t4 + fr(K[102] * u6)); t5 = fr(t5 + fr(K[126] * u6)); t6 = fr(t6 + fr(K[150] * u6)); t7 = fr(t7 + fr(K[174] * u6));
+      t4 = fr(t4 + fr(K[103] * u7)); t5 = fr(t5 + fr(K[127] * u7)); t6 = fr(t6 + fr(K[151] * u7)); t7 = fr(t7 + fr(K[175] * u7));
+      t4 = fr(t4 + fr(K[104] * u8)); t5 = fr(t5 + fr(K[128] * u8)); t6 = fr(t6 + fr(K[152] * u8)); t7 = fr(t7 + fr(K[176] * u8));
+      t4 = fr(t4 + fr(K[105] * u9)); t5 = fr(t5 + fr(K[129] * u9)); t6 = fr(t6 + fr(K[153] * u9)); t7 = fr(t7 + fr(K[177] * u9));
+      t4 = fr(t4 + fr(K[106] * u10)); t5 = fr(t5 + fr(K[130] * u10)); t6 = fr(t6 + fr(K[154] * u10)); t7 = fr(t7 + fr(K[178] * u10));
+      t4 = fr(t4 + fr(K[107] * u11)); t5 = fr(t5 + fr(K[131] * u11)); t6 = fr(t6 + fr(K[155] * u11)); t7 = fr(t7 + fr(K[179] * u11));
+      t4 = fr(t4 + fr(K[108] * u12)); t5 = fr(t5 + fr(K[132] * u12)); t6 = fr(t6 + fr(K[156] * u12)); t7 = fr(t7 + fr(K[180] * u12));
+      t4 = fr(t4 + fr(K[109] * u13)); t5 = fr(t5 + fr(K[133] * u13)); t6 = fr(t6 + fr(K[157] * u13)); t7 = fr(t7 + fr(K[181] * u13));
+      t4 = fr(t4 + fr(K[110] * u14)); t5 = fr(t5 + fr(K[134] * u14)); t6 = fr(t6 + fr(K[158] * u14)); t7 = fr(t7 + fr(K[182] * u14));
+      t4 = fr(t4 + fr(K[111] * u15)); t5 = fr(t5 + fr(K[135] * u15)); t6 = fr(t6 + fr(K[159] * u15)); t7 = fr(t7 + fr(K[183] * u15));
+      t4 = fr(t4 + fr(K[112] * u16)); t5 = fr(t5 + fr(K[136] * u16)); t6 = fr(t6 + fr(K[160] * u16)); t7 = fr(t7 + fr(K[184] * u16));
+      t4 = fr(t4 + fr(K[113] * u17)); t5 = fr(t5 + fr(K[137] * u17)); t6 = fr(t6 + fr(K[161] * u17)); t7 = fr(t7 + fr(K[185] * u17));
+      t4 = fr(t4 + fr(K[114] * u18)); t5 = fr(t5 + fr(K[138] * u18)); t6 = fr(t6 + fr(K[162] * u18)); t7 = fr(t7 + fr(K[186] * u18));
+      t4 = fr(t4 + fr(K[115] * u19)); t5 = fr(t5 + fr(K[139] * u19)); t6 = fr(t6 + fr(K[163] * u19)); t7 = fr(t7 + fr(K[187] * u19));
+      t4 = fr(t4 + fr(K[116] * u20)); t5 = fr(t5 + fr(K[140] * u20)); t6 = fr(t6 + fr(K[164] * u20)); t7 = fr(t7 + fr(K[188] * u20));
+      t4 = fr(t4 + fr(K[117] * u21)); t5 = fr(t5 + fr(K[141] * u21)); t6 = fr(t6 + fr(K[165] * u21)); t7 = fr(t7 + fr(K[189] * u21));
+      t4 = fr(t4 + fr(K[118] * u22)); t5 = fr(t5 + fr(K[142] * u22)); t6 = fr(t6 + fr(K[166] * u22)); t7 = fr(t7 + fr(K[190] * u22));
+      t4 = fr(t4 + fr(K[119] * u23)); t5 = fr(t5 + fr(K[143] * u23)); t6 = fr(t6 + fr(K[167] * u23)); t7 = fr(t7 + fr(K[191] * u23));
+      y[d + o1 + 1] += fr(s * t4);
+      y[d + o1 + 2] += fr(s * t5);
+      y[d + o2 + 0] += fr(s * t6);
+      y[d + o2 + 1] += fr(s * t7);
+    }
+    {
+      let t8 = fr(K[192] * u0), t9 = fr(K[216] * u0), t10 = fr(K[240] * u0), t11 = fr(K[264] * u0);
+      t8 = fr(t8 + fr(K[193] * u1)); t9 = fr(t9 + fr(K[217] * u1)); t10 = fr(t10 + fr(K[241] * u1)); t11 = fr(t11 + fr(K[265] * u1));
+      t8 = fr(t8 + fr(K[194] * u2)); t9 = fr(t9 + fr(K[218] * u2)); t10 = fr(t10 + fr(K[242] * u2)); t11 = fr(t11 + fr(K[266] * u2));
+      t8 = fr(t8 + fr(K[195] * u3)); t9 = fr(t9 + fr(K[219] * u3)); t10 = fr(t10 + fr(K[243] * u3)); t11 = fr(t11 + fr(K[267] * u3));
+      t8 = fr(t8 + fr(K[196] * u4)); t9 = fr(t9 + fr(K[220] * u4)); t10 = fr(t10 + fr(K[244] * u4)); t11 = fr(t11 + fr(K[268] * u4));
+      t8 = fr(t8 + fr(K[197] * u5)); t9 = fr(t9 + fr(K[221] * u5)); t10 = fr(t10 + fr(K[245] * u5)); t11 = fr(t11 + fr(K[269] * u5));
+      t8 = fr(t8 + fr(K[198] * u6)); t9 = fr(t9 + fr(K[222] * u6)); t10 = fr(t10 + fr(K[246] * u6)); t11 = fr(t11 + fr(K[270] * u6));
+      t8 = fr(t8 + fr(K[199] * u7)); t9 = fr(t9 + fr(K[223] * u7)); t10 = fr(t10 + fr(K[247] * u7)); t11 = fr(t11 + fr(K[271] * u7));
+      t8 = fr(t8 + fr(K[200] * u8)); t9 = fr(t9 + fr(K[224] * u8)); t10 = fr(t10 + fr(K[248] * u8)); t11 = fr(t11 + fr(K[272] * u8));
+      t8 = fr(t8 + fr(K[201] * u9)); t9 = fr(t9 + fr(K[225] * u9)); t10 = fr(t10 + fr(K[249] * u9)); t11 = fr(t11 + fr(K[273] * u9));
+      t8 = fr(t8 + fr(K[202] * u10)); t9 = fr(t9 + fr(K[226] * u10)); t10 = fr(t10 + fr(K[250] * u10)); t11 = fr(t11 + fr(K[274] * u10));
+      t8 = fr(t8 + fr(K[203] * u11)); t9 = fr(t9 + fr(K[227] * u11)); t10 = fr(t10 + fr(K[251] * u11)); t11 = fr(t11 + fr(K[275] * u11));
+      t8 = fr(t8 + fr(K[204] * u12)); t9 = fr(t9 + fr(K[228] * u12)); t10 = fr(t10 + fr(K[252] * u12)); t11 = fr(t11 + fr(K[276] * u12));
+      t8 = fr(t8 + fr(K[205] * u13)); t9 = fr(t9 + fr(K[229] * u13)); t10 = fr(t10 + fr(K[253] * u13)); t11 = fr(t11 + fr(K[277] * u13));
+      t8 = fr(t8 + fr(K[206] * u14)); t9 = fr(t9 + fr(K[230] * u14)); t10 = fr(t10 + fr(K[254] * u14)); t11 = fr(t11 + fr(K[278] * u14));
+      t8 = fr(t8 + fr(K[207] * u15)); t9 = fr(t9 + fr(K[231] * u15)); t10 = fr(t10 + fr(K[255] * u15)); t11 = fr(t11 + fr(K[279] * u15));
+      t8 = fr(t8 + fr(K[208] * u16)); t9 = fr(t9 + fr(K[232] * u16)); t10 = fr(t10 + fr(K[256] * u16)); t11 = fr(t11 + fr(K[280] * u16));
+      t8 = fr(t8 + fr(K[209] * u17)); t9 = fr(t9 + fr(K[233] * u17)); t10 = fr(t10 + fr(K[257] * u17)); t11 = fr(t11 + fr(K[281] * u17));
+      t8 = fr(t8 + fr(K[210] * u18)); t9 = fr(t9 + fr(K[234] * u18)); t10 = fr(t10 + fr(K[258] * u18)); t11 = fr(t11 + fr(K[282] * u18));
+      t8 = fr(t8 + fr(K[211] * u19)); t9 = fr(t9 + fr(K[235] * u19)); t10 = fr(t10 + fr(K[259] * u19)); t11 = fr(t11 + fr(K[283] * u19));
+      t8 = fr(t8 + fr(K[212] * u20)); t9 = fr(t9 + fr(K[236] * u20)); t10 = fr(t10 + fr(K[260] * u20)); t11 = fr(t11 + fr(K[284] * u20));
+      t8 = fr(t8 + fr(K[213] * u21)); t9 = fr(t9 + fr(K[237] * u21)); t10 = fr(t10 + fr(K[261] * u21)); t11 = fr(t11 + fr(K[285] * u21));
+      t8 = fr(t8 + fr(K[214] * u22)); t9 = fr(t9 + fr(K[238] * u22)); t10 = fr(t10 + fr(K[262] * u22)); t11 = fr(t11 + fr(K[286] * u22));
+      t8 = fr(t8 + fr(K[215] * u23)); t9 = fr(t9 + fr(K[239] * u23)); t10 = fr(t10 + fr(K[263] * u23)); t11 = fr(t11 + fr(K[287] * u23));
+      y[d + o2 + 2] += fr(s * t8);
+      y[d + o3 + 0] += fr(s * t9);
+      y[d + o3 + 1] += fr(s * t10);
+      y[d + o3 + 2] += fr(s * t11);
+    }
+    {
+      let t12 = fr(K[288] * u0), t13 = fr(K[312] * u0), t14 = fr(K[336] * u0), t15 = fr(K[360] * u0);
+      t12 = fr(t12 + fr(K[289] * u1)); t13 = fr(t13 + fr(K[313] * u1)); t14 = fr(t14 + fr(K[337] * u1)); t15 = fr(t15 + fr(K[361] * u1));
+      t12 = fr(t12 + fr(K[290] * u2)); t13 = fr(t13 + fr(K[314] * u2)); t14 = fr(t14 + fr(K[338] * u2)); t15 = fr(t15 + fr(K[362] * u2));
+      t12 = fr(t12 + fr(K[291] * u3)); t13 = fr(t13 + fr(K[315] * u3)); t14 = fr(t14 + fr(K[339] * u3)); t15 = fr(t15 + fr(K[363] * u3));
+      t12 = fr(t12 + fr(K[292] * u4)); t13 = fr(t13 + fr(K[316] * u4)); t14 = fr(t14 + fr(K[340] * u4)); t15 = fr(t15 + fr(K[364] * u4));
+      t12 = fr(t12 + fr(K[293] * u5)); t13 = fr(t13 + fr(K[317] * u5)); t14 = fr(t14 + fr(K[341] * u5)); t15 = fr(t15 + fr(K[365] * u5));
+      t12 = fr(t12 + fr(K[294] * u6)); t13 = fr(t13 + fr(K[318] * u6)); t14 = fr(t14 + fr(K[342] * u6)); t15 = fr(t15 + fr(K[366] * u6));
+      t12 = fr(t12 + fr(K[295] * u7)); t13 = fr(t13 + fr(K[319] * u7)); t14 = fr(t14 + fr(K[343] * u7)); t15 = fr(t15 + fr(K[367] * u7));
+      t12 = fr(t12 + fr(K[296] * u8)); t13 = fr(t13 + fr(K[320] * u8)); t14 = fr(t14 + fr(K[344] * u8)); t15 = fr(t15 + fr(K[368] * u8));
+      t12 = fr(t12 + fr(K[297] * u9)); t13 = fr(t13 + fr(K[321] * u9)); t14 = fr(t14 + fr(K[345] * u9)); t15 = fr(t15 + fr(K[369] * u9));
+      t12 = fr(t12 + fr(K[298] * u10)); t13 = fr(t13 + fr(K[322] * u10)); t14 = fr(t14 + fr(K[346] * u10)); t15 = fr(t15 + fr(K[370] * u10));
+      t12 = fr(t12 + fr(K[299] * u11)); t13 = fr(t13 + fr(K[323] * u11)); t14 = fr(t14 + fr(K[347] * u11)); t15 = fr(t15 + fr(K[371] * u11));
+      t12 = fr(t12 + fr(K[300] * u12)); t13 = fr(t13 + fr(K[324] * u12)); t14 = fr(t14 + fr(K[348] * u12)); t15 = fr(t15 + fr(K[372] * u12));
+      t12 = fr(t12 + fr(K[301] * u13)); t13 = fr(t13 + fr(K[325] * u13)); t14 = fr(t14 + fr(K[349] * u13)); t15 = fr(t15 + fr(K[373] * u13));
+      t12 = fr(t12 + fr(K[302] * u14)); t13 = fr(t13 + fr(K[326] * u14)); t14 = fr(t14 + fr(K[350] * u14)); t15 = fr(t15 + fr(K[374] * u14));
+      t12 = fr(t12 + fr(K[303] * u15)); t13 = fr(t13 + fr(K[327] * u15)); t14 = fr(t14 + fr(K[351] * u15)); t15 = fr(t15 + fr(K[375] * u15));
+      t12 = fr(t12 + fr(K[304] * u16)); t13 = fr(t13 + fr(K[328] * u16)); t14 = fr(t14 + fr(K[352] * u16)); t15 = fr(t15 + fr(K[376] * u16));
+      t12 = fr(t12 + fr(K[305] * u17)); t13 = fr(t13 + fr(K[329] * u17)); t14 = fr(t14 + fr(K[353] * u17)); t15 = fr(t15 + fr(K[377] * u17));
+      t12 = fr(t12 + fr(K[306] * u18)); t13 = fr(t13 + fr(K[330] * u18)); t14 = fr(t14 + fr(K[354] * u18)); t15 = fr(t15 + fr(K[378] * u18));
+      t12 = fr(t12 + fr(K[307] * u19)); t13 = fr(t13 + fr(K[331] * u19)); t14 = fr(t14 + fr(K[355] * u19)); t15 = fr(t15 + fr(K[379] * u19));
+      t12 = fr(t12 + fr(K[308] * u20)); t13 = fr(t13 + fr(K[332] * u20)); t14 = fr(t14 + fr(K[356] * u20)); t15 = fr(t15 + fr(K[380] * u20));
+      t12 = fr(t12 + fr(K[309] * u21)); t13 = fr(t13 + fr(K[333] * u21)); t14 = fr(t14 + fr(K[357] * u21)); t15 = fr(t15 + fr(K[381] * u21));
+      t12 = fr(t12 + fr(K[310] * u22)); t13 = fr(t13 + fr(K[334] * u22)); t14 = fr(t14 + fr(K[358] * u22)); t15 = fr(t15 + fr(K[382] * u22));
+      t12 = fr(t12 + fr(K[311] * u23)); t13 = fr(t13 + fr(K[335] * u23)); t14 = fr(t14 + fr(K[359] * u23)); t15 = fr(t15 + fr(K[383] * u23));
+      y[d + o4 + 0] += fr(s * t12);
+      y[d + o4 + 1] += fr(s * t13);
+      y[d + o4 + 2] += fr(s * t14);
+      y[d + o5 + 0] += fr(s * t15);
+    }
+    {
+      let t16 = fr(K[384] * u0), t17 = fr(K[408] * u0), t18 = fr(K[432] * u0), t19 = fr(K[456] * u0);
+      t16 = fr(t16 + fr(K[385] * u1)); t17 = fr(t17 + fr(K[409] * u1)); t18 = fr(t18 + fr(K[433] * u1)); t19 = fr(t19 + fr(K[457] * u1));
+      t16 = fr(t16 + fr(K[386] * u2)); t17 = fr(t17 + fr(K[410] * u2)); t18 = fr(t18 + fr(K[434] * u2)); t19 = fr(t19 + fr(K[458] * u2));
+      t16 = fr(t16 + fr(K[387] * u3)); t17 = fr(t17 + fr(K[411] * u3)); t18 = fr(t18 + fr(K[435] * u3)); t19 = fr(t19 + fr(K[459] * u3));
+      t16 = fr(t16 + fr(K[388] * u4)); t17 = fr(t17 + fr(K[412] * u4)); t18 = fr(t18 + fr(K[436] * u4)); t19 = fr(t19 + fr(K[460] * u4));
+      t16 = fr(t16 + fr(K[389] * u5)); t17 = fr(t17 + fr(K[413] * u5)); t18 = fr(t18 + fr(K[437] * u5)); t19 = fr(t19 + fr(K[461] * u5));
+      t16 = fr(t16 + fr(K[390] * u6)); t17 = fr(t17 + fr(K[414] * u6)); t18 = fr(t18 + fr(K[438] * u6)); t19 = fr(t19 + fr(K[462] * u6));
+      t16 = fr(t16 + fr(K[391] * u7)); t17 = fr(t17 + fr(K[415] * u7)); t18 = fr(t18 + fr(K[439] * u7)); t19 = fr(t19 + fr(K[463] * u7));
+      t16 = fr(t16 + fr(K[392] * u8)); t17 = fr(t17 + fr(K[416] * u8)); t18 = fr(t18 + fr(K[440] * u8)); t19 = fr(t19 + fr(K[464] * u8));
+      t16 = fr(t16 + fr(K[393] * u9)); t17 = fr(t17 + fr(K[417] * u9)); t18 = fr(t18 + fr(K[441] * u9)); t19 = fr(t19 + fr(K[465] * u9));
+      t16 = fr(t16 + fr(K[394] * u10)); t17 = fr(t17 + fr(K[418] * u10)); t18 = fr(t18 + fr(K[442] * u10)); t19 = fr(t19 + fr(K[466] * u10));
+      t16 = fr(t16 + fr(K[395] * u11)); t17 = fr(t17 + fr(K[419] * u11)); t18 = fr(t18 + fr(K[443] * u11)); t19 = fr(t19 + fr(K[467] * u11));
+      t16 = fr(t16 + fr(K[396] * u12)); t17 = fr(t17 + fr(K[420] * u12)); t18 = fr(t18 + fr(K[444] * u12)); t19 = fr(t19 + fr(K[468] * u12));
+      t16 = fr(t16 + fr(K[397] * u13)); t17 = fr(t17 + fr(K[421] * u13)); t18 = fr(t18 + fr(K[445] * u13)); t19 = fr(t19 + fr(K[469] * u13));
+      t16 = fr(t16 + fr(K[398] * u14)); t17 = fr(t17 + fr(K[422] * u14)); t18 = fr(t18 + fr(K[446] * u14)); t19 = fr(t19 + fr(K[470] * u14));
+      t16 = fr(t16 + fr(K[399] * u15)); t17 = fr(t17 + fr(K[423] * u15)); t18 = fr(t18 + fr(K[447] * u15)); t19 = fr(t19 + fr(K[471] * u15));
+      t16 = fr(t16 + fr(K[400] * u16)); t17 = fr(t17 + fr(K[424] * u16)); t18 = fr(t18 + fr(K[448] * u16)); t19 = fr(t19 + fr(K[472] * u16));
+      t16 = fr(t16 + fr(K[401] * u17)); t17 = fr(t17 + fr(K[425] * u17)); t18 = fr(t18 + fr(K[449] * u17)); t19 = fr(t19 + fr(K[473] * u17));
+      t16 = fr(t16 + fr(K[402] * u18)); t17 = fr(t17 + fr(K[426] * u18)); t18 = fr(t18 + fr(K[450] * u18)); t19 = fr(t19 + fr(K[474] * u18));
+      t16 = fr(t16 + fr(K[403] * u19)); t17 = fr(t17 + fr(K[427] * u19)); t18 = fr(t18 + fr(K[451] * u19)); t19 = fr(t19 + fr(K[475] * u19));
+      t16 = fr(t16 + fr(K[404] * u20)); t17 = fr(t17 + fr(K[428] * u20)); t18 = fr(t18 + fr(K[452] * u20)); t19 = fr(t19 + fr(K[476] * u20));
+      t16 = fr(t16 + fr(K[405] * u21)); t17 = fr(t17 + fr(K[429] * u21)); t18 = fr(t18 + fr(K[453] * u21)); t19 = fr(t19 + fr(K[477] * u21));
+      t16 = fr(t16 + fr(K[406] * u22)); t17 = fr(t17 + fr(K[430] * u22)); t18 = fr(t18 + fr(K[454] * u22)); t19 = fr(t19 + fr(K[478] * u22));
+      t16 = fr(t16 + fr(K[407] * u23)); t17 = fr(t17 + fr(K[431] * u23)); t18 = fr(t18 + fr(K[455] * u23)); t19 = fr(t19 + fr(K[479] * u23));
+      y[d + o5 + 1] += fr(s * t16);
+      y[d + o5 + 2] += fr(s * t17);
+      y[d + o6 + 0] += fr(s * t18);
+      y[d + o6 + 1] += fr(s * t19);
+    }
+    {
+      let t20 = fr(K[480] * u0), t21 = fr(K[504] * u0), t22 = fr(K[528] * u0), t23 = fr(K[552] * u0);
+      t20 = fr(t20 + fr(K[481] * u1)); t21 = fr(t21 + fr(K[505] * u1)); t22 = fr(t22 + fr(K[529] * u1)); t23 = fr(t23 + fr(K[553] * u1));
+      t20 = fr(t20 + fr(K[482] * u2)); t21 = fr(t21 + fr(K[506] * u2)); t22 = fr(t22 + fr(K[530] * u2)); t23 = fr(t23 + fr(K[554] * u2));
+      t20 = fr(t20 + fr(K[483] * u3)); t21 = fr(t21 + fr(K[507] * u3)); t22 = fr(t22 + fr(K[531] * u3)); t23 = fr(t23 + fr(K[555] * u3));
+      t20 = fr(t20 + fr(K[484] * u4)); t21 = fr(t21 + fr(K[508] * u4)); t22 = fr(t22 + fr(K[532] * u4)); t23 = fr(t23 + fr(K[556] * u4));
+      t20 = fr(t20 + fr(K[485] * u5)); t21 = fr(t21 + fr(K[509] * u5)); t22 = fr(t22 + fr(K[533] * u5)); t23 = fr(t23 + fr(K[557] * u5));
+      t20 = fr(t20 + fr(K[486] * u6)); t21 = fr(t21 + fr(K[510] * u6)); t22 = fr(t22 + fr(K[534] * u6)); t23 = fr(t23 + fr(K[558] * u6));
+      t20 = fr(t20 + fr(K[487] * u7)); t21 = fr(t21 + fr(K[511] * u7)); t22 = fr(t22 + fr(K[535] * u7)); t23 = fr(t23 + fr(K[559] * u7));
+      t20 = fr(t20 + fr(K[488] * u8)); t21 = fr(t21 + fr(K[512] * u8)); t22 = fr(t22 + fr(K[536] * u8)); t23 = fr(t23 + fr(K[560] * u8));
+      t20 = fr(t20 + fr(K[489] * u9)); t21 = fr(t21 + fr(K[513] * u9)); t22 = fr(t22 + fr(K[537] * u9)); t23 = fr(t23 + fr(K[561] * u9));
+      t20 = fr(t20 + fr(K[490] * u10)); t21 = fr(t21 + fr(K[514] * u10)); t22 = fr(t22 + fr(K[538] * u10)); t23 = fr(t23 + fr(K[562] * u10));
+      t20 = fr(t20 + fr(K[491] * u11)); t21 = fr(t21 + fr(K[515] * u11)); t22 = fr(t22 + fr(K[539] * u11)); t23 = fr(t23 + fr(K[563] * u11));
+      t20 = fr(t20 + fr(K[492] * u12)); t21 = fr(t21 + fr(K[516] * u12)); t22 = fr(t22 + fr(K[540] * u12)); t23 = fr(t23 + fr(K[564] * u12));
+      t20 = fr(t20 + fr(K[493] * u13)); t21 = fr(t21 + fr(K[517] * u13)); t22 = fr(t22 + fr(K[541] * u13)); t23 = fr(t23 + fr(K[565] * u13));
+      t20 = fr(t20 + fr(K[494] * u14)); t21 = fr(t21 + fr(K[518] * u14)); t22 = fr(t22 + fr(K[542] * u14)); t23 = fr(t23 + fr(K[566] * u14));
+      t20 = fr(t20 + fr(K[495] * u15)); t21 = fr(t21 + fr(K[519] * u15)); t22 = fr(t22 + fr(K[543] * u15)); t23 = fr(t23 + fr(K[567] * u15));
+      t20 = fr(t20 + fr(K[496] * u16)); t21 = fr(t21 + fr(K[520] * u16)); t22 = fr(t22 + fr(K[544] * u16)); t23 = fr(t23 + fr(K[568] * u16));
+      t20 = fr(t20 + fr(K[497] * u17)); t21 = fr(t21 + fr(K[521] * u17)); t22 = fr(t22 + fr(K[545] * u17)); t23 = fr(t23 + fr(K[569] * u17));
+      t20 = fr(t20 + fr(K[498] * u18)); t21 = fr(t21 + fr(K[522] * u18)); t22 = fr(t22 + fr(K[546] * u18)); t23 = fr(t23 + fr(K[570] * u18));
+      t20 = fr(t20 + fr(K[499] * u19)); t21 = fr(t21 + fr(K[523] * u19)); t22 = fr(t22 + fr(K[547] * u19)); t23 = fr(t23 + fr(K[571] * u19));
+      t20 = fr(t20 + fr(K[500] * u20)); t21 = fr(t21 + fr(K[524] * u20)); t22 = fr(t22 + fr(K[548] * u20)); t23 = fr(t23 + fr(K[572] * u20));
+      t20 = fr(t20 + fr(K[501] * u21)); t21 = fr(t21 + fr(K[525] * u21)); t22 = fr(t22 + fr(K[549] * u21)); t23 = fr(t23 + fr(K[573] * u21));
+      t20 = fr(t20 + fr(K[502] * u22)); t21 = fr(t21 + fr(K[526] * u22)); t22 = fr(t22 + fr(K[550] * u22)); t23 = fr(t23 + fr(K[574] * u22));
+      t20 = fr(t20 + fr(K[503] * u23)); t21 = fr(t21 + fr(K[527] * u23)); t22 = fr(t22 + fr(K[551] * u23)); t23 = fr(t23 + fr(K[575] * u23));
+      y[d + o6 + 2] += fr(s * t20);
+      y[d + o7 + 0] += fr(s * t21);
+      y[d + o7 + 1] += fr(s * t22);
+      y[d + o7 + 2] += fr(s * t23);
+    }
+  }
+}

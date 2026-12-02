@@ -29,4 +29,33 @@ for (let a = 0; a < 8; a++)
   }
 out.push("  }");
 out.push("}");
+// the same in single precision, for the multigrid's vectors: every product and sum rounded to f32 as the core in
+// Rust's f32 arithmetic rounds it (a double holds the exact product of two floats, and rounding a double sum of two
+// floats to float gives the float sum: 53 ≥ 2·24 + 2 bits)
+out.push("");
+out.push("/**");
+out.push(" * ebeProduct in single precision: each row of K·x summed in float arithmetic (Math.fround after every product and");
+out.push(" * every sum), then y adds fround(stiff[e])·row, rounded to float again (y's store rounds the sum). K holds the");
+out.push(" * element matrix rounded to float. The core in Rust gives the same numbers (grid.rs rows32). About four times as");
+out.push(" * slow as ebeProduct here, as JavaScript has no float arithmetic of its own.");
+out.push(" */");
+out.push("export function ebeProduct32(K: Float32Array, act: Int32Array, stiff: Float64Array, NX: number, NXY: number, x: Float32Array, y: Float32Array): void {");
+out.push("  const fr = Math.fround;");
+out.push("  " + "const " + offs.map((o, a) => `o${a} = ${o}`).join(", ") + ";");
+out.push("  for (let e = 0; e < act.length; e++) {");
+out.push("    const d = 3 * act[e];");
+out.push("    const s = fr(stiff[e]);");
+for (let a = 0; a < 8; a++) for (let c = 0; c < 3; c++) out.push(`    const u${3 * a + c} = x[d + o${a} + ${c}];`);
+// four rows at a time, their sums interleaved: each sum is a chain of roundings, and four side by side run about
+// twice as fast as one after another
+for (let r0 = 0; r0 < 24; r0 += 4) {
+  const rows = [r0, r0 + 1, r0 + 2, r0 + 3];
+  out.push("    {");
+  out.push("      let " + rows.map((r) => `t${r} = fr(K[${r * 24}] * u0)`).join(", ") + ";");
+  for (let j = 1; j < 24; j++) out.push("      " + rows.map((r) => `t${r} = fr(t${r} + fr(K[${r * 24 + j}] * u${j}));`).join(" "));
+  for (const r of rows) out.push(`      y[d + o${Math.floor(r / 3)} + ${r % 3}] += fr(s * t${r});`);
+  out.push("    }");
+}
+out.push("  }");
+out.push("}");
 writeFileSync(new URL("../src/analysis/fe/ebe.gen.ts", import.meta.url), out.join("\n") + "\n");

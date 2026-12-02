@@ -117,10 +117,13 @@ fn parts(h: &mut Hierarchy) {
         let f = &fine[li];
         let c = &rest[0];
         let n = f.dofs();
-        let x: Vec<f64> = (0..n).map(|i| if f.free[i] != 0 { (i % 7) as f64 - 3.0 } else { 0.0 }).collect();
-        let mut y = vec![0.0; n];
-        let mut out = vec![0.0; n];
-        let mut rc = vec![0.0; c.dofs()];
+        // (single precision, as the V-cycle has them; the conjugate gradients' product in f64 for comparison)
+        let x: Vec<f32> = (0..n).map(|i| if f.free[i] != 0 { (i % 7) as f32 - 3.0 } else { 0.0 }).collect();
+        let x64: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+        let mut y64 = vec![0.0f64; n];
+        let mut y = vec![0.0f32; n];
+        let mut out = vec![0.0f32; n];
+        let mut rc = vec![0.0f32; c.dofs()];
         let time = |what: &str, g: &mut dyn FnMut()| {
             let t = Instant::now();
             for _ in 0..reps {
@@ -129,6 +132,7 @@ fn parts(h: &mut Hierarchy) {
             print!("{what} {:.2}  ", ms(t) / reps as f64);
         };
         print!("level {li} ({n} dofs) ms: ");
+        time("K·x f64", &mut || apply_k(f, &x64, &mut y64, true));
         time("K·x", &mut || apply_k(f, &x, &mut y, true));
         time("jacobi", &mut || jacobi(f, &x, Some(&y), &mut out, true, 0.5));
         time("restrict", &mut || restrict(f, c, &x, &mut rc));
@@ -136,15 +140,15 @@ fn parts(h: &mut Hierarchy) {
         time("prolong", &mut || prolong_add(f, c, &ec, &mut out));
         time("residual", &mut || {
             for i in 0..n {
-                out[i] = x[i] - y[i];
+                out[i] = (x[i] as f64 - y[i] as f64) as f32;
             }
         });
         println!();
     }
     let last = h.levels.len() - 1;
     let l = &h.levels[last];
-    let b: Vec<f64> = (0..l.dofs()).map(|i| (i % 5) as f64).collect();
-    let mut o = vec![0.0; l.dofs()];
+    let b: Vec<f32> = (0..l.dofs()).map(|i| (i % 5) as f32).collect();
+    let mut o = vec![0.0f32; l.dofs()];
     let t = Instant::now();
     for _ in 0..reps {
         h.coarse.solve(&h.levels[last], &b, &mut o);

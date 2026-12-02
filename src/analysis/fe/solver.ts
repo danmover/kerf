@@ -9,9 +9,16 @@
 // A worker that has the finite element core in Rust (./core, useFeCore) hands the hierarchy and the solve to it: the
 // same sums in the same order, so the same numbers to the last bit, about twice as fast. The fine level stays here
 // too, for the analyses that read its elements; the coarser grids then live only in the core.
+//
+// The conjugate gradients work in doubles. The core's V-cycle, which preconditions them, keeps its vectors in single
+// precision and sums its element products in single precision (much faster there; it only preconditions, so the
+// answer is as accurate as before). Here the V-cycle works in doubles, unless singleVcycle is set: then its vectors
+// are Float32Arrays and its element products sum in single precision (ebeProduct32, Math.fround at every step, about
+// four times as slow in JavaScript), every other step working in doubles and rounding as it stores into them, which
+// gives the core's numbers to the last bit (the tests that hold the two to each other set it).
 
 import { elementMatrices, type ElementMatrices } from "./element";
-import { ebeProduct } from "./ebe.gen";
+import { ebeProduct, ebeProduct32 } from "./ebe.gen";
 import type { FeCore, FeModel, FineInput, StressInput, StressOutput } from "./core";
 
 /** Elements of a level that use another element matrix (a printed plastic, stiffer along its layers than across). */
@@ -31,6 +38,9 @@ export interface NodeSprings {
   /** 6 per node */
   k: Float64Array;
 }
+
+/** A vector of the V-cycle: doubles, or single precision as the core has them (singleVcycle). */
+type Vec = Float64Array | Float32Array;
 
 export interface Level {
   /** element counts */
@@ -73,11 +83,12 @@ export interface Level {
   omega: number;
   /** how this level was made from the finer one: 1 = cells merged in pairs along that axis */
   shift: [number, number, number];
-  // scratch (with invDiag, left empty while the core in Rust solves the level: see scratch())
-  r: Float64Array;
-  x: Float64Array;
-  t: Float64Array;
-  s: Float64Array;
+  // the V-cycle's vectors, Float32Arrays when singleVcycle is set (with invDiag, left empty while the core in Rust
+  // solves the level: see scratch())
+  r: Vec;
+  x: Vec;
+  t: Vec;
+  s: Vec;
   /** the level's model in the core in Rust, which then solves it */
   fe?: FeModel;
 }
@@ -99,6 +110,16 @@ export interface Hierarchy {
 
 let core: FeCore | null = null;
 const live = new Set<FeModel>();
+
+let single = false;
+/**
+ * Runs the V-cycle here in single precision as the core in Rust runs it, to the last bit (on), or in doubles (off, the
+ * default: about four times as fast in JavaScript, and as good a preconditioner). For levels made from now on.
+ */
+export function singleVcycle(on: boolean) {
+  single = on;
+}
+const vector = (n: number): Vec => (single ? new Float32Array(n) : new Float64Array(n));
 
 /**
  * Solve with the finite element core in Rust from now on (a worker sets it when the module loads), or with the
@@ -158,12 +179,12 @@ const fineInput = (L: Level, smooth: number): FineInput => ({ nx: L.nx, ny: L.ny
 /** The smoother's and the V-cycle's vectors, which makeLevel leaves empty while the core in Rust solves. */
 function scratch(L: Level) {
   const nd = 3 * L.NX * L.NY * L.NZ;
-  if (L.r.length === nd) return;
+  if (L.r.length === nd && L.r instanceof Float32Array === single) return;
   L.invDiag = new Float64Array(nd);
-  L.r = new Float64Array(nd);
-  L.x = new Float64Array(nd);
-  L.t = new Float64Array(nd);
-  L.s = new Float64Array(nd);
+  L.r = vector(nd);
+  L.x = vector(nd);
+  L.t = vector(nd);
+  L.s = vector(nd);
 }
 
 /** Corner offsets in node index for corner a = dx + 2dy + 4dz. */
@@ -253,10 +274,10 @@ export function makeLevel(
     invDiag: new Float64Array(nd),
     omega: 0.6,
     shift,
-    r: new Float64Array(nd),
-    x: new Float64Array(nd),
-    t: new Float64Array(nd),
-    s: new Float64Array(nd),
+    r: vector(nd),
+    x: vector(nd),
+    t: vector(nd),
+    s: vector(nd),
   };
 }
 
@@ -267,6 +288,33 @@ export function applyK(L: Level, x: Float64Array, y: Float64Array, masked = true
   y.fill(0);
   ebeProduct(L.K, L.act, L.stiff, L.NX, L.NX * L.NY, x, y);
   for (const c of L.extra) ebeProduct(c.K, c.act, c.stiff, L.NX, L.NX * L.NY, x, y);
+  springsAndMask(L, x, y, masked);
+}
+
+/** y = K x on the V-cycle's vectors, in their precision (masked). */
+function applyKV(L: Level, x: Vec, y: Vec) {
+  if (x instanceof Float32Array) applyK32(L, x, y as Float32Array);
+  else applyK(L, x, y as Float64Array);
+}
+
+/** applyK on single-precision vectors: the element products summed in single precision (ebeProduct32). */
+function applyK32(L: Level, x: Float32Array, y: Float32Array, masked = true) {
+  y.fill(0);
+  ebeProduct32(singleK(L.K), L.act, L.stiff, L.NX, L.NX * L.NY, x, y);
+  for (const c of L.extra) ebeProduct32(singleK(c.K), c.act, c.stiff, L.NX, L.NX * L.NY, x, y);
+  springsAndMask(L, x, y, masked);
+}
+
+/** Each element matrix rounded to single precision, for ebeProduct32 (made once a matrix). */
+const singles = new WeakMap<Float64Array, Float32Array>();
+function singleK(K: Float64Array): Float32Array {
+  let k = singles.get(K);
+  if (!k) singles.set(K, (k = new Float32Array(K)));
+  return k;
+}
+
+/** The springs' part of y = K x (each sum in doubles, then added to y), and y zeroed on held dofs when masked. */
+function springsAndMask(L: Level, x: Vec, y: Vec, masked: boolean) {
   const S = L.springs;
   if (S) {
     const nd = S.node,
@@ -401,7 +449,7 @@ function blockSmoother(L: Level) {
 }
 
 /** out = w·D⁻¹·(r − t), or with t null out = w·D⁻¹·r: one damped Jacobi step, by blocks where springs couple a node. */
-function jacobi(L: Level, r: Float64Array, t: Float64Array | null, out: Float64Array, add: boolean, w: number) {
+function jacobi(L: Level, r: Vec, t: Vec | null, out: Vec, add: boolean, w: number) {
   const inv = L.invDiag,
     n = out.length;
   if (t) {
@@ -430,7 +478,7 @@ function jacobi(L: Level, r: Float64Array, t: Float64Array | null, out: Float64A
  * springs couple a node, as jacobi: the dofs one at a time first (a block node's inverse diagonal is 0), then each
  * block's part added to d and x. (The core in Rust has it as grid.rs cheb_step, to the last bit.)
  */
-function chebStep(L: Level, r: Float64Array, t: Float64Array | null, d: Float64Array, x: Float64Array, a: number, c: number) {
+function chebStep(L: Level, r: Vec, t: Vec | null, d: Vec, x: Vec, a: number, c: number) {
   const inv = L.invDiag,
     n = x.length;
   if (!t)
@@ -477,7 +525,7 @@ function chebStep(L: Level, r: Float64Array, t: Float64Array | null, d: Float64A
  * many products of K as Jacobi sweeps, it damps the upper part of the spectrum evenly, where Jacobi damps its top
  * hard and its middle little: a third fewer iterations on a large part. L.s holds the step, L.t K·x.
  */
-function chebyshev(L: Level, r: Float64Array, x: Float64Array, zero: boolean, degree: number) {
+function chebyshev(L: Level, r: Vec, x: Vec, zero: boolean, degree: number) {
   const b = 4 / (3 * L.omega),
     a = b / 30;
   const theta = (b + a) / 2,
@@ -488,18 +536,18 @@ function chebyshev(L: Level, r: Float64Array, x: Float64Array, zero: boolean, de
     t = L.t;
   if (zero) chebStep(L, r, null, d, x, 0, 1 / theta);
   else {
-    applyK(L, x, t);
+    applyKV(L, x, t);
     chebStep(L, r, t, d, x, 0, 1 / theta);
   }
   for (let k = 1; k < degree; k++) {
     const next = 1 / (2 * sigma - rho);
-    applyK(L, x, t);
+    applyKV(L, x, t);
     chebStep(L, r, t, d, x, next * rho, (2 * next) / delta);
     rho = next;
   }
 }
 
-/** Largest eigenvalue of D⁻¹K by power iteration, for the smoother's interval. */
+/** Largest eigenvalue of D⁻¹K by power iteration, for the smoother's interval (on the V-cycle's vectors). */
 function estimateLambda(L: Level): number {
   const x = L.r,
     y = L.t;
@@ -511,7 +559,7 @@ function estimateLambda(L: Level): number {
   let lam = 1;
   const z = L.s;
   for (let it = 0; it < 10; it++) {
-    applyK(L, x, z);
+    applyKV(L, x, z);
     jacobi(L, z, null, y, false, 1);
     let nx = 0,
       ny = 0;
@@ -667,7 +715,7 @@ function split(i: number, s: number, idx: number[], w: number[]): number {
 }
 
 /** Restriction (transpose of trilinear prolongation) from fine F to coarse C. */
-function restrict(F: Level, C: Level, rf: Float64Array, rc: Float64Array) {
+function restrict(F: Level, C: Level, rf: Vec, rc: Vec) {
   rc.fill(0);
   const [sx, sy, sz] = C.shift;
   const ix = [0, 0],
@@ -702,8 +750,8 @@ function restrict(F: Level, C: Level, rf: Float64Array, rc: Float64Array) {
   for (let i = 0; i < rc.length; i++) if (!C.free[i]) rc[i] = 0;
 }
 
-/** Trilinear prolongation from coarse C to fine F, added into ef. */
-function prolongAdd(F: Level, C: Level, ec: Float64Array, ef: Float64Array) {
+/** Trilinear prolongation from coarse C to fine F, added into ef (each fine number's sum taken in doubles, then added). */
+function prolongAdd(F: Level, C: Level, ec: Vec, ef: Vec) {
   const [sx, sy, sz] = C.shift;
   const ix = [0, 0],
     iw = [0, 0],
@@ -844,8 +892,8 @@ export class BandCholesky {
     }
   }
 
-  /** Solve on a natural-order vector b; entries that are not free come back as 0. */
-  solve(L: Level, b: Float64Array, out: Float64Array) {
+  /** Solve on a natural-order vector b; entries that are not free come back as 0. It works in doubles whatever b is. */
+  solve(L: Level, b: Vec, out: Vec) {
     const n = this.n,
       bw = this.bw,
       W = bw + 1,
@@ -981,7 +1029,7 @@ export function restiffen(H: Hierarchy, dense: Float64Array, refresh = false) {
 }
 
 /** One symmetric V-cycle: out ≈ K⁻¹ r on level l. */
-function vcycle(H: Hierarchy, l: number, r: Float64Array, out: Float64Array) {
+function vcycle(H: Hierarchy, l: number, r: Vec, out: Vec) {
   const L = H.levels[l];
   if (l === H.levels.length - 1) {
     H.coarse!.solve(L, r, out);
@@ -990,7 +1038,7 @@ function vcycle(H: Hierarchy, l: number, r: Float64Array, out: Float64Array) {
   const t = L.t,
     n = out.length;
   chebyshev(L, r, out, true, H.smooth);
-  applyK(L, out, t);
+  applyKV(L, out, t);
   const res = L.s;
   for (let i = 0; i < n; i++) res[i] = r[i] - t[i];
   const C = H.levels[l + 1];
@@ -1000,10 +1048,20 @@ function vcycle(H: Hierarchy, l: number, r: Float64Array, out: Float64Array) {
   chebyshev(L, r, out, false, H.smooth);
 }
 
-/** out ≈ K⁻¹ r by one V-cycle on the fine level: the preconditioner, for other iterative solvers (the modal one). */
+/**
+ * out ≈ K⁻¹ r by one V-cycle on the fine level: the preconditioner, for the conjugate gradients and other iterative
+ * solvers (the modal one). r must be 0 on the dofs not in use (it is on every dof not free, in the solves). A V-cycle
+ * in single precision takes r rounded to it, in the fine level's r (which it does not use otherwise), and works out its
+ * answer in the fine level's x, then widened into out.
+ */
 export function precondition(H: Hierarchy, r: Float64Array, out: Float64Array) {
-  if (H.fe) H.fe.precondition(r, out);
-  else vcycle(H, 0, r, out);
+  if (H.fe) return H.fe.precondition(r, out);
+  const L = H.levels[0];
+  if (L.r instanceof Float32Array) {
+    L.r.set(r);
+    vcycle(H, 0, L.r, L.x);
+    out.set(L.x);
+  } else vcycle(H, 0, r, out);
 }
 
 export interface SolveStats {
@@ -1012,6 +1070,12 @@ export interface SolveStats {
   converged: boolean;
   history: number[];
 }
+
+/**
+ * The conjugate gradients' sums over the dofs are taken by blocks of this many: each block's sum from 0, in order, then
+ * the blocks' sums in order, as the core in Rust takes them on its threads (solve.rs BLOCK), each thread some blocks.
+ */
+const BLOCK = 1 << 13;
 
 /** Preconditioned conjugate gradients on the fine level. f must be zero on dofs that are not free. */
 export function pcg(
@@ -1045,7 +1109,7 @@ export function pcg(
     }
     if (Math.sqrt(rr) / fn < tol) return { u, stats: { iterations: 0, residual: Math.sqrt(rr) / fn, converged: true, history } };
   }
-  vcycle(H, 0, r, z);
+  precondition(H, r, z);
   p.set(z);
   let rz = 0;
   for (let i = 0; i < n; i++) rz += r[i] * z[i];
@@ -1054,24 +1118,45 @@ export function pcg(
   while (it < maxIter) {
     applyK(L, p, q);
     let pq = 0;
-    for (let i = 0; i < n; i++) pq += p[i] * q[i];
+    for (let k = 0; k < n; k += BLOCK) {
+      const e = Math.min(n, k + BLOCK);
+      let s = 0;
+      for (let i = k; i < e; i++) s += p[i] * q[i];
+      pq += s;
+    }
     if (!(pq > 0)) break;
     const alpha = rz / pq;
-    let rr = 0;
-    for (let i = 0; i < n; i++) {
-      u[i] += alpha * p[i];
-      r[i] -= alpha * q[i];
-      rr += r[i] * r[i];
+    let rr = 0,
+      rzOld = 0;
+    for (let k = 0; k < n; k += BLOCK) {
+      const e = Math.min(n, k + BLOCK);
+      let s0 = 0,
+        s1 = 0;
+      for (let i = k; i < e; i++) {
+        u[i] += alpha * p[i];
+        r[i] -= alpha * q[i];
+        s0 += r[i] * r[i];
+        s1 += r[i] * z[i];
+      }
+      rr += s0;
+      rzOld += s1;
     }
     it++;
     rel = Math.sqrt(rr) / fn;
     history.push(rel);
     opts.onIter?.(it, rel);
     if (rel < tol) break;
-    vcycle(H, 0, r, z);
+    precondition(H, r, z);
     let rzNew = 0;
-    for (let i = 0; i < n; i++) rzNew += r[i] * z[i];
-    const beta = rzNew / rz;
+    for (let k = 0; k < n; k += BLOCK) {
+      const e = Math.min(n, k + BLOCK);
+      let s = 0;
+      for (let i = k; i < e; i++) s += r[i] * z[i];
+      rzNew += s;
+    }
+    // (rᵢ₊₁·zᵢ is 0 for a preconditioner that is exactly linear; the V-cycle in single precision is not quite, and this
+    // form of β, flexible CG's, keeps the directions conjugate all the same)
+    const beta = (rzNew - rzOld) / rz;
     rz = rzNew;
     for (let i = 0; i < n; i++) p[i] = z[i] + beta * p[i];
   }

@@ -5,6 +5,10 @@
 //! = i + NX·(j + NY·k). Each cell in use is an element: E·fill times one element matrix shared by all the cells of
 //! its group. Coarser levels merge cells in pairs along some axes; their stiffness is re-discretised from the merged
 //! cells (they only precondition).
+//!
+//! The conjugate gradients and their product on the fine level work in f64; the multigrid's own vectors are f32
+//! (`Real`), as the TypeScript keeps them in Float32Arrays: the V-cycle only preconditions, and its element products,
+//! most of the solve's time, run about 1.7 times as fast in single precision.
 
 use crate::element::element;
 use crate::pool::{self, Out};
@@ -17,6 +21,8 @@ pub struct Group {
     /// the same, column by column: the product works down a column at a time, each row's sum still taken from
     /// column 0 to 23 as the generated TypeScript takes it, so it gives the same numbers four or more rows at once
     pub kt: Vec<f64>,
+    /// kt rounded to single precision, for the multigrid's products
+    pub kt32: Vec<f32>,
     pub kdiag: Vec<f64>,
     /// node index of each element's (0,0,0) corner
     pub act: Vec<u32>,
@@ -32,7 +38,8 @@ impl Group {
                 kt[c * 24 + r] = k[r * 24 + c];
             }
         }
-        Group { k, kt, kdiag, act, stiff }
+        let kt32 = kt.iter().map(|&v| v as f32).collect();
+        Group { k, kt, kt32, kdiag, act, stiff }
     }
 }
 
@@ -87,11 +94,68 @@ pub struct Level {
     pub runs: Vec<[usize; 2]>,
     /// how many dofs in use come before each run
     pub run_at: Vec<usize>,
-    // scratch
-    pub r: Vec<f64>,
-    pub x: Vec<f64>,
-    pub t: Vec<f64>,
-    pub s: Vec<f64>,
+    // the multigrid's vectors, in single precision
+    pub r: Vec<f32>,
+    pub x: Vec<f32>,
+    pub t: Vec<f32>,
+    pub s: Vec<f32>,
+}
+
+/// The precision a vector of the solve is kept in: f64 for the conjugate gradients and the fine product they take,
+/// f32 for the multigrid's vectors. Every step works in f64 and rounds once to the vector's precision as it stores a
+/// number (as the TypeScript's Float32Array stores round), except the element product, which works in the vectors'
+/// own precision (Math.fround at every step in the TypeScript): that is where single precision saves time.
+pub trait Real: Copy + Default + PartialEq + Send + Sync + 'static + std::ops::Add<Output = Self> + std::ops::Mul<Output = Self> {
+    const ZERO: Self;
+    /// v rounded to this precision (to nearest, ties to even, as a Float32Array store rounds it)
+    fn of(v: f64) -> Self;
+    /// the same number as an f64 (exactly)
+    fn wide(self) -> f64;
+    /// the group's element matrix column by column, in this precision
+    fn kt(g: &Group) -> &[Self];
+    /// t = K·u for one element, each row's sum taken left to right in this precision, each product rounded before it
+    /// is added
+    fn rows(kt: &[Self], u: &[Self; 24], t: &mut [Self; 24]);
+}
+
+impl Real for f64 {
+    const ZERO: f64 = 0.0;
+    #[inline(always)]
+    fn of(v: f64) -> f64 {
+        v
+    }
+    #[inline(always)]
+    fn wide(self) -> f64 {
+        self
+    }
+    #[inline(always)]
+    fn kt(g: &Group) -> &[f64] {
+        &g.kt
+    }
+    #[inline(always)]
+    fn rows(kt: &[f64], u: &[f64; 24], t: &mut [f64; 24]) {
+        rows64(kt, u, t)
+    }
+}
+
+impl Real for f32 {
+    const ZERO: f32 = 0.0;
+    #[inline(always)]
+    fn of(v: f64) -> f32 {
+        v as f32
+    }
+    #[inline(always)]
+    fn wide(self) -> f64 {
+        self as f64
+    }
+    #[inline(always)]
+    fn kt(g: &Group) -> &[f32] {
+        &g.kt32
+    }
+    #[inline(always)]
+    fn rows(kt: &[f32], u: &[f32; 24], t: &mut [f32; 24]) {
+        rows32(kt, u, t)
+    }
 }
 
 /// How a level's work is split across the pool's threads (pool.rs): slabs of whole cell planes with about as many
@@ -174,10 +238,18 @@ impl Level {
         };
         (if p == 0 { 0 } else { at(total * p / n) }, if p + 1 >= n { self.dofs() } else { at(total * (p + 1) / n) })
     }
+    /// How many pieces the level's work goes in now: the pool's threads where the level is split for them, else 1.
+    pub fn pieces_now(&self) -> usize {
+        if threaded(self) {
+            self.split.pieces()
+        } else {
+            1
+        }
+    }
     /// f(a, b) for each run of dofs in use, in order: on the pool's threads (a piece each) where the level is split for
     /// them, for steps on single dofs, whose order does not matter.
     pub fn each_run(&self, f: &(dyn Fn(usize, usize) + Sync)) {
-        let pieces = if threaded(self) { self.split.pieces() } else { 1 };
+        let pieces = self.pieces_now();
         if pieces > 1 {
             pool::each(pieces, &|p| {
                 let (lo, hi) = self.piece(p, pieces);
@@ -320,10 +392,11 @@ pub fn make_level(nx: usize, ny: usize, nz: usize, dims: [f64; 3], nu: f64, dens
     }
 }
 
-/// y += stiff[e] · K · x over every element of the group (ebeProduct). Each row's sum runs over the columns in order,
-/// with each product rounded before it is added, as the generated TypeScript has it.
-pub fn ebe(g: &Group, nxn: usize, nxy: usize, x: &[f64], y: &mut [f64]) {
-    check(g, nxn, nxy, x.len().min(y.len()));
+/// y += stiff[e] · K · x over every element of the group (ebeProduct, or ebeProduct32 in single precision). Each row's
+/// sum runs over the columns in order, with each product rounded before it is added, as the generated TypeScript has
+/// it; then y adds stiff[e] (rounded to y's precision) times it, each step rounded to y's precision too.
+pub fn ebe<T: Real>(g: &Group, nxn: usize, nxy: usize, x: &[T], y: &mut [T]) {
+    check::<T>(g, nxn, nxy, x.len().min(y.len()));
     // SAFETY: checked just above
     unsafe { ebe_part(g, nxn, nxy, 0, 0, g.act.len(), x, y.as_mut_ptr(), std::ptr::null_mut()) };
 }
@@ -335,8 +408,8 @@ fn dof_offsets(nxn: usize, nxy: usize) -> [usize; 8] {
 
 /// Every corner of every element of g lies inside vectors of `len` numbers: checked once for a whole product, not at
 /// each of an element's 48 reads and writes (which took almost half the product's time).
-fn check(g: &Group, nxn: usize, nxy: usize, len: usize) {
-    assert!(g.kt.len() >= 576 && g.stiff.len() == g.act.len());
+fn check<T: Real>(g: &Group, nxn: usize, nxy: usize, len: usize) {
+    assert!(T::kt(g).len() >= 576 && g.stiff.len() == g.act.len());
     if let Some(top) = g.act.iter().copied().max() {
         assert!(3 * top as usize + dof_offsets(nxn, nxy)[7] + 2 < len);
     }
@@ -349,21 +422,21 @@ fn check(g: &Group, nxn: usize, nxy: usize, len: usize) {
 /// `check` has passed for g and vectors as long as x and y; y and held are not written by anything else meanwhile
 /// (except y where no element of this range has a corner); held has room for 12·(mid − lo) numbers.
 #[allow(clippy::too_many_arguments)]
-unsafe fn ebe_part(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[f64], y: *mut f64, held: *mut f64) {
+unsafe fn ebe_part<T: Real>(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[T], y: *mut T, held: *mut T) {
     let o = dof_offsets(nxn, nxy);
-    let kt = &g.kt[..576];
-    let mut u = [0.0f64; 24];
-    let mut t = [0.0f64; 24];
+    let kt = &T::kt(g)[..576];
+    let mut u = [T::ZERO; 24];
+    let mut t = [T::ZERO; 24];
     for q in lo..hi {
         let d = 3 * *g.act.get_unchecked(q) as usize;
-        let s = *g.stiff.get_unchecked(q);
+        let s = T::of(*g.stiff.get_unchecked(q));
         for a in 0..8 {
             let b = d + o[a];
             u[3 * a] = *x.get_unchecked(b);
             u[3 * a + 1] = *x.get_unchecked(b + 1);
             u[3 * a + 2] = *x.get_unchecked(b + 2);
         }
-        rows(kt, &u, &mut t);
+        T::rows(kt, &u, &mut t);
         let first = if q < mid && !held.is_null() {
             let h = held.add(12 * (q - lo));
             for r in 0..12 {
@@ -374,10 +447,10 @@ unsafe fn ebe_part(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi:
             0
         };
         for a in first..8 {
-            let b = d + o[a];
-            *y.add(b) += s * t[3 * a];
-            *y.add(b + 1) += s * t[3 * a + 1];
-            *y.add(b + 2) += s * t[3 * a + 2];
+            let p = y.add(d + o[a]);
+            *p = *p + s * t[3 * a];
+            *p.add(1) = *p.add(1) + s * t[3 * a + 1];
+            *p.add(2) = *p.add(2) + s * t[3 * a + 2];
         }
     }
 }
@@ -386,16 +459,16 @@ unsafe fn ebe_part(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi:
 ///
 /// # Safety
 /// As ebe_part's, for the same range and held.
-unsafe fn release(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, y: *mut f64, held: *const f64) {
+unsafe fn release<T: Real>(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, y: *mut T, held: *const T) {
     let o = dof_offsets(nxn, nxy);
     for q in lo..mid {
         let d = 3 * *g.act.get_unchecked(q) as usize;
         let h = held.add(12 * (q - lo));
         for a in 0..4 {
-            let b = d + o[a];
-            *y.add(b) += *h.add(3 * a);
-            *y.add(b + 1) += *h.add(3 * a + 1);
-            *y.add(b + 2) += *h.add(3 * a + 2);
+            let p = y.add(d + o[a]);
+            for c in 0..3 {
+                *p.add(c) = *p.add(c) + *h.add(3 * a + c);
+            }
         }
     }
 }
@@ -404,13 +477,13 @@ unsafe fn release(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, y: *
 /// in order. A node on the plane between two slabs gets the lower slab's elements and then the upper's, in that
 /// order, in the single-threaded sum; so the upper slab holds back what its first plane gives those nodes, and adds
 /// it once every slab is done: every number of y is then the same sum, in the same order, as ebe's.
-fn ebe_threads(l: &Level, x: &[f64], y: &mut [f64]) {
+fn ebe_threads<T: Real>(l: &Level, x: &[T], y: &mut [T]) {
     let sp = &l.split;
     let n = sp.pieces();
     let nxy = l.nxn * l.nyn;
     assert!(x.len() == l.dofs() && y.len() == l.dofs() && sp.ranges.len() == l.groups.len());
     for g in &l.groups {
-        check(g, l.nxn, nxy, l.dofs());
+        check::<T>(g, l.nxn, nxy, l.dofs());
     }
     // where each group's and slab's held numbers go
     let mut at = Vec::with_capacity(l.groups.len());
@@ -423,7 +496,7 @@ fn ebe_threads(l: &Level, x: &[f64], y: &mut [f64]) {
         }
         at.push(a);
     }
-    let mut held = vec![0.0; total];
+    let mut held = vec![T::ZERO; total];
     let (yo, ho) = (Out(y.as_mut_ptr()), Out(held.as_mut_ptr()));
     let plane = 3 * nxy;
     for (gi, g) in l.groups.iter().enumerate() {
@@ -435,7 +508,7 @@ fn ebe_threads(l: &Level, x: &[f64], y: &mut [f64]) {
                 let from = if s == 0 { 0 } else { sp.planes[s] + 1 };
                 let to = sp.planes[s + 1] + 1;
                 for (a, b) in runs_in(&l.runs, from * plane, to * plane) {
-                    std::ptr::write_bytes(yo.at().add(a), 0, b - a);
+                    std::slice::from_raw_parts_mut(yo.at().add(a), b - a).fill(T::ZERO);
                 }
             }
             let [lo, mid, hi] = r[s];
@@ -454,7 +527,7 @@ fn ebe_threads(l: &Level, x: &[f64], y: &mut [f64]) {
 /// before it is added. `kt` is K column by column, so a column's 24 products go into the 24 sums side by side.
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
-fn rows(kt: &[f64], u: &[f64; 24], t: &mut [f64; 24]) {
+fn rows64(kt: &[f64], u: &[f64; 24], t: &mut [f64; 24]) {
     let c0 = &kt[0..24];
     for r in 0..24 {
         t[r] = c0[r] * u[0];
@@ -472,7 +545,7 @@ fn rows(kt: &[f64], u: &[f64; 24], t: &mut [f64; 24]) {
 /// roundings, so the numbers are the same as the plain loop's (and the TypeScript's).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn rows(kt: &[f64], u: &[f64; 24], t: &mut [f64; 24]) {
+fn rows64(kt: &[f64], u: &[f64; 24], t: &mut [f64; 24]) {
     use core::arch::wasm32::{f64x2_add, f64x2_mul, f64x2_splat, v128};
     assert!(kt.len() >= 576);
     let k = kt.as_ptr();
@@ -494,6 +567,48 @@ fn rows(kt: &[f64], u: &[f64; 24], t: &mut [f64; 24]) {
     }
 }
 
+/// rows in single precision: each product and each sum rounded to f32, as Math.fround rounds them in ebeProduct32.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn rows32(kt: &[f32], u: &[f32; 24], t: &mut [f32; 24]) {
+    let c0 = &kt[0..24];
+    for r in 0..24 {
+        t[r] = c0[r] * u[0];
+    }
+    for c in 1..24 {
+        let col = &kt[c * 24..c * 24 + 24];
+        let uc = u[c];
+        for r in 0..24 {
+            t[r] += col[r] * uc;
+        }
+    }
+}
+
+/// The same with four-lane vectors: each lane one row's sum, the same roundings in the same order.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn rows32(kt: &[f32], u: &[f32; 24], t: &mut [f32; 24]) {
+    use core::arch::wasm32::{f32x4_add, f32x4_mul, f32x4_splat, v128};
+    assert!(kt.len() >= 576);
+    let k = kt.as_ptr();
+    // SAFETY: kt holds 576 numbers, so every four-lane load below (at most numbers 572 to 575) is inside it; t holds 24
+    let ld = |i: usize| unsafe { core::ptr::read_unaligned(k.add(4 * i) as *const v128) };
+    let u0 = f32x4_splat(u[0]);
+    let mut a = [u0; 6];
+    for (r, v) in a.iter_mut().enumerate() {
+        *v = f32x4_mul(ld(r), u0);
+    }
+    for c in 1..24 {
+        let uc = f32x4_splat(u[c]);
+        for (r, v) in a.iter_mut().enumerate() {
+            *v = f32x4_add(*v, f32x4_mul(ld(6 * c + r), uc));
+        }
+    }
+    for (r, v) in a.iter().enumerate() {
+        unsafe { core::ptr::write_unaligned(t.as_mut_ptr().add(4 * r) as *mut v128, *v) };
+    }
+}
+
 /// The level's work is split for the pool as it is now (else it runs on the caller).
 fn threaded(l: &Level) -> bool {
     let n = l.split.pieces();
@@ -501,29 +616,29 @@ fn threaded(l: &Level) -> bool {
 }
 
 /// y = K x (zeroed on held dofs when masked). x must be zero on held dofs.
-pub fn apply_k(l: &Level, x: &[f64], y: &mut [f64], masked: bool) {
+pub fn apply_k<T: Real>(l: &Level, x: &[T], y: &mut [T], masked: bool) {
     zero_gaps(l, y);
     product(l, x, y, masked);
 }
 
 /// Zeroes y where the level has no dof in use.
-pub fn zero_gaps(l: &Level, y: &mut [f64]) {
+pub fn zero_gaps<T: Real>(l: &Level, y: &mut [T]) {
     assert!(y.len() >= l.dofs());
     let mut end = 0;
     for r in &l.runs {
-        y[end..r[0]].fill(0.0);
+        y[end..r[0]].fill(T::ZERO);
         end = r[1];
     }
-    y[end..].fill(0.0);
+    y[end..].fill(T::ZERO);
 }
 
 /// apply_k on the dofs in use alone: y must be 0 elsewhere already (as every vector of the solve is).
-pub fn product(l: &Level, x: &[f64], y: &mut [f64], masked: bool) {
+pub fn product<T: Real>(l: &Level, x: &[T], y: &mut [T], masked: bool) {
     if threaded(l) && !l.groups.is_empty() {
         ebe_threads(l, x, y);
     } else {
         for r in &l.runs {
-            y[r[0]..r[1]].fill(0.0);
+            y[r[0]..r[1]].fill(T::ZERO);
         }
         let nxy = l.nxn * l.nyn;
         for g in &l.groups {
@@ -535,15 +650,15 @@ pub fn product(l: &Level, x: &[f64], y: &mut [f64], masked: bool) {
         for (q, &n) in sp.node.iter().enumerate() {
             let d = 3 * n as usize;
             let o = 6 * q;
-            let (a, b, c) = (x[d], x[d + 1], x[d + 2]);
-            y[d] += k[o] * a + k[o + 3] * b + k[o + 5] * c;
-            y[d + 1] += k[o + 3] * a + k[o + 1] * b + k[o + 4] * c;
-            y[d + 2] += k[o + 5] * a + k[o + 4] * b + k[o + 2] * c;
+            let (a, b, c) = (x[d].wide(), x[d + 1].wide(), x[d + 2].wide());
+            y[d] = T::of(y[d].wide() + (k[o] * a + k[o + 3] * b + k[o + 5] * c));
+            y[d + 1] = T::of(y[d + 1].wide() + (k[o + 3] * a + k[o + 1] * b + k[o + 4] * c));
+            y[d + 2] = T::of(y[d + 2].wide() + (k[o + 5] * a + k[o + 4] * b + k[o + 2] * c));
         }
     }
     if masked {
         for &i in &l.fixed {
-            y[i as usize] = 0.0;
+            y[i as usize] = T::ZERO;
         }
     }
 }
@@ -683,7 +798,7 @@ fn block_smoother(l: &mut Level) {
 
 /// out = ω·D⁻¹·(r − t), or with t None out = ω·D⁻¹·r (added to out when `add`): one damped Jacobi step, by blocks
 /// where springs couple a node. On the dofs in use alone: out must be 0 elsewhere already, and r and t are.
-pub fn jacobi(l: &Level, r: &[f64], t: Option<&[f64]>, out: &mut [f64], add: bool, w: f64) {
+pub fn jacobi<T: Real>(l: &Level, r: &[T], t: Option<&[T]>, out: &mut [T], add: bool, w: f64) {
     let inv = &l.inv_diag;
     let n = l.dofs();
     assert!(inv.len() >= n && r.len() >= n && out.len() >= n && t.is_none_or(|t| t.len() >= n));
@@ -698,22 +813,22 @@ pub fn jacobi(l: &Level, r: &[f64], t: Option<&[f64]>, out: &mut [f64], add: boo
                 let t = &t[a..b];
                 if add {
                     for i in 0..b - a {
-                        out[i] += w * inv[i] * (r[i] - t[i]);
+                        out[i] = T::of(out[i].wide() + w * inv[i] * (r[i].wide() - t[i].wide()));
                     }
                 } else {
                     for i in 0..b - a {
-                        out[i] = w * inv[i] * (r[i] - t[i]);
+                        out[i] = T::of(w * inv[i] * (r[i].wide() - t[i].wide()));
                     }
                 }
             }
             None => {
                 if add {
                     for i in 0..b - a {
-                        out[i] += w * inv[i] * r[i];
+                        out[i] = T::of(out[i].wide() + w * inv[i] * r[i].wide());
                     }
                 } else {
                     for i in 0..b - a {
-                        out[i] = w * inv[i] * r[i];
+                        out[i] = T::of(w * inv[i] * r[i].wide());
                     }
                 }
             }
@@ -728,12 +843,12 @@ pub fn jacobi(l: &Level, r: &[f64], t: Option<&[f64]>, out: &mut [f64], add: boo
         let d = 3 * node as usize;
         let o = 9 * q;
         let (a, b, c) = match t {
-            Some(t) => (r[d] - t[d], r[d + 1] - t[d + 1], r[d + 2] - t[d + 2]),
-            None => (r[d], r[d + 1], r[d + 2]),
+            Some(t) => (r[d].wide() - t[d].wide(), r[d + 1].wide() - t[d + 1].wide(), r[d + 2].wide() - t[d + 2].wide()),
+            None => (r[d].wide(), r[d + 1].wide(), r[d + 2].wide()),
         };
-        out[d] += w * (bi[o] * a + bi[o + 1] * b + bi[o + 2] * c);
-        out[d + 1] += w * (bi[o + 3] * a + bi[o + 4] * b + bi[o + 5] * c);
-        out[d + 2] += w * (bi[o + 6] * a + bi[o + 7] * b + bi[o + 8] * c);
+        out[d] = T::of(out[d].wide() + w * (bi[o] * a + bi[o + 1] * b + bi[o + 2] * c));
+        out[d + 1] = T::of(out[d + 1].wide() + w * (bi[o + 3] * a + bi[o + 4] * b + bi[o + 5] * c));
+        out[d + 2] = T::of(out[d + 2].wide() + w * (bi[o + 6] * a + bi[o + 7] * b + bi[o + 8] * c));
     }
 }
 
@@ -741,7 +856,7 @@ pub fn jacobi(l: &Level, r: &[f64], t: Option<&[f64]>, out: &mut [f64], add: boo
 /// no step before it (a = 0): e = c·D⁻¹(r − t), or with t None (x zero) e = c·D⁻¹r, which sets x. By blocks where
 /// springs couple a node, as jacobi: the dofs one at a time first (a block node's inverse diagonal is 0), then each
 /// block's part added to d and x.
-pub fn cheb_step(l: &Level, r: &[f64], t: Option<&[f64]>, d: &mut [f64], x: &mut [f64], a: f64, c: f64) {
+pub fn cheb_step<T: Real>(l: &Level, r: &[T], t: Option<&[T]>, d: &mut [T], x: &mut [T], a: f64, c: f64) {
     let inv = &l.inv_diag;
     let n = l.dofs();
     assert!(inv.len() >= n && r.len() >= n && d.len() >= n && x.len() >= n && t.is_none_or(|t| t.len() >= n));
@@ -754,24 +869,24 @@ pub fn cheb_step(l: &Level, r: &[f64], t: Option<&[f64]>, d: &mut [f64], x: &mut
         match t {
             None => {
                 for i in 0..hi - lo {
-                    let e = c * inv[i] * r[i];
-                    d[i] = e;
-                    x[i] = e;
+                    let e = c * inv[i] * r[i].wide();
+                    d[i] = T::of(e);
+                    x[i] = T::of(e);
                 }
             }
             Some(t) => {
                 let t = &t[lo..hi];
                 if a == 0.0 {
                     for i in 0..hi - lo {
-                        let e = c * inv[i] * (r[i] - t[i]);
-                        d[i] = e;
-                        x[i] += e;
+                        let e = c * inv[i] * (r[i].wide() - t[i].wide());
+                        d[i] = T::of(e);
+                        x[i] = T::of(x[i].wide() + e);
                     }
                 } else {
                     for i in 0..hi - lo {
-                        let e = a * d[i] + c * inv[i] * (r[i] - t[i]);
-                        d[i] = e;
-                        x[i] += e;
+                        let e = a * d[i].wide() + c * inv[i] * (r[i].wide() - t[i].wide());
+                        d[i] = T::of(e);
+                        x[i] = T::of(x[i].wide() + e);
                     }
                 }
             }
@@ -783,19 +898,20 @@ pub fn cheb_step(l: &Level, r: &[f64], t: Option<&[f64]>, d: &mut [f64], x: &mut
         let k = 3 * node as usize;
         let o = 9 * q;
         let (u, v, w) = match t {
-            Some(t) => (r[k] - t[k], r[k + 1] - t[k + 1], r[k + 2] - t[k + 2]),
-            None => (r[k], r[k + 1], r[k + 2]),
+            Some(t) => (r[k].wide() - t[k].wide(), r[k + 1].wide() - t[k + 1].wide(), r[k + 2].wide() - t[k + 2].wide()),
+            None => (r[k].wide(), r[k + 1].wide(), r[k + 2].wide()),
         };
         let e = [c * (bi[o] * u + bi[o + 1] * v + bi[o + 2] * w), c * (bi[o + 3] * u + bi[o + 4] * v + bi[o + 5] * w), c * (bi[o + 6] * u + bi[o + 7] * v + bi[o + 8] * w)];
         for j in 0..3 {
-            d[k + j] += e[j];
-            x[k + j] += e[j];
+            d[k + j] = T::of(d[k + j].wide() + e[j]);
+            x[k + j] = T::of(x[k + j].wide() + e[j]);
         }
     }
 }
 
 /// Largest eigenvalue of D⁻¹K by power iteration, for the smoother's interval (from the same pseudo-random start
-/// as the TypeScript: its seed is worked in doubles, then cut to 31 bits).
+/// as the TypeScript: its seed is worked in doubles, then cut to 31 bits), on the level's single-precision vectors
+/// with its sums in f64.
 pub fn estimate_lambda(l: &mut Level) -> f64 {
     let mut x = std::mem::take(&mut l.r);
     let mut y = std::mem::take(&mut l.t);
@@ -804,7 +920,7 @@ pub fn estimate_lambda(l: &mut Level) -> f64 {
     for i in 0..x.len() {
         let v = seed as f64 * 1103515245.0 + 12345.0;
         seed = (v as u64) & 0x7fff_ffff;
-        x[i] = if l.free[i] != 0 { seed as f64 / 2147483647.0 - 0.5 } else { 0.0 };
+        x[i] = if l.free[i] != 0 { (seed as f64 / 2147483647.0 - 0.5) as f32 } else { 0.0 };
     }
     let mut lam = 1.0;
     let mut out = None;
@@ -816,8 +932,9 @@ pub fn estimate_lambda(l: &mut Level) -> f64 {
         // (the dofs not in use add nothing: 0 in every vector)
         for r in &l.runs {
             for i in r[0]..r[1] {
-                nx += x[i] * x[i];
-                ny += y[i] * y[i];
+                let (a, b) = (x[i] as f64, y[i] as f64);
+                nx += a * a;
+                ny += b * b;
             }
         }
         if ny == 0.0 || nx == 0.0 {
@@ -828,7 +945,7 @@ pub fn estimate_lambda(l: &mut Level) -> f64 {
         let inv = 1.0 / ny.sqrt();
         for r in &l.runs {
             for i in r[0]..r[1] {
-                x[i] = y[i] * inv;
+                x[i] = (y[i] as f64 * inv) as f32;
             }
         }
     }
@@ -986,12 +1103,12 @@ pub fn split(i: usize, s: u32, idx: &mut [usize; 2], w: &mut [f64; 2]) -> usize 
 
 /// Restriction (the transpose of trilinear prolongation) from fine f to coarse c, on the dofs in use (rc must be 0
 /// elsewhere already, and rf is).
-pub fn restrict(f: &Level, c: &Level, rf: &[f64], rc: &mut [f64]) {
+pub fn restrict<T: Real>(f: &Level, c: &Level, rf: &[T], rc: &mut [T]) {
     if threaded(f) {
         return restrict_threads(f, c, rf, rc);
     }
     for r in &c.runs {
-        rc[r[0]..r[1]].fill(0.0);
+        rc[r[0]..r[1]].fill(T::ZERO);
     }
     let [sx, sy, sz] = c.shift;
     let (mut ix, mut iw, mut jx, mut jw, mut kx, mut kw) = ([0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2]);
@@ -999,7 +1116,7 @@ pub fn restrict(f: &Level, c: &Level, rf: &[f64], rc: &mut [f64]) {
     for run in &f.runs {
         for node in run[0] / 3..run[1] / 3 {
             let fi = 3 * node;
-            let (a, b, cc) = (rf[fi], rf[fi + 1], rf[fi + 2]);
+            let (a, b, cc) = (rf[fi].wide(), rf[fi + 1].wide(), rf[fi + 2].wide());
             if a == 0.0 && b == 0.0 && cc == 0.0 {
                 continue;
             }
@@ -1014,9 +1131,9 @@ pub fn restrict(f: &Level, c: &Level, rf: &[f64], rc: &mut [f64]) {
                     for r in 0..ni {
                         let w = kw[p] * jw[q] * iw[r];
                         let cn = 3 * (ix[r] + c.nxn * (jx[q] + c.nyn * kx[p]));
-                        rc[cn] += w * a;
-                        rc[cn + 1] += w * b;
-                        rc[cn + 2] += w * cc;
+                        rc[cn] = T::of(rc[cn].wide() + w * a);
+                        rc[cn + 1] = T::of(rc[cn + 1].wide() + w * b);
+                        rc[cn + 2] = T::of(rc[cn + 2].wide() + w * cc);
                     }
                 }
             }
@@ -1025,7 +1142,7 @@ pub fn restrict(f: &Level, c: &Level, rf: &[f64], rc: &mut [f64]) {
     for r in &c.runs {
         for i in r[0]..r[1] {
             if c.free[i] == 0 {
-                rc[i] = 0.0;
+                rc[i] = T::ZERO;
             }
         }
     }
@@ -1052,7 +1169,7 @@ fn gather(i: usize, s: u32, n: usize, idx: &mut [usize; 3], w: &mut [f64; 3]) ->
 
 /// restrict, on the pool's threads: each coarse node gathers from the fine nodes that the single-threaded code
 /// scatters to it, in the same order (fine nodes in order) with the same weights, so it gets the same sum.
-fn restrict_threads(f: &Level, c: &Level, rf: &[f64], rc: &mut [f64]) {
+fn restrict_threads<T: Real>(f: &Level, c: &Level, rf: &[T], rc: &mut [T]) {
     let [sx, sy, sz] = c.shift;
     let pieces = f.split.pieces();
     assert!(rf.len() >= f.dofs() && rc.len() >= c.dofs() && c.free.len() >= c.dofs());
@@ -1071,35 +1188,36 @@ fn restrict_threads(f: &Level, c: &Level, rf: &[f64], rc: &mut [f64]) {
                 let nj = gather(jc, sy, f.nyn, &mut jx, &mut jw);
                 let ni = gather(ic, sx, f.nxn, &mut ix, &mut iw);
                 let cn = 3 * node;
-                let (mut a, mut b, mut cc) = (0.0f64, 0.0f64, 0.0f64);
+                // (each sum rounded to rc's precision after every add, as rc's numbers are in restrict)
+                let (mut a, mut b, mut cc) = (T::ZERO, T::ZERO, T::ZERO);
                 for p in 0..nk {
                     for q in 0..nj {
                         for r in 0..ni {
                             let fi = 3 * (ix[r] + f.nxn * (jx[q] + f.nyn * kx[p]));
-                            let (x, y, z) = (rf[fi], rf[fi + 1], rf[fi + 2]);
+                            let (x, y, z) = (rf[fi].wide(), rf[fi + 1].wide(), rf[fi + 2].wide());
                             if x == 0.0 && y == 0.0 && z == 0.0 {
                                 continue;
                             }
                             let w = kw[p] * jw[q] * iw[r];
-                            a += w * x;
-                            b += w * y;
-                            cc += w * z;
+                            a = T::of(a.wide() + w * x);
+                            b = T::of(b.wide() + w * y);
+                            cc = T::of(cc.wide() + w * z);
                         }
                     }
                 }
                 // SAFETY: cn + 2 < c.dofs() ≤ rc.len(), and only this piece writes coarse plane kc
                 unsafe {
-                    *o.at().add(cn) = if c.free[cn] != 0 { a } else { 0.0 };
-                    *o.at().add(cn + 1) = if c.free[cn + 1] != 0 { b } else { 0.0 };
-                    *o.at().add(cn + 2) = if c.free[cn + 2] != 0 { cc } else { 0.0 };
+                    *o.at().add(cn) = if c.free[cn] != 0 { a } else { T::ZERO };
+                    *o.at().add(cn + 1) = if c.free[cn + 1] != 0 { b } else { T::ZERO };
+                    *o.at().add(cn + 2) = if c.free[cn + 2] != 0 { cc } else { T::ZERO };
                 }
             }
         }
     });
 }
 
-/// Trilinear prolongation from coarse c to fine f, added into ef.
-pub fn prolong_add(f: &Level, c: &Level, ec: &[f64], ef: &mut [f64]) {
+/// Trilinear prolongation from coarse c to fine f, added into ef (each fine number's sum taken in f64, then added).
+pub fn prolong_add<T: Real>(f: &Level, c: &Level, ec: &[T], ef: &mut [T]) {
     if threaded(f) {
         let pieces = f.split.pieces();
         assert!(ef.len() >= f.dofs());
@@ -1114,7 +1232,7 @@ pub fn prolong_add(f: &Level, c: &Level, ec: &[f64], ef: &mut [f64]) {
     prolong_planes(f, c, ec, ef, 0, f.nzn);
 }
 
-fn prolong_planes(f: &Level, c: &Level, ec: &[f64], ef: &mut [f64], k0: usize, k1: usize) {
+fn prolong_planes<T: Real>(f: &Level, c: &Level, ec: &[T], ef: &mut [T], k0: usize, k1: usize) {
     let [sx, sy, sz] = c.shift;
     let (mut ix, mut iw, mut jx, mut jw, mut kx, mut kw) = ([0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2]);
     let plane = 3 * f.nxn * f.nyn;
@@ -1131,26 +1249,26 @@ fn prolong_planes(f: &Level, c: &Level, ec: &[f64], ef: &mut [f64], k0: usize, k
             let nk = split(k, sz, &mut kx, &mut kw);
             let nj = split(j, sy, &mut jx, &mut jw);
             let ni = split(i, sx, &mut ix, &mut iw);
-            let (mut a, mut b, mut cc) = (0.0, 0.0, 0.0);
+            let (mut a, mut b, mut cc) = (0.0f64, 0.0f64, 0.0f64);
             for p in 0..nk {
                 for q in 0..nj {
                     for r in 0..ni {
                         let w = kw[p] * jw[q] * iw[r];
                         let cn = 3 * (ix[r] + c.nxn * (jx[q] + c.nyn * kx[p]));
-                        a += w * ec[cn];
-                        b += w * ec[cn + 1];
-                        cc += w * ec[cn + 2];
+                        a += w * ec[cn].wide();
+                        b += w * ec[cn + 1].wide();
+                        cc += w * ec[cn + 2].wide();
                     }
                 }
             }
             if f.free[fi] != 0 {
-                ef[fi] += a;
+                ef[fi] = T::of(ef[fi].wide() + a);
             }
             if f.free[fi + 1] != 0 {
-                ef[fi + 1] += b;
+                ef[fi + 1] = T::of(ef[fi + 1].wide() + b);
             }
             if f.free[fi + 2] != 0 {
-                ef[fi + 2] += cc;
+                ef[fi + 2] = T::of(ef[fi + 2].wide() + cc);
             }
         }
     }
