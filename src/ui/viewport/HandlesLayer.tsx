@@ -94,12 +94,11 @@ const placePill = (el: HTMLDivElement, p: Anchor | undefined) => {
  * gap between frames seen; 120 a second until one is seen): on dan's 240 Hz screen, a frame between a drag's moves
  * keeps to one refresh with the test's slice in it. A slice of 1.5 ms in every frame, whatever the frame held, put a
  * moved part's frames over 8.3 ms on the robot dog on dan's PC (one in twenty, round s44): it now waits for the
- * frames with room in them, which between a drag's moves is most of them. With 0.72 of a frame the page's script
- * still took 6 ms of a slow move frame there, against 2.3 in a turn (round s49), and the browser's own work for the
- * frame comes after it: half a frame leaves that room. `localStorage kerf.debug.clashShare` sets another share, to
- * time drags with it (0: no live clash test).
+ * frames with room in them, which between a drag's moves is most of them. Half a frame, or none (no live clash test),
+ * made no difference to how many frames came late on dan's PC (round s50), so the test keeps its share.
+ * `localStorage kerf.debug.clashShare` sets another share, to time drags with it (0: no live clash test).
  */
-const CLASH_FRAME_SHARE = 0.5;
+const CLASH_FRAME_SHARE = 0.72;
 const CLASH_MIN_MS = 0.5;
 const CLASH_MAX_MS = 3;
 const CLASH_WAIT_FRAMES = 3;
