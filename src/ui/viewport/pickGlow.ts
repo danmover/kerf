@@ -165,7 +165,7 @@ export class PickGlow implements SceneOverlay {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", new THREE.BufferAttribute(g.tris, 3));
       d.geos.push(geo);
-      const m = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthTest: true, depthWrite: false, side: THREE.DoubleSide });
+      const m = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthTest: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true });
       // drawn a hair towards the eye, so that it is not lost in the face it lies on
       Object.assign(m, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4 });
       const o = new THREE.Mesh(geo, m);

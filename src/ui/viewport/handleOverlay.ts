@@ -186,6 +186,9 @@ export function ghostMaterial(color = 0x9fb4ff, alpha = 0.22) {
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
+    // both sides in one draw (one colour: any order looks the same), where three.js would draw each side on its own
+    // and look the shader up afresh for each, every frame of a drag
+    forceSinglePass: true,
   });
 }
 
@@ -243,7 +246,7 @@ export class HandleOverlay implements SceneOverlay {
   private clashes = new Map<THREE.Mesh, THREE.Mesh>();
   private flashes: { mesh: THREE.Mesh; t0: number; at: THREE.Vector3 }[] = [];
   private flashGeo = new THREE.RingGeometry(0.72, 1, 40);
-  private flashMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthTest: false, depthWrite: false, side: THREE.DoubleSide });
+  private flashMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthTest: false, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true });
   private anchorsFor = new Map<string, THREE.Vector3 | (() => THREE.Vector3 | null)>();
   /** the pill positions, after each frame drawn (in the viewport's own pixels) */
   onAnchors: ((a: Map<string, Anchor>) => void) | null = null;
@@ -485,7 +488,7 @@ export class HandleOverlay implements SceneOverlay {
    */
   showArc(center: THREE.Vector3, axis: THREE.Vector3, u: THREE.Vector3, v: THREE.Vector3, from: number, to: number, color: number) {
     if (!this.arc) {
-      const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.2, depthTest: false, depthWrite: false, side: THREE.DoubleSide }));
+      const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.2, depthTest: false, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true }));
       const ticks = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9, depthTest: false, depthWrite: false }));
       mesh.renderOrder = 891;
       ticks.renderOrder = 892;
@@ -799,7 +802,7 @@ export class HandleOverlay implements SceneOverlay {
     const tri = new THREE.BufferGeometry();
     tri.setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0, 1, 0, 0, 0, 1, 0], 3));
     tri.setAttribute("normal", new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 1, 0, 0, 1], 3));
-    const fill = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.2, depthTest: false, depthWrite: false, side: THREE.DoubleSide });
+    const fill = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.2, depthTest: false, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true });
     const line = new THREE.LineBasicMaterial({ transparent: true, opacity: 0.9, depthTest: false, depthWrite: false });
     for (const m of [coreMaterial(0xffffff), haloMaterial(0xffffff), this.ghostMat, this.flashMat, fill]) g.add(new THREE.Mesh(tri, m));
     for (const m of [this.ghostLines, line]) g.add(new THREE.LineSegments(tri, m));

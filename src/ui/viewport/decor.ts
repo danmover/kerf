@@ -9,7 +9,7 @@ import type { SceneOverlay } from "./scene";
 export class Decor implements SceneOverlay {
   readonly object = new THREE.Group();
   readonly replaces = new Set<string>();
-  private fill = new THREE.MeshBasicMaterial({ color: MADE_COLOR, transparent: true, opacity: 0.22, depthWrite: false, depthTest: false, side: THREE.DoubleSide });
+  private fill = new THREE.MeshBasicMaterial({ color: MADE_COLOR, transparent: true, opacity: 0.22, depthWrite: false, depthTest: false, side: THREE.DoubleSide, forceSinglePass: true });
   private line = new THREE.LineBasicMaterial({ color: MADE_COLOR, transparent: true, opacity: 0.9, depthWrite: false, depthTest: false });
   private geos: THREE.BufferGeometry[] = [];
 

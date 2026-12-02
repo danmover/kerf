@@ -8,10 +8,12 @@
 // floor. Two blurs of it (a tight one for contact, a wide one for the
 // ambient pool) are laid on the floor by a plane under the model. None of it
 // depends on the camera, so it is drawn again only when the model changes,
-// not while the view turns.
+// not while the view turns. While a few parts are dragged, the heights of
+// the rest are kept, and each frame draws only the moving parts over them.
 
 import * as THREE from "three";
 import { FullScreenQuad } from "three/examples/jsm/postprocessing/Pass.js";
+import { copyTarget } from "./stillShadows";
 
 const SIZE = 512;
 
@@ -116,6 +118,14 @@ export class ContactShadow {
   private tight: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
   private wide: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
   private quad = new FullScreenQuad();
+  /**
+   * The heights of the parts that stand still while a few are dragged, and of which (the scene's stamp of them, see
+   * render): each frame of the drag puts them back and draws only the moving parts over them.
+   */
+  private kept: { rt: THREE.WebGLRenderTarget; stamp: number; ok: boolean } | null = null;
+  private lastStamp = NaN;
+  /** the moving parts, as the children of a scene of their own drawn with the heights' material (they stay where they hang) */
+  private readonly movingRoot = new THREE.Scene();
   /** the model changed since the shadow was drawn */
   dirty = true;
 
@@ -148,6 +158,9 @@ export class ContactShadow {
     // drawn in the colour pass only: it must not shadow itself or show up in its own height map
     this.mesh.layers.set(0);
     this.mesh.frustumCulled = false;
+    this.movingRoot.overrideMaterial = this.heightMat;
+    this.movingRoot.matrixAutoUpdate = false;
+    this.movingRoot.matrixWorldAutoUpdate = false;
   }
 
   /** How strong the contact darkening and the wider pool of shade are (0..1), and the spot of light on the floor under the model (sRGB colour, 0..1). */
@@ -190,10 +203,22 @@ export class ContactShadow {
     this.mesh.position.set(center.x, center.y, floorZ + Math.max(0.005, reach * 0.0005));
     this.mesh.updateMatrixWorld();
     this.dirty = true;
+    this.forget();
   }
 
-  /** Draw the height map and its blurs from the parts on `layer` (the visible opaque ones). */
-  render(scene: THREE.Scene, layer: number, clipping: THREE.Plane[] = []) {
+  /** The heights kept are of nothing that will be drawn again (another patch of floor, other parts posed). */
+  forget() {
+    if (this.kept) this.kept.ok = false;
+    this.lastStamp = NaN;
+  }
+
+  /**
+   * Draw the height map and its blurs from the parts on `layer` (the visible opaque ones). `moving`: the groups of
+   * the few parts dragged (all of them shown), drawn over the heights of the rest kept as they were at `stamp` (the
+   * scene's stamp of the parts that stand still); with none kept, the rest are drawn and kept, once they have stood
+   * still a frame. Depth-tested as one drawing of them all is, the map comes out the same.
+   */
+  render(scene: THREE.Scene, layer: number, clipping: THREE.Plane[] = [], moving: THREE.Object3D[] | null = null, stamp = NaN) {
     if (!this.mesh.visible) return;
     const r = this.r;
     const prevTarget = r.getRenderTarget();
@@ -208,12 +233,30 @@ export class ContactShadow {
     r.clippingPlanes = clipping;
     scene.background = null;
     this.cam.layers.set(layer);
-    r.setRenderTarget(this.raw);
-    r.setClearColor(0x000000, 0);
-    r.clear(true, true, false);
-    scene.overrideMaterial = this.heightMat;
-    r.render(scene, this.cam);
-    scene.overrideMaterial = null;
+    const steady = !!moving && stamp === this.lastStamp;
+    this.lastStamp = moving ? stamp : NaN;
+    const k = this.kept;
+    if (moving && k?.ok && k.stamp === stamp && copyTarget(r, k.rt, this.raw)) this.drawMoving(moving);
+    else {
+      r.setRenderTarget(this.raw);
+      r.setClearColor(0x000000, 0);
+      r.clear(true, true, false);
+      scene.overrideMaterial = this.heightMat;
+      if (moving && steady) {
+        // the rest, kept, then the moving parts over them
+        for (const g of moving) g.visible = false;
+        try {
+          r.render(scene, this.cam);
+        } finally {
+          for (const g of moving) g.visible = true;
+        }
+        this.kept ??= { rt: new THREE.WebGLRenderTarget(SIZE, SIZE, { type: THREE.UnsignedByteType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true }), stamp: NaN, ok: false };
+        this.kept.ok = copyTarget(r, this.raw, this.kept.rt);
+        this.kept.stamp = stamp;
+        this.drawMoving(moving);
+      } else r.render(scene, this.cam);
+      scene.overrideMaterial = null;
+    }
     r.clippingPlanes = prevClip;
     scene.background = prevBg;
 
@@ -228,6 +271,18 @@ export class ContactShadow {
     r.autoClear = prevAuto;
     r.shadowMap.autoUpdate = prevShadow;
     this.dirty = false;
+  }
+
+  /** the moving parts over the heights in the raw map, its depth kept (the camera's layers and clipping as set) */
+  private drawMoving(moving: THREE.Object3D[]) {
+    const r = this.r;
+    r.setRenderTarget(this.raw);
+    this.movingRoot.children = moving;
+    try {
+      r.render(this.movingRoot, this.cam);
+    } finally {
+      this.movingRoot.children = [];
+    }
   }
 
   private blur(src: THREE.Texture, rts: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget], step: number) {
@@ -249,6 +304,8 @@ export class ContactShadow {
 
   dispose() {
     for (const rt of [this.raw, ...this.tight, ...this.wide]) rt.dispose();
+    this.kept?.rt.dispose();
+    this.kept = null;
     this.heightMat.dispose();
     this.blurMat.dispose();
     this.floorMat.dispose();

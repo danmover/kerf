@@ -24,7 +24,7 @@ import type { PickHost } from "./PickLayer";
 
 /** What the view needs to show a dragged pose. */
 export interface DragScene {
-  setPose(offsets: Map<string, THREE.Matrix4> | null): void;
+  setPose(offsets: Map<string, THREE.Matrix4> | null, dragged?: boolean): void;
   readonly motionAngle: number;
   setMotionAngle(deg: number): void;
 }
@@ -94,7 +94,7 @@ export function DragLayer({ host, scene }: { host: () => PickHost | null; scene:
 
     const showMates = (moves: Map<string, BodyMove>) => {
       const deltas = mateDeltas(model, moves);
-      scene.setPose(deltas.size ? new Map([...deltas].map(([id, m]) => [id, new THREE.Matrix4().fromArray(m)])) : null);
+      scene.setPose(deltas.size ? new Map([...deltas].map(([id, m]) => [id, new THREE.Matrix4().fromArray(m)])) : null, true);
     };
 
     const pd = (e: PointerEvent) => {

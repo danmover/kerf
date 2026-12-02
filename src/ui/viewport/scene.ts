@@ -200,6 +200,13 @@ const POINTING_WAIT_MS = 250;
  */
 const SKY_EVERY_MS = 300;
 /**
+ * While posed parts move (a drag, a motion played), no sample makes the picture finer until the pose has stood still
+ * this long (ms): each would be thrown away at the next pose, and drew the lamps' maps whole first (its lamps stand
+ * elsewhere), a mirror image and the sky map's floor too, most of a dragged frame on dan's PC (round s43). The parts a
+ * person drags also leave the sky map as it was until they have stood still SKY_EVERY_MS (see beforeSample).
+ */
+const POSE_REST_MS = 120;
+/**
  * Finer meshes come in place of a part's quick coarse first one a few at a time (for half a minute while the robot
  * dog opens): the stage, the shadows, the contact shadow and the sky map stay as drawn with the coarse ones until the
  * finer ones have stopped coming this long (ms), or have kept coming for FINER_MAX_MS (see frame).
@@ -852,6 +859,9 @@ export class SceneController {
   /** when the sky map's heights were last drawn, and whether they were left as they were for a model changing still */
   private skyAt = -Infinity;
   private skyOwed = false;
+  /** when the pose last changed, and whether a person drags the posed parts (setPose) */
+  private posedAt = -Infinity;
+  private poseDragged = false;
   /** rounded edges arrived since the last frame (bevelReady) */
   private edgesCame = false;
   /** finer meshes came in place of coarser ones since the last frame, and nothing else changed (setParts) */
@@ -1064,7 +1074,7 @@ export class SceneController {
     this.overlay.add(this.interGroup);
     const frameGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-0.5, -0.5, 0), new THREE.Vector3(0.5, -0.5, 0), new THREE.Vector3(0.5, 0.5, 0), new THREE.Vector3(-0.5, 0.5, 0)]);
     this.sectionFrame = new THREE.LineLoop(frameGeo, new THREE.LineBasicMaterial({ color: ACCENT, transparent: true, opacity: 0, depthTest: false }));
-    this.sectionFill = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: ACCENT, transparent: true, opacity: 0, depthTest: false, depthWrite: false, side: THREE.DoubleSide }));
+    this.sectionFill = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: ACCENT, transparent: true, opacity: 0, depthTest: false, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true }));
     this.sectionFrame.matrixAutoUpdate = false;
     this.sectionFill.matrixAutoUpdate = false;
     this.overlay.add(this.sectionFill, this.sectionFrame);
@@ -1636,13 +1646,17 @@ export class SceneController {
     if (anew) setBevelPixel(cam, heightPx);
     this.placeKey(i);
     this.prepareShadows();
-    if (i === 0 && (fresh || this.contact.dirty)) this.contact.render(this.scene, L_OPAQUE, this.sectionAnim.on ? [this.sectionPlane] : []);
+    // (while a few parts are dragged, over the heights of the rest kept: see ContactShadow.render)
+    if (i === 0 && (fresh || this.contact.dirty)) this.contact.render(this.scene, L_OPAQUE, this.sectionAnim.on ? [this.sectionPlane] : [], fresh ? null : this.stillMoving(), this.stillStamp);
     // The sky map, and the parts' light seen from above: drawn again once the lamps' shadows are of the model as it is.
     // While the model changes frame after frame, at most every SKY_EVERY_MS: it is four draws of every part and a fifth
     // with their own materials (the robot dog's about 25 ms on dan's PC), and drawn at each frame of a design coming
     // in a few meshes at a time, or of a part dragged, it held most of those frames up. Its soft shade on the floor
     // lags a moment meanwhile; once the model has stood still as long, it is drawn and the picture starts again (draw).
-    const skyLater = !fresh && this.sky.dirty && this.modelBurst && performance.now() - this.skyAt < SKY_EVERY_MS;
+    // Parts a person drags leave it as it was until they stand still as long: drawn every SKY_EVERY_MS of a drag, it
+    // held a frame in every 70 or so up for most of 25 ms (round s43).
+    const t = performance.now();
+    const skyLater = !fresh && this.sky.dirty && ((this.modelBurst && t - this.skyAt < SKY_EVERY_MS) || (this.poseDragged && t - this.posedAt < SKY_EVERY_MS));
     if (skyLater) this.skyOwed = true;
     else if ((i === 0 && (fresh || this.sky.stale)) || this.sky.groundOld) {
       const shadowsOld = [this.key, ...this.casters].some((l) => l.visible && (!l.shadow.map || l.userData.shadowStamp !== this.shadowStamp));
@@ -3510,9 +3524,10 @@ export class SceneController {
 
   /**
    * Move parts from where the design shows them, e.g. a printer's axes through their travel, or a part carried on one
-   * that bends under load (an offset, or a motion in world space; null: as designed).
+   * that bends under load (an offset, or a motion in world space; null: as designed). `dragged`: a person drags them
+   * (by a handle, or the parts themselves), and the sky map waits for them to stand still (see beforeSample).
    */
-  setPose(offsets: Map<string, [number, number, number] | THREE.Matrix4> | null) {
+  setPose(offsets: Map<string, [number, number, number] | THREE.Matrix4> | null, dragged = false) {
     if (!offsets && !this.pose) return;
     // the same pose again (a drag's pointer moved less than its step): the picture goes on as it is
     const same = !!offsets && !!this.pose && samePose(offsets, this.pose);
@@ -3521,9 +3536,14 @@ export class SceneController {
     if (!sameParts(offsets, this.pose)) {
       this.batchesDirty = true;
       this.still.forget();
+      this.contact.forget();
     }
     this.pose = offsets;
-    if (!same) this.changed = true;
+    this.poseDragged = !!offsets && dragged;
+    if (!same) {
+      this.changed = true;
+      this.posedAt = performance.now();
+    }
   }
 
   private fallen: Map<string, THREE.Matrix4> | null = null;
@@ -4933,9 +4953,10 @@ export class SceneController {
     // while the person is clicking or typing: drawn, it holds up what they asked for until it is done, and the frame
     // that would show it too (the robot dog's samples after a change: about 0.1 s each on dan's PC, for seconds).
     const finer = this.pipe.samples >= 1;
-    // (and none while the sky map waits for the model to stand still: the picture starts again with it)
+    // (and none while the sky map waits for the model to stand still: the picture starts again with it; nor while
+    // posed parts move, see POSE_REST_MS)
     const pointing = this.pointing && now - this.sampledAt < POINTING_WAIT_MS;
-    const later = finer && (this.skyOwed || pointing || (workWaiting() && now - this.sampledAt < SAMPLE_WAIT_MS) || (this.finerMs > SAMPLE_SLOW_MS && inputLately(INPUT_QUIET_MS)));
+    const later = finer && (this.skyOwed || pointing || (this.pose !== null && now - this.posedAt < POSE_REST_MS) || (workWaiting() && now - this.sampledAt < SAMPLE_WAIT_MS) || (this.finerMs > SAMPLE_SLOW_MS && inputLately(INPUT_QUIET_MS)));
     if (this.pipe.samples < rasterMax && !later) {
       this.sampledAt = now;
       const t = performance.now();

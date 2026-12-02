@@ -47,7 +47,7 @@ export interface HandleScene {
   addOverlay(o: SceneOverlay): void;
   removeOverlay(o: SceneOverlay): void;
   invalidate(): void;
-  setPose(offsets: Map<string, [number, number, number] | THREE.Matrix4> | null): void;
+  setPose(offsets: Map<string, [number, number, number] | THREE.Matrix4> | null, dragged?: boolean): void;
 }
 
 /** A point to turn about other than the selection's middle: a hole's rim, an edge, a corner, with its axis. */
@@ -492,7 +492,7 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
       // the same motion again (the pointer moved less than a step): nothing to show or test anew
       if (mv.shown?.equals(M)) return;
       mv.shown = M;
-      scene.setPose(new Map(mv.targets.map((t) => [t.part.id, M])));
+      scene.setPose(new Map(mv.targets.map((t) => [t.part.id, M])), true);
       mv.clash.setMotion(M);
       kickClash();
     };

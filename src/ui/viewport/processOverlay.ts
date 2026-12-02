@@ -116,6 +116,9 @@ export class ProcessOverlay {
         opacity: emphasis ? 0.62 : 0.4,
         depthWrite: false,
         side: THREE.DoubleSide,
+        // both sides in one draw: one colour see-through looks the same in any order, and three.js draws a two-sided
+        // see-through material twice otherwise, looking its shader up afresh for each (twice a mark every frame)
+        forceSinglePass: true,
         polygonOffset: true,
         polygonOffsetFactor: -2,
         polygonOffsetUnits: -4,
@@ -128,7 +131,7 @@ export class ProcessOverlay {
       geos.push(g);
       if (emphasis) {
         // a faint copy drawn through the model, so faces hidden behind other geometry still show
-        const ghost = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.22, depthWrite: false, depthTest: false, side: THREE.DoubleSide });
+        const ghost = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.22, depthWrite: false, depthTest: false, side: THREE.DoubleSide, forceSinglePass: true });
         const through = new THREE.Mesh(g, ghost);
         through.renderOrder = 8;
         follow(through, ghost, 0.22);

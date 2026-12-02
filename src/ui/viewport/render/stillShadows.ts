@@ -135,7 +135,7 @@ export class StillShadows {
 }
 
 /** Copy a render target's colour and depth into another of the same size and kind (a shadow map's). */
-function copyTarget(r: THREE.WebGLRenderer, from: THREE.WebGLRenderTarget, to: THREE.WebGLRenderTarget): boolean {
+export function copyTarget(r: THREE.WebGLRenderer, from: THREE.WebGLRenderTarget, to: THREE.WebGLRenderTarget): boolean {
   const gl = r.getContext();
   if (!(typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext)) return false;
   // (set as the target, each has its framebuffer made if it had none)

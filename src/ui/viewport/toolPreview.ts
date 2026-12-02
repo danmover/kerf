@@ -94,7 +94,7 @@ export class ToolPreview implements SceneOverlay {
       };
       if (p.gone) {
         // red glass over each copy, which stays faintly in view
-        const glass = new THREE.MeshBasicMaterial({ color: GONE_COLOR, transparent: true, opacity: 0.32, depthWrite: false, side: THREE.DoubleSide });
+        const glass = new THREE.MeshBasicMaterial({ color: GONE_COLOR, transparent: true, opacity: 0.32, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true });
         for (const c of p.copies) {
           ghosts.set(c.id, LEFT);
           c.mesh.updateWorldMatrix(true, false);
