@@ -280,8 +280,19 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
    * after letting go. Best with UNCAPPED=1, so frames are not held to the screen.
    */
   const handles = async () => {
-    // the view's frames timed (the work in each, by phase), and the hover each one drew
-    await page.evaluate(() => {
+    // FLAT=last: flat values from a triangle's last corner, WebGL's own rule, as the view had them before (see
+    // firstCornerFlat in the scene), to compare; and which rule the view draws with
+    out.flat = await page.evaluate((last) => {
+      const v = window.__kerfViewport;
+      const gl = v.renderer.getContext();
+      const pv = gl.getExtension('WEBGL_provoking_vertex');
+      if (!pv) return 'no WEBGL_provoking_vertex';
+      if (last) pv.provokingVertexWEBGL(pv.LAST_VERTEX_CONVENTION_WEBGL);
+      return gl.getParameter(pv.PROVOKING_VERTEX_WEBGL) === pv.FIRST_VERTEX_CONVENTION_WEBGL ? 'first corner' : 'last corner';
+    }, process.env.FLAT === 'last');
+    // the view's frames timed (the work in each, by phase), and the hover each one drew; NOCARD=1: no timer query for
+    // the card's time (its queries cost frames of their own)
+    await page.evaluate((noCard) => {
       const v = window.__kerfViewport;
       const W = (window.__work = { by: {}, split: {}, cur: null, hover: null, log: null });
       // While a drag is logged (W.log), each of the view's frames: the frame's own time (the one every callback of the
@@ -307,7 +318,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
         for (const type of ['pointermove', 'pointerdown', 'pointerup']) window.addEventListener(type, () => { if (I.t0) { I.ms += performance.now() - I.t0; I.n++; I.t0 = 0; } });
       };
       const gl = v.renderer.getContext();
-      const tq = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+      const tq = noCard ? null : gl.getExtension('EXT_disjoint_timer_query_webgl2');
       W.gpuTimer = !!tq;
       const queued = [];
       const pollGpu = () => {
@@ -396,7 +407,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
           c[`${k}Draws`] += this.info.render.calls;
         }
       };
-    });
+    }, !!process.env.NOCARD);
     const q = (list, p) => { const g = list.slice().sort((a, b) => a - b); return g.length ? Math.round(g[Math.min(g.length - 1, Math.floor(g.length * p))] * 10) / 10 : null; };
     const spread = (list) => ({ median: q(list, 0.5), p95: q(list, 0.95), worst: q(list, 1) });
     const workIn = async (name) => spread(await page.evaluate((n) => window.__work.by[n] ?? [], name));
@@ -724,7 +735,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const atOnce = (n) => (Number.isFinite(n) ? n : 'all');
   const p = out.phases;
   const line = (k) => p[k] && p[k].timings ? `${k}: checks ${Math.round(p[k].timings.checksMs)} ms, build ${Math.round(p[k].timings.buildMs)} ms, read ${Math.round(p[k].timings.evalMs)} ms; checked ${p[k].checkedAfterMs} ms after, all settled ${p[k].refinedAfterMs} ms after; counts ${JSON.stringify(p[k].counts)}${p[k].timings.checkSteps ? `; the checks' time by step (kernel, of it the kernel's own work, making checks, fits, holds, report): ${['kernel', 'kernelOwn', 'process', 'fits', 'holds', 'report'].map((x) => Math.round(p[k].timings.checkSteps[x] ?? 0)).join(', ')} ms` : ''}` : `${k}: ${JSON.stringify(p[k])}`;
-  console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}${out.floorGloss ? '' : ', no floor mirror (GLOSS=0)'}`);
+  console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}${out.floorGloss ? '' : ', no floor mirror (GLOSS=0)'}${out.flat ? (out.flat.startsWith('no ') ? `, ${out.flat}` : `, flat values from the ${out.flat}`) : ''}${process.env.NOCARD ? ', card not timed' : ''}`);
   for (const k of ['open', 'edit one part', 'edit it back', 'edit 14 parts']) if (p[k]) console.log(line(k));
   for (const k of ['orbit', 'section orbit', 'orbit during checks', 'hover', 'move drag', 'turn drag']) if (p[k]) { const { byFrame: _f, traced: _t, ...rest } = p[k]; console.log(`${k}: ${JSON.stringify(rest)}`); }
   for (const k of ['move drag', 'turn drag']) {

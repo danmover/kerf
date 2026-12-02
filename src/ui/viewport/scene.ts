@@ -555,6 +555,21 @@ function notePhotoUse() {
   }
 }
 
+/**
+ * The parts' shader passes two values flat, not blended across a triangle: the part's look row and its thread's code,
+ * each the same at all three corners. WebGL takes a flat value from a triangle's last corner and Direct3D from its
+ * first, so on Windows ANGLE sends every triangle through a geometry shader of its own to carry the last corner's
+ * value over, which made the parts' draws cost by the triangle whatever the pixels (on dan's card ~4 ns each: 4.4 ms
+ * of a moved part's 5 ms frame on the robot dog, round s47). With the values the same at every corner, taking the
+ * first corner's (WEBGL_provoking_vertex) draws the same picture without it. False where the extension is missing.
+ */
+function firstCornerFlat(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
+  const ext = gl.getExtension("WEBGL_provoking_vertex") as { provokingVertexWEBGL(mode: number): void; FIRST_VERTEX_CONVENTION_WEBGL: number } | null;
+  if (!ext) return false;
+  ext.provokingVertexWEBGL(ext.FIRST_VERTEX_CONVENTION_WEBGL);
+  return true;
+}
+
 /** The GPU is emulated on the CPU: fine for the interactive view, far too slow to path trace. */
 function softwareRenderer(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
   try {
@@ -615,6 +630,8 @@ export class SceneController {
   private photoHold = () => !this.asleep;
   /** the GPU is emulated in software (SwiftShader, llvmpipe): far too slow to path trace */
   private softwareGL = false;
+  /** flat values come from a triangle's first corner (firstCornerFlat) */
+  flatFirst = false;
   private sketching = false;
   /** process issues are marked on the parts; the traced image has no marks of its own */
   private processMarks = false;
@@ -1003,6 +1020,7 @@ export class SceneController {
     container.appendChild(this.renderer.domElement);
     this.renderer.domElement.classList.add("vp-canvas");
     this.softwareGL = softwareRenderer(this.renderer.getContext());
+    this.flatFirst = firstCornerFlat(this.renderer.getContext());
     // calls that wait for the graphics card (a shader compile, an image read back) are named in the freeze record
     watchGl(this.renderer.getContext());
     // a GPU that resets mid-trace must not be sent straight back into it
@@ -1020,6 +1038,8 @@ export class SceneController {
     this.renderer.domElement.addEventListener("webglcontextrestored", () => {
       if (this.disposed) return;
       this.contextLost = false;
+      // (a context given back starts with WebGL's own rule again)
+      this.flatFirst = firstCornerFlat(this.renderer.getContext());
       this.contextRestored();
       this.onContextChange(false);
     });

@@ -214,6 +214,11 @@ function instrument(id) {
   };
 
   // the changes, each [on, off]
+  const pv = gl.getExtension('WEBGL_provoking_vertex');
+  const corner = (last) => {
+    if (!pv) throw new Error('no WEBGL_provoking_vertex here');
+    pv.provokingVertexWEBGL(last ? pv.LAST_VERTEX_CONVENTION_WEBGL : pv.FIRST_VERTEX_CONVENTION_WEBGL);
+  };
   const rt = pipe.sampleRT;
   const msaa = rt.samples;
   const ratio = r.getPixelRatio();
@@ -237,8 +242,11 @@ function instrument(id) {
     'a quarter of the pixels': [() => sized(0.5), () => sized(1)],
     'no multisampling': [() => { rt.samples = 0; rt.dispose(); }, () => { rt.samples = msaa; rt.dispose(); }],
     'nearest first': [() => r.setOpaqueSort(nearFirst), () => r.setOpaqueSort(byShader)],
+    // flat values from a triangle's last corner, WebGL's own rule, as the view had them before (firstCornerFlat)
+    'flat from the last corner (as before)': [() => corner(true), () => corner(!v.flatFirst)],
+    'flat from the last corner, card not timed': [() => { S.timed = false; corner(true); }, () => { S.timed = true; corner(!v.flatFirst); }],
   };
-  return { timer: !!tq, moved: !!moved, missing: S.missing, pixelRatio: ratio, size: [pipe.width, pipe.height], samples: msaa, ao: pipe.look.ao };
+  return { timer: !!tq, moved: !!moved, missing: S.missing, pixelRatio: ratio, size: [pipe.width, pipe.height], samples: msaa, ao: pipe.look.ao, flatFirst: !!v.flatFirst, provoking: !!pv };
 }
 
 /** In the page: the part `id` moved a little at every frame, as a drag of its handle moves it, until __pose.on is false. */
@@ -399,7 +407,7 @@ function summary(frames, gaps) {
     console.log(`ran "${name}": ${r.error ? `ERROR ${r.error}` : `card ${r.cardMs.median ?? '-'} ms a frame, ${r.frames} frames`}`);
     await page.waitForTimeout(1000);
   };
-  const ORDER = ['as is', 'card not timed', 'no ambient occlusion', 'still parts left out of the sample', 'half the pixels', 'a quarter of the pixels', 'no multisampling', 'each draw timed'];
+  const ORDER = ['as is', 'card not timed', 'flat from the last corner (as before)', 'flat from the last corner, card not timed', 'still parts left out of the sample', 'no ambient occlusion', 'half the pixels', 'no multisampling', 'each draw timed'];
   for (const name of ORDER) await run(name);
   await run('as is, again', 'as is');
   await run('as is, traced', 'as is', { trace: true });
@@ -414,7 +422,7 @@ function summary(frames, gaps) {
   const R = out.runs;
   const v0 = out.view;
   console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}`);
-  console.log(`the view ${v0.size[0]} x ${v0.size[1]} px (pixel ratio ${v0.pixelRatio}), ${v0.samples} samples a pixel, occlusion ${v0.ao}; card timer ${v0.timer ? 'yes' : 'NO'}${v0.missing.length ? `; not found to time: ${v0.missing.join(', ')}` : ''}; ${out.opened.parts} parts, settled in ${out.opened.settledAfterMs} ms; the part moved: ${out.part}; ${FRAMES} frames a run after ${WARM} left out`);
+  console.log(`the view ${v0.size[0]} x ${v0.size[1]} px (pixel ratio ${v0.pixelRatio}), ${v0.samples} samples a pixel, occlusion ${v0.ao}; card timer ${v0.timer ? 'yes' : 'NO'}; flat values from the first corner ${v0.flatFirst ? 'yes' : v0.provoking ? 'NO (the view left them at the last)' : 'NO (no WEBGL_provoking_vertex)'}${v0.missing.length ? `; not found to time: ${v0.missing.join(', ')}` : ''}; ${out.opened.parts} parts, settled in ${out.opened.settledAfterMs} ms; the part moved: ${out.part}; ${FRAMES} frames a run after ${WARM} left out`);
   console.log('each run: the card\'s ms a frame that drew a new pose, median (p90); the page\'s ms in that frame; draws; the sample\'s triangles; gaps between frames, median and p95 ms, and how many over 8.4 ms; what the frames drew');
   for (const [name, x] of Object.entries(R)) {
     if (x.error) { console.log(`  ${name}: ERROR ${x.error}`); continue; }
