@@ -273,11 +273,14 @@ impl Model {
         let (t, find) = (&self.t, self.find.as_ref().unwrap());
         let oo = Out(out.as_mut_ptr());
         par::ranges(pts.len() / 3, 512, &|a, b| {
+            // the element the last point was in: the next is often in it too (see Locator::locate_near)
+            let mut last = usize::MAX;
             for i in a..b {
                 // SAFETY: point i's ten numbers are its own
                 let r = unsafe { std::slice::from_raw_parts_mut(oo.at().add(10 * i), 10) };
-                match find.locate(t, [pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]]) {
+                match find.locate_near(t, [pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]], last) {
                     Some((k, l)) => {
+                        last = k;
                         let (d, s) = interpolate(t, k, l, u, ns);
                         r[0] = 1.0;
                         r[1..4].copy_from_slice(&d);
@@ -372,6 +375,30 @@ impl Locator {
         Locator { lo, cell, n, first: count, list }
     }
 
+    /// The barycentric coordinates of p in element k.
+    #[inline]
+    fn coords(t: &Tet10, k: usize, p: [f64; 3]) -> [f64; 4] {
+        let g = &t.grad[k];
+        let x0 = t.x[t.el[k][0] as usize];
+        let d = [p[0] - x0[0], p[1] - x0[1], p[2] - x0[2]];
+        let l1 = g[1][0] * d[0] + g[1][1] * d[1] + g[1][2] * d[2];
+        let l2 = g[2][0] * d[0] + g[2][1] * d[1] + g[2][2] * d[2];
+        let l3 = g[3][0] * d[0] + g[3][1] * d[1] + g[3][2] * d[2];
+        [1.0 - l1 - l2 - l3, l1, l2, l3]
+    }
+
+    /// locate, trying element `hint` first (usize::MAX: none): a point well inside it (every coordinate over 1e-9) is
+    /// in no other element, so locate would come to it too.
+    fn locate_near(&self, t: &Tet10, p: [f64; 3], hint: usize) -> Option<(usize, [f64; 4])> {
+        if hint < t.el.len() {
+            let l = Self::coords(t, hint, p);
+            if l.iter().all(|&v| v > 1e-9) {
+                return Some((hint, Self::settle(l)));
+            }
+        }
+        self.locate(t, p)
+    }
+
     fn locate(&self, t: &Tet10, p: [f64; 3]) -> Option<(usize, [f64; 4])> {
         let c = [0, 1, 2].map(|a| ((p[a] - self.lo[a]) / self.cell).floor() as i64);
         let mut best: Option<(f64, usize, [f64; 4])> = None;
@@ -390,16 +417,14 @@ impl Locator {
                         let cell = x as usize + self.n[0] * (y as usize + self.n[1] * z as usize);
                         for &k in &self.list[self.first[cell] as usize..self.first[cell + 1] as usize] {
                             let k = k as usize;
-                            let g = &t.grad[k];
-                            let x0 = t.x[t.el[k][0] as usize];
-                            let d = [p[0] - x0[0], p[1] - x0[1], p[2] - x0[2]];
-                            let l1 = g[1][0] * d[0] + g[1][1] * d[1] + g[1][2] * d[2];
-                            let l2 = g[2][0] * d[0] + g[2][1] * d[1] + g[2][2] * d[2];
-                            let l3 = g[3][0] * d[0] + g[3][1] * d[1] + g[3][2] * d[2];
-                            let l = [1.0 - l1 - l2 - l3, l1, l2, l3];
+                            let l = Self::coords(t, k, p);
                             let out = -l.iter().cloned().fold(0.0, f64::min);
                             if best.is_none_or(|b| out < b.0) {
                                 best = Some((out, k, l));
+                                // inside it: none after can be further in (out is never under 0), so it is the one
+                                if out <= 0.0 {
+                                    return Some((k, Self::settle(l)));
+                                }
                             }
                         }
                     }
@@ -409,14 +434,18 @@ impl Locator {
                 break;
             }
         }
-        // a point outside every element nearby: clamp it into the nearest (its coordinates made non-negative)
-        best.map(|(_, k, l)| {
-            let mut l = l.map(|v| v.max(0.0));
-            let s: f64 = l.iter().sum();
-            for v in l.iter_mut() {
-                *v /= s;
-            }
-            (k, l)
-        })
+        // a point outside every element nearby: clamp it into the nearest
+        best.map(|(_, k, l)| (k, Self::settle(l)))
+    }
+
+    /// Barycentric coordinates made non-negative and scaled to add up to 1 (for a point outside, into the element).
+    #[inline]
+    fn settle(l: [f64; 4]) -> [f64; 4] {
+        let mut l = l.map(|v| v.max(0.0));
+        let s: f64 = l.iter().sum();
+        for v in l.iter_mut() {
+            *v /= s;
+        }
+        l
     }
 }
