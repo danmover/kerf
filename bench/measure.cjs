@@ -280,6 +280,9 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
    * after letting go. Best with UNCAPPED=1, so frames are not held to the screen.
    */
   const handles = async () => {
+    // HIDE=<a CSS selector>: those elements of the page left out (display: none) for the hover and drags, to see what
+    // laying them out and painting them costs the frames (the page still sets their text and places them)
+    if (process.env.HIDE) await page.addStyleTag({ content: `${process.env.HIDE} { display: none !important; }` });
     // FLAT=last: flat values from a triangle's last corner, WebGL's own rule, as the view had them before (see
     // firstCornerFlat in the scene), to compare; and which rule the view draws with
     out.flat = await page.evaluate((last) => {
@@ -735,7 +738,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const atOnce = (n) => (Number.isFinite(n) ? n : 'all');
   const p = out.phases;
   const line = (k) => p[k] && p[k].timings ? `${k}: checks ${Math.round(p[k].timings.checksMs)} ms, build ${Math.round(p[k].timings.buildMs)} ms, read ${Math.round(p[k].timings.evalMs)} ms; checked ${p[k].checkedAfterMs} ms after, all settled ${p[k].refinedAfterMs} ms after; counts ${JSON.stringify(p[k].counts)}${p[k].timings.checkSteps ? `; the checks' time by step (kernel, of it the kernel's own work, making checks, fits, holds, report): ${['kernel', 'kernelOwn', 'process', 'fits', 'holds', 'report'].map((x) => Math.round(p[k].timings.checkSteps[x] ?? 0)).join(', ')} ms` : ''}` : `${k}: ${JSON.stringify(p[k])}`;
-  console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}${out.floorGloss ? '' : ', no floor mirror (GLOSS=0)'}${out.flat ? (out.flat.startsWith('no ') ? `, ${out.flat}` : `, flat values from the ${out.flat}`) : ''}${process.env.NOCARD ? ', card not timed' : ''}`);
+  console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}${out.floorGloss ? '' : ', no floor mirror (GLOSS=0)'}${out.flat ? (out.flat.startsWith('no ') ? `, ${out.flat}` : `, flat values from the ${out.flat}`) : ''}${process.env.NOCARD ? ', card not timed' : ''}${process.env.HIDE ? `, left out: ${process.env.HIDE}` : ''}`);
   for (const k of ['open', 'edit one part', 'edit it back', 'edit 14 parts']) if (p[k]) console.log(line(k));
   for (const k of ['orbit', 'section orbit', 'orbit during checks', 'hover', 'move drag', 'turn drag']) if (p[k]) { const { byFrame: _f, traced: _t, ...rest } = p[k]; console.log(`${k}: ${JSON.stringify(rest)}`); }
   for (const k of ['move drag', 'turn drag']) {
