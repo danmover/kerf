@@ -282,6 +282,11 @@ impl Level {
         };
         (if p == 0 { 0 } else { at(total * p / n) }, if p + 1 >= n { self.dofs() } else { at(total * (p + 1) / n) })
     }
+    /// piece(p, n) at whole nodes (each end moved back to its node's first dof), for work done a node at a time.
+    pub fn node_piece(&self, p: usize, n: usize) -> (usize, usize) {
+        let (a, b) = self.piece(p, n);
+        (a - a % 3, b - b % 3)
+    }
     /// How many pieces the level's work goes in now: the pool's threads where the level is split for them, else 1.
     pub fn pieces_now(&self) -> usize {
         if threaded(self) {
@@ -1615,12 +1620,12 @@ fn restrict_threads<T: Real>(f: &Level, c: &Level, rf: &[T], rc: &mut [T]) {
     let pieces = f.split.pieces();
     assert!(rf.len() >= f.dofs() && rc.len() >= c.dofs() && c.free.len() >= c.dofs());
     let o = Out(rc.as_mut_ptr());
-    let cplane = 3 * c.nxn * c.nyn;
     pool::each(pieces, &|p| {
-        let (k0, k1) = (c.nzn * p / pieces, c.nzn * (p + 1) / pieces);
+        // (pieces with about as many coarse nodes in use as each other, as each takes about as long)
+        let (from, to) = c.node_piece(p, pieces);
         let (mut ix, mut iw, mut jx, mut jw, mut kx, mut kw) = ([0usize; 3], [0.0f64; 3], [0usize; 3], [0.0f64; 3], [0usize; 3], [0.0f64; 3]);
-        // the coarse nodes in use on these planes (the others stay 0)
-        for (lo, hi) in runs_in(&c.runs, k0 * cplane, k1 * cplane) {
+        // the coarse nodes in use in this piece (the others stay 0)
+        for (lo, hi) in runs_in(&c.runs, from, to) {
             for node in lo / 3..hi / 3 {
                 let ic = node % c.nxn;
                 let jc = (node / c.nxn) % c.nyn;
@@ -1646,7 +1651,7 @@ fn restrict_threads<T: Real>(f: &Level, c: &Level, rf: &[T], rc: &mut [T]) {
                         }
                     }
                 }
-                // SAFETY: cn + 2 < c.dofs() ≤ rc.len(), and only this piece writes coarse plane kc
+                // SAFETY: cn + 2 < c.dofs() ≤ rc.len(), and only this piece writes this node
                 unsafe {
                     *o.at().add(cn) = if c.free[cn] != 0 { a } else { T::ZERO };
                     *o.at().add(cn + 1) = if c.free[cn + 1] != 0 { b } else { T::ZERO };
@@ -1663,22 +1668,23 @@ pub fn prolong_add<T: Real>(f: &Level, c: &Level, ec: &[T], ef: &mut [T]) {
         let pieces = f.split.pieces();
         assert!(ef.len() >= f.dofs());
         let o = Out(ef.as_mut_ptr());
-        // each fine node takes its own sum: a run of node planes each
+        // each fine node takes its own sum: pieces with about as many fine nodes in use as each other
         return pool::each(pieces, &|p| {
-            // SAFETY: only this piece writes these planes' dofs, all inside ef (asserted)
+            // SAFETY: only this piece writes these nodes' dofs, all inside ef (asserted)
             let ef = unsafe { std::slice::from_raw_parts_mut(o.at(), f.dofs()) };
-            prolong_planes(f, c, ec, ef, f.nzn * p / pieces, f.nzn * (p + 1) / pieces);
+            let (from, to) = f.node_piece(p, pieces);
+            prolong_nodes(f, c, ec, ef, from, to);
         });
     }
-    prolong_planes(f, c, ec, ef, 0, f.nzn);
+    prolong_nodes(f, c, ec, ef, 0, f.dofs());
 }
 
-fn prolong_planes<T: Real>(f: &Level, c: &Level, ec: &[T], ef: &mut [T], k0: usize, k1: usize) {
+/// prolong_add for the fine nodes whose dofs are in from..to (whole nodes).
+fn prolong_nodes<T: Real>(f: &Level, c: &Level, ec: &[T], ef: &mut [T], from: usize, to: usize) {
     let [sx, sy, sz] = c.shift;
     let (mut ix, mut iw, mut jx, mut jw, mut kx, mut kw) = ([0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2], [0usize; 2], [0.0f64; 2]);
-    let plane = 3 * f.nxn * f.nyn;
-    // the fine nodes in use on these planes (no other is free)
-    for (lo, hi) in runs_in(&f.runs, k0 * plane, k1 * plane) {
+    // the fine nodes in use there (no other is free)
+    for (lo, hi) in runs_in(&f.runs, from, to) {
         for node in lo / 3..hi / 3 {
             let fi = 3 * node;
             if (f.free[fi] | f.free[fi + 1] | f.free[fi + 2]) == 0 {
