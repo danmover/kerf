@@ -25,7 +25,7 @@ import { MeshBuilder, norm } from "./builder";
 import { plugBody, socketBody } from "./bodies";
 import { FlexDrawing } from "./flex";
 import { MergedWiring, type Piece } from "./merged";
-import { prepareRay, treeStale } from "../fastPick";
+import { onRay, prepareRay, treeStale } from "../fastPick";
 
 interface Host {
   partGroup(id: string): THREE.Group | undefined;
@@ -970,11 +970,13 @@ export class WiringOverlay implements SceneOverlay {
       if (this.shown && !this.shown.has(o.w.id)) continue;
       // a faded cable can still be picked: that is how you move to another one
       for (const sg of o.segs) cables.push(sg.cable);
-      targets.push(...o.plugs.flatMap((g) => g.children));
+      for (const g of o.plugs) for (const c of g.children) targets.push(c);
     }
-    // (a cable the ray reaches without a tree gets one now: a few hundred triangles, well under a millisecond)
-    prepareRay(ray.ray, cables, CABLE_TREE_MIN);
-    targets.push(...cables);
+    // (only the cables whose bounds the ray crosses; one it reaches without a tree gets one now: a few hundred
+    // triangles, well under a millisecond)
+    const near = onRay(ray.ray, cables);
+    prepareRay(ray.ray, near, CABLE_TREE_MIN);
+    for (const c of near) targets.push(c);
     for (const f of this.flexes) targets.push(...f.d.targets);
     const hits = ray.intersectObjects(targets, false);
     for (const h of hits) {

@@ -6,8 +6,9 @@
 // middles of one's triangles are also looked for inside the other. A pair that already ran into each other where the
 // drag began is left out (a screw in its tapped hole): the drag is not what made it. The work is spread over frames
 // in slices, so a drag stays smooth on a big design: one pair's test comes a piece of the moved part at a time too
-// (in one go, two parts with large faces flush took up to 60 ms of a frame on the robot dog on dan's PC). A test
-// under way is finished for where the parts were when it began, then made again for where they are now.
+// (in one go, two parts with large faces flush took up to 60 ms of a frame on the robot dog on dan's PC), and so are the
+// middles looked for inside the other. A test under way is finished for where the parts were when it began, then made
+// again for where they are now.
 
 import * as THREE from "three";
 
@@ -63,6 +64,8 @@ function crossing(t1: Tri, t2: THREE.Triangle): boolean {
 
 /** the most triangle middles of one part looked for inside another, per test */
 const SAMPLES = 48;
+/** the middles looked for in one piece of a test (each a search of the other's tree) */
+const SAMPLES_AT_ONCE = 8;
 const mp = new THREE.Vector3();
 const nrm = new THREE.Vector3();
 const ta = new THREE.Vector3();
@@ -73,31 +76,34 @@ const near = { point: new THREE.Vector3(), distance: 0, faceIndex: 0 };
 /**
  * Whether the middle of one of `a`'s triangles lies deeper than DEEP inside the solid `b` (`gb` its geometry): with
  * `toB` taking a's frame to b's, and only the triangles whose middles are in `region` (a's frame) looked at. Inside
- * is behind the face nearest it, for a closed mesh.
+ * is behind the face nearest it, for a closed mesh. The middles are found at once (only boxes and middles are looked
+ * at), then looked for in b a few at a time.
  */
-function sunk(a: Tree, b: Tree, gb: THREE.BufferGeometry, toB: THREE.Matrix4, region: THREE.Box3): boolean {
+function* sunk(a: Tree, b: Tree, gb: THREE.BufferGeometry, toB: THREE.Matrix4, region: THREE.Box3): Generator<void, boolean> {
   const I = gb.index;
   const P = gb.getAttribute("position");
   if (!I || !P) return false;
-  let n = 0;
-  let found = false;
+  const mids: THREE.Vector3[] = [];
   a.shapecast({
     intersectsBounds: (box: THREE.Box3) => region.intersectsBox(box),
     intersectsTriangle: (t: THREE.Triangle) => {
       t.getMidpoint(mp);
       if (!region.containsPoint(mp)) return false;
-      if (++n > SAMPLES) return true;
-      mp.applyMatrix4(toB);
-      // (anything nearer than DEEP ends the search there: that middle is not deep enough)
-      const c = b.closestPointToPoint(mp, near, DEEP);
-      if (!c || c.distance <= DEEP) return false;
-      const f = c.faceIndex * 3;
-      THREE.Triangle.getNormal(ta.fromBufferAttribute(P, I.getX(f)), tb.fromBufferAttribute(P, I.getX(f + 1)), tc.fromBufferAttribute(P, I.getX(f + 2)), nrm);
-      found = mp.sub(c.point).dot(nrm) < 0;
-      return found;
+      mids.push(mp.clone().applyMatrix4(toB));
+      return mids.length >= SAMPLES;
     },
   } as Parameters<Tree["shapecast"]>[0]);
-  return found;
+  for (let i = 0; i < mids.length; i++) {
+    if (i && i % SAMPLES_AT_ONCE === 0) yield;
+    const m = mids[i];
+    // (anything nearer than DEEP ends the search there: that middle is not deep enough)
+    const c = b.closestPointToPoint(m, near, DEEP);
+    if (!c || c.distance <= DEEP) continue;
+    const f = c.faceIndex * 3;
+    THREE.Triangle.getNormal(ta.fromBufferAttribute(P, I.getX(f)), tb.fromBufferAttribute(P, I.getX(f + 1)), tc.fromBufferAttribute(P, I.getX(f + 2)), nrm);
+    if (m.sub(c.point).dot(nrm) < 0) return true;
+  }
+  return false;
 }
 
 /** the moved part's triangles of one leaf of its tree, in the other part's frame, and their box */
@@ -274,9 +280,9 @@ export class ClashWatch {
     if (Math.min(size.x, size.y, size.z) <= 2 * DEEP) return false;
     const inMoved = both.clone().applyMatrix4(at.clone().invert()).expandByScalar(DEEP);
     const inOther = both.clone().applyMatrix4(p.other.matrixWorld.clone().invert()).expandByScalar(DEEP);
-    if (sunk(tm, to, go, toOther, inMoved)) return true;
+    if (yield* sunk(tm, to, go, toOther, inMoved)) return true;
     yield;
-    return sunk(to, tm, gm, toLocal, inOther);
+    return yield* sunk(to, tm, gm, toLocal, inOther);
   }
 
   /** Test pairs for up to `budget` ms. True when what is clashing changed. */

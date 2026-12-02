@@ -192,6 +192,9 @@ export function ghostMaterial(color = 0x9fb4ff, alpha = 0.22) {
   });
 }
 
+/** the least strength a handle's glow is drawn at (added to what is under it: under it, a few levels of 255 at most) */
+const HALO_SHOWS = 0.02;
+
 /** Drawn after the model, rings first, then squares, arrows and the ball, so the small ones stay on top. */
 const ORDER: Record<HandleKind, number> = { ring: 900, plane: 902, size: 904, arrow: 904, ball: 906 };
 
@@ -660,6 +663,8 @@ export class HandleOverlay implements SceneOverlay {
       it.coreMat.uniforms.uCenter.value.copy(s.at);
       it.coreMat.uniforms.uBack.value = s.kind === "ring" ? 0.32 : 1;
       it.haloMat.uniforms.uAlpha.value = (0.28 + 0.72 * it.lit) * (s.off ? 0 : 1) * (1 - 0.7 * it.dim) * ease * hide;
+      // a glow too faint to show is not drawn (the handles a drag does not hold: a dozen draws a frame of the drag)
+      it.halo.visible = it.haloMat.uniforms.uAlpha.value > HALO_SHOWS;
     }
     for (const [src, copy] of this.clashes) {
       src.updateWorldMatrix(true, false);

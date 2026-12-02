@@ -18,7 +18,7 @@ import type { MeshEntry } from "../../core/engine";
 import { inputLately, viewDrew, workWaiting } from "../../core/slices";
 import { shotTurn, type ShotWaiting } from "./shotTurn";
 import { closeEnough, pickMesh, threadPitch } from "./threadLod";
-import { prepareRay, treesAhead } from "./fastPick";
+import { onRay, prepareRay, treesAhead } from "./fastPick";
 import type { MeshData } from "../../kernel/build";
 import type { Interference } from "../../kernel/protocol";
 import { hasDetail, xformMatrix } from "../../kernel/recipe";
@@ -675,6 +675,8 @@ export class SceneController {
   private outlinesAt = 0;
   /** the selection's mask is being drawn: a hovered part draws itself, not with its copies (syncBatches) */
   private masking = false;
+  /** what a pass of the selection's mask draws, put in it for the pass and placed already (see maskList) */
+  private maskScene = Object.assign(new THREE.Scene(), { matrixAutoUpdate: false, matrixWorldAutoUpdate: false });
   private changeDepth: ChangeDepth | null = null;
   /** where the camera is drawing back to, to keep a design's arriving parts in view (see growView) */
   private growTo: { pos: THREE.Vector3; target: THREE.Vector3; at: number } | null = null;
@@ -743,12 +745,21 @@ export class SceneController {
   private keptMaskU = { tViewDepth: { value: null as THREE.Texture | null }, uRes: { value: new THREE.Vector2(1, 1) }, uKind: { value: 0 }, uAmt: { value: 1 } };
   private keptMaskMat = keptMask(this.keptMaskU);
   private changedNow = true;
+  /**
+   * `changed` was set by anything but a new pose (setPose) since the last draw: a frame after a drag's move alone
+   * places only the parts posed (animate) and looks over no parts for shaders (frame).
+   */
+  private changedElse = true;
+  /** setPose is setting `changed` */
+  private posing = false;
   /** something in the scene changed: restart the accumulation (and wake the view) */
   private get changed(): boolean {
     return this.changedNow;
   }
   private set changed(v: boolean) {
     this.changedNow = v;
+    if (!v) this.changedElse = false;
+    else if (!this.posing) this.changedElse = true;
     if (v) this.wake();
   }
   /** this frame, something in the scene moved or played (not the camera): set by animate */
@@ -3540,11 +3551,20 @@ export class SceneController {
       this.still.forget();
       this.contact.forget();
     }
+    const was = this.pose;
     this.pose = offsets;
     this.poseDragged = !!offsets && dragged;
     if (!same) {
+      this.posing = true;
       this.changed = true;
+      this.posing = false;
       this.posedAt = performance.now();
+      // the parts posed before and now are placed again: with nothing else changed, animate passes over the rest
+      // (placing all of the robot dog's 560 parts at each move of a drag was a millisecond of its frame on dan's PC)
+      for (const m of [was, offsets]) if (m) for (const id of m.keys()) {
+        const o = this.parts.get(id);
+        if (o) o.quiet = -1;
+      }
     }
   }
 
@@ -4220,9 +4240,19 @@ export class SceneController {
     this.raycaster.setFromCamera(ndc, this.camera);
     // parts drawn by an overlay (analysis results) are hidden but still pickable; see-through parts only when asked
     const pickable = (p: PartObj) => p.group.visible || (this.replaced.has(p.id) && !this.display.hidden.has(p.id) && !p.part.hidden);
-    const meshes = [...this.parts.values()].filter((p) => pickable(p) && !p.removing && (ghosts || p.opacityTarget > 0.5)).map((p) => p.mesh);
-    prepareRay(this.raycaster.ray, meshes);
-    const hits = this.raycaster.intersectObjects(meshes, false);
+    const meshes: THREE.Mesh[] = [];
+    for (const p of this.parts.values()) if (pickable(p) && !p.removing && (ghosts || p.opacityTarget > 0.5)) meshes.push(p.mesh);
+    // (only those whose bounds the ray crosses, and of each the nearest hit, unless a section cuts some away)
+    const near = onRay(this.raycaster.ray, meshes);
+    prepareRay(this.raycaster.ray, near);
+    const rc = this.raycaster as THREE.Raycaster & { firstHitOnly?: boolean };
+    rc.firstHitOnly = !this.sectionAnim.on;
+    let hits: THREE.Intersection[];
+    try {
+      hits = rc.intersectObjects(near, false);
+    } finally {
+      rc.firstHitOnly = false;
+    }
     for (const h of hits) {
       if (this.sectionAnim.on && this.sectionPlane.distanceToPoint(h.point) < 0) continue;
       if (h.object.userData.partId) return h;
@@ -4463,6 +4493,8 @@ export class SceneController {
     }
     (this.sectionFrame.material as THREE.LineBasicMaterial).opacity = sa.fade * 0.85;
     (this.sectionFill.material as THREE.MeshBasicMaterial).opacity = sa.fade * 0.05;
+    // (faded right out, they are not drawn: two draws of nothing in every frame of the overlays)
+    this.sectionFrame.visible = this.sectionFill.visible = sa.fade > 1e-3;
 
     // assembly playback: each part springs home in turn
     let assemblyDone = true;
@@ -4485,9 +4517,9 @@ export class SceneController {
     const homeAt = (id: string) => asm!.t0 + Math.max(0, asm!.at.get(id) ?? 0) * asmStep;
     const planned = plan ? (asm ? explodeOffsets(plan, shown, (m) => (now < homeAt(m.id) ? 1 : stepProgress(m.stage, plan.stages, shown))) : explodeOffsets(plan, shown)) : null;
     // Where the parts are placed from: while nothing of it moves (no explode, assembly or playback, the same angle,
-    // nothing changed since the last draw: a pose, a let-go, the design), a part placed since with nothing playing on
-    // it is where it was, and is passed over.
-    const quiet = shown === 0 && !asm && !tw && !this.playing && !this.changed && this.angle === this.quietAngle;
+    // nothing changed since the last draw: a let-go, the design), a part placed since with nothing playing on it is
+    // where it was, and is passed over. A new pose alone places again only the parts posed before or now (setPose).
+    const quiet = shown === 0 && !asm && !tw && !this.playing && !this.changedElse && this.angle === this.quietAngle;
     if (!quiet) this.quietStamp++;
     this.quietAngle = this.angle;
     const stamp = this.quietStamp;
@@ -4746,6 +4778,9 @@ export class SceneController {
     const dt = Math.min(0.05, frameMs / 1000);
     this.last = now;
     const controlsMoved = this.controls.update();
+    // (nothing but a new pose changed since the last frame: see posedOnly)
+    const posed = this.changed && !this.changedElse;
+    const stillWas = this.stillStamp;
     const animating = this.animate(now, dt);
     // what overlays make new this frame, before it is looked over (see SceneOverlay.prepare)
     for (const o of this.overlays) o.prepare?.(now);
@@ -4799,7 +4834,15 @@ export class SceneController {
     // nothing changed so far but where the camera is: the picture goes on in the new view instead of starting afresh
     let viewOnly = this.taa && !this.changed && !this.sceneMoved && !this.partsFading;
     if (import.meta.env.DEV && (moving || this.changed)) this.debugReason = `${moving ? "moving " : ""}${controlsMoved ? "controls " : ""}${this.changed ? "changed" : ""}`;
-    if (moving) this.changed = true;
+    // Nothing but posed parts moved, and nothing else changed since the last frame (a drag's move): nothing is drawn
+    // anew but where they are, so the parts' shaders need no looking over (below), on the robot dog a walk of its
+    // thousands of objects at each move. A draw met unbuilt all the same is still left out and built (ShaderGate).
+    const posedOnly = posed && !this.changedElse && this.stillStamp === stillWas && !this.partsFading;
+    if (moving) {
+      this.posing = posedOnly;
+      this.changed = true;
+      this.posing = false;
+    }
     this.camera.updateMatrixWorld();
     if (!this.orient.equals(this.camera.quaternion)) {
       this.orient.copy(this.camera.quaternion);
@@ -4856,7 +4899,7 @@ export class SceneController {
     const hoverOnly = this.hoverOnly && !this.changed;
     this.hoverOnly = false;
     // (a picture composed again with nothing changed in the parts' scene: only the overlays are looked over)
-    const overOnly = !this.changed && this.shadersHeld === null && this.partsLooked;
+    const overOnly = (!this.changed || (posedOnly && !this.changedElse)) && this.shadersHeld === null && this.partsLooked;
     if ((this.changed || (this.needComposite && !hoverOnly) || this.shadersHeld !== null) && !cameraOnly && !this.shadersBuilt(now, overOnly)) return;
     // and a draw the card turns out not to be ready for is left out of the frame: such a frame is not shown
     let whole = this.drawWatched(now, dt, cameraOnly);
@@ -5314,29 +5357,40 @@ export class SceneController {
       r.clippingPlanes = this.sectionAnim.on ? [this.sectionPlane] : [];
       this.masking = true;
       const kept = this.pipe.hasViewDepth(cam);
-      // one pass of the mask: the selection (red in front, blue behind), the hover (green) or the hover before
-      // (alpha)
-      const pass = (layer: number, kind: "sel" | "hover" | "before", amt = 1) => {
+      // the scene's lights go into each pass's scene as they are in its own draws: the same shaders serve
+      const ms = this.maskScene;
+      const lights = this.scene.children.filter((c) => (c as THREE.Light).isLight);
+      ms.environment = this.scene.environment;
+      // one pass of the mask over these parts, what they have on its layer: the selection (red in front, blue
+      // behind), the hover (green) or the hover before (alpha)
+      const pass = (objs: PartObj[], layer: number, kind: "sel" | "hover" | "before", amt = 1) => {
         if (amt <= 0.002) return;
+        const list = this.maskList(objs, layer, lights);
+        if (list.length === lights.length) return;
         cam.layers.set(layer);
-        if (kept) {
-          const u = this.keptMaskU;
-          u.uKind.value = kind === "sel" ? 0 : kind === "hover" ? 1 : 2;
-          u.uAmt.value = amt;
-          r.render(this.scene, cam);
-          return;
+        ms.children = list;
+        try {
+          if (kept) {
+            const u = this.keptMaskU;
+            u.uKind.value = kind === "sel" ? 0 : kind === "hover" ? 1 : 2;
+            u.uAmt.value = amt;
+            r.render(ms, cam);
+            return;
+          }
+          const m = this.maskMat;
+          m.depthFunc = THREE.LessEqualDepth;
+          m.opacity = kind === "before" ? 1 : 0;
+          m.color.setRGB(kind === "sel" ? amt : 0, kind === "hover" ? 1 : 0, 0);
+          r.render(ms, cam);
+          if (kind !== "sel") return;
+          m.color.setRGB(0, 0, amt);
+          m.depthFunc = THREE.GreaterDepth;
+          r.render(ms, cam);
+        } finally {
+          ms.children = [];
         }
-        const m = this.maskMat;
-        m.depthFunc = THREE.LessEqualDepth;
-        m.opacity = kind === "before" ? 1 : 0;
-        m.color.setRGB(kind === "sel" ? amt : 0, kind === "hover" ? 1 : 0, 0);
-        r.render(this.scene, cam);
-        if (kind !== "sel") return;
-        m.color.setRGB(0, 0, amt);
-        m.depthFunc = THREE.GreaterDepth;
-        r.render(this.scene, cam);
       };
-      // parts on their own in a pass: each on the fading layer for it (and drawn alone, not with its copies)
+      // parts on their own in a pass: each on the fading layer for it
       const alone = (objs: PartObj[], draw: () => void) => {
         if (!objs.length) return;
         const on = (o: PartObj, yes: boolean) => {
@@ -5356,44 +5410,60 @@ export class SceneController {
           const u = this.keptMaskU;
           u.tViewDepth.value = this.pipe.viewDepthRT.texture;
           u.uRes.value.set(this.pipe.width, this.pipe.height);
-          this.scene.overrideMaterial = this.keptMaskMat;
+          ms.overrideMaterial = this.keptMaskMat;
         } else {
           this.scene.overrideMaterial = this.depthOnly;
           cam.layers.set(L_OPAQUE);
           r.render(this.scene, cam);
-          this.scene.overrideMaterial = this.maskMat;
+          this.scene.overrideMaterial = null;
+          ms.overrideMaterial = this.maskMat;
         }
-        // the selection: what was in it already, then the parts coming in (off its layer meanwhile), then those going
-        const sel = (o: PartObj, yes: boolean) => {
-          for (const m of [o.mesh, ...(o.decor?.meshes ?? [])]) if (yes) m.layers.enable(L_SEL);
-          else m.layers.disable(L_SEL);
-        };
+        // the selection: what was in it already, then the parts coming in, then those going
         const coming = fresh.filter((o) => o.mesh.layers.isEnabled(L_SEL));
-        // (a pass is a draw of the whole scene, whatever is on its layer: none for a layer with nothing on it)
-        const steady = [...this.display.selected].some((id) => {
+        const steady: PartObj[] = [];
+        for (const id of this.display.selected) {
           const o = shown(id);
-          return !!o && o.mesh.layers.isEnabled(L_SEL) && !coming.includes(o);
-        });
-        for (const o of coming) sel(o, false);
-        try {
-          if (steady) pass(L_SEL, "sel");
-        } finally {
-          for (const o of coming) sel(o, true);
+          if (o && o.mesh.layers.isEnabled(L_SEL) && !coming.includes(o)) steady.push(o);
         }
-        alone(coming, () => pass(L_FADING, "sel", smooth(this.selIn.at(now))));
-        alone(going, () => pass(L_FADING, "sel", smooth(this.selGone.at(now))));
+        pass(steady, L_SEL, "sel");
+        alone(coming, () => pass(coming, L_FADING, "sel", smooth(this.selIn.at(now))));
+        alone(going, () => pass(going, L_FADING, "sel", smooth(this.selGone.at(now))));
         const hovered = this.display.hovered ? shown(this.display.hovered) : null;
-        if (hovered?.mesh.layers.isEnabled(L_HOVER)) pass(L_HOVER, "hover");
-        if (before) alone([before], () => pass(L_FADING, "before"));
+        if (hovered?.mesh.layers.isEnabled(L_HOVER)) pass([hovered], L_HOVER, "hover");
+        if (before) alone([before], () => pass([before], L_FADING, "before"));
       } finally {
         this.masking = false;
+        this.scene.overrideMaterial = null;
+        ms.overrideMaterial = null;
       }
-      this.scene.overrideMaterial = null;
       r.shadowMap.autoUpdate = saveShadow;
     }
     cam.layers.mask = prevMask;
     r.clippingPlanes = prevClip;
     r.setRenderTarget(null);
+  }
+
+  /**
+   * What a pass of the selection's mask draws (renderMask): the scene's lights, then what the parts have on the
+   * pass's layer, each placed where it is now. A pass was a draw of the whole scene, the copies sorted and every
+   * object of it gone through for the few on the pass's layer (on the robot dog, thousands, twice for each pass, at
+   * every hover and every move of a drag).
+   */
+  private maskList(objs: PartObj[], layer: number, lights: THREE.Object3D[]): THREE.Object3D[] {
+    const list = [...lights];
+    const bit = 1 << layer;
+    // (what is on the layer is drawn with whatever of its own it holds: a pass of the whole scene goes on into those)
+    const visit = (c: THREE.Object3D) => {
+      if (!c.visible) return;
+      if (c.layers.mask & bit) list.push(c);
+      else for (const k of c.children) visit(k);
+    };
+    for (const o of objs) {
+      if (!o.group.visible) continue;
+      o.group.updateWorldMatrix(false, true);
+      for (const c of o.group.children) visit(c);
+    }
+    return list;
   }
 
   // ---------- capture ----------
@@ -5940,6 +6010,7 @@ export class SceneController {
         }
         (this.sectionFrame.material as THREE.LineBasicMaterial).opacity = 0.5;
         (this.sectionFill.material as THREE.MeshBasicMaterial).opacity = 0.03;
+        this.sectionFrame.visible = this.sectionFill.visible = true;
       } else if (this.sectionAnim.on) {
         this.section = { ...this.section, on: false };
         this.sectionAnim = { ...this.sectionAnim, on: false, fade: 0 };
@@ -5947,6 +6018,7 @@ export class SceneController {
         this.clipOverlays();
         (this.sectionFrame.material as THREE.LineBasicMaterial).opacity = 0;
         (this.sectionFill.material as THREE.MeshBasicMaterial).opacity = 0;
+        this.sectionFrame.visible = this.sectionFill.visible = false;
       }
     };
     const showOverlays = (on: boolean) => {

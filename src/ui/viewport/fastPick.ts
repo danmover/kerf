@@ -25,6 +25,25 @@ function load() {
 }
 
 /**
+ * The meshes whose bounds `ray` crosses (anything else in `objects` is kept: it is tested its own way). A mesh with a
+ * tree is tested by it alone, its matrix turned round and the tree's top box tried, however far it is from the ray:
+ * every one of the robot dog's 560 parts, and of its cables, at each move of the pointer over it.
+ */
+export function onRay<T extends THREE.Object3D>(ray: THREE.Ray, objects: Iterable<T>, out: T[] = []): T[] {
+  for (const o of objects) {
+    const g = (o as unknown as THREE.Mesh).isMesh ? (o as unknown as THREE.Mesh).geometry : null;
+    if (!g) {
+      out.push(o);
+      continue;
+    }
+    if (!g.boundingSphere) g.computeBoundingSphere();
+    sphere.copy(g.boundingSphere!).applyMatrix4(o.matrixWorld);
+    if (ray.intersectsSphere(sphere)) out.push(o);
+  }
+  return out;
+}
+
+/**
  * Before a raycast against part meshes: give each one the ray reaches a tree if it has none. Until the library has
  * loaded (on first use), picks go the plain way. `min`: the fewest triangles a mesh gets a tree for.
  */

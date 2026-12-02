@@ -72,6 +72,20 @@ const PREVIEW = "handle";
 const mm = (v: number) => `${fmtNum(v, 2)} mm`;
 const signed = (v: number, d = 2) => `${v >= 0 ? "+" : "−"}${fmtNum(Math.abs(v), d)}`;
 const v3 = (v: THREE.Vector3): Vec3 => [Math.round(v.x * 1000) / 1000, Math.round(v.y * 1000) / 1000, Math.round(v.z * 1000) / 1000];
+/**
+ * How much of a frame the live clash test may take: what is left of CLASH_FRAME_SHARE of a frame from its start once
+ * the pointer's move and the view's drawing are done (they go first), up to CLASH_MAX_MS; a frame with less than
+ * CLASH_MIN_MS left has none of it, unless CLASH_WAIT_FRAMES have gone by so. A frame is the screen's (the shortest
+ * gap between frames seen; 120 a second until one is seen): on dan's 240 Hz screen, a frame between a drag's moves
+ * keeps to one refresh with the test's slice in it. A slice of 1.5 ms in every frame, whatever the frame held, put a
+ * moved part's frames over 8.3 ms on the robot dog on dan's PC (one in twenty, round s44): it now waits for the
+ * frames with room in them, which between a drag's moves is most of them.
+ */
+const CLASH_FRAME_SHARE = 0.72;
+const CLASH_MIN_MS = 0.5;
+const CLASH_MAX_MS = 3;
+const CLASH_WAIT_FRAMES = 3;
+const FRAME_120_MS = 1000 / 120;
 
 /** A part the gizmo moves, with its mesh in the view. */
 interface Target {
@@ -512,14 +526,25 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
       kickClash();
     };
 
-    // the clash test runs a slice a frame while it has pairs to test
+    // the clash test runs a slice a frame while it has pairs to test, after the view's own drawing (which asked for
+    // the frame first): as much as that left room for
+    // (the screen's frame, and the frames the clash test has waited for one with room: see CLASH_FRAME_SHARE)
+    let frameMs = Infinity;
+    let lastFrame = 0;
+    let waited = 0;
     const kickClash = () => {
       if (clashRaf.current) return;
-      const step = () => {
+      const step = (began: number) => {
         clashRaf.current = 0;
         const mv = moving.current;
         if (!mv) return;
-        if (mv.clash.work(1.5)) o.showClash(mv.clash.clashing, mv.moved);
+        if (lastFrame && began > lastFrame) frameMs = Math.min(frameMs, began - lastFrame);
+        lastFrame = began;
+        const room = Math.min(CLASH_MAX_MS, CLASH_FRAME_SHARE * (frameMs === Infinity ? FRAME_120_MS : frameMs) - (performance.now() - began));
+        if (room >= CLASH_MIN_MS || ++waited > CLASH_WAIT_FRAMES) {
+          waited = 0;
+          if (mv.clash.work(Math.max(CLASH_MIN_MS, room))) o.showClash(mv.clash.clashing, mv.moved);
+        }
         if (mv.clash.busy) clashRaf.current = requestAnimationFrame(step);
       };
       clashRaf.current = requestAnimationFrame(step);
