@@ -8,6 +8,7 @@ import { isMouseScheme, type MouseScheme } from "./mouse";
 import type { TouchpadMode } from "./trackpad";
 import { CAP_DEFAULTS, type CapPrefs } from "./spaceMouse";
 import { LOOK_DEFAULTS, cleanLook, type LookPrefs } from "./lighting";
+import { DRAG_STEPS, TURN_STEPS } from "./dragSteps";
 
 export const TERMS_VERSION = "2026-10-draft-2";
 
@@ -89,6 +90,10 @@ export interface Settings {
   selectionBar: boolean;
   /** holding the right button still over the 3D view opens the radial menu (ui/RadialMenu.tsx) */
   radialHold: boolean;
+  /** what a drag of a handle in the 3D view steps by, mm (one of DRAG_STEPS); 0: what suits the zoom (app/handleMath.ts) */
+  dragStep: number;
+  /** what a turn by a handle's ring steps by, degrees (one of TURN_STEPS) */
+  turnStep: number;
   /** stronger text and lines, solid panels and focus rings that always show (app/contrast.ts) */
   contrast: ContrastPref;
   /** two fingers on a touchpad: turn the view, slide it, or zoom as a wheel does (app/trackpad.ts) */
@@ -200,6 +205,8 @@ const DEFAULTS: Settings = {
   changesFirst: true,
   selectionBar: true,
   radialHold: true,
+  dragStep: 0,
+  turnStep: 15,
   contrast: "auto",
   touchpad: "turn",
   spaceMouse: CAP_DEFAULTS,
@@ -309,6 +316,8 @@ function load(): Settings {
     if (!isMouseScheme(out.mouseScheme)) out.mouseScheme = DEFAULTS.mouseScheme;
     if (!["auto", "on", "off"].includes(out.contrast)) out.contrast = DEFAULTS.contrast;
     if (!["turn", "pan", "off"].includes(out.touchpad)) out.touchpad = DEFAULTS.touchpad;
+    if (out.dragStep !== 0 && !(DRAG_STEPS as readonly number[]).includes(out.dragStep)) out.dragStep = DEFAULTS.dragStep;
+    if (!(TURN_STEPS as readonly number[]).includes(out.turnStep)) out.turnStep = DEFAULTS.turnStep;
     out.spaceMouse = cleanCap(out.spaceMouse);
     out.keys = cleanKeys(out.keys);
     // the photoreal view starts off on every load: a GPU that hangs while path tracing must not be sent back into it

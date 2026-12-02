@@ -3,7 +3,7 @@
 // toolbar; and when a selection counts as moving on screen.
 
 import { describe, expect, it } from "vitest";
-import { barSpot, boxMoved, boxOnScreen } from "../src/app/selectionBar";
+import { barSpot, boxAround, boxMoved, boxOnScreen } from "../src/app/selectionBar";
 
 const view = { w: 1000, h: 700 };
 const bar = { w: 300, h: 40 };
@@ -37,6 +37,17 @@ describe("the toolbar beside the selection", () => {
     expect(s).toEqual({ x: 392, y: 248, side: "above" });
     // where nothing is in the way it stays centred
     expect(barSpot({ x0: 100, y0: 300, x1: 300, y1: 500 }, bar, view, keep, 12, 8, [card]).x).toBe(50);
+  });
+
+  it("keeps clear of the selection's handles where they reach past it", () => {
+    // a small part's gizmo reaches up past it: the bar goes above the arrow's tip, not over it
+    const sel = { x0: 480, y0: 300, x1: 540, y1: 340 };
+    const around = boxAround(sel, { x0: 412, y0: 222, x1: 608, y1: 418 })!;
+    expect(around).toEqual({ x0: 412, y0: 222, x1: 608, y1: 418 });
+    expect(barSpot(around, bar, view, keep)).toEqual({ x: 360, y: 170, side: "above" });
+    // no handles: the selection's own box; the selection off the view: none
+    expect(boxAround(sel, null)).toBe(sel);
+    expect(boxAround(null, { x0: 0, y0: 0, x1: 10, y1: 10 })).toBeNull();
   });
 
   it("counts the selection as moving only when it moves on screen", () => {

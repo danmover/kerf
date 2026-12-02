@@ -326,6 +326,7 @@ export function Viewport() {
       canvas: () => c.renderer.domElement,
       onRendered: (fn) => c.onRendered(fn),
       screenBox: (ids) => c.screenBox(ids),
+      handlesBox: () => c.handlesBox(),
       turnBy: (yaw, pitch) => c.turnBy(yaw, pitch),
       slideBy: (fx, fy) => c.slideBy(fx, fy),
       zoomStep: (steps) => c.zoomStep(steps),

@@ -13,7 +13,8 @@ import { fmtNum } from "../../lang/values";
 import { picksByBlock, selectorFor, usePicks, type Pick } from "../../app/picks";
 import { directPicked } from "../../app/quickRun";
 import { toast } from "../../app/ui";
-import { SIZE_COLOR, axisParam, evalTyped, snapModeOf, snapValue, stepFor, typedKey, type Catch, type SnapMode } from "../../app/handleMath";
+import { SIZE_COLOR, axisParam, evalTyped, snapModeOf, snapValue, typedKey, type Catch, type SnapMode } from "../../app/handleMath";
+import { startStep, stepWords, steppedBy } from "./stepKeys";
 import { useModelTool } from "../../app/modelTool";
 import { useSketch } from "../sketch/session";
 import { HandleOverlay } from "./handleOverlay";
@@ -272,7 +273,7 @@ export function FacePush({ host, scene }: { host: () => PickHost | null; scene: 
       const v = d.value;
       const what = Math.abs(v) < 1e-9 ? "Drag out to push, in to pull" : `${v > 0 ? "Push" : "Pull"} ${fmtNum(Math.abs(v), 2)} mm`;
       const many = d.picks.length > 1 ? ` (${d.picks.length} faces)` : "";
-      setLive(`${what}${many}${d.caught ? ` · ${d.caught.what}` : ""}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
+      setLive(`${what}${many}${d.caught ? ` · ${d.caught.what}` : ""}${stepWords()}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
     };
     const update = (d: PushDrag, x: number, y: number) => {
       const typed = d.typed ? evalTyped(d.typed) : null;
@@ -340,7 +341,7 @@ export function FacePush({ host, scene }: { host: () => PickHost | null; scene: 
       const catches = levelsAlong(A, [own, ...nearestParts([own], all, 16)], D);
       mode = snapModeOf(e);
       const s0 = axisParam(ray, A, D) ?? 0;
-      drag = { t, picks: faces, A, D, s0, step: stepFor(o.pxAt(A)), catches, caught: null, value: 0, typed: "", moved: false, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY };
+      drag = { t, picks: faces, A, D, s0, step: startStep(o.pxAt(A)), catches, caught: null, value: 0, typed: "", moved: false, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY };
       prism = { t, p: new Prism(t.data, t.face) };
       o.object.add(prism.p.group);
       if (h.orbit) h.orbit.enabled = false;
@@ -378,6 +379,14 @@ export function FacePush({ host, scene }: { host: () => PickHost | null; scene: 
         mode = snapModeOf(e);
         if (d.moved) update(d, d.x, d.y);
         return;
+      }
+      // [ and ]: finer or coarser steps
+      const stepped = steppedBy(e.key, d.step);
+      if (stepped !== null) {
+        e.stopPropagation();
+        e.preventDefault();
+        d.step = stepped;
+        return update(d, d.x, d.y);
       }
       const next = typedKey(d.typed, e.key);
       if (next === null) return;

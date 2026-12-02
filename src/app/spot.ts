@@ -16,6 +16,8 @@ export interface SpotRef {
   normal?: Vec3;
   /** the same normal in the part's own frame */
   localNormal?: Vec3;
+  /** placed by its distances in from the face's edges (a hole's dot slid): a hole there goes there, off the face's grid */
+  exact?: boolean;
   /** words already typed for it (typing into a right-click menu starts the question) */
   draft?: string;
 }

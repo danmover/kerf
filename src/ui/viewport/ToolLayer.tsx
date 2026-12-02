@@ -4,16 +4,20 @@
 // delete takes away, a part moved or turned. Its sizes have handles on the model (app/toolRigs.ts); a handle changes
 // the tool's form as it is dragged, and the result follows; the tool is applied from its panel or with Enter. A
 // shell's wall and a fillet's or chamfer's size stop at the largest that builds, found in the background once the
-// tool shows (a bigger one can still be typed, to see why not). A tool that works on a spot lights the face or edge
-// under the pointer, and before the first click shows the hole, box or cylinder there. A section has an arrow on its
-// plane to slide it. And what a button under the pointer would do shows the same way (usePeek): a mate's choices, the
-// plane "Sketch on it" would start on.
+// tool shows (a bigger one can still be typed, to see why not). A hole's dot slides it on its face, measured in from
+// the face's edges in steps, catching on what lines up with it (app/holePlace.ts); its distances can be typed. A tool
+// that works on a spot lights the face or edge under the pointer, and before the first click shows the hole, box or
+// cylinder there. A section has an arrow on its plane to slide it. And what a button under the pointer would do shows
+// the same way (usePeek): a mate's choices, the plane "Sketch on it" would start on. Handles step as set in Settings,
+// and [ ] change the step while one is dragged; a size or an arrow catches where it brings something level with the
+// parts round (a box as tall as its neighbour, a part moved flush with another, a section through a hole's middle).
 
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { meshes, useDesign } from "../../core/engine";
 import type { QuickCommand } from "../../core/quickCommands";
-import { axisParam, basisOf, evalTyped, planePoint, ringAngle, snapAngle, snapModeOf, snapValue, stepFor, typedKey, wrapAngle, type SnapMode } from "../../app/handleMath";
+import { axisParam, basisOf, evalTyped, planePoint, ringAngle, snapAngle, snapModeOf, snapValue, typedKey, wrapAngle, type Catch, type SnapMode } from "../../app/handleMath";
+import { slideFace, slideOn, slidWords, type Slid, type SlideFace } from "../../app/holePlace";
 import { PICKS, commandFor, cutFor, setToolForm, useModelTool, type ToolId } from "../../app/modelTool";
 import { ghostOf, mirrorPlane, sectionRig, tipOf, toolRigs, type Rig, type RigView } from "../../app/toolRigs";
 import { largestStep, sourcePlan, toolActions, toolPlan, tryPlan, usePeek, useToolShown, type SizedStep, type ToolPlan } from "../../app/toolTrial";
@@ -24,8 +28,10 @@ import { fmtNum } from "../../lang/values";
 import { useSketch } from "../sketch/session";
 import { HandleOverlay, type HandleSpec } from "./handleOverlay";
 import { LivePill } from "./HandlesLayer";
-import { edgeNearPoint, faceAt } from "./edgeFacts";
-import { partMeshes, snapAt, useMeasure } from "./MeasureTool";
+import { edgeNearPoint, faceAt, faceOutline, flatFaceAt } from "./edgeFacts";
+import { catchesAlong, levelsAlong, lineUpsOf, nearestParts, type DragPart } from "./dragSnaps";
+import { meshData, partMeshes, snapAt, useMeasure } from "./MeasureTool";
+import { startStep, stepWords, steppedBy, turnStepNow, turnSteppedBy } from "./stepKeys";
 import { GLOW_DARK, GLOW_LIGHT, glowOf, isTyping, toPick, usePickHover, type PickHost } from "./PickLayer";
 import { PickGlow, type GlowGroup } from "./pickGlow";
 import { ToolPreview, type PreviewPart } from "./toolPreview";
@@ -59,6 +65,18 @@ interface Drag {
   u?: THREE.Vector3;
   v?: THREE.Vector3;
   a0?: number;
+  /**
+   * ball: the face it slides on (null: none found, it slides on the face's grid), where it landed last, the spot it
+   * began at (Escape puts it back), and the distances typed for each way across (Tab goes to the other)
+   */
+  face?: SlideFace | null;
+  slid?: Slid | null;
+  spot0?: SpotRef | null;
+  which?: 0 | 1;
+  typedAt?: [number | null, number | null];
+  /** size and arrow: the values it catches at (found as it is first moved), and the one it is at */
+  catches?: Catch[];
+  caught?: Catch | null;
   typed: string;
   moved: boolean;
   x0: number;
@@ -309,6 +327,38 @@ export function ToolLayer({ host, scene }: { host: () => PickHost | null; scene:
           const d = m?.display ?? m?.preview;
           return d ? edgeNearPoint(d, local, normal) : null;
         },
+        faceAround: (id, local, normal) => {
+          const mesh = byId.get(id);
+          const model = useDesign.getState().model;
+          const part = model?.parts.find((q) => q.id === id);
+          const d = part && mesh ? meshData(part, mesh) : undefined;
+          const f = d && flatFaceAt(d, local, normal);
+          if (!mesh || !d || !f) return null;
+          mesh.updateWorldMatrix(true, false);
+          const M = mesh.matrixWorld;
+          const outline = faceOutline(d, f.index).slice();
+          const q = new THREE.Vector3();
+          for (let i = 0; i + 2 < outline.length; i += 3) {
+            q.fromArray(outline, i).applyMatrix4(M);
+            outline[i] = q.x;
+            outline[i + 1] = q.y;
+            outline[i + 2] = q.z;
+          }
+          const n = f.normal.clone().transformDirection(M);
+          // where the spot is, on the face's plane
+          const at = local.clone().applyMatrix4(M);
+          at.addScaledVector(n, -at.clone().sub(f.inside.clone().applyMatrix4(M)).dot(n));
+          const axes = [0, 1, 2].map((i) => new THREE.Vector3().setFromMatrixColumn(M, i).normalize());
+          // what it can line up with: the rims of its own part's holes and bosses, and those and the middles of the
+          // parts round it
+          const toDrag = (pid: string, m: THREE.Mesh): DragPart => {
+            const p = model?.parts.find((x) => x.id === pid);
+            return { mesh: m, data: p ? meshData(p, m) : undefined, label: p?.label ?? pid };
+          };
+          const own = toDrag(id, mesh);
+          const all = [...byId].filter(([pid, m]) => pid !== id && m.visible).map(([pid, m]) => toDrag(pid, m));
+          return slideFace(outline, n, at, axes, lineUpsOf(own, nearestParts([own], all, 12)));
+        },
       };
     };
     /** The parts the tool works on, by the spot or the selection (as the command takes them), or the only part. */
@@ -381,7 +431,12 @@ export function ToolLayer({ host, scene }: { host: () => PickHost | null; scene:
     };
     const say = (d: Drag) => {
       const failed = onRef.current && useToolShown.getState().state === "failed" && d.rig.id !== "section:at";
-      setLive(`${d.rig.say(d.value)}${topSay(d.rig, d.value)}${failed ? " · doesn't build" : ""}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
+      const what = d.slid ? slidWords(d.slid) : `${d.rig.say(d.value)}${d.caught ? ` · ${d.caught.what}` : ""}`;
+      const steps = d.rig.only ? "" : stepWords(d.rig.kind === "ring");
+      // a hole's distances are typed one way at a time: which, and Tab for the other (said once, as the dot is taken)
+      const ways = d.slid ? [d.slid.names[d.which ?? 0], d.slid.names[d.which ? 0 : 1]] : null;
+      const typed = d.typed ? `  ⌨ ${d.typed}${ways ? ` for ${ways[0]} · Tab for ${ways[1]}` : ""}` : ways && !d.moved ? ` · type ${ways[0]}, Tab for ${ways[1]}` : "";
+      setLive(`${what}${topSay(d.rig, d.value)}${failed ? " · doesn't build" : ""}${steps}${typed}`);
     };
     /** What a size's pill adds of the largest that builds: being found, up to it, or at it. */
     const topSay = (r: Rig, v: number) => {
@@ -396,21 +451,62 @@ export function ToolLayer({ host, scene }: { host: () => PickHost | null; scene:
       const m = r.kind === "size" ? r.max?.() : undefined;
       o.showLimit(typeof m === "number" ? (m - (r.base ?? 0)) / (r.scale ?? 1) : null);
     };
+    /**
+     * The values a size or an arrow catches at as it is dragged: where its tip, or the parts it moves, come level with
+     * the faces of the parts round and of their own (sides of their boxes, a section's plane middles and rims too).
+     * None for a size that stops at the largest that builds, or one that steps through set values.
+     */
+    const catchesFor = (d: Drag): Catch[] => {
+      const r = d.rig;
+      if (r.only || r.max || (r.kind !== "size" && r.kind !== "arrow")) return [];
+      const model = useDesign.getState().model;
+      const all = [...partMeshes(h.scene)].filter(([, m]) => m.visible).map(([id, m]): [string, DragPart] => {
+        const p = model?.parts.find((x) => x.id === id);
+        return [id, { mesh: m, data: p ? meshData(p, m) : undefined, label: p?.label ?? id }];
+      });
+      const src = new Set(sources());
+      const own = all.filter(([id]) => src.has(id)).map(([, p]) => p);
+      const tool = useModelTool.getState().tool;
+      if (r.kind === "arrow" && (tool === "move" || tool === "copy") && r.id.startsWith(`${tool}:`)) {
+        // the parts moved (as they stand, an offset of 0) level with those round; a copy with its original too
+        const near = nearestParts(own, all.map(([, p]) => p), 40);
+        return catchesAlong(own, tool === "copy" ? [...own, ...near] : near, d.D);
+      }
+      // (a section with nothing picked: every part, the first few dozen)
+      const every = all.map(([, p]) => p);
+      const parts = own.length ? [...own, ...nearestParts(own, every, 16)] : every.slice(0, 60);
+      const at = r.kind === "size" ? d.A : tipOf(r, d.v0);
+      return levelsAlong(at, parts, d.D, r.id === "section:at").map((c) => ({ ...c, value: r.kind === "size" ? (r.base ?? 0) + (r.scale ?? 1) * c.value : d.v0 + c.value }));
+    };
     const update = (d: Drag, x: number, y: number) => {
       const r = d.rig;
       const typed = d.typed ? evalTyped(d.typed) : null;
       const ray = rayAt(x, y);
       if (r.kind === "ball") {
-        const p = planePoint(ray, d.A, d.D);
+        const f = d.face;
+        const p = f ? planePoint(ray, f.origin, f.normal) : planePoint(ray, d.A, d.D);
         if (!p) return;
-        r.slide?.(p);
-        d.A = p;
+        if (f) {
+          // measured in from the face's edges, in steps, catching on what lines up; or as typed
+          if (d.typed) d.typedAt![d.which!] = typed;
+          const s = slideOn(f, p, d.step, mode, 8 * o.pxAt(p), d.typedAt);
+          // a flash where it newly caught (once for a rim it is now on the axis of)
+          const was = d.slid?.caught ?? [null, null];
+          for (const at of new Set(s.caught.filter((c) => c?.at && !was.includes(c)).map((c) => c!.at!))) o.flash(new THREE.Vector3(...at));
+          d.slid = s;
+          r.slide?.(s.at, true);
+          d.A = s.at;
+          o.showDims([[s.from[0], s.at], [s.from[1], s.at]], mode === "fine" ? d.step / 10 : mode === "free" ? 0 : d.step);
+        } else {
+          r.slide?.(p);
+          d.A = p;
+        }
       } else if (r.kind === "ring") {
         if (typed !== null) d.value = typed;
         else {
           const a = ringAngle(ray, d.A, d.D, d.u!, d.v!);
           if (a === null) return;
-          d.value = d.v0 + snapAngle((wrapAngle(a - d.a0!) * 180) / Math.PI, mode);
+          d.value = d.v0 + snapAngle((wrapAngle(a - d.a0!) * 180) / Math.PI, mode, turnStepNow());
         }
         o.showArc(d.A, d.D, d.u!, d.v!, 0, ((d.value - d.v0) * Math.PI) / 180, r.color);
       } else {
@@ -421,11 +517,18 @@ export function ToolLayer({ host, scene }: { host: () => PickHost | null; scene:
           if (s === null) return;
           raw = r.kind === "arrow" ? d.v0 + (s - d.s0) : (r.base ?? 0) + (r.scale ?? 1) * s;
         }
-        let v = r.only ? r.only(raw) : snapValue(raw, d.step, mode).value;
+        // a value typed is taken as it is (a screw size's diameter as the size nearest it)
+        d.catches ??= catchesFor(d);
+        const reach = 8 * o.pxAt(tipOf(r, d.value)) * (r.kind === "size" ? Math.abs(r.scale ?? 1) : 1);
+        const snapped = typed === null && !r.only ? snapValue(raw, d.step, mode, d.catches, reach) : null;
+        let v = r.only ? r.only(raw) : snapped ? snapped.value : raw;
         // dragged, it stops at the largest that builds; a bigger one can be typed, to see why not
         const top = typed === null ? r.max?.() : undefined;
         if (typeof top === "number") v = Math.min(v, top);
         d.value = Math.max(r.min ?? -Infinity, v);
+        const caught = snapped?.caught && d.value === snapped.value ? snapped.caught : null;
+        if (caught?.at && caught !== d.caught) o.flash(new THREE.Vector3(...caught.at));
+        d.caught = caught;
         if (r.kind === "size") {
           o.showAxis(d.A, d.D, (d.value - (r.base ?? 0)) / (r.scale ?? 1), d.step / (r.scale ?? 1), r.color);
           showTop(r);
@@ -461,12 +564,24 @@ export function ToolLayer({ host, scene }: { host: () => PickHost | null; scene:
       const D = rig.dir.clone();
       const s0 = axisParam(ray, A, D) ?? 0;
       const [x, y] = [e.clientX, e.clientY];
-      const d: Drag = { rig, A, D, s0, v0, value: v0, step: stepFor(o.pxAt(A)), typed: "", moved: false, x0: x, y0: y, x, y };
+      const d: Drag = { rig, A, D, s0, v0, value: v0, step: startStep(o.pxAt(A)), typed: "", moved: false, x0: x, y0: y, x, y };
       if (rig.kind === "ring") {
         const b = basisOf(D);
         d.u = b.u;
         d.v = b.v;
         d.a0 = ringAngle(ray, A, D, b.u, b.v) ?? 0;
+      }
+      if (rig.kind === "ball") {
+        // the face it slides on, and how far in from its edges it is now
+        d.face = rig.face?.() ?? null;
+        d.spot0 = useModelTool.getState().spot;
+        d.which = 0;
+        d.typedAt = [null, null];
+        const f = d.face;
+        if (f) {
+          d.slid = slideOn(f, A.clone().addScaledVector(f.normal, -A.clone().sub(f.origin).dot(f.normal)), d.step, "free", 0);
+          o.showDims([[d.slid.from[0], d.slid.at], [d.slid.from[1], d.slid.at]], d.step);
+        }
       }
       drag = d;
       if (h.orbit) h.orbit.enabled = false;
@@ -510,6 +625,7 @@ export function ToolLayer({ host, scene }: { host: () => PickHost | null; scene:
         e.stopPropagation();
         e.preventDefault();
         if (d.rig.kind !== "ball") d.rig.set(d.v0);
+        else if (d.spot0) useModelTool.setState({ spot: d.spot0 });
         return end();
       }
       if (e.key === "Enter") {
@@ -524,12 +640,38 @@ export function ToolLayer({ host, scene }: { host: () => PickHost | null; scene:
         if (d.moved) update(d, d.x, d.y);
         return;
       }
-      if (d.rig.kind === "ball") return;
+      // [ ] make the steps finer or coarser (kept for the next drag)
+      const stepped = d.rig.only ? null : d.rig.kind === "ring" ? turnSteppedBy(e.key) : steppedBy(e.key, d.step);
+      if (stepped !== null) {
+        e.stopPropagation();
+        e.preventDefault();
+        if (d.rig.kind !== "ring") d.step = stepped;
+        if (d.moved) update(d, d.x, d.y);
+        else {
+          if (d.rig.kind === "size") o.showAxis(d.A, d.D, (d.value - (d.rig.base ?? 0)) / (d.rig.scale ?? 1), d.step / (d.rig.scale ?? 1), d.rig.color);
+          say(d);
+        }
+        return;
+      }
+      if (d.rig.kind === "ball") {
+        if (!d.face) return;
+        // a hole's distances: Tab goes to the other way, keeping what was typed for this one
+        if (e.key === "Tab") {
+          e.stopPropagation();
+          e.preventDefault();
+          d.which = d.which ? 0 : 1;
+          const t = d.typedAt![d.which];
+          d.typed = t === null ? "" : String(t);
+          return say(d);
+        }
+      }
       const next = typedKey(d.typed, e.key);
       if (next === null) return;
       e.stopPropagation();
       e.preventDefault();
       d.typed = next;
+      // (a hole's distance wiped out goes back to the pointer's)
+      if (d.typedAt && !next) d.typedAt[d.which!] = null;
       d.moved = true;
       update(d, d.x, d.y);
     };
@@ -541,7 +683,7 @@ export function ToolLayer({ host, scene }: { host: () => PickHost | null; scene:
       if (drag) return;
       const r = id ? rigs.find((x) => x.id === id) : null;
       if (r?.kind === "size") {
-        o.showAxis(r.at(), r.dir, (r.get() - (r.base ?? 0)) / (r.scale ?? 1), stepFor(o.pxAt(r.at())) / (r.scale ?? 1), r.color);
+        o.showAxis(r.at(), r.dir, (r.get() - (r.base ?? 0)) / (r.scale ?? 1), startStep(o.pxAt(r.at())) / (r.scale ?? 1), r.color);
         showTop(r);
       } else o.clearDrag();
       setLive(r ? r.say(r.get()) + topSay(r, r.get()) : null);

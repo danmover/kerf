@@ -643,6 +643,8 @@ export interface QuickSpot {
   /** the same spot in assembly coordinates, with its normal there */
   point?: Vec3;
   worldNormal?: Vec3;
+  /** placed by its distances in from the face's edges: a hole goes there (to the hundredth), not on the face's grid */
+  exact?: boolean;
 }
 
 export interface QuickContext {
@@ -961,7 +963,7 @@ function applyHole(cmd: Extract<QuickCommand, { k: "hole" }>, stmt: PartStmt, la
   let depth = cmd.depth;
   if ((cmd.fit === "insert" || cmd.fit === "thread" || cmd.fit === "tap") && depth === undefined && !cmd.through) depth = cmd.fit === "insert" ? (INSERT_DEPTH[size] ?? Math.round(nominal * 2.3)) : Math.round(nominal * 2.5);
   const through = depth === undefined;
-  const at = snapOnFace(spot.local, spot.normal);
+  const at = spot.exact ? (spot.local.map((v) => Math.round(v * 100) / 100) as Vec3) : snapOnFace(spot.local, spot.normal);
   const into: Vec3 = [-spot.normal[0], -spot.normal[1], -spot.normal[2]];
   const args = [size, through ? "through: true" : `depth: ${f(depth!)}`, `at: ${vec(at)}`, `dir: ${dirText(into)}`];
   if (cmd.fit && cmd.fit !== "clearance" && cmd.size) args.push(`fit: "${cmd.fit}"`);

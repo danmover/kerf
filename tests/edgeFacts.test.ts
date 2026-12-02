@@ -6,7 +6,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { evaluate } from "../src/lang/evaluator";
 import { buildPart, meshShape, type MeshData } from "../src/kernel/build";
 import * as THREE from "three";
-import { bendOf, edgeAt, edgeNearPoint, edgesOfMesh, faceAt, faceFact, faceOutline, loopOf, outwardOf, similarEdges, tangentChain, type EdgeFact } from "../src/ui/viewport/edgeFacts";
+import { bendOf, edgeAt, edgeNearPoint, edgesOfMesh, faceAt, faceFact, faceOutline, flatFaceAt, loopOf, outwardOf, similarEdges, tangentChain, type EdgeFact } from "../src/ui/viewport/edgeFacts";
 import { initKernel } from "./helpers/kernel";
 
 const meshOf = (body: string): MeshData => {
@@ -122,6 +122,23 @@ describe("edges and faces read off a part's mesh", () => {
       len += Math.hypot(o[i + 3] - o[i], o[i + 4] - o[i + 1], o[i + 5] - o[i + 2]);
     }
     expect(len).toBeCloseTo(2 * (40 + 30) + Math.PI * 8, 0);
+  });
+
+  it("finds the flat face a point lies on, facing the way given, a hole's own or a step's", () => {
+    const d = meshOf("body box(60, 40, 10)\n  add box(20, 40, 6, at: (20, 0, 10))\n  cut hole(M3, through: true, at: (-12, 0, 10), dir: -Z)");
+    const top = flatFaceAt(d, new THREE.Vector3(-20, 5, 10), new THREE.Vector3(0, 0, 1))!;
+    expect(top.normal.z).toBeCloseTo(1, 6);
+    expect(top.inside.z).toBeCloseTo(10, 4);
+    // the step's top is another face, higher up
+    const step = flatFaceAt(d, new THREE.Vector3(20, 5, 16), new THREE.Vector3(0, 0, 1))!;
+    expect(step.index).not.toBe(top.index);
+    expect(step.inside.z).toBeCloseTo(16, 4);
+    // a point a little off the face (as a spot put on a grid may be) still finds it; one well off, or facing the other
+    // way, or over the hole, does not
+    expect(flatFaceAt(d, new THREE.Vector3(-20, 5, 10.2), new THREE.Vector3(0, 0, 1))?.index).toBe(top.index);
+    expect(flatFaceAt(d, new THREE.Vector3(-20, 5, 12), new THREE.Vector3(0, 0, 1))).toBeNull();
+    expect(flatFaceAt(d, new THREE.Vector3(-20, 5, 10), new THREE.Vector3(0, 0, -1))).toBeNull();
+    expect(flatFaceAt(d, new THREE.Vector3(-12, 0, 10), new THREE.Vector3(0, 0, 1))).toBeNull();
   });
 
   it("finds the edge nearest a point, and the way across the face clicked from it, turning round a curved edge", () => {

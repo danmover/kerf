@@ -216,6 +216,15 @@ interface Item {
 const UP = new THREE.Vector3(0, 1, 0);
 const OUT = new THREE.Vector3(0, 0, 1);
 /** how long hover and dimming take, handles growing in and shrinking away, ms */
+/** How far each kind of handle reaches from where it stands, on screen (px): a size arrow with its value's pill. */
+const REACH_PX: Record<HandleKind, number> = {
+  arrow: LAYOUT.arrowTip + LAYOUT.headRadius,
+  size: LAYOUT.sizeLength + 30,
+  ring: LAYOUT.ringRadius + LAYOUT.ringTube + 2,
+  plane: LAYOUT.planeTo * Math.SQRT2,
+  ball: LAYOUT.ballRadius + 2,
+};
+
 const FADE_MS = 110;
 const GROW_MS = 160;
 const SHRINK_MS = 100;
@@ -237,6 +246,8 @@ export class HandleOverlay implements SceneOverlay {
   /** a mark across the axis at a value it should not go past (the largest fillet that builds), and its colour */
   private limit: { value: number; color: number; line: THREE.LineSegments } | null = null;
   private arc: { mesh: THREE.Mesh; ticks: THREE.LineSegments; center: THREE.Vector3; axis: THREE.Vector3; u: THREE.Vector3; v: THREE.Vector3; from: number; to: number; color: number } | null = null;
+  /** dimension lines, each from an edge to a spot measured from it, with ticks every `step` (a hole slid on a face) */
+  private dims: { line: THREE.LineSegments; ends: [THREE.Vector3, THREE.Vector3][]; step: number } | null = null;
   private ghostMeshes: THREE.Object3D[] = [];
   private ghostMat = ghostMaterial(0xc9d6ff, 0.26);
   private ghostLines = new THREE.LineBasicMaterial({ color: 0xe6ecff, transparent: true, opacity: 0.6, depthWrite: false });
@@ -504,6 +515,36 @@ export class HandleOverlay implements SceneOverlay {
     this.view.invalidate();
   }
 
+  /**
+   * Dimension lines from where a spot is measured from to where it is (a hole slid on its face): a bar across at the
+   * edge, ticks every `step` along it. None or null: they go.
+   */
+  showDims(ends: readonly (readonly [THREE.Vector3, THREE.Vector3])[] | null, step: number, color = 0xf2f2f2) {
+    if (!ends?.length) {
+      if (this.dims) {
+        this.extras.remove(this.dims.line);
+        this.dims.line.geometry.dispose();
+        (this.dims.line.material as THREE.Material).dispose();
+        this.dims = null;
+        this.view.invalidate();
+      }
+      return;
+    }
+    if (!this.dims) {
+      const line = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9, depthTest: false, depthWrite: false }));
+      line.renderOrder = 894;
+      line.frustumCulled = false;
+      this.extras.add(line);
+      this.dims = { line, ends: [], step };
+    }
+    this.dims.ends = ends.map(([a, b]) => [a.clone(), b.clone()]);
+    this.dims.step = step;
+    (this.dims.line.material as THREE.LineBasicMaterial).color.set(color);
+    this.object.visible = true;
+    this.moving = true;
+    this.view.invalidate();
+  }
+
   /** Red copies over the meshes that run into each other now (they follow the meshes as they move). */
   showClash(meshes: ReadonlySet<THREE.Mesh>, moved: ReadonlySet<THREE.Mesh> = meshes) {
     for (const [src, copy] of this.clashes)
@@ -542,6 +583,7 @@ export class HandleOverlay implements SceneOverlay {
     this.clearGhosts();
     this.showClash(new Set());
     this.showLimit(null);
+    this.showDims(null, 0);
     this.axisDrag = null;
     if (this.axisLine) {
       this.extras.remove(this.axisLine);
@@ -633,6 +675,7 @@ export class HandleOverlay implements SceneOverlay {
     }
     this.drawAxis(cam);
     this.drawArc();
+    this.drawDims(cam);
     for (const f of [...this.flashes]) {
       const k = (now - f.t0) / FLASH_MS;
       if (k >= 1) {
@@ -711,6 +754,29 @@ export class HandleOverlay implements SceneOverlay {
     }
   }
 
+  private drawDims(cam: THREE.Camera) {
+    const d = this.dims;
+    if (!d) return;
+    const look = new THREE.Vector3(0, 0, -1).transformDirection(cam.matrixWorld);
+    const pts: number[] = [];
+    const bar = (c: THREE.Vector3, across: THREE.Vector3, h: number) => pts.push(c.x - across.x * h, c.y - across.y * h, c.z - across.z * h, c.x + across.x * h, c.y + across.y * h, c.z + across.z * h);
+    for (const [a, b] of d.ends) {
+      const len = a.distanceTo(b);
+      if (len < 1e-6) continue;
+      const dir = b.clone().sub(a).divideScalar(len);
+      let across = dir.clone().cross(look);
+      if (across.lengthSq() < 1e-8) across = basisOf(dir).u;
+      across.normalize();
+      pts.push(a.x, a.y, a.z, b.x, b.y, b.z);
+      const k = this.pxAt(a);
+      bar(a, across, 7 * k);
+      // ticks every step from the edge, where they are far enough apart to read
+      if (d.step > 0 && d.step / this.pxAt(b) >= 4)
+        for (const t of ticksAlong(0, len, d.step, 80)) if (t.at > 1e-6 && t.at < len - 1e-6) bar(a.clone().addScaledVector(dir, t.at), across, (t.major ? 4 : 2.5) * this.pxAt(a.clone().addScaledVector(dir, t.at)));
+    }
+    putPoints(d.line.geometry, pts);
+  }
+
   private drawArc() {
     const a = this.arc;
     if (!a) return;
@@ -760,6 +826,27 @@ export class HandleOverlay implements SceneOverlay {
       return s.at.clone().addScaledVector(u, (LAYOUT.ringRadius + 18) * k);
     }
     return s.at.clone();
+  }
+
+  /**
+   * Where its handles show, as a box in the viewport's own pixels: round each as far as it reaches on screen (a ring's
+   * radius, an arrow's tip), so what floats on the view (the bar beside the selection) keeps clear. Null: none shows.
+   */
+  screenExtent(): { x0: number; y0: number; x1: number; y1: number } | null {
+    if (!this.object.visible) return null;
+    const { w, h } = cssSize(this.view.canvas);
+    const p = new THREE.Vector3();
+    let box: { x0: number; y0: number; x1: number; y1: number } | null = null;
+    for (const it of this.items.values()) {
+      if (!it.group.visible) continue;
+      p.copy(it.spec.at).project(this.view.camera);
+      if (p.z <= -1 || p.z >= 1) continue;
+      const x = (p.x * 0.5 + 0.5) * w;
+      const y = (-p.y * 0.5 + 0.5) * h;
+      const r = REACH_PX[it.spec.kind];
+      box = box ? { x0: Math.min(box.x0, x - r), y0: Math.min(box.y0, y - r), x1: Math.max(box.x1, x + r), y1: Math.max(box.y1, y + r) } : { x0: x - r, y0: y - r, x1: x + r, y1: y + r };
+    }
+    return box;
   }
 
   /** Where the value of the drag going on is shown: by the tip of the handle held, in the viewport's own pixels. */

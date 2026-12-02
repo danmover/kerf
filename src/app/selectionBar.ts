@@ -44,6 +44,15 @@ export function barSpot(box: ScreenBox, bar: { w: number; h: number }, view: { w
   return places[0];
 }
 
+/**
+ * The selection's box taken out round its handles where they show (a small part's gizmo reaches well past it), so the
+ * bar keeps clear of them; null while the selection itself does not show.
+ */
+export function boxAround(sel: ScreenBox | null, handles: ScreenBox | null): ScreenBox | null {
+  if (!sel || !handles) return sel;
+  return { x0: Math.min(sel.x0, handles.x0), y0: Math.min(sel.y0, handles.y0), x1: Math.max(sel.x1, handles.x1), y1: Math.max(sel.y1, handles.y1) };
+}
+
 /** Whether a selection box moved enough on screen to count as the view moving (camera, explode, motion). */
 export function boxMoved(a: ScreenBox | null, b: ScreenBox | null, px = 1.5): boolean {
   if (!a || !b) return a !== b;

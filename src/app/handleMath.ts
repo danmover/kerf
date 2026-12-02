@@ -5,6 +5,8 @@
 import * as THREE from "three";
 import type { QuickCommand, Vec3 } from "../core/quickCommands";
 
+export { DRAG_STEPS, TURN_STEPS } from "./dragSteps";
+
 /** Arrows slide along an axis, squares slide on a plane, rings turn about an axis, the ball moves the pivot. */
 export type HandleKind = "arrow" | "plane" | "ring" | "ball" | "size";
 
@@ -141,8 +143,8 @@ export interface Catch {
   at?: [number, number, number];
 }
 
-/** The value a drag gives: a catch within `reach` of it first, else the step it is nearest. */
-export function snapValue(raw: number, step: number, mode: SnapMode, catches: readonly Catch[] = [], reach = 0): { value: number; caught: Catch | null } {
+/** The value a drag gives: a catch within `reach` of it first, else the step it is nearest, counted from `origin`. */
+export function snapValue(raw: number, step: number, mode: SnapMode, catches: readonly Catch[] = [], reach = 0, origin = 0): { value: number; caught: Catch | null } {
   if (mode === "free") return { value: Math.round(raw * 1000) / 1000, caught: null };
   if (mode === "step" && reach > 0) {
     let best: Catch | null = null;
@@ -151,14 +153,29 @@ export function snapValue(raw: number, step: number, mode: SnapMode, catches: re
   }
   const s = mode === "fine" ? step / 10 : step;
   // (rounded again, so 0.1 steps give 0.3 and not 0.30000000000000004)
-  return { value: Math.round(Math.round(raw / s) * s * 1e6) / 1e6, caught: null };
+  return { value: Math.round((origin + Math.round((raw - origin) / s) * s) * 1e6) / 1e6, caught: null };
 }
 
-/** A turn snaps to 15° steps, 1° with Shift, a tenth of a degree with Ctrl. */
-export function snapAngle(deg: number, mode: SnapMode): number {
-  const s = mode === "free" ? 0.1 : mode === "fine" ? 1 : 15;
+/** A turn snaps to its steps (15° unless set otherwise), 1° with Shift (a tenth with steps of 1°), a tenth of a degree with Ctrl. */
+export function snapAngle(deg: number, mode: SnapMode, step = 15): number {
+  const s = mode === "free" ? 0.1 : mode === "fine" ? (step > 1 ? 1 : 0.1) : step;
   return Math.round(Math.round(deg / s) * s * 1000) / 1000;
 }
+
+/** A drag's step: the one set (mm), or where none is (0), the one that suits the zoom (stepFor). */
+export function dragStepFor(mmPerPixel: number, set: number): number {
+  return set > 0 ? set : stepFor(mmPerPixel);
+}
+
+/** The step after `now` in `steps`, coarser (1) or finer (-1); the end one where there is none further. */
+export function nextStep(steps: readonly number[], now: number, dir: 1 | -1): number {
+  if (dir > 0) return steps.find((s) => s > now + 1e-9) ?? steps[steps.length - 1];
+  for (let i = steps.length - 1; i >= 0; i--) if (steps[i] < now - 1e-9) return steps[i];
+  return steps[0];
+}
+
+/** The key that makes a drag's steps finer ([, -1) or coarser (], 1), or null. */
+export const stepKey = (key: string): 1 | -1 | null => (key === "]" ? 1 : key === "[" ? -1 : null);
 
 /** A step for dragging that suits the zoom: about 8 pixels of it on screen, at least a tenth of a millimetre. */
 export function stepFor(mmPerPixel: number): number {

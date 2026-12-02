@@ -10,6 +10,7 @@ import * as THREE from "three";
 import { fmtNum } from "../lang/values";
 import { xformMatrix, type OpenSpec, type PartOp, type ShapeRecipe, type V3 } from "../kernel/recipe";
 import { AXIS_COLOR, SIZE_COLOR, basisOf } from "./handleMath";
+import type { SlideFace } from "./holePlace";
 import type { ToolForm, ToolId } from "./modelTool";
 import type { SpotRef } from "./spot";
 import type { ToolPart, ToolPlan } from "./toolTrial";
@@ -34,8 +35,10 @@ export interface Rig {
   min?: number;
   /** the values it takes (screw sizes), in place of its steps */
   only?: (raw: number) => number;
-  /** ball: the spot moved to a point in the world */
-  slide?: (p: THREE.Vector3) => void;
+  /** ball: the spot moved to a point in the world, there (exact) or on the face's grid */
+  slide?: (p: THREE.Vector3, exact?: boolean) => void;
+  /** ball: the face it slides on, measured from its edges (null: none found; it slides on the face's grid) */
+  face?: () => SlideFace | null;
   /** + and − change this while the handle is held or under the pointer */
   more?: (by: number) => void;
   /** size: the largest value that builds, once it is found (null: none does); the arrow stops there */
@@ -58,6 +61,8 @@ export interface RigView {
    * along `normal`, away from the edge (edgeFacts.edgeNearPoint on the part's mesh)
    */
   edgeNear?(id: string, local: THREE.Vector3, normal?: THREE.Vector3): { at: THREE.Vector3; across: THREE.Vector3 } | null;
+  /** The flat face of a part a point lies on (its own frame), facing `normal`, as a spot slides on it (holePlace) */
+  faceAround?(id: string, local: THREE.Vector3, normal: THREE.Vector3): SlideFace | null;
 }
 
 export interface RigInputs {
@@ -186,16 +191,21 @@ function holeRigs(inp: RigInputs, p: ToolPart): Rig[] {
       get: () => 0,
       set: () => undefined,
       say: () => "Slide the hole on its face",
-      slide: (w) => {
+      face: () => {
+        const s = inp.spot;
+        return s?.local && s.localNormal && inp.view.faceAround ? inp.view.faceAround(p.id, v3(s.local), v3(s.localNormal)) : null;
+      },
+      slide: (w, exact) => {
         const spot = inp.spot;
         if (!spot) return;
         const local = w.clone().applyMatrix4(toLocal);
-        // on the face's grid, as the hole command puts it (half millimetres across the face)
+        // where it was put, measured from the face's edges; else on the face's grid, as the hole command puts it
+        // (half millimetres across the face)
         const n = spot.localNormal ?? [0, 0, 1];
         const ax = mostAlong(n);
-        const at = local.toArray().map((x, i) => (i === ax && Math.abs(n[ax]) > 0.99 ? x : Math.round(x * 2) / 2)) as V3;
+        const at = local.toArray().map((x, i) => (exact ? Math.round(x * 1000) / 1000 : i === ax && Math.abs(n[ax]) > 0.99 ? x : Math.round(x * 2) / 2)) as V3;
         const point = v3(at).applyMatrix4(new THREE.Matrix4().fromArray(xformMatrix(p.part.xf))).toArray() as V3;
-        inp.setSpot({ ...spot, local: at, point });
+        inp.setSpot({ ...spot, local: at, point, exact: exact || undefined });
       },
     },
   ];

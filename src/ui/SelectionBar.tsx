@@ -11,7 +11,7 @@ import { useView } from "../app/view";
 import { useSettings } from "../app/settings";
 import { useDesign } from "../core/engine";
 import { viewport } from "../app/viewportApi";
-import { barSpot, boxMoved, boxOnScreen, type BarSpot, type ScreenBox } from "../app/selectionBar";
+import { barSpot, boxAround, boxMoved, boxOnScreen, type BarSpot, type ScreenBox } from "../app/selectionBar";
 import { reduceMotionNow } from "../app/motion";
 import { useBuildFilm } from "../app/buildFilm";
 import { useModelTool } from "./ModelTools";
@@ -73,12 +73,23 @@ export function SelectionBar() {
     }
     const api = viewport();
     if (!api) return;
-    let last = api.screenBox(selected);
+    let last = boxAround(api.screenBox(selected), api.handlesBox());
     setBox(last);
-    setMoving(false);
-    let settle: number | undefined;
+    // (the selection's handles come up with the next frame drawn: a bar that was not showing waits for it, to go above
+    // them rather than first over them, and is shown anyway if no frame comes; one showing moves there)
+    const was = wasVisible.current;
+    setMoving(!was);
+    let fresh = true;
+    let settle: number | undefined = was ? undefined : window.setTimeout(() => setMoving(false), SETTLE_MS);
     const off = api.onRendered(() => {
-      const b = api.screenBox(selected);
+      const b = boxAround(api.screenBox(selected), api.handlesBox());
+      if (fresh) {
+        fresh = false;
+        clearTimeout(settle);
+        if (boxMoved(b, last)) setBox((last = b));
+        setMoving(false);
+        return;
+      }
       if (!boxMoved(b, last)) return;
       last = b;
       setMoving(true);

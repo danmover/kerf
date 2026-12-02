@@ -1203,6 +1203,10 @@ html[data-material] .lp-rail {
 }
 .hd-pill.live {
   z-index: 6;
+  /* (a long one goes on two lines, rather than out of the view or far over the panels beside it) */
+  max-width: min(calc(100% - 16px), 420px);
+  white-space: normal;
+  text-wrap: balance;
   padding: 3px 9px;
   font-size: 12px;
   font-weight: 600;

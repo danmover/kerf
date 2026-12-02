@@ -217,7 +217,7 @@ function spotFor(spot: SpotRef, part: Model["parts"][number]): QuickSpot | undef
   const normal = spot.localNormal ?? (spot.normal ? unrotate(part.xf, spot.normal) : undefined);
   const mesh = meshOf(part.hash);
   const edge = mesh ? nearestEdge(mesh.edges, mesh.edgeGroups, spot.local) : undefined;
-  return { local: spot.local, normal, edge, point: spot.point, worldNormal: spot.normal };
+  return { local: spot.local, normal, edge, point: spot.point, worldNormal: spot.normal, exact: spot.exact };
 }
 
 /** A direction in assembly coordinates brought back into the part's own frame (its rotations undone). */

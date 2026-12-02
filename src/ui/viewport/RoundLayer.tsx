@@ -13,7 +13,8 @@ import { anchorOf, clearPicks, picksByBlock, usePicks, type Pick } from "../../a
 import { realSource } from "../../app/project";
 import { roundPicked } from "../../app/quickRun";
 import { toast } from "../../app/ui";
-import { SIZE_COLOR, axisParam, evalTyped, snapModeOf, snapValue, stepFor, typedKey, type Catch, type SnapMode } from "../../app/handleMath";
+import { SIZE_COLOR, axisParam, evalTyped, snapModeOf, snapValue, typedKey, type Catch, type SnapMode } from "../../app/handleMath";
+import { startStep, stepWords, steppedBy } from "./stepKeys";
 import { faultyEdges, largestRound, roundActions, roundTrial, triedAlready, tryRound, useRound, type Live, type RoundGroup, type RoundKind, type RoundTrial, type Tried } from "../../app/roundTrial";
 import { fmtNum } from "../../lang/values";
 import { useSketch } from "../sketch/session";
@@ -390,7 +391,7 @@ export function RoundLayer({ host, scene }: { host: () => PickHost | null; scene
       if (!e) return;
       const { A, D } = world(e);
       const r = drag ? drag.value : sizeNow();
-      o.showAxis(A, D, r, drag?.step ?? stepFor(o.pxAt(A)), SIZE_COLOR);
+      o.showAxis(A, D, r, drag?.step ?? startStep(o.pxAt(A)), SIZE_COLOR);
       const kind = drag?.kind ?? useRound.getState().kind;
       const max = useRound.getState().max[kind];
       o.showLimit(typeof max === "number" ? max : null, LIMIT_COLOR);
@@ -416,7 +417,7 @@ export function RoundLayer({ host, scene }: { host: () => PickHost | null; scene
       const max = st.max[d.kind];
       const fails = st.shown?.kind === d.kind && st.shown.r === d.value && st.shown.state === "failed";
       const limit = max === undefined ? " · finding the largest" : max === null ? " · no size builds" : d.value >= max - 1e-9 ? " · the largest that builds" : ` · up to ${fmt(max)}`;
-      setLive(`${roundWord(d.kind)} ${d.kind === "fillet" ? "R" : ""}${fmt(d.value)} mm${fails ? " · doesn't build" : limit}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
+      setLive(`${roundWord(d.kind)} ${d.kind === "fillet" ? "R" : ""}${fmt(d.value)} mm${fails ? " · doesn't build" : limit}${stepWords()}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
     };
     const rayAt = (x: number, y: number) => {
       const r = el.getBoundingClientRect();
@@ -469,7 +470,7 @@ export function RoundLayer({ host, scene }: { host: () => PickHost | null; scene
       mode = snapModeOf(e);
       const [x, y] = [e.clientX, e.clientY];
       const s0 = axisParam(ray, A, D) ?? 0;
-      drag = { e: arrow, kind: useRound.getState().kind, A, D, s0, r0, step: stepFor(o.pxAt(A)), value: r0, caught: null, typed: "", moved: false, x0: x, y0: y, x, y };
+      drag = { e: arrow, kind: useRound.getState().kind, A, D, s0, r0, step: startStep(o.pxAt(A)), value: r0, caught: null, typed: "", moved: false, x0: x, y0: y, x, y };
       if (h.orbit) h.orbit.enabled = false;
       o.setActive("round");
       showAxis();
@@ -512,6 +513,14 @@ export function RoundLayer({ host, scene }: { host: () => PickHost | null; scene
         mode = snapModeOf(e);
         if (d.moved) update(d, d.x, d.y);
         return;
+      }
+      // [ and ]: finer or coarser steps
+      const stepped = steppedBy(e.key, d.step);
+      if (stepped !== null) {
+        e.stopPropagation();
+        e.preventDefault();
+        d.step = stepped;
+        return d.moved ? update(d, d.x, d.y) : say(d);
       }
       const next = typedKey(d.typed, e.key);
       if (next === null) return;

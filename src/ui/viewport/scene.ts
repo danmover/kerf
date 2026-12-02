@@ -431,6 +431,8 @@ export interface SceneOverlay {
   hitTest?(ray: THREE.Raycaster): OverlayHit | null;
   /** meshes its hit test casts rays at, to be given trees while the view rests (fastPick.treesAhead) */
   pickables?(): Iterable<THREE.Mesh>;
+  /** where its handles show, as a box in CSS pixels from the view's top left (what floats on the view keeps clear) */
+  screenExtent?(): { x0: number; y0: number; x1: number; y1: number } | null;
   /**
    * What it draws with now and then (handles appear when a part is picked), to be built by the card while the view
    * rests: drawn first when wanted, each new shader held that picture up 30 to 40 ms on dan's PC (ShaderGate)
@@ -4262,6 +4264,16 @@ export class SceneController {
     const front = v.clone().sub(this.camera.position).dot(this.camera.getWorldDirection(new THREE.Vector3())) > 0;
     v.project(this.camera);
     return { x: ((v.x + 1) / 2) * this.sizeSeen.w, y: ((1 - v.y) / 2) * this.sizeSeen.h, front };
+  }
+
+  /** Where the overlays' handles show, as a box in CSS pixels from the view's top left; null when none do. */
+  handlesBox(): { x0: number; y0: number; x1: number; y1: number } | null {
+    let box: { x0: number; y0: number; x1: number; y1: number } | null = null;
+    for (const o of this.overlays) {
+      const b = o.screenExtent?.();
+      if (b) box = box ? { x0: Math.min(box.x0, b.x0), y0: Math.min(box.y0, b.y0), x1: Math.max(box.x1, b.x1), y1: Math.max(box.y1, b.y1) } : b;
+    }
+    return box;
   }
 
   /**

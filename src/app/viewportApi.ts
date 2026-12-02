@@ -133,6 +133,8 @@ export interface ViewportApi {
   onRendered(fn: () => void): () => void;
   /** where parts show in the 3D view, as a box in CSS px from its top left; null when none of them shows */
   screenBox(ids: string[]): { x0: number; y0: number; x1: number; y1: number } | null;
+  /** where the handles on the view show (a picked part's gizmo and sizes, a tool's), the same way; null when none do */
+  handlesBox(): { x0: number; y0: number; x1: number; y1: number } | null;
   /** the keyboard's moves: turn as a drag would (degrees), slide by shares of the view's height, zoom by wheel notches (in is positive) */
   turnBy(yawDeg: number, pitchDeg: number): void;
   slideBy(fx: number, fy: number): void;

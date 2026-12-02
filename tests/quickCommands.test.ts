@@ -189,6 +189,9 @@ describe("applying commands to the source", () => {
     expect(r.src).toContain("cut hole(M3, through: true, at: (5, -5, 23), dir: -Z)");
     const blind = run("hole 4 6 deep", { target: "plate", spot: { local: [20, 2, 5], normal: [1, 0, 0] } });
     expect(blind.src).toContain("cut hole(4, depth: 6, at: (20, 2, 5), dir: -X)");
+    // placed by its distances from the face's edges (a hole's dot slid): where it was put, to the hundredth
+    const placed = run("hole M3", { target: "lid", spot: { local: [5.234, -4.8, 23], normal: [0, 0, 1], exact: true } });
+    expect(placed.src).toContain("cut hole(M3, through: true, at: (5.23, -4.8, 23), dir: -Z)");
   });
 
   it("adds a shape to the part pointed at, or as a new part", () => {

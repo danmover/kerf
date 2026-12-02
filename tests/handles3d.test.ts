@@ -6,7 +6,7 @@ import * as THREE from "three";
 import { axisParam, evalTyped, mmPerPx, planePoint, rayRing, raySegment, ringAngle, snapAngle, snapValue, stepFor, ticksAlong, turnCommand, typedKey, wrapAngle, basisOf } from "../src/app/handleMath";
 import { evaluate } from "../src/lang/evaluator";
 import { applyQuick, type QuickCommand } from "../src/core/quickCommands";
-import { catchesAlong, levelsAlong, nearestParts, type DragPart } from "../src/ui/viewport/dragSnaps";
+import { catchesAlong, gapFinder, levelsAlong, lineUpsOf, nearestParts, type DragPart } from "../src/ui/viewport/dragSnaps";
 import { ClashWatch, clashReady } from "../src/ui/viewport/dragClash";
 import type { MeshData } from "../src/kernel/build";
 
@@ -60,6 +60,9 @@ describe("handle arithmetic", () => {
     expect(snapValue(12.3, 5, "step", [c], 0.5).caught).toBeNull();
     // Shift and Ctrl drags pass catches by
     expect(snapValue(12.3, 5, "fine", [c], 1).caught).toBeNull();
+    // steps counted from somewhere else (a part a move nears, 2.4 on): 12.4 and 11.9, not 10 and 12
+    expect(snapValue(12, 5, "step", [], 0, 2.4).value).toBe(12.4);
+    expect(snapValue(12, 5, "fine", [], 0, 2.4).value).toBe(11.9);
     expect(snapAngle(37, "step")).toBe(30);
     expect(snapAngle(37.4, "fine")).toBe(37);
     expect(snapAngle(37.04, "free")).toBe(37);
@@ -173,8 +176,9 @@ describe("what a drag catches on", () => {
     const b = part("B", boxData(10, 10, 10, 2.5), [0, 0, 20]);
     const out = catchesAlong([a], [b], Z);
     const at = (v: number) => out.filter((c) => Math.abs(c.value - v) < 1e-6).map((c) => c.what);
-    // A's top on B's bottom: resting on it
-    expect(at(10).some((w) => /^(face|side) level with B's (face|side)$/.test(w))).toBe(true);
+    // A's top on B's bottom: said by the ways they face, the faces before the boxes' sides
+    expect(at(10)).toEqual(["top level with B's bottom"]);
+    expect(at(20)).toContain("top level with B's top");
     expect(at(20)).toContain("middle level with B's middle");
     expect(at(20)).toContain("rim level with B's Ø5.0 rim");
     expect(at(30).length).toBeGreaterThan(0);
@@ -189,10 +193,47 @@ describe("what a drag catches on", () => {
     const out = levelsAlong(new THREE.Vector3(0, 0, 5), [a, b], Z);
     const at = (v: number) => out.filter((c) => Math.abs(c.value - v) < 1e-6).map((c) => c.what);
     // B's top is at 9, A's own bottom (and B's) at -5
-    expect(at(4)).toEqual(["level with B's face"]);
-    expect(at(-10)).toEqual(["level with A's face", "level with B's face"]);
+    expect(at(4)).toEqual(["level with B's top"]);
+    expect(at(-10)).toEqual(["level with A's bottom", "level with B's bottom"]);
     // where it is now is not a catch
     expect(at(0)).toEqual([]);
+  });
+
+  it("lines a hole up with the rims of its own part and of the parts round, and with their middles", () => {
+    const a = part("A", boxData(10, 10, 10, 2.5), [0, 0, 0]);
+    const b = part("B", boxData(10, 10, 10, 2.5), [30, 0, 20]);
+    const out = lineUpsOf(a, [b]);
+    const rims = out.filter((x) => x.r > 0);
+    expect(rims.map((x) => x.what)).toEqual(["A's Ø5.0 rim", "B's Ø5.0 rim"]);
+    // where B's rim is in the world, and the way it faces
+    expect(rims[1].c.x).toBeCloseTo(30, 6);
+    expect(Math.abs(rims[1].n!.z)).toBeCloseTo(1, 6);
+    // B's middle, any way; not A's own (its face's middle stands for it)
+    expect(out.filter((x) => x.r === 0).map((x) => [x.what, ...x.c.toArray()])).toEqual([["B's middle", 30, 0, 20]]);
+  });
+
+  it("tells the gap to the nearest part in line along the way a part moves, between flat faces", () => {
+    const a = part("A", boxData(10, 10, 10), [0, 0, 0]);
+    const b = part("B", boxData(10, 10, 10), [30, 2, 0]);
+    const c = part("C", boxData(10, 10, 10), [0, 40, 0]);
+    const gap = gapFinder([a], [b, c]);
+    const g = gap(0, new THREE.Vector3(0, 0, 0))!;
+    expect(g.gap).toBeCloseTo(20, 9);
+    expect(g.label).toBe("B");
+    // its ends: on A's side and B's, in the middle of where they overlap across
+    expect(g.a.toArray()).toEqual([5, 1, 0]);
+    expect(g.b.toArray()).toEqual([25, 1, 0]);
+    expect(g.side).toBe(1);
+    // moved 5 along X, it is 15 from B; along Y, 30 from C; moved past B, in it, none
+    expect(gap(0, new THREE.Vector3(5, 0, 0))!.gap).toBeCloseTo(15, 9);
+    expect(gap(1, new THREE.Vector3(0, 0, 0))).toMatchObject({ gap: 30, label: "C", side: 1 });
+    // A beyond B, it lies the other way
+    expect(gapFinder([b], [a])(0, new THREE.Vector3())).toMatchObject({ gap: 20, label: "A", side: -1 });
+    expect(gap(0, new THREE.Vector3(22, 0, 0))).toBeNull();
+    // nothing in line along Z
+    expect(gap(2, new THREE.Vector3(0, 0, 0))).toBeNull();
+    // a part whose box's side is not a face of it (nothing known of its faces) gives none
+    expect(gapFinder([a], [{ mesh: b.mesh, label: "Ball" }])(0, new THREE.Vector3())).toBeNull();
   });
 
   it("looks at the nearest parts first", () => {

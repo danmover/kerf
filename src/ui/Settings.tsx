@@ -29,6 +29,7 @@ import { onStall, stallReport, stallSummary, STALL_MS } from "../app/stalls";
 import { noteLinkInfo, refusedLast, useLink } from "../app/claudeCodeLink";
 import { desktop, graphicsCard, isSoftwareRenderer, showMaterial, type ClaudeCodeInfo, type ClaudeCodeReport, type DesktopInfo, type GraphicsBackend } from "../app/desktop";
 import { MOUSE_SCHEMES, MOUSE_SCHEME_IDS, type MouseScheme } from "../app/mouse";
+import { DRAG_STEPS, TURN_STEPS } from "../app/dragSteps";
 import type { TouchpadMode } from "../app/trackpad";
 import { spaceMouseSupported, type CapPrefs } from "../app/spaceMouse";
 import { pickSpaceMouse, useSpaceMouse } from "./viewport/spaceMouseLink";
@@ -775,6 +776,12 @@ function AppSettings() {
           <Segmented id="touchpad" value={s.touchpad} options={TOUCHPADS.map((t) => ({ value: t.value, label: t.label }))} onChange={(v) => updateSettings({ touchpad: v })} />
         </Row>
         <SpaceMouseSettings />
+        <Row t="Drag steps" d={s.dragStep ? `A drag of a handle moves ${s.dragStep} mm at a time, from where it started (a hole, from its face's edges). Shift steps a tenth as far, Ctrl moves freely, and [ and ] change the step while you drag.` : "A drag of a handle moves in steps that suit the zoom: finer as you come closer. Shift steps a tenth as far, Ctrl moves freely, and [ and ] pick a fixed step while you drag."}>
+          <Segmented id="drag-step" value={String(s.dragStep)} options={[{ value: "0", label: "By zoom" }, ...DRAG_STEPS.map((x) => ({ value: String(x), label: x === DRAG_STEPS[DRAG_STEPS.length - 1] ? `${x} mm` : String(x) }))]} onChange={(v) => updateSettings({ dragStep: Number(v) })} />
+        </Row>
+        <Row t="Turn steps" d={`A turn by a handle's ring goes ${s.turnStep}° at a time. Shift turns by single degrees (tenths with 1° steps), Ctrl turns freely, and [ and ] change the step while you turn.`}>
+          <Segmented id="turn-step" value={String(s.turnStep)} options={TURN_STEPS.map((x) => ({ value: String(x), label: `${x}°` }))} onChange={(v) => updateSettings({ turnStep: Number(v) })} />
+        </Row>
         <Row t="Toolbar beside the selection" d="A small bar over what you select in the 3D view, with only what applies to it: ask Claude, zoom, show only, hide, move, mirror or copy, pattern, material and lock. It steps aside while the view moves.">
           <Toggle on={s.selectionBar} onChange={(v) => updateSettings({ selectionBar: v })} label="Toolbar beside the selection" />
         </Row>

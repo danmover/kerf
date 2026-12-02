@@ -465,6 +465,33 @@ export function faceAt(d: MeshData, start: number): FaceFact | null {
   return null;
 }
 
+/**
+ * The flat face facing `normal` that a point lies on (all in the mesh's frame): of those whose plane is within `tol`
+ * of it, the one whose triangles come nearest, if any comes within `tol`.
+ */
+export function flatFaceAt(d: MeshData, p: THREE.Vector3, normal: THREE.Vector3, tol = 0.5): FaceFact | null {
+  const F = d.faceGroups;
+  if (!F) return null;
+  const n = normal.clone().normalize();
+  const t = new THREE.Triangle();
+  const q = new THREE.Vector3();
+  let best: FaceFact | null = null;
+  let near = tol * tol;
+  for (let g = 0; g * 3 + 2 < F.length; g++) {
+    const f = faceFact(d, g);
+    if (!f || !f.flat || f.normal.dot(n) < 0.999 || Math.abs(q.copy(p).sub(f.inside).dot(f.normal)) > tol) continue;
+    for (let i = f.start; i + 2 < f.start + f.count; i += 3) {
+      const d2 = setTri(d, i, t).closestPointToPoint(p, q).distanceToSquared(p);
+      if (d2 < near) {
+        near = d2;
+        best = f;
+      }
+    }
+    if (best === f && near < 1e-10) break;
+  }
+  return best;
+}
+
 /** A face's outline: the sides of its triangles that no other of its triangles shares, as pairs of points. */
 export function faceOutline(d: MeshData, index: number): Float32Array {
   const f = factsOf(d);

@@ -7,9 +7,10 @@
 //
 // Moving and turning show the parts where they go without building the model again (the view poses them), so a drag
 // runs at the screen's rate; letting go writes one undoable edit and the model is built once. While dragging, a faint
-// copy stays where the parts were, the drag snaps to steps that suit the zoom and catches on the faces, middles and
-// hole rims of the parts round them (Shift: finer steps; Ctrl: none), digits typed set the value exactly (Tab goes on
-// to the next axis, Enter finishes), Esc puts everything back, and parts that would run into others show it in red.
+// copy stays where the parts were, the drag snaps to steps that suit the zoom (or the step set: Settings, or [ and ]
+// while dragging) and catches on the faces, middles and hole rims of the parts round them (Shift: finer steps; Ctrl:
+// none), digits typed set the value exactly (Tab goes on to the next axis, Enter finishes), Esc puts everything back,
+// and parts that would run into others show it in red.
 // Clicking an arrow or a ring without dragging asks for the value. H turns the handles off and on.
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -27,18 +28,19 @@ import { toast, useUi } from "../../app/ui";
 import { isCommand } from "../../app/shortcuts";
 import { usePicks } from "../../app/picks";
 import { fmtNum } from "../../lang/values";
-import { AXIS_COLOR, PIVOT_COLOR, SIZE_COLOR, axisParam, basisOf, evalTyped, planePoint, ringAngle, snapAngle, snapModeOf, snapValue, stepFor, turnCommand, typedKey, wrapAngle, type Catch, type SnapMode } from "../../app/handleMath";
+import { AXIS_COLOR, LAYOUT, PIVOT_COLOR, SIZE_COLOR, axisParam, basisOf, evalTyped, planePoint, ringAngle, snapAngle, snapModeOf, snapValue, turnCommand, typedKey, wrapAngle, type Catch, type SnapMode } from "../../app/handleMath";
 import { useModelTool } from "../../app/modelTool";
 import { useSketch } from "../sketch/session";
 import { useMarkup } from "../Markup";
 import { meshData, partMeshes, snapAt, useMeasure } from "./MeasureTool";
 import { isTyping, type PickHost } from "./PickLayer";
 import { HandleOverlay, type Anchor, type HandleSpec } from "./handleOverlay";
-import { catchesAlong, nearestParts, type DragPart } from "./dragSnaps";
+import { catchesAlong, gapFinder, nearestParts, type DragPart, type Gap } from "./dragSnaps";
 import { ClashWatch } from "./dragClash";
 import { useDragPose } from "./DragLayer";
 import type { SceneOverlay } from "./scene";
 import { borderSize, cssSize } from "./cssSize";
+import { startStep, stepWords, steppedBy, turnStepNow, turnSteppedBy } from "./stepKeys";
 
 /** What the handles need of the 3D view. */
 export interface HandleScene {
@@ -100,6 +102,8 @@ interface AxisDrag extends Common {
   /** what the drag catches on along X, Y or Z (found when first wanted) */
   catches: (axis: number) => Catch[];
   caught: Catch | null;
+  /** the gap along X, Y or Z to the nearest part in line, with the parts moved by an offset */
+  gap: (axis: number, by: THREE.Vector3) => Gap | null;
 }
 interface PlaneDrag extends Common {
   kind: "plane";
@@ -400,6 +404,17 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
           place: () => {
             if (!roomy()) return null;
             const { A, D } = worldArrow(one, hd, eye());
+            // clear of the arrow of the gizmo's that points the same way along the same line (a box's height arrow
+            // stands on its top face, on the line of the Z arrow from its middle): past that arrow's tip, so either
+            // can be taken hold of
+            const c = targets.length ? centre() : null;
+            if (c && AXIS_V.some((a) => a.dot(D) > 0.9999)) {
+              const k = o.pxAt(c);
+              const along = A.clone().sub(c).dot(D);
+              const off = A.clone().sub(c).addScaledVector(D, -along).length();
+              const past = (LAYOUT.arrowTip + 8) * k;
+              if (off < (LAYOUT.headRadius + LAYOUT.reach) * k && along < past && along + LAYOUT.sizeLength * k > (LAYOUT.arrowFrom - LAYOUT.reach) * k) A.addScaledVector(D, past - along);
+            }
             return { at: A, dir: D };
           },
         });
@@ -559,7 +574,7 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
         }
         const { A, D } = worldArrow(mesh, bh, eye());
         const s0 = axisParam(ray, A, D) ?? 0;
-        return { ...c, kind: "size", key, base, handle: bh, write: bh.write, A, D, s0, step: stepFor(o.pxAt(A)), last: bh.value };
+        return { ...c, kind: "size", key, base, handle: bh, write: bh.write, A, D, s0, step: startStep(o.pxAt(A)), last: bh.value };
       }
       if (id === "pivot") return { ...c, kind: "pivot", to: null, at: new THREE.Vector3() };
       if (id.startsWith("move:") || id.startsWith("slide:")) {
@@ -568,14 +583,17 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
         if (typeof mv === "string") return mv;
         moving.current = mv;
         const A = middleOf(mv.targets.map((t) => t.mesh));
-        const step = stepFor(o.pxAt(A));
+        const step = startStep(o.pxAt(A));
         const { moved, others } = dragParts(mv.targets);
         const found: Catch[][] = [];
         const catches = (i: number) => (found[i] ??= catchesAlong(moved, others, AXIS_V[i]));
         if (id.startsWith("move:")) {
           const axis = Number(id.slice(5));
           const D = AXIS_V[axis].clone();
-          return { ...c, kind: "axis", axis, D, A, s0: axisParam(ray, A, D) ?? 0, step, fixed: [0, 0, 0], value: 0, catches, caught: null };
+          // (the parts' boxes are taken as they stand at the first try, before the drag poses them)
+          let gaps: ReturnType<typeof gapFinder> | null = null;
+          const gap = (i: number, by: THREE.Vector3) => (gaps ??= gapFinder(moved, others))(i, by);
+          return { ...c, kind: "axis", axis, D, A, s0: axisParam(ray, A, D) ?? 0, step, fixed: [0, 0, 0], value: 0, catches, caught: null, gap };
         }
         const n = Number(id.slice(6));
         const axes: [number, number] = [(n + 1) % 3, (n + 2) % 3];
@@ -620,7 +638,7 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
         const val = typed ?? (s === null ? d.last : draggedValue(d.handle, d.handle.value, s - d.s0, mode === "fine" ? d.step / 10 : mode === "free" ? 0.01 : d.step));
         if (val === d.last && !d.typed) return;
         d.last = val;
-        say(`${d.handle.label} ${fmtNum(val, 2)}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
+        say(`${d.handle.label} ${fmtNum(val, 2)}${stepWords(false)}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
         schedule(d.write(d.base, val), L().parts[0]?.label ?? "");
         return;
       }
@@ -651,15 +669,26 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
         let caught: Catch | null = null;
         if (typed !== null) d.value = typed;
         else if (s !== null) {
-          const r = snapValue(s - d.s0 + d.fixed[d.axis], d.step, mode, d.catches(d.axis), 8 * k);
+          const raw = s - d.s0 + d.fixed[d.axis];
+          // its steps count from the nearer of where it began and the part it nears in line, so that once it is
+          // nearer that part the gap comes out in whole steps (as a hole's distances count from its face's nearer edge)
+          const near = mode === "free" ? null : d.gap(d.axis, new THREE.Vector3(...d.fixed).setComponent(d.axis, raw));
+          const r = snapValue(raw, d.step, mode, d.catches(d.axis), 8 * k, near && near.gap < Math.abs(raw) ? raw + near.side * near.gap : 0);
           d.value = r.value;
           caught = r.caught;
         }
         if (caught && caught !== d.caught && caught.at) o.flash(new THREE.Vector3(...caught.at));
         d.caught = caught;
         o.showAxis(d.A, d.D, d.value, d.step, AXIS_COLOR[d.axis]);
+        // how far it is from the nearest part in line along the way it moves, with a dimension line across the gap
+        // from that part (its ticks every step from there)
+        const g = d.gap(d.axis, new THREE.Vector3(...d.fixed).setComponent(d.axis, d.value));
+        o.showDims(g && g.gap > 0.005 ? [[g.b, g.a]] : null, d.step);
+        // (touching it, that is said rather than the faces caught level: on the plate, not bottom level with its top)
+        const touching = !!g && g.gap <= 0.005;
+        const gapWords = !g ? "" : touching ? ` · ${d.axis !== 2 ? "against" : g.side < 0 ? "on" : "under"} ${g.label}` : ` · ${fmtNum(g.gap, 2)} mm from ${g.label}`;
         const others = d.fixed.map((v, i) => (i !== d.axis && v ? ` ${AXES[i]} ${signed(v)}` : "")).join("");
-        say(`${AXES[d.axis]} ${signed(d.value)} mm${others}${caught ? ` · ${caught.what}` : ""}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
+        say(`${AXES[d.axis]} ${signed(d.value)} mm${others}${caught && !touching ? ` · ${caught.what}` : ""}${gapWords}${stepWords(false)}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
         pose(d);
         return;
       }
@@ -681,7 +710,7 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
         }
         if (caught && caught !== d.caught && caught.at) o.flash(new THREE.Vector3(...caught.at));
         d.caught = caught;
-        say(`${AXES[d.axes[0]]} ${signed(d.vals[0])}  ${AXES[d.axes[1]]} ${signed(d.vals[1])} mm${caught ? ` · ${caught.what}` : ""}${d.typed ? `  ⌨ ${AXES[d.axes[d.which]]} ${d.typed}` : ""}`);
+        say(`${AXES[d.axes[0]]} ${signed(d.vals[0])}  ${AXES[d.axes[1]]} ${signed(d.vals[1])} mm${caught ? ` · ${caught.what}` : ""}${stepWords(false)}${d.typed ? `  ⌨ ${AXES[d.axes[d.which]]} ${d.typed}` : ""}`);
         pose(d);
         return;
       }
@@ -690,12 +719,12 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
       if (a !== null && d.prev !== null) d.total += wrapAngle(a - d.prev);
       else d.total = ((x - d.x0) * d.tangent.x + (y - d.y0) * d.tangent.y) / d.tangent.per;
       if (a !== null) d.prev = a;
-      const deg = typed ?? snapAngle(THREE.MathUtils.radToDeg(d.total), mode);
+      const deg = typed ?? snapAngle(THREE.MathUtils.radToDeg(d.total), mode, turnStepNow());
       d.deg = deg;
       const from = d.prev !== null ? d.prev - d.total : 0;
       o.showArc(d.P, d.W, d.u, d.v, from, from + THREE.MathUtils.degToRad(deg), d.axis < 0 ? PIVOT_COLOR : AXIS_COLOR[d.axis]);
       const about = d.axis < 0 ? (piv()?.what ?? "the axis picked") : AXES[d.axis];
-      say(`${signed(deg, 1)}° about ${about}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
+      say(`${signed(deg, 1)}° about ${about}${stepWords(true)}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
       pose(d);
     };
 
@@ -882,6 +911,16 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
         if (d.moved) update(d, d.x, d.y, mode);
         return;
       }
+      // [ and ] make the steps finer or coarser, kept for the drags after (Settings → Mouse and keys)
+      const stepped = d.kind === "pivot" ? null : d.kind === "turn" ? turnSteppedBy(e.key) : steppedBy(e.key, d.step);
+      if (stepped !== null && d.kind !== "pivot") {
+        e.stopPropagation();
+        e.preventDefault();
+        if (d.kind !== "turn") d.step = stepped;
+        // (a size's value is built again only when it changes: its pill says the new steps now)
+        if (d.kind === "size") return say(`${d.handle.label} ${fmtNum(d.last, 2)}${stepWords(false)}${d.typed ? `  ⌨ ${d.typed}` : ""}`);
+        return update(d, d.x, d.y, mode);
+      }
       if (e.key === "Tab") {
         e.stopPropagation();
         e.preventDefault();
@@ -1056,7 +1095,7 @@ export function LivePill({ text, overlay }: { text: string; overlay: HandleOverl
         const H = view.h;
         const own = borderSize(el);
         const w = own.w / 2 + 8;
-        const x = W > 2 * w ? Math.min(Math.max(c.x, w), W - w) : c.x;
+        const x = W >= 2 * w ? Math.min(Math.max(c.x, w), W - w) : c.x;
         const y = H ? Math.min(Math.max(c.y, own.h * 1.4 + 8), H - 8) : c.y;
         el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -140%)`;
         el.style.visibility = "visible";
