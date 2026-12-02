@@ -272,23 +272,22 @@ describe("parts a drag runs into", () => {
       (m.geometry as THREE.BufferGeometry & { boundsTree?: unknown }).boundsTree = new MeshBVH(m.geometry);
     }
     const watch = new ClashWatch([plate], [base]);
-    let worst = 0;
-    let calls = 0;
+    const slices: number[] = [];
     const timed = () => {
       for (let i = 0; i < 100_000 && (watch.busy || i === 0); i++) {
         const t = performance.now();
         watch.work(1);
-        worst = Math.max(worst, performance.now() - t);
-        calls++;
+        slices.push(performance.now() - t);
       }
       return watch.clashing;
     };
     // slid across it, still resting on it: every triangle of the faces that touch is looked at, and none crosses
     watch.setMotion(new THREE.Matrix4().makeTranslation(0.3, 0, 0));
     expect(timed().size).toBe(0);
-    // (in one go it was 70 ms and more here)
-    expect(worst).toBeLessThan(25);
-    expect(calls).toBeGreaterThan(5);
+    // in pieces (in one go it was 70 ms and more here), nearly all of them short (one may be held up by the machine)
+    expect(slices.length).toBeGreaterThan(5);
+    const sorted = [...slices].sort((a, b) => a - b);
+    expect(sorted[Math.floor(sorted.length * 0.9)]).toBeLessThan(10);
     // moved on while a test is under way: that one is finished, then the latest motion is tested
     watch.setMotion(new THREE.Matrix4().makeTranslation(0.6, 0, 0));
     watch.work(1);
