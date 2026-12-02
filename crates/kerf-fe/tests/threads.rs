@@ -91,8 +91,13 @@ fn solve(h: &mut Hierarchy, f: &[f64]) -> Pcg {
     s
 }
 
+/// The pool is the process's, and the tests run at once: each takes its turn with it (else one would set the threads
+/// while the other builds a hierarchy for its own count).
+static POOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn the_same_numbers_on_any_number_of_threads() {
+    let _turn = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let m = bracket();
     assert_eq!(set_threads(1), 1);
     let mut h1 = hierarchy(&m);
@@ -155,6 +160,7 @@ fn bits(v: &[f64]) -> Vec<u64> {
 
 #[test]
 fn stresses_the_same_on_any_number_of_threads() {
+    let _turn = POOL.lock().unwrap_or_else(|e| e.into_inner());
     use kerf_fe::stress::{recover, Cells, Nodal, Setup, StressMats};
     let m = bracket();
     set_threads(1);

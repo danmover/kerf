@@ -589,11 +589,19 @@ function estimateLambda(L: Level): number {
   for (let it = 0; it < 10; it++) {
     applyKV(L, x, z);
     jacobi(L, z, null, y, false, 1);
+    // by blocks, as the core sums them on its threads (see pcg)
     let nx = 0,
       ny = 0;
-    for (let i = 0; i < x.length; i++) {
-      nx += x[i] * x[i];
-      ny += y[i] * y[i];
+    for (let k = 0; k < x.length; k += BLOCK) {
+      let bx = 0,
+        by = 0;
+      const e = Math.min(x.length, k + BLOCK);
+      for (let i = k; i < e; i++) {
+        bx += x[i] * x[i];
+        by += y[i] * y[i];
+      }
+      nx += bx;
+      ny += by;
     }
     if (ny === 0 || nx === 0) return 1;
     lam = Math.sqrt(ny / nx);

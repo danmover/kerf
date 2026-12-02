@@ -4,8 +4,8 @@
 //! Real), taking the residual rounded to f32 and giving back its answer widened.
 
 use crate::band::BandCholesky;
-use crate::grid::{apply_k, cheb_step, coarsen, compute_diag, estimate_lambda, product, prolong_add, restrict, runs_in, zero_gaps, Level};
-use crate::pool::{self, Out};
+use crate::grid::{apply_k, block_sums, cheb_step, coarsen, compute_diag, estimate_lambda, product, prolong_add, restrict, zero_gaps, Level};
+use crate::pool::Out;
 
 pub struct Hierarchy {
     pub levels: Vec<Level>,
@@ -198,43 +198,6 @@ fn widened(h: &mut Hierarchy, r: &[f64], out: &mut [f64]) {
     });
     l.r = r32;
     l.x = x32;
-}
-
-/// The conjugate gradients' sums over the dofs are taken by blocks of this many: each block's sum from 0, in order,
-/// then the blocks' sums in order. The pool's threads each take some blocks, and every sum comes out the same however
-/// many there are (solver.ts sums by the same blocks).
-pub const BLOCK: usize = 1 << 13;
-
-/// The sums f gives over the dofs in use, by blocks (BLOCK): f(a, b, sums) adds the terms of dofs a..b, all in one
-/// block, to that block's sums. On the pool's threads where the level is split for them, each taking whole blocks.
-fn block_sums(l: &Level, part: &mut Vec<[f64; 2]>, f: &(dyn Fn(usize, usize, &mut [f64; 2]) + Sync)) -> [f64; 2] {
-    let n = l.dofs();
-    let nb = n.div_ceil(BLOCK);
-    part.clear();
-    part.resize(nb, [0.0; 2]);
-    let pieces = l.pieces_now();
-    let edge = |p: usize| if p == 0 { 0 } else if p >= pieces { nb } else { l.piece(p, pieces).0 / BLOCK };
-    let po = Out(part.as_mut_ptr());
-    let work = |p: usize| {
-        for k in edge(p)..edge(p + 1) {
-            // SAFETY: k < nb = part.len(), and only this piece takes block k
-            let sums = unsafe { &mut *po.at().add(k) };
-            for (a, b) in runs_in(&l.runs, k * BLOCK, ((k + 1) * BLOCK).min(n)) {
-                f(a, b, sums);
-            }
-        }
-    };
-    if pieces > 1 {
-        pool::each(pieces, &work);
-    } else {
-        work(0);
-    }
-    let mut s = [0.0; 2];
-    for b in part.iter() {
-        s[0] += b[0];
-        s[1] += b[1];
-    }
-    s
 }
 
 /// Preconditioned conjugate gradients on the fine level, an iteration at a time. f must be zero on dofs not free.

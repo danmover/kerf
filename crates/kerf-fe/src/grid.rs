@@ -909,6 +909,43 @@ pub fn cheb_step<T: Real>(l: &Level, r: &[T], t: Option<&[T]>, d: &mut [T], x: &
     }
 }
 
+/// Sums over the dofs (the conjugate gradients', the damping estimate's) are taken by blocks of this many: each block's
+/// sum from 0, in order, then the blocks' sums in order. The pool's threads each take some blocks, and every sum comes
+/// out the same however many there are (solver.ts sums by the same blocks).
+pub const BLOCK: usize = 1 << 13;
+
+/// The sums f gives over the dofs in use, by blocks (BLOCK): f(a, b, sums) adds the terms of dofs a..b, all in one
+/// block, to that block's sums. On the pool's threads where the level is split for them, each taking whole blocks.
+pub fn block_sums(l: &Level, part: &mut Vec<[f64; 2]>, f: &(dyn Fn(usize, usize, &mut [f64; 2]) + Sync)) -> [f64; 2] {
+    let n = l.dofs();
+    let nb = n.div_ceil(BLOCK);
+    part.clear();
+    part.resize(nb, [0.0; 2]);
+    let pieces = l.pieces_now();
+    let edge = |p: usize| if p == 0 { 0 } else if p >= pieces { nb } else { l.piece(p, pieces).0 / BLOCK };
+    let po = Out(part.as_mut_ptr());
+    let work = |p: usize| {
+        for k in edge(p)..edge(p + 1) {
+            // SAFETY: k < nb = part.len(), and only this piece takes block k
+            let sums = unsafe { &mut *po.at().add(k) };
+            for (a, b) in runs_in(&l.runs, k * BLOCK, ((k + 1) * BLOCK).min(n)) {
+                f(a, b, sums);
+            }
+        }
+    };
+    if pieces > 1 {
+        pool::each(pieces, &work);
+    } else {
+        work(0);
+    }
+    let mut s = [0.0; 2];
+    for b in part.iter() {
+        s[0] += b[0];
+        s[1] += b[1];
+    }
+    s
+}
+
 /// Largest eigenvalue of D⁻¹K by power iteration, for the smoother's interval (from the same pseudo-random start
 /// as the TypeScript: its seed is worked in doubles, then cut to 31 bits), on the level's single-precision vectors
 /// with its sums in f64.
@@ -924,30 +961,32 @@ pub fn estimate_lambda(l: &mut Level) -> f64 {
     }
     let mut lam = 1.0;
     let mut out = None;
+    let mut part = Vec::new();
     for _ in 0..10 {
         product(l, &x, &mut z, true);
         jacobi(l, &z, None, &mut y, false, 1.0);
-        let mut nx = 0.0;
-        let mut ny = 0.0;
-        // (the dofs not in use add nothing: 0 in every vector)
-        for r in &l.runs {
-            for i in r[0]..r[1] {
-                let (a, b) = (x[i] as f64, y[i] as f64);
-                nx += a * a;
-                ny += b * b;
+        // (by blocks, on the threads; the dofs not in use add nothing: 0 in every vector)
+        let (xs, ys) = (&x, &y);
+        let [nx, ny] = block_sums(l, &mut part, &|a, b, s| {
+            for i in a..b {
+                let (p, q) = (xs[i] as f64, ys[i] as f64);
+                s[0] += p * p;
+                s[1] += q * q;
             }
-        }
+        });
         if ny == 0.0 || nx == 0.0 {
             out = Some(1.0);
             break;
         }
         lam = (ny / nx).sqrt();
         let inv = 1.0 / ny.sqrt();
-        for r in &l.runs {
-            for i in r[0]..r[1] {
-                x[i] = (y[i] as f64 * inv) as f32;
+        let xo = Out(x.as_mut_ptr());
+        l.each_run(&|a, b| {
+            for i in a..b {
+                // SAFETY: i is a dof of this level (inside x), and only this run writes it
+                unsafe { *xo.at().add(i) = (y[i] as f64 * inv) as f32 };
             }
-        }
+        });
     }
     l.r = x;
     l.t = y;
