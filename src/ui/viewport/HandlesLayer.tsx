@@ -158,6 +158,8 @@ interface Moving {
   base: string;
   model: Model;
   clash: ClashWatch;
+  /** the motion they were last shown with */
+  shown?: THREE.Matrix4;
 }
 
 /** A size handle's arrow in the world: on whichever side faces the viewer when it grows both ways. */
@@ -487,6 +489,9 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
       const mv = moving.current;
       if (!mv) return;
       const M = motionOf(d);
+      // the same motion again (the pointer moved less than a step): nothing to show or test anew
+      if (mv.shown?.equals(M)) return;
+      mv.shown = M;
       scene.setPose(new Map(mv.targets.map((t) => [t.part.id, M])));
       mv.clash.setMotion(M);
       kickClash();

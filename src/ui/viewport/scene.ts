@@ -36,6 +36,7 @@ import { ChangeDepth } from "./render/changeDepth";
 import { readPixelsLater } from "./render/readback";
 import { ContactShadow } from "./render/contactShadow";
 import { SkyMap } from "./render/skyMap";
+import { StillShadows, type ShadowPass } from "./render/stillShadows";
 import { FloorMirror, Ground, mirrorPlane, shadowCatcher } from "./render/ground";
 import { StudioEnvironments, concentricDisc, dirFrom, fitShadowMap, halton, lampShapes, lampsPastBoxes, lightSteps, lightingPreset, lookPreset, panelDirection, setIrradianceMap, type LampShape, type LightingPreset } from "./render/studio";
 import { LOOK_DEFAULTS, luminance, type LookPrefs } from "../../app/lighting";
@@ -79,6 +80,12 @@ const SEE_KEY = "see";
 
 /** How long copies drawn together are kept ready once none of them is at rest, ms (a hover ends, an effect plays out) */
 const BATCH_KEEP_MS = 5000;
+/**
+ * The most parts a pose may move for each to draw itself while posed (plainKey): a part dragged by its handles, posed
+ * frame after frame, drawn with its copies had every part sorted into its copies again each frame, and the outlines
+ * and decorations drawn together dropped for as long as it moved (each lot's then drawn on its own).
+ */
+const POSED_ALONE = 24;
 /** an overlay's mesh with at least this many triangles gets a pick tree while the view rests (restAhead) */
 const OVERLAY_TREE_MIN = 200;
 /** how long a frame may spend putting solids and their rounded edges together (withBevel), ms */
@@ -436,6 +443,30 @@ export interface DisplayState {
 
 const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) => a === b || (a.size === b.size && [...a].every((x) => b.has(x)));
 
+/**
+ * Whether two poses put every part in the same place (setPose). A map or matrix handed on again may have been changed
+ * in place: that is a new pose.
+ */
+function samePose(a: Map<string, [number, number, number] | THREE.Matrix4>, b: Map<string, [number, number, number] | THREE.Matrix4>): boolean {
+  if (a === b || a.size !== b.size) return false;
+  for (const [id, x] of a) {
+    const y = b.get(id);
+    if (y === undefined || x === y) return false;
+    if (x instanceof THREE.Matrix4) {
+      if (!(y instanceof THREE.Matrix4) || !x.equals(y)) return false;
+    } else if (y instanceof THREE.Matrix4 || x[0] !== y[0] || x[1] !== y[1] || x[2] !== y[2]) return false;
+  }
+  return true;
+}
+
+/** Whether two poses (setPose) move the same parts. */
+function sameParts(a: Map<string, unknown> | null, b: Map<string, unknown> | null): boolean {
+  if (!a || !b) return a === b;
+  if (a.size !== b.size) return false;
+  for (const id of a.keys()) if (!b.has(id)) return false;
+  return true;
+}
+
 /** Two displays that differ in nothing but what is hovered. */
 function sameButHover(a: DisplayState, b: DisplayState): boolean {
   const flags = a.isolate === b.isolate && a.xray === b.xray && a.edges === b.edges && a.grid === b.grid && a.reduceMotion === b.reduceMotion;
@@ -660,6 +691,14 @@ export class SceneController {
    * since it last drew it, or the light moved. While only the camera moves, the maps are reused.
    */
   private shadowStamp = 0;
+  /**
+   * Counts every change to how the parts that are not posed cast shadows (they moved, came or went, showed or hid,
+   * a section moved): the lamps' maps of them kept while posed parts move are good while it stays (StillShadows).
+   */
+  private stillStamp = 0;
+  private still!: StillShadows;
+  /** the sample the scene is being drawn for (beforeSample) */
+  private sampleNow = 0;
   private groundMat: THREE.ShadowMaterial;
   /** each light's share of the light, for the shadow catcher (key first, then the casters) */
   private shadowWeights: { value: number[] };
@@ -910,6 +949,16 @@ export class SceneController {
     this.renderer.localClippingEnabled = true;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // while a few parts are dragged, the lamps' maps of the rest are kept and only the moving parts drawn into them
+    this.still = new StillShadows(this.renderer);
+    const shadows = this.renderer.shadowMap;
+    // (three.js's pass walks the scene it is given as any object: the moving parts' own root, see StillShadows)
+    const own = (shadows.render as unknown as ShadowPass).bind(shadows);
+    shadows.render = (lights, scene, camera) => {
+      const moving = scene === this.scene && camera === this.camera && shadows.enabled && (shadows.autoUpdate || shadows.needsUpdate) ? this.stillMoving() : null;
+      if (moving) this.still.render(own, lights, scene, camera, moving, this.stillStamp);
+      else own(lights, scene, camera);
+    };
     this.renderer.autoClear = false;
     // opaque draws with one shader together (render/batches.ts)
     this.renderer.setOpaqueSort(byShader);
@@ -1374,6 +1423,7 @@ export class SceneController {
   dispose() {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    this.still.dispose();
     clearTimeout(this.nap);
     clearTimeout(this.photoWarm);
     this.unwake?.();
@@ -1562,6 +1612,7 @@ export class SceneController {
   /** Before each accumulated sample: the key light where that sample has it, and the floor's contact shadow on the first sample when the model changed (or always, for a capture or film frame that posed the model its own way). */
   private beforeSample(i: number, fresh = false, cam: THREE.PerspectiveCamera = this.camera, heightPx = this.pipe.height) {
     this.walkFresh = false;
+    this.sampleNow = i;
     // the parts and the floor read this view's sky map (a second view side by side, or a material's ball, had theirs)
     this.sky.bind();
     // a capture or film frame poses the model its own way: every shadow is drawn again for it
@@ -1628,6 +1679,25 @@ export class SceneController {
     };
     this.scene.add(l, l.target);
     return l;
+  }
+
+  /**
+   * The posed parts' groups, while a few parts are posed, each drawn on its own, and this is a first sample of the
+   * live view (its lamps stand where a still map's were drawn from): the lamps' maps are then drawn as the kept map of
+   * the rest with these over it (StillShadows). Null: drawn whole.
+   */
+  private stillMoving(): THREE.Object3D[] | null {
+    const pose = this.pose;
+    if (!pose || pose.size > POSED_ALONE || this.sampleNow !== 0 || this.filming || this.ghosts.length || this.ropes) return null;
+    const out: THREE.Object3D[] = [];
+    for (const id of pose.keys()) {
+      const o = this.parts.get(id);
+      if (!o || o.removing || !o.group.visible) continue;
+      // drawn with its copies, it would be in their map
+      if (o.batched) return null;
+      out.push(o.group);
+    }
+    return out.length ? out : null;
   }
 
   /** Ask for each shadow map that is not of the model as it is now, from where its light now is. */
@@ -1980,6 +2050,7 @@ export class SceneController {
    * next change from them plays as usual, so a change that is kept lands with its transition.
    */
   setParts(parts: EvalPart[], meshes: Map<string, MeshEntry>, opts: { building?: boolean; quiet?: boolean } = {}) {
+    this.stillStamp++;
     this.lastMeshes = meshes;
     this.lookEpoch++;
     const want = new Set<string>();
@@ -2508,6 +2579,7 @@ export class SceneController {
   private readonly ropeI = new THREE.Matrix4();
 
   private disposePart(obj: PartObj) {
+    this.stillStamp++;
     if (obj.links) {
       obj.group.remove(obj.links.object);
       obj.links.dispose();
@@ -2616,6 +2688,7 @@ export class SceneController {
    */
   private plainKey(o: PartObj): string | null {
     if (o.removing || !o.group.visible || !o.mesh.visible) return null;
+    if (this.pose && this.pose.size <= POSED_ALONE && this.pose.has(o.part.id)) return null;
     if (o.reveal || o.arrive || o.dissolve || o.flash || o.change || o.pulse || o.ripple) return null;
     if (o.look.transmission > 0) return null;
     const see = o.opacity < 0.999 || o.opacityTarget < 0.999 ? o.opacityTarget : 0;
@@ -3215,6 +3288,7 @@ export class SceneController {
     if (sig !== obj.sig) {
       obj.sig = sig;
       this.changed = true;
+      this.stillStamp++;
     }
   }
 
@@ -3226,7 +3300,9 @@ export class SceneController {
     obj.mat.opacity = o;
     setSeeThrough(obj.mat, transparent);
     obj.mat.depthWrite = !transparent;
-    obj.mesh.castShadow = !transparent && !obj.removing && !obj.arrive;
+    const cast = !transparent && !obj.removing && !obj.arrive;
+    if (obj.mesh.castShadow !== cast) this.stillStamp++;
+    obj.mesh.castShadow = cast;
     // a see-through part's bands would show as lines over its faces
     if (obj.bevel) obj.bevel.visible = !transparent && !!this.geos.get(obj.geoKey)?.bevel;
     if (obj.decor) {
@@ -3426,8 +3502,16 @@ export class SceneController {
    */
   setPose(offsets: Map<string, [number, number, number] | THREE.Matrix4> | null) {
     if (!offsets && !this.pose) return;
+    // the same pose again (a drag's pointer moved less than its step): the picture goes on as it is
+    const same = !!offsets && !!this.pose && samePose(offsets, this.pose);
+    // parts posed now, or no longer, draw themselves or with their copies again (see plainKey), and the lamps' maps
+    // kept of the others are of other parts than move now
+    if (!sameParts(offsets, this.pose)) {
+      this.batchesDirty = true;
+      this.still.forget();
+    }
     this.pose = offsets;
-    this.changed = true;
+    if (!same) this.changed = true;
   }
 
   private fallen: Map<string, THREE.Matrix4> | null = null;
@@ -3506,6 +3590,7 @@ export class SceneController {
     obj.decor = { d, key, meshes, mats: [...mats] };
     this.batchesDirty = true;
     this.decorStamp++;
+    this.stillStamp++;
     // drawn as the part is from the first: see-through or solid, and cut as it is (one shader for each, see partShader.ts)
     this.applyOpacity(obj);
     this.updateClipping(obj);
@@ -3518,6 +3603,7 @@ export class SceneController {
     if (!dc) return;
     this.batchesDirty = true;
     this.decorStamp++;
+    this.stillStamp++;
     obj.group.remove(dc.d.object);
     dc.d.dispose();
     obj.decor = null;
@@ -3612,6 +3698,7 @@ export class SceneController {
   }
 
   private placeSection() {
+    this.stillStamp++;
     const { axis: ax, from, span } = this.sectionSpan();
     const c = from + span * this.sectionAnim.t;
     const n = new THREE.Vector3();
@@ -4556,6 +4643,7 @@ export class SceneController {
       }
       // settled where it is: passed over until something it is placed by changes
       obj.quiet = !moving && !faded && !fx && !obj.part.chain ? stamp : -1;
+      if ((moving || fx) && !this.pose?.has(obj.part.id)) this.stillStamp++;
     }
     if (moving) partsMoved = true;
     // (a fade alone starts the picture again each frame, the shadows as they are: see frame)
@@ -5613,6 +5701,7 @@ export class SceneController {
       obj.group.matrixWorldNeedsUpdate = true;
     }
     this.batchesDirty = true;
+    this.stillStamp++;
   }
 
   // ---------- films ----------
@@ -5782,6 +5871,7 @@ export class SceneController {
         o.group.matrixWorldNeedsUpdate = true;
       }
       this.batchesDirty = true;
+      this.stillStamp++;
       if (this.ropes) this.ropeLines();
       // the section plane
       if (s.section) {
