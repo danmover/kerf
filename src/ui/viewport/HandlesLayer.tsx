@@ -94,13 +94,31 @@ const placePill = (el: HTMLDivElement, p: Anchor | undefined) => {
  * gap between frames seen; 120 a second until one is seen): on dan's 240 Hz screen, a frame between a drag's moves
  * keeps to one refresh with the test's slice in it. A slice of 1.5 ms in every frame, whatever the frame held, put a
  * moved part's frames over 8.3 ms on the robot dog on dan's PC (one in twenty, round s44): it now waits for the
- * frames with room in them, which between a drag's moves is most of them.
+ * frames with room in them, which between a drag's moves is most of them. With 0.72 of a frame the page's script
+ * still took 6 ms of a slow move frame there, against 2.3 in a turn (round s49), and the browser's own work for the
+ * frame comes after it: half a frame leaves that room. `localStorage kerf.debug.clashShare` sets another share, to
+ * time drags with it (0: no live clash test).
  */
-const CLASH_FRAME_SHARE = 0.72;
+const CLASH_FRAME_SHARE = 0.5;
 const CLASH_MIN_MS = 0.5;
 const CLASH_MAX_MS = 3;
 const CLASH_WAIT_FRAMES = 3;
 const FRAME_120_MS = 1000 / 120;
+let clashShareSet: number | null = null;
+/** CLASH_FRAME_SHARE, or what `kerf.debug.clashShare` says (read once) */
+const clashShare = (): number => {
+  if (clashShareSet === null) {
+    let v = NaN;
+    try {
+      const s = typeof localStorage !== "undefined" ? localStorage.getItem("kerf.debug.clashShare") : null;
+      if (s !== null && s.trim() !== "") v = Number(s);
+    } catch {
+      // no storage here: as shipped
+    }
+    clashShareSet = Number.isFinite(v) && v >= 0 && v <= 1 ? v : CLASH_FRAME_SHARE;
+  }
+  return clashShareSet;
+};
 
 /** A part the gizmo moves, with its mesh in the view. */
 interface Target {
@@ -542,13 +560,15 @@ export function HandlesLayer({ host, scene }: { host: () => PickHost | null; sce
     let waited = 0;
     const kickClash = () => {
       if (clashRaf.current) return;
+      const share = clashShare();
+      if (!share) return;
       const step = (began: number) => {
         clashRaf.current = 0;
         const mv = moving.current;
         if (!mv) return;
         if (lastFrame && began > lastFrame) frameMs = Math.min(frameMs, began - lastFrame);
         lastFrame = began;
-        const room = Math.min(CLASH_MAX_MS, CLASH_FRAME_SHARE * (frameMs === Infinity ? FRAME_120_MS : frameMs) - (performance.now() - began));
+        const room = Math.min(CLASH_MAX_MS, share * (frameMs === Infinity ? FRAME_120_MS : frameMs) - (performance.now() - began));
         if (room >= CLASH_MIN_MS || ++waited > CLASH_WAIT_FRAMES) {
           waited = 0;
           if (mv.clash.work(Math.max(CLASH_MIN_MS, room))) o.showClash(mv.clash.clashing, mv.moved);

@@ -49,7 +49,9 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const kept = process.env.PROFILE;
   const browser = kept ? null : await chromium.launch(launch);
   const ctx = kept ? await chromium.launchPersistentContext(kept, { ...launch, viewport: { width: 1600, height: 900 } }) : await browser.newContext({ viewport: { width: 1600, height: 900 } });
-  await ctx.addInitScript(([everyCall, atOnce, oneShader]) => {
+  await ctx.addInitScript(([everyCall, atOnce, oneShader, clashShare]) => {
+    // CLASHSHARE=<0..1>: the share of a frame a drag's live clash test may take (0: none), in place of the app's own
+    try { if (clashShare) localStorage.setItem('kerf.debug.clashShare', clashShare); else localStorage.removeItem('kerf.debug.clashShare'); } catch {}
     // ATONCE=<n>|all: how many shader builds the card is given at once (the app's own choice when not set)
     try { if (atOnce) localStorage.setItem('kerf.debug.shadersAtOnce', atOnce); else localStorage.removeItem('kerf.debug.shadersAtOnce'); } catch {}
     // ONESHADER=0: a shader for each mix of finishes, as it was before parts of every finish shared one
@@ -83,7 +85,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     const every = Object.getOwnPropertyNames(P).filter((n) => n !== 'constructor' && n !== 'linkProgram' && typeof Object.getOwnPropertyDescriptor(P, n).value === 'function');
     for (const n of everyCall ? every : listed)
       wrap(n, (ms, a) => { if (ms >= 8) M.waits.push([M.phase, n === 'readPixels' ? (typeof a[6] === 'number' ? 'readPixels to a buffer' : 'readPixels to memory') : n, Math.round(ms)]); });
-  }, [!!process.env.GLALL, process.env.ATONCE || '', /^[01]$/.test(process.env.ONESHADER || '') ? process.env.ONESHADER : '']);
+  }, [!!process.env.GLALL, process.env.ATONCE || '', /^[01]$/.test(process.env.ONESHADER || '') ? process.env.ONESHADER : '', /^(0|1|0?\.\d+)$/.test(process.env.CLASHSHARE || '') ? process.env.CLASHSHARE : '']);
   const page = kept ? (ctx.pages()[0] ?? (await ctx.newPage())) : await ctx.newPage();
   const errs = [];
   page.on('pageerror', (e) => errs.push('PAGEERROR ' + String(e).slice(0, 300)));
@@ -163,7 +165,17 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     await phase(name);
     await page.evaluate((mark) => { const F = (window.__frames = { on: true, gaps: [], ts: [], mark }); let last = performance.now(); const f = (ts) => { const n = performance.now(); if (F.mark) console.timeStamp('kerf-frame'); F.gaps.push(n - last); F.ts.push(ts); last = n; if (F.on) requestAnimationFrame(f); }; requestAnimationFrame(f); }, mark);
     await move();
-    out.phases[name] = await page.evaluate(() => { const F = window.__frames; F.on = false; const g = F.gaps.slice(1).sort((a, b) => a - b); const q = (p) => Math.round(g[Math.min(g.length - 1, Math.floor(g.length * p))] * 10) / 10; return { frames: g.length, medianMs: q(0.5), p95Ms: q(0.95), p99Ms: q(0.99), worstMs: q(1) }; });
+    // the gaps as this page's frame callback saw them (late when callbacks before it in a frame ran long), and as the
+    // frames' own times have them (each frame's start, as the browser gives every callback of it: a frame not made in
+    // time shows there as a gap of two or more of the screen's)
+    out.phases[name] = await page.evaluate(() => {
+      const F = window.__frames;
+      F.on = false;
+      const stats = (gs) => { const g = gs.slice().sort((a, b) => a - b); const q = (p) => Math.round(g[Math.min(g.length - 1, Math.floor(g.length * p))] * 10) / 10; return { frames: g.length, medianMs: q(0.5), p95Ms: q(0.95), p99Ms: q(0.99), worstMs: q(1), over8_4ms: g.filter((x) => x > 8.4).length }; };
+      const { over8_4ms: _o, ...seen } = stats(F.gaps.slice(1));
+      const own = stats(F.ts.slice(1).map((t, i) => t - F.ts[i]));
+      return { ...seen, byFramesOwnTimes: own };
+    });
   };
 
   // DRAGTRACE=1 (or names of the drags, 'move drag,turn drag'): a trace of the drag, for where its frames' time went
@@ -738,7 +750,7 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   const atOnce = (n) => (Number.isFinite(n) ? n : 'all');
   const p = out.phases;
   const line = (k) => p[k] && p[k].timings ? `${k}: checks ${Math.round(p[k].timings.checksMs)} ms, build ${Math.round(p[k].timings.buildMs)} ms, read ${Math.round(p[k].timings.evalMs)} ms; checked ${p[k].checkedAfterMs} ms after, all settled ${p[k].refinedAfterMs} ms after; counts ${JSON.stringify(p[k].counts)}${p[k].timings.checkSteps ? `; the checks' time by step (kernel, of it the kernel's own work, making checks, fits, holds, report): ${['kernel', 'kernelOwn', 'process', 'fits', 'holds', 'report'].map((x) => Math.round(p[k].timings.checkSteps[x] ?? 0)).join(', ')} ms` : ''}` : `${k}: ${JSON.stringify(p[k])}`;
-  console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}${out.floorGloss ? '' : ', no floor mirror (GLOSS=0)'}${out.flat ? (out.flat.startsWith('no ') ? `, ${out.flat}` : `, flat values from the ${out.flat}`) : ''}${process.env.NOCARD ? ', card not timed' : ''}${process.env.HIDE ? `, left out: ${process.env.HIDE}` : ''}`);
+  console.log(`== ${label} ${out.design} on ${out.gpu} (${out.cores} threads, ${out.cpu}), ${out.browser}${kept ? ', kept profile' : ', fresh profile'}${out.uncapped ? ', frames not held to the screen' : ''}${out.floorGloss ? '' : ', no floor mirror (GLOSS=0)'}${out.flat ? (out.flat.startsWith('no ') ? `, ${out.flat}` : `, flat values from the ${out.flat}`) : ''}${process.env.NOCARD ? ', card not timed' : ''}${process.env.HIDE ? `, left out: ${process.env.HIDE}` : ''}${process.env.CLASHSHARE ? `, clash test's share of a frame ${process.env.CLASHSHARE}` : ''}`);
   for (const k of ['open', 'edit one part', 'edit it back', 'edit 14 parts']) if (p[k]) console.log(line(k));
   for (const k of ['orbit', 'section orbit', 'orbit during checks', 'hover', 'move drag', 'turn drag']) if (p[k]) { const { byFrame: _f, traced: _t, ...rest } = p[k]; console.log(`${k}: ${JSON.stringify(rest)}`); }
   for (const k of ['move drag', 'turn drag']) {
