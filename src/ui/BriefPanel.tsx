@@ -760,19 +760,18 @@ function ToConfirm({ data }: { data: BriefData }) {
       if (o.kind === "note") d.assumptions = d.assumptions.filter((a) => a.text !== o.key);
     }, `dropped ${o.label}`);
   };
+  // each one a tile: what it is (a given by its name in the code) with its tick and cross, and under them what was
+  // assumed, across the whole tile
   return (
     <div className="brief-confirm">
-      <div className="row" style={{ marginBottom: 6 }}>
-        <span style={{ color: "var(--warn)", display: "inline-grid" }}>
+      <div className="confirm-head">
+        <span className="confirm-flag">
           <BIcon.Flag size={14} />
         </span>
-        <span style={{ fontWeight: 600 }}>
+        <span className="confirm-title">
           {open.length} assumption{open.length > 1 ? "s" : ""} to confirm
         </span>
-        <span className="dim" style={{ fontSize: 12 }}>
-          Confirm each one, change it below, or drop it.
-        </span>
-        <span className="grow" />
+        <span className="confirm-sub">Confirm each one, change it below, or drop it.</span>
         <button className="btn sm" onClick={confirmAll}>
           <Icon.Check size={13} /> Confirm all
         </button>
@@ -781,33 +780,26 @@ function ToConfirm({ data }: { data: BriefData }) {
         <AnimatePresence initial={false} mode="popLayout">
           {open.map((o) => (
             <motion.div key={`${o.kind}:${o.key}`} data-glide={`${o.kind}:${o.key}`} className="confirm-item" initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, scale: 0.96 }}>
-              <span
-                className="mono dim"
-                style={{
-                  fontSize: 10.5,
-                  textTransform: "uppercase",
-                  letterSpacing: ".06em",
-                }}
-              >
-                {o.label}
+              <span className={o.kind === "given" ? "confirm-label mono" : "confirm-label"} title={o.label}>
+                {o.kind === "given" ? o.label : upFirst(o.label)}
               </span>
-              <span className="grow" style={{ minWidth: 0 }}>
-                {o.value}
+              <span className="confirm-acts">
+                <button
+                  className="icon-btn sm yes"
+                  onClick={() => {
+                    moving();
+                    editBrief((d) => Object.assign(d, confirmAssumption(d, o.kind, o.key)), `confirmed ${o.label}`);
+                  }}
+                  aria-label={`Confirm ${o.label}`}
+                  data-tip="Confirm"
+                >
+                  <Icon.Check size={13} />
+                </button>
+                <button className="icon-btn sm no" onClick={() => drop(o)} aria-label={`Drop ${o.label}`} data-tip="Drop">
+                  <Icon.X size={12} />
+                </button>
               </span>
-              <button
-                className="icon-btn sm"
-                onClick={() => {
-                  moving();
-                  editBrief((d) => Object.assign(d, confirmAssumption(d, o.kind, o.key)), `confirmed ${o.label}`);
-                }}
-                aria-label={`Confirm ${o.label}`}
-                data-tip="Confirm"
-              >
-                <Icon.Check size={13} />
-              </button>
-              <button className="icon-btn sm" onClick={() => drop(o)} aria-label={`Drop ${o.label}`} data-tip="Drop">
-                <Icon.X size={12} />
-              </button>
+              <span className="confirm-value">{upFirst(o.value)}</span>
             </motion.div>
           ))}
         </AnimatePresence>
@@ -815,6 +807,9 @@ function ToConfirm({ data }: { data: BriefData }) {
     </div>
   );
 }
+
+/** "printability, looks" as "Printability, looks"; a first word with a capital in it already ("eSUN") is left be */
+const upFirst = (s: string) => s.replace(/^[a-z]+(?![A-Za-z])/, (w) => w[0].toUpperCase() + w.slice(1));
 
 // ---------- uses ----------
 

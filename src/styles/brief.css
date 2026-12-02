@@ -275,25 +275,104 @@
   border-radius: var(--radius);
   border: 1px solid rgb(var(--warn-rgb) / 0.35);
   background: linear-gradient(180deg, rgb(var(--warn-rgb) / 0.07), rgb(var(--warn-rgb) / 0.02));
-  padding: 10px 12px;
+  padding: 10px 12px 12px;
+  container-type: inline-size;
 }
+.confirm-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.confirm-flag {
+  display: inline-grid;
+  color: var(--warn);
+}
+.confirm-title {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.confirm-sub {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-3);
+  font-size: 12px;
+}
+@container (max-width: 480px) {
+  .confirm-sub {
+    visibility: hidden;
+  }
+}
+/* Tiles at least 240 px wide, as many to a row as fit, each as tall as the tallest in its row. In each: the label and
+   its tick and cross on one line, and what was assumed under them across the whole tile, so it wraps by the line and
+   not one word to a line beside a long label. */
 .confirm-list {
   /* (an item confirmed or dropped fades out where it stood, out of the grid: AnimatePresence popLayout) */
   position: relative;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
   gap: 6px;
 }
 .confirm-item {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "label acts"
+    "value value";
   align-items: center;
-  gap: 8px;
-  padding: 4px 4px 4px 10px;
+  align-content: start;
+  column-gap: 6px;
+  padding: 3px 3px 9px 11px;
   border-radius: 8px;
   background: var(--bg-1);
   border: 1px solid var(--line-2);
-  font-size: 12.5px;
   min-width: 0;
+  transition: border-color 0.15s;
+}
+.confirm-item:hover,
+.confirm-item:focus-within {
+  border-color: rgb(var(--warn-rgb) / 0.4);
+}
+.confirm-label {
+  grid-area: label;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-3);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.confirm-label.mono {
+  font-size: 11px;
+}
+.confirm-acts {
+  grid-area: acts;
+  display: flex;
+  opacity: 0.7;
+  transition: opacity 0.15s;
+}
+.confirm-item:hover .confirm-acts,
+.confirm-item:focus-within .confirm-acts {
+  opacity: 1;
+}
+.confirm-acts .yes:hover {
+  color: var(--pass);
+  background: var(--pass-soft);
+}
+.confirm-acts .no:hover {
+  color: var(--fail);
+  background: var(--fail-soft);
+}
+.confirm-value {
+  grid-area: value;
+  padding-right: 8px;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: break-word;
 }
 
 /* uses */

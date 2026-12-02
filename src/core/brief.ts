@@ -362,7 +362,8 @@ export const PRIORITIES = ["strength", "stiffness", "low weight", "low cost", "p
 
 // ---------- describing changes ----------
 
-const fieldValue = (d: BriefData, key: FieldKey): string => {
+/** a field's value in words; free text in quotes, unless `quoted` is false (the brief tab shows it on a line of its own) */
+const fieldValue = (d: BriefData, key: FieldKey, quoted = true): string => {
   switch (key) {
     case "temp":
       return d.temp ? `${num(d.temp[0], 1)} to ${num(d.temp[1], 1)} °C` : "not set";
@@ -387,7 +388,7 @@ const fieldValue = (d: BriefData, key: FieldKey): string => {
       return d.quantity ? String(d.quantity) : "not set";
     default: {
       const v = d[key as "purpose"];
-      return v ? `“${v}”` : "not set";
+      return v ? (quoted ? `“${v}”` : v) : "not set";
     }
   }
 };
@@ -475,7 +476,7 @@ export function openAssumptions(d: BriefData | null): { kind: "field" | "use" | 
   const out: ReturnType<typeof openAssumptions> = [];
   for (const k of d.assumed) {
     const f = fieldByKey(k);
-    if (f) out.push({ kind: "field", key: k, label: f.label, value: fieldValue(d, f.key) });
+    if (f) out.push({ kind: "field", key: k, label: f.label, value: fieldValue(d, f.key, false) });
   }
   for (const u of d.uses) if (u.assumed) out.push({ kind: "use", key: u.id, label: "use", value: u.text });
   for (const g of d.givens) if (g.assumed) out.push({ kind: "given", key: g.name, label: g.name, value: `${g.text}${g.desc ? ` (${g.desc})` : ""}` });
