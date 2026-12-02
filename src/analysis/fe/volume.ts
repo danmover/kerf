@@ -29,12 +29,13 @@ export interface ResultVolume {
 /**
  * Node values on a regular grid, kept to about 200k samples (blocks of s × s × s nodes averaged on a large model) and
  * filled two samples past the surface from the samples inside, so sampling between them near the surface does not
- * blend in the empty outside.
+ * blend in the empty outside. The nodes inside are those `has` holds (a number above 0 there, or true); each scalar is
+ * given by node, as numbers or a function.
  */
 export function sampleInterior(
   grid: { n: [number, number, number]; origin: V3; h: V3 },
-  has: (n: number) => boolean,
-  scalars: ((n: number) => number)[],
+  has: ArrayLike<number> | ((n: number) => boolean),
+  scalars: (ArrayLike<number> | ((n: number) => number))[],
   vec?: Float64Array,
 ): { origin: V3; step: V3; n: [number, number, number]; scalars: Float32Array[]; vec: Float32Array | null } {
   const [NX, NY, NZ] = grid.n;
@@ -43,47 +44,94 @@ export function sampleInterior(
     vy = Math.ceil(NY / s),
     vz = Math.ceil(NZ / s);
   const nv = vx * vy * vz;
+  // (functions read once a node into numbers, and the sums taken over numbers: a call a node a scalar was most of it)
+  const inside = typeof has === "function" ? insideOf(NX * NY * NZ, has) : has;
+  const values = scalars.map((f) => (typeof f === "function" ? valuesOf(inside, f) : f));
   const out = scalars.map(() => new Float32Array(nv));
   const vo = vec ? new Float32Array(3 * nv) : null;
   const cnt = new Float32Array(nv);
-  for (let k = 0; k < NZ; k++)
-    for (let j = 0; j < NY; j++)
-      for (let i = 0; i < NX; i++) {
-        const n = i + NX * (j + NY * k);
-        if (!has(n)) continue;
-        const q = Math.floor(i / s) + vx * (Math.floor(j / s) + vy * Math.floor(k / s));
-        cnt[q]++;
-        if (vo && vec) for (let d = 0; d < 3; d++) vo[3 * q + d] += vec[3 * n + d];
-        for (let f = 0; f < scalars.length; f++) out[f][q] += scalars[f](n);
-      }
+  gather(grid.n, s, vx, vy, inside, values, vec ?? null, out, vo, cnt);
   for (let q = 0; q < nv; q++) {
     const c = cnt[q];
     if (!c) continue;
     if (vo) for (let d = 0; d < 3; d++) vo[3 * q + d] /= c;
     for (const a of out) a[q] /= c;
   }
-  for (let pass = 0; pass < 2; pass++) {
-    const fillFrom: [number, number[]][] = [];
-    for (let k = 0; k < vz; k++)
-      for (let j = 0; j < vy; j++)
-        for (let i = 0; i < vx; i++) {
-          const q = i + vx * (j + vy * k);
-          if (cnt[q]) continue;
-          const nb = [i > 0 ? q - 1 : -1, i < vx - 1 ? q + 1 : -1, j > 0 ? q - vx : -1, j < vy - 1 ? q + vx : -1, k > 0 ? q - vx * vy : -1, k < vz - 1 ? q + vx * vy : -1].filter((b) => b >= 0 && cnt[b] > 0);
-          if (nb.length) fillFrom.push([q, nb]);
-        }
-    for (const [q, nb] of fillFrom) {
-      const w = 1 / nb.length;
-      for (const b of nb) {
-        if (vo) for (let d = 0; d < 3; d++) vo[3 * q + d] += w * vo[3 * b + d];
-        for (const a of out) a[q] += w * a[b];
-      }
-    }
-    for (const [q] of fillFrom) cnt[q] = 0.5;
-  }
+  for (let pass = 0; pass < 2; pass++) fill(vx, vy, vz, cnt, out, vo);
   const half = (s - 1) / 2;
   const [hx, hy, hz] = grid.h;
   return { origin: [grid.origin[0] + half * hx, grid.origin[1] + half * hy, grid.origin[2] + half * hz], step: [s * hx, s * hy, s * hz], n: [vx, vy, vz], scalars: out, vec: vo };
+}
+
+/** 1 where has(n), by node. */
+function insideOf(nn: number, has: (n: number) => boolean): Uint8Array {
+  const o = new Uint8Array(nn);
+  for (let n = 0; n < nn; n++) if (has(n)) o[n] = 1;
+  return o;
+}
+
+/** f at the nodes inside (0 elsewhere). */
+function valuesOf(inside: ArrayLike<number>, f: (n: number) => number): Float64Array {
+  const o = new Float64Array(inside.length);
+  for (let n = 0; n < o.length; n++) if (inside[n] > 0) o[n] = f(n);
+  return o;
+}
+
+/** Each sample's sums over the nodes inside its block, and how many there are, node by node in order. */
+function gather(dims: [number, number, number], s: number, vx: number, vy: number, inside: ArrayLike<number>, values: ArrayLike<number>[], vec: Float64Array | null, out: Float32Array[], vo: Float32Array | null, cnt: Float32Array) {
+  const [NX, NY, NZ] = dims;
+  const nf = values.length;
+  for (let k = 0; k < NZ; k++)
+    for (let j = 0; j < NY; j++) {
+      const row = NX * (j + NY * k);
+      const qr = vx * (Math.floor(j / s) + vy * Math.floor(k / s));
+      for (let i = 0; i < NX; i++) {
+        const n = i + row;
+        if (!(inside[n] > 0)) continue;
+        const q = Math.floor(i / s) + qr;
+        cnt[q]++;
+        if (vo && vec) for (let d = 0; d < 3; d++) vo[3 * q + d] += vec[3 * n + d];
+        for (let f = 0; f < nf; f++) out[f][q] += values[f][n];
+      }
+    }
+}
+
+/**
+ * One pass of filling: every empty sample next to one with a value takes the mean of those neighbours (−x, +x, −y,
+ * +y, −z, +z in that order), and counts as half a sample for the next pass.
+ */
+function fill(vx: number, vy: number, vz: number, cnt: Float32Array, out: Float32Array[], vo: Float32Array | null) {
+  const qs: number[] = [];
+  const nbs: number[] = [];
+  const ends: number[] = [];
+  for (let k = 0; k < vz; k++)
+    for (let j = 0; j < vy; j++)
+      for (let i = 0; i < vx; i++) {
+        const q = i + vx * (j + vy * k);
+        if (cnt[q]) continue;
+        const from = nbs.length;
+        if (i > 0 && cnt[q - 1] > 0) nbs.push(q - 1);
+        if (i < vx - 1 && cnt[q + 1] > 0) nbs.push(q + 1);
+        if (j > 0 && cnt[q - vx] > 0) nbs.push(q - vx);
+        if (j < vy - 1 && cnt[q + vx] > 0) nbs.push(q + vx);
+        if (k > 0 && cnt[q - vx * vy] > 0) nbs.push(q - vx * vy);
+        if (k < vz - 1 && cnt[q + vx * vy] > 0) nbs.push(q + vx * vy);
+        if (nbs.length > from) {
+          qs.push(q);
+          ends.push(nbs.length);
+        }
+      }
+  for (let p = 0; p < qs.length; p++) {
+    const q = qs[p];
+    const from = p ? ends[p - 1] : 0;
+    const w = 1 / (ends[p] - from);
+    for (let t = from; t < ends[p]; t++) {
+      const b = nbs[t];
+      if (vo) for (let d = 0; d < 3; d++) vo[3 * q + d] += w * vo[3 * b + d];
+      for (const a of out) a[q] += w * a[b];
+    }
+  }
+  for (const q of qs) cnt[q] = 0.5;
 }
 
 /** A value between the samples at a point, trilinear (the samples sit at origin + i·step; outside, the nearest edge). */

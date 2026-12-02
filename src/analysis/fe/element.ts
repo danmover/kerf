@@ -338,3 +338,30 @@ export function principal(xx: number, yy: number, zz: number, xy: number, yz: nu
   const e2 = 3 * q - e1 - e3;
   return [e1, e2, e3];
 }
+
+/**
+ * The principal value of largest size (the largest when the two ends are as large), number for number what
+ * principal() gives, without making an array: it runs once a node on a big model.
+ */
+export function principalPeak(xx: number, yy: number, zz: number, xy: number, yz: number, zx: number): number {
+  const p1 = xy * xy + yz * yz + zx * zx;
+  const q = (xx + yy + zz) / 3;
+  if (p1 < 1e-30) {
+    const e = principal(xx, yy, zz, xy, yz, zx);
+    return Math.abs(e[0]) >= Math.abs(e[2]) ? e[0] : e[2];
+  }
+  const p2 = (xx - q) ** 2 + (yy - q) ** 2 + (zz - q) ** 2 + 2 * p1;
+  const p = Math.sqrt(p2 / 6);
+  const b11 = (xx - q) / p,
+    b22 = (yy - q) / p,
+    b33 = (zz - q) / p,
+    b12 = xy / p,
+    b23 = yz / p,
+    b13 = zx / p;
+  const detB = b11 * (b22 * b33 - b23 * b23) - b12 * (b12 * b33 - b23 * b13) + b13 * (b12 * b23 - b22 * b13);
+  const r = Math.max(-1, Math.min(1, detB / 2));
+  const phi = Math.acos(r) / 3;
+  const e1 = q + 2 * p * Math.cos(phi);
+  const e3 = q + 2 * p * Math.cos(phi + (2 * Math.PI) / 3);
+  return Math.abs(e1) >= Math.abs(e3) ? e1 : e3;
+}

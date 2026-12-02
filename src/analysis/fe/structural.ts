@@ -3,7 +3,7 @@
 // sampled back onto the real CAD surface for display. Environment-agnostic
 // so it runs in the analysis worker and in Node tests.
 
-import { CORNERS, constitutive, principal, vonMises, elementMatrices, elementMatricesFor, layeredConstitutive, type ElementMatrices } from "./element";
+import { CORNERS, constitutive, principal, principalPeak, vonMises, elementMatrices, elementMatricesFor, layeredConstitutive, type ElementMatrices } from "./element";
 import { infillStiffness, infillStrength, layerStiffness, type InfillPattern } from "../../mfg/infill";
 import { applyK, applyKAt, buildHierarchy, coarseningPlan, coreStress, dropHierarchy, makeLevel, pcg, restiffen, withFeModels, withFine, type Hierarchy, type NodeSprings } from "./solver";
 import { AXES, frictionStress, holdLoose, OPEN, OPEN_E, SLIP_G, STICK, touchLayer, touchResults, touchStates, type TouchLayer } from "./touching";
@@ -2773,73 +2773,29 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   const layerN = new Float32Array(nn);
   /** per node: the share of the solid's strength (1, or less in a printed part's infill) */
   const strN = new Float32Array(nn).fill(1);
-  const nodal = () => {
-    for (let n = 0; n < nn; n++) {
-      const w = nodeW[n];
-      if (!(w > 0)) continue;
-      const o = 6 * n;
-      const wE = nodeWE ? nodeWE[n] || 1 : w;
-      for (let r = 0; r < 6; r++) {
-        nodeS[o + r] /= w;
-        nodeE[o + r] /= wE;
-      }
-      const str = Math.min(1, nodeStr[n] / w);
-      strN[n] = str;
-      const s = vonMises(nodeS, o);
-      vm[n] = s;
-      const pe = principal(nodeE[o], nodeE[o + 1], nodeE[o + 2], nodeE[o + 3] / 2, nodeE[o + 4] / 2, nodeE[o + 5] / 2);
-      strainN[n] = Math.abs(pe[0]) >= Math.abs(pe[2]) ? pe[0] : pe[2];
-      const mi = nodeMat[n];
-      const m = inp.materials[mi];
-      // a hot plastic is weaker: the allowable falls with the temperature there; so is a printed part's infill
-      const al = allow[mi].value * derate(n, mi) * str;
-      let sf = s > 1e-9 ? al / (s * sAbs) : 1e6;
-      let mode = 0;
-      let sn = 0;
-      const lb = layerDir(n);
-      if (lb) {
-        // the pull across the layers (n·σ·n along the build direction) and the slide along them (the rest of σ·n)
-        const { normal, shear } = layerStress(o, lb);
-        sn = normal;
-        // the most it pulls the layers apart over the history, and the most it slides them
-        const pull = Math.max(sn * sHi, sn * sLo);
-        layerN[n] = pull;
-        const Sn = al * m.layerFactor;
-        const q = (Math.max(pull, 0) / Sn) ** 2 + ((shear * sAbs) / (LAYER_SHEAR * Sn)) ** 2;
-        if (q > 1e-18) {
-          const sfl = 1 / Math.sqrt(q);
-          if (sfl < sf) {
-            sf = sfl;
-            mode = 1;
-          }
-        }
-      }
-      sfStatic[n] = Math.min(sf, 1e6);
-      staticMode[n] = mode;
-      if (fat && sfFat && fatMode && lifeN) {
-        // a weaker infill takes the same damage at a stress lowered by its share of the strength (the S-N curve scales with it)
-        const bulk = fat.at(mi, false, fat.equivalent(mi, nodeS, o, s) / str);
-        let fsf = bulk.sf;
-        let dmg = bulk.damage;
-        let fm = 2;
-        if (lb) {
-          const lay = fat.at(mi, true, sn / str);
-          if (lay.sf < fsf) {
-            fsf = lay.sf;
-            fm = 3;
-          }
-          dmg = Math.max(dmg, lay.damage);
-        }
-        sfFat[n] = Math.min(fsf, 1e6);
-        fatMode[n] = fm;
-        lifeN[n] = dmg > 0 ? fat.design / dmg : Infinity;
-        const useFat = sfFat[n] < sfStatic[n];
-        sfN[n] = useFat ? sfFat[n] : sfStatic[n];
-        sfMode[n] = useFat ? fm : mode;
-      }
-    }
-  };
-  nodal();
+  nodalResults({
+    nodeW,
+    nodeWE,
+    nodeS,
+    nodeE,
+    nodeStr,
+    nodeMat,
+    nodePart,
+    buildOf,
+    layerFactor: inp.materials.map((m) => m.layerFactor),
+    allow: allow.map((x) => x.value),
+    derate: nodeT ? derate : null,
+    sHi,
+    sLo,
+    sAbs,
+    fat: fat && sfFat && fatMode && lifeN ? { f: fat, sfFat, fatMode, lifeN, sfN, sfMode } : null,
+    strN,
+    vm,
+    strainN,
+    layerN,
+    sfStatic,
+    staticMode,
+  });
 
   // nodes next to supports and loads, where idealised boundary conditions distort stress
   const nearBC = new Uint8Array(nn);
@@ -2857,58 +2813,25 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
     for (const n of loadNodes) mark(n);
   }
 
-  let iD = -1,
-    iS = -1,
-    iE = -1,
-    iF = -1,
-    iA = -1,
-    iFA = -1,
-    iL = -1,
-    // with fatigue: the lowest static and fatigue safety factors (overall and away from supports and loads), the shortest life
-    iSt = -1,
-    iStA = -1,
-    iFt = -1,
-    iFtA = -1,
-    iLife = -1;
-  let dMax = 0;
   // a tightened bolt is judged by its tension against its proof load (it is meant to be stretched near it, and its
   // thread yields a little where it starts, as real ones do), not by the peak stress in its voxels
   const tightPart = bolts.length ? new Uint8Array(inp.parts.length) : null;
   for (const b of bolts) if (b.p !== 0) tightPart![b.part] = 1;
-  const extremes = () => {
-    for (let n = 0; n < nn; n++) {
-      if (!(nodeW[n] > 0)) continue;
-      const d = Math.hypot(u[3 * n], u[3 * n + 1], u[3 * n + 2]);
-      if (iD < 0 || d > dMax) {
-        dMax = d;
-        iD = n;
-      }
-      if (tightPart && nodePart[n] >= 0 && tightPart[nodePart[n]]) continue;
-      if (iS < 0 || vm[n] > vm[iS]) iS = n;
-      if (iE < 0 || Math.abs(strainN[n]) > Math.abs(strainN[iE])) iE = n;
-      if (iF < 0 || sfN[n] < sfN[iF]) iF = n;
-      if (!nearBC[n] && (iA < 0 || vm[n] > vm[iA])) iA = n;
-      if (!nearBC[n] && (iFA < 0 || sfN[n] < sfN[iFA])) iFA = n;
-      if (anyLayered && (iL < 0 || layerN[n] > layerN[iL])) iL = n;
-      if (fat && sfFat && lifeN) {
-        if (iSt < 0 || sfStatic[n] < sfStatic[iSt]) iSt = n;
-        if (!nearBC[n] && (iStA < 0 || sfStatic[n] < sfStatic[iStA])) iStA = n;
-        if (iFt < 0 || sfFat[n] < sfFat[iFt]) iFt = n;
-        if (!nearBC[n] && (iFtA < 0 || sfFat[n] < sfFat[iFtA])) iFtA = n;
-        if (iLife < 0 || lifeN[n] < lifeN[iLife]) iLife = n;
-      }
-    }
-  };
-  extremes();
+  const { iD, iS, iE, iF, iA, iFA, iL, iSt, iStA, iFt, iFtA, iLife, dMax } = extremesOf(
+    nodeW,
+    u,
+    vm,
+    strainN,
+    sfN,
+    nearBC,
+    tightPart ? { part: tightPart, nodePart } : null,
+    anyLayered ? layerN : null,
+    fat && sfFat && lifeN ? { sfStatic, sfFat, lifeN } : null,
+  );
 
   // hot spots: the highest-stress surface regions, spread apart
-  const surfaceNode = new Uint8Array(nn);
-  for (let q = 0; q < faces.fe.length; q++) {
-    const n0 = elemNode0(faces.fe[q]);
-    for (const a of FACE_CORNERS[faces.fd[q]]) surfaceNode[n0 + off[a]] = 1;
-  }
-  const cand: number[] = [];
-  for (let n = 0; n < nn; n++) if (surfaceNode[n] && nodeW[n] > 0) cand.push(n);
+  // (those under the floor the loop below stops at are left out before sorting: the same ones in the same order)
+  const cand = hotCandidates(faces, nx, ny, nodeW, vm, 0.3 * vm[iS]);
   cand.sort((a, b) => vm[b] - vm[a]);
   const spots: number[] = [];
   for (const n of cand) {
@@ -3220,14 +3143,14 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   const interior = (() => {
     const v = sampleInterior(
       { n: [NX, NY, NZ], origin, h: hv },
-      (n) => nodeW[n] > 0,
+      nodeW,
       [
-        (n) => vm[n],
-        (n) => strainN[n],
+        vm,
+        strainN,
         (n) => 1 / Math.max(sfN[n], 1e-6),
-        ...(nodeT ? [(n: number) => nodeT[n]] : []),
+        ...(nodeT ? [nodeT] : []),
         ...(lifeN && fat ? [(n: number) => lifeLog(lifeN[n] / fat.design)] : []),
-        ...(heat?.J ? [(n: number) => heat.J![n]] : []),
+        ...(heat?.J ? [heat.J] : []),
       ],
       u,
     );
@@ -3661,13 +3584,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   }
 
   function layerStress(o: number, b: V3): { normal: number; shear: number } {
-    const S = nodeS;
-    // traction on the layer plane, t = σ·b (Voigt: xx, yy, zz, xy, yz, zx)
-    const tx = S[o] * b[0] + S[o + 3] * b[1] + S[o + 5] * b[2];
-    const ty = S[o + 3] * b[0] + S[o + 1] * b[1] + S[o + 4] * b[2];
-    const tz = S[o + 5] * b[0] + S[o + 4] * b[1] + S[o + 2] * b[2];
-    const normal = tx * b[0] + ty * b[1] + tz * b[2];
-    return { normal, shear: Math.hypot(tx - normal * b[0], ty - normal * b[1], tz - normal * b[2]) };
+    return layerStressOf(nodeS, o, b);
   }
 
   /**
@@ -4660,6 +4577,208 @@ function onFree(v: Float64Array, free: Uint8Array): Float64Array {
   for (let i = 0; i < o.length; i++) if (!free[i]) o[i] = 0;
   return o;
 }
+/**
+ * The nodes with the most movement, stress, strain and pull across layers and the lowest safety factors (the first of
+ * equals), over the nodes with material; "away" ones leave out the nodes near supports and loads, and a tightened
+ * bolt's nodes count for movement alone. (A function of its own: inside the study's long function the loop ran
+ * several times slower.)
+ */
+function extremesOf(
+  w: Float64Array,
+  u: Float64Array,
+  vm: Float32Array,
+  strainN: Float32Array,
+  sfN: Float32Array,
+  nearBC: Uint8Array,
+  tight: { part: Uint8Array; nodePart: Int16Array } | null,
+  layerN: Float32Array | null,
+  fat: { sfStatic: Float32Array; sfFat: Float32Array; lifeN: Float64Array } | null,
+) {
+  let iD = -1,
+    iS = -1,
+    iE = -1,
+    iF = -1,
+    iA = -1,
+    iFA = -1,
+    iL = -1,
+    iSt = -1,
+    iStA = -1,
+    iFt = -1,
+    iFtA = -1,
+    iLife = -1;
+  let dMax = 0,
+    under = 0;
+  for (let n = 0; n < w.length; n++) {
+    if (!(w[n] > 0)) continue;
+    // Math.hypot is slow, and within a few parts in 1e16 of √(a² + b² + c²) unless that under- or overflows: only a
+    // node that may beat the most so far needs it (not one under it by a part in 1e12, all but a few)
+    const a = u[3 * n],
+      b = u[3 * n + 1],
+      c = u[3 * n + 2];
+    if (iD < 0 || !(a * a + b * b + c * c < under)) {
+      const d = Math.hypot(a, b, c);
+      if (iD < 0 || d > dMax) {
+        dMax = d;
+        iD = n;
+        under = dMax > 1e-140 ? (dMax * (1 - 1e-12)) ** 2 : 0;
+      }
+    }
+    if (tight && tight.nodePart[n] >= 0 && tight.part[tight.nodePart[n]]) continue;
+    if (iS < 0 || vm[n] > vm[iS]) iS = n;
+    if (iE < 0 || Math.abs(strainN[n]) > Math.abs(strainN[iE])) iE = n;
+    if (iF < 0 || sfN[n] < sfN[iF]) iF = n;
+    if (!nearBC[n] && (iA < 0 || vm[n] > vm[iA])) iA = n;
+    if (!nearBC[n] && (iFA < 0 || sfN[n] < sfN[iFA])) iFA = n;
+    if (layerN && (iL < 0 || layerN[n] > layerN[iL])) iL = n;
+    if (fat) {
+      const { sfStatic, sfFat, lifeN } = fat;
+      if (iSt < 0 || sfStatic[n] < sfStatic[iSt]) iSt = n;
+      if (!nearBC[n] && (iStA < 0 || sfStatic[n] < sfStatic[iStA])) iStA = n;
+      if (iFt < 0 || sfFat[n] < sfFat[iFt]) iFt = n;
+      if (!nearBC[n] && (iFtA < 0 || sfFat[n] < sfFat[iFtA])) iFtA = n;
+      if (iLife < 0 || lifeN[n] < lifeN[iLife]) iLife = n;
+    }
+  }
+  return { iD, iS, iE, iF, iA, iFA, iL, iSt, iStA, iFt, iFtA, iLife, dMax };
+}
+/**
+ * The surface nodes with material whose stress is not under the floor, in order: the hot spots' candidates. (A
+ * function of its own, for speed, as extremesOf.)
+ */
+function hotCandidates(faces: { fe: Int32Array; fd: Uint8Array }, nx: number, ny: number, w: Float64Array, vm: Float32Array, floor: number): number[] {
+  const NX = nx + 1,
+    NXY = (nx + 1) * (ny + 1);
+  const off = [0, 1, NX, NX + 1, NXY, NXY + 1, NXY + NX, NXY + NX + 1];
+  const surface = new Uint8Array(w.length);
+  for (let q = 0; q < faces.fe.length; q++) {
+    const e = faces.fe[q];
+    const i = e % nx,
+      j = Math.floor(e / nx) % ny,
+      k = Math.floor(e / (nx * ny));
+    const n0 = i + NX * j + NXY * k;
+    const c = FACE_CORNERS[faces.fd[q]];
+    for (let t = 0; t < 4; t++) surface[n0 + off[c[t]]] = 1;
+  }
+  const cand: number[] = [];
+  for (let n = 0; n < w.length; n++) if (surface[n] && w[n] > 0 && !(vm[n] < floor)) cand.push(n);
+  return cand;
+}
+/** The pull across the layers at a node (n·σ·n along the build direction b) and the slide along them (the rest of σ·n). */
+function layerStressOf(S: Float64Array, o: number, b: V3): { normal: number; shear: number } {
+  // traction on the layer plane, t = σ·b (Voigt: xx, yy, zz, xy, yz, zx)
+  const tx = S[o] * b[0] + S[o + 3] * b[1] + S[o + 5] * b[2];
+  const ty = S[o + 3] * b[0] + S[o + 1] * b[1] + S[o + 4] * b[2];
+  const tz = S[o + 5] * b[0] + S[o + 4] * b[1] + S[o + 2] * b[2];
+  const normal = tx * b[0] + ty * b[1] + tz * b[2];
+  return { normal, shear: Math.hypot(tx - normal * b[0], ty - normal * b[1], tz - normal * b[2]) };
+}
+
+/** What the fatigue check gives the per-node results (fatigueSetup's). */
+interface NodeFatigue {
+  design: number;
+  at(mi: number, layer: boolean, sigma: number): { sf: number; damage: number };
+  equivalent(mi: number, S: Float64Array, o: number, vmv: number): number;
+}
+
+/**
+ * The results at each node with material, in place: the stress recovery's sums made means, the von Mises stress, the
+ * principal strain of largest size, and the safety factors, static (against yield and, in a printed part with weaker
+ * layers, against the layers) and with fatigue. (A function of its own, for speed: see extremesOf.)
+ */
+function nodalResults(c: {
+  nodeW: Float64Array;
+  nodeWE: Float64Array | null;
+  nodeS: Float64Array;
+  nodeE: Float64Array;
+  nodeStr: Float64Array;
+  nodeMat: Int16Array;
+  nodePart: Int16Array;
+  /** each part's build direction (null: not printed in layers), and each material's share of its strength across them */
+  buildOf: (V3 | null)[];
+  layerFactor: number[];
+  /** each material's allowable stress, and how heat lowers it at a node (null: no temperatures) */
+  allow: number[];
+  derate: ((n: number, mi: number) => number) | null;
+  sHi: number;
+  sLo: number;
+  sAbs: number;
+  fat: { f: NodeFatigue; sfFat: Float32Array; fatMode: Uint8Array; lifeN: Float64Array; sfN: Float32Array; sfMode: Uint8Array } | null;
+  strN: Float32Array;
+  vm: Float32Array;
+  strainN: Float32Array;
+  layerN: Float32Array;
+  sfStatic: Float32Array;
+  staticMode: Uint8Array;
+}) {
+  const { nodeW, nodeWE, nodeS, nodeE, nodeStr, nodeMat, nodePart, buildOf, layerFactor, allow, derate, sHi, sLo, sAbs, fat, strN, vm, strainN, layerN, sfStatic, staticMode } = c;
+  for (let n = 0; n < nodeW.length; n++) {
+    const w = nodeW[n];
+    if (!(w > 0)) continue;
+    const o = 6 * n;
+    const wE = nodeWE ? nodeWE[n] || 1 : w;
+    for (let r = 0; r < 6; r++) {
+      nodeS[o + r] /= w;
+      nodeE[o + r] /= wE;
+    }
+    const str = Math.min(1, nodeStr[n] / w);
+    strN[n] = str;
+    const s = vonMises(nodeS, o);
+    vm[n] = s;
+    strainN[n] = principalPeak(nodeE[o], nodeE[o + 1], nodeE[o + 2], nodeE[o + 3] / 2, nodeE[o + 4] / 2, nodeE[o + 5] / 2);
+    const mi = nodeMat[n];
+    // a hot plastic is weaker: the allowable falls with the temperature there; so is a printed part's infill
+    const al = allow[mi] * (derate ? derate(n, mi) : 1) * str;
+    let sf = s > 1e-9 ? al / (s * sAbs) : 1e6;
+    let mode = 0;
+    let sn = 0;
+    // the layers' build direction at the node, when its part is printed in a plastic with weaker layers
+    const pi = nodePart[n];
+    const b = pi < 0 ? null : buildOf[pi];
+    const lb = b && layerFactor[mi] < 1 ? b : null;
+    if (lb) {
+      // the pull across the layers (n·σ·n along the build direction) and the slide along them (the rest of σ·n)
+      const { normal, shear } = layerStressOf(nodeS, o, lb);
+      sn = normal;
+      // the most it pulls the layers apart over the history, and the most it slides them
+      const pull = Math.max(sn * sHi, sn * sLo);
+      layerN[n] = pull;
+      const Sn = al * layerFactor[mi];
+      const q = (Math.max(pull, 0) / Sn) ** 2 + ((shear * sAbs) / (LAYER_SHEAR * Sn)) ** 2;
+      if (q > 1e-18) {
+        const sfl = 1 / Math.sqrt(q);
+        if (sfl < sf) {
+          sf = sfl;
+          mode = 1;
+        }
+      }
+    }
+    sfStatic[n] = Math.min(sf, 1e6);
+    staticMode[n] = mode;
+    if (fat) {
+      const { f, sfFat, fatMode, lifeN, sfN, sfMode } = fat;
+      // a weaker infill takes the same damage at a stress lowered by its share of the strength (the S-N curve scales with it)
+      const bulk = f.at(mi, false, f.equivalent(mi, nodeS, o, s) / str);
+      let fsf = bulk.sf;
+      let dmg = bulk.damage;
+      let fm = 2;
+      if (lb) {
+        const lay = f.at(mi, true, sn / str);
+        if (lay.sf < fsf) {
+          fsf = lay.sf;
+          fm = 3;
+        }
+        dmg = Math.max(dmg, lay.damage);
+      }
+      sfFat[n] = Math.min(fsf, 1e6);
+      fatMode[n] = fm;
+      lifeN[n] = dmg > 0 ? f.design / dmg : Infinity;
+      const useFat = sfFat[n] < sfStatic[n];
+      sfN[n] = useFat ? sfFat[n] : sfStatic[n];
+      sfMode[n] = useFat ? fm : mode;
+    }
+  }
+}
+
 /** Adds, per direction, what the held dofs left out of the solve push back with (K·u − f there) to r. */
 function addHeldReaction(r: V3, held: Int32Array, free: Uint8Array, Ku: Float64Array, f: Float64Array) {
   for (let q = 0; q < held.length; q++) {
