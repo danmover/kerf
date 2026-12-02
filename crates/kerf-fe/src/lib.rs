@@ -11,3 +11,4 @@ pub mod grid;
 pub mod pool;
 pub mod solve;
 pub mod stress;
+pub mod tet;

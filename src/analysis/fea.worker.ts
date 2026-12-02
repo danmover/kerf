@@ -3,7 +3,7 @@
 // fetched from Kerf's own files (src/analysis/fe/core.ts), on threads of its own where the page allows
 // (fe/coreWorker.ts). No eval, no other network.
 
-import { FeaError, runStructural } from "./fe/structural";
+import { FeaError, runStructural, useTetMesh } from "./fe/structural";
 import { runConverged } from "./fe/convergence";
 import { coreLoader } from "./fe/coreWorker";
 import { useFeCore } from "./fe/solver";
@@ -13,6 +13,9 @@ const post = (msg: FeaResponse, transfer: Transferable[] = []) => (self as unkno
 
 // loaded once; each run has a core of its own, so what a big model took goes back when it ends
 const core = coreLoader();
+// a single solid part's strength study meshes the part's own shape in quadratic tetrahedra (fe/tetStructural.ts);
+// what that cannot do (a printed part, several parts, heat, vibration and so on) stays on the voxels
+useTetMesh(true);
 
 self.onmessage = async (ev: MessageEvent<FeaRequest>) => {
   const { id, input } = ev.data;

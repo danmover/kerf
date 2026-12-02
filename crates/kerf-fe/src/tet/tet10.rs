@@ -1,0 +1,731 @@
+//! Quadratic tetrahedra (ten nodes: the four corners, then the middles of edges 01, 12, 02, 03, 13, 23), straight-
+//! sided, isotropic: their stiffness applied without forming it (each element's stress is linear, so its forces sum
+//! in closed form), the stiffness's diagonal, and the stresses at the nodes.
+
+use super::fx::{map, FxMap};
+
+use super::par;
+use super::stuff::{TetMesh, NONE};
+use crate::pool::{self, Out};
+
+/// The edges of a tetrahedron, in the order of their middle nodes 4..10.
+pub const EDGES: [(usize, usize); 6] = [(0, 1), (1, 2), (0, 2), (0, 3), (1, 3), (2, 3)];
+
+/// Per corner: its three edges' middle nodes, each with the edge's other end.
+const CORNER_EDGES: [[(usize, usize); 3]; 4] = [[(4, 1), (6, 2), (7, 3)], [(4, 0), (5, 2), (8, 3)], [(5, 1), (6, 0), (9, 3)], [(7, 0), (8, 1), (9, 2)]];
+
+/// A stress (xx, yy, zz, xy, yz, zx) times a vector.
+#[inline]
+fn sym_dot(s: &[f64; 6], g: &[f64; 3]) -> [f64; 3] {
+    [s[0] * g[0] + s[3] * g[1] + s[5] * g[2], s[3] * g[0] + s[1] * g[1] + s[4] * g[2], s[5] * g[0] + s[4] * g[1] + s[2] * g[2]]
+}
+
+/// The four-point rule (exact for the products of two linear functions): each point's barycentric coordinates.
+const GA: f64 = 0.585_410_196_624_968_5;
+const GB: f64 = 0.138_196_601_125_010_5;
+pub const GAUSS: [[f64; 4]; 4] = [[GA, GB, GB, GB], [GB, GA, GB, GB], [GB, GB, GA, GB], [GB, GB, GB, GA]];
+
+/// A mesh of quadratic tetrahedra.
+pub struct Tet10 {
+    /// node positions: the corner mesh's nodes first, then the edges' middles
+    pub x: Vec<[f64; 3]>,
+    /// how many corner nodes (the linear mesh's nodes, numbered first)
+    pub corners: usize,
+    /// ten nodes per element
+    pub el: Vec<[u32; 10]>,
+    /// per element: the gradients of its four barycentric coordinates and its volume
+    pub grad: Vec<[[f64; 3]; 4]>,
+    pub vol: Vec<f64>,
+    /// per element: Young's modulus (MPa) and Poisson's ratio
+    pub e: Vec<f64>,
+    pub nu: Vec<f64>,
+    /// per element: its Lamé constants λ and μ (from E and ν)
+    pub lm: Vec<(f64, f64)>,
+    /// per node: the surface triangle it is on (a middle node: of a boundary edge whose ends are on the same
+    /// triangle, or NONE)
+    pub tri: Vec<u32>,
+    /// the boundary faces: six nodes each (corners a, b, c then the middles of ab, bc, ca), facing out
+    pub faces: Vec<[u32; 6]>,
+    /// the elements in slabs across the mesh's longest side, slab s being el[slabs[s]..slabs[s + 1]]: each slab
+    /// wider than two elements, so no node is in two slabs of the same parity and those run on threads at once
+    pub slabs: Vec<u32>,
+}
+
+#[inline]
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// The gradients of a straight tetrahedron's barycentric coordinates, and its volume.
+pub fn gradients(p: [[f64; 3]; 4]) -> ([[f64; 3]; 4], f64) {
+    let (a, b, c) = (sub(p[1], p[0]), sub(p[2], p[0]), sub(p[3], p[0]));
+    // J has columns a, b, c; the rows of its inverse are the gradients of L1, L2, L3
+    let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1]);
+    let inv = 1.0 / det;
+    let r1 = [(b[1] * c[2] - b[2] * c[1]) * inv, (b[2] * c[0] - b[0] * c[2]) * inv, (b[0] * c[1] - b[1] * c[0]) * inv];
+    let r2 = [(c[1] * a[2] - c[2] * a[1]) * inv, (c[2] * a[0] - c[0] * a[2]) * inv, (c[0] * a[1] - c[1] * a[0]) * inv];
+    let r3 = [(a[1] * b[2] - a[2] * b[1]) * inv, (a[2] * b[0] - a[0] * b[2]) * inv, (a[0] * b[1] - a[1] * b[0]) * inv];
+    let r0 = [-(r1[0] + r2[0] + r3[0]), -(r1[1] + r2[1] + r3[1]), -(r1[2] + r2[2] + r3[2])];
+    ([r0, r1, r2, r3], det / 6.0)
+}
+
+/// The gradients of the ten shape functions at barycentric point l.
+#[inline]
+pub fn shape_grads(g: &[[f64; 3]; 4], l: [f64; 4]) -> [[f64; 3]; 10] {
+    let mut d = [[0.0; 3]; 10];
+    for i in 0..4 {
+        let s = 4.0 * l[i] - 1.0;
+        d[i] = [s * g[i][0], s * g[i][1], s * g[i][2]];
+    }
+    for (m, &(i, j)) in EDGES.iter().enumerate() {
+        for a in 0..3 {
+            d[4 + m][a] = 4.0 * (l[i] * g[j][a] + l[j] * g[i][a]);
+        }
+    }
+    d
+}
+
+/// The ten shape functions' values at barycentric point l.
+#[inline]
+pub fn shapes(l: [f64; 4]) -> [f64; 10] {
+    let mut n = [0.0; 10];
+    for i in 0..4 {
+        n[i] = l[i] * (2.0 * l[i] - 1.0);
+    }
+    for (m, &(i, j)) in EDGES.iter().enumerate() {
+        n[4 + m] = 4.0 * l[i] * l[j];
+    }
+    n
+}
+
+/// Lamé's constants (λ, μ).
+#[inline]
+pub fn lame(e: f64, nu: f64) -> (f64, f64) {
+    (e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)), e / (2.0 * (1.0 + nu)))
+}
+
+/// Stress (xx, yy, zz, xy, yz, zx) from the displacement gradient's parts at a point.
+#[inline]
+fn stress_of(d: &[[f64; 3]; 10], u: &[[f64; 3]; 10], lam: f64, mu: f64) -> [f64; 6] {
+    // ∂u_i/∂x_j
+    let mut gu = [[0.0; 3]; 3];
+    for n in 0..10 {
+        for i in 0..3 {
+            for j in 0..3 {
+                gu[i][j] += u[n][i] * d[n][j];
+            }
+        }
+    }
+    let tr = gu[0][0] + gu[1][1] + gu[2][2];
+    [
+        lam * tr + 2.0 * mu * gu[0][0],
+        lam * tr + 2.0 * mu * gu[1][1],
+        lam * tr + 2.0 * mu * gu[2][2],
+        mu * (gu[0][1] + gu[1][0]),
+        mu * (gu[1][2] + gu[2][1]),
+        mu * (gu[2][0] + gu[0][2]),
+    ]
+}
+
+impl Tet10 {
+    /// The quadratic mesh on a corner mesh's tetrahedra, with each element's modulus and Poisson's ratio.
+    pub fn new(m: &TetMesh, e: Vec<f64>, nu: Vec<f64>) -> Tet10 {
+        let corners = m.nodes.len();
+        let mut x = m.nodes.clone();
+        let mut tri = m.tri.clone();
+        let mut mid: FxMap<(u32, u32), u32> = map(3 * m.tets.len() / 2 + 16);
+        let mut el = Vec::with_capacity(m.tets.len());
+        for t in &m.tets {
+            let mut q = [0u32; 10];
+            q[..4].copy_from_slice(t);
+            for (k, &(i, j)) in EDGES.iter().enumerate() {
+                let (a, b) = (t[i].min(t[j]), t[i].max(t[j]));
+                q[4 + k] = *mid.entry((a, b)).or_insert_with(|| {
+                    let (pa, pb) = (x[a as usize], x[b as usize]);
+                    x.push([(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0, (pa[2] + pb[2]) / 2.0]);
+                    tri.push(NONE);
+                    x.len() as u32 - 1
+                });
+            }
+            el.push(q);
+        }
+        let (el, e, nu, slabs) = slabs_of(&x, el, e, nu);
+        let mut grad = Vec::with_capacity(el.len());
+        let mut vol = Vec::with_capacity(el.len());
+        for q in &el {
+            let (g, v) = gradients([x[q[0] as usize], x[q[1] as usize], x[q[2] as usize], x[q[3] as usize]]);
+            grad.push(g);
+            vol.push(v);
+        }
+        // the boundary: faces of one element only, turned to face out
+        let mut seen: FxMap<[u32; 3], (u32, usize)> = map(2 * el.len() + 16);
+        for (k, q) in el.iter().enumerate() {
+            for f in 0..4 {
+                let mut c = [q[(f + 1) % 4], q[(f + 2) % 4], q[(f + 3) % 4]];
+                c.sort_unstable();
+                seen.entry(c).and_modify(|s| s.0 += 1).or_insert((1, k * 4 + f));
+            }
+        }
+        let mut faces = Vec::new();
+        let mut keys: Vec<_> = seen.into_iter().filter(|(_, s)| s.0 == 1).map(|(_, s)| s.1).collect();
+        keys.sort_unstable();
+        for kf in keys {
+            let (k, f) = (kf / 4, kf % 4);
+            let q = &el[k];
+            // the face opposite corner f; out of the element is away from corner f
+            let (mut a, mut b, c) = (q[(f + 1) % 4], q[(f + 2) % 4], q[(f + 3) % 4]);
+            let (pa, pb, pc, pf) = (x[a as usize], x[b as usize], x[c as usize], x[q[f] as usize]);
+            let nrm = cross(sub(pb, pa), sub(pc, pa));
+            let out = sub(pa, pf);
+            if nrm[0] * out[0] + nrm[1] * out[1] + nrm[2] * out[2] < 0.0 {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let m = |u: u32, v: u32| mid[&(u.min(v), u.max(v))];
+            faces.push([a, b, c, m(a, b), m(b, c), m(c, a)]);
+        }
+        // a boundary edge's middle is on the surface where its ends are on the same triangle
+        for f in &faces {
+            for (u, v, w) in [(f[0], f[1], f[3]), (f[1], f[2], f[4]), (f[2], f[0], f[5])] {
+                let (tu, tv) = (tri[u as usize], tri[v as usize]);
+                if tu != NONE && tu == tv {
+                    tri[w as usize] = tu;
+                }
+            }
+        }
+        let lm = e.iter().zip(&nu).map(|(&e, &nu)| lame(e, nu)).collect();
+        Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs }
+    }
+
+    /// f(k) for every element k, slab by slab: the slabs of one parity at once on the threads, then the other's. f may
+    /// add into its element's nodes' entries of shared vectors (through raw pointers): no two elements of slabs run
+    /// at once share a node, and each node takes its elements' shares in the same order on any number of threads.
+    pub fn each_slab(&self, f: &(dyn Fn(usize) + Sync)) {
+        // f kept a call of its own, made element by element (see par::ranges)
+        let f = std::hint::black_box(f);
+        let ns = self.slabs.len() - 1;
+        let p = par::pieces();
+        for parity in 0..2 {
+            let work = |i: usize| {
+                let mut s = parity + 2 * i;
+                while s < ns {
+                    for k in self.slabs[s] as usize..self.slabs[s + 1] as usize {
+                        f(k);
+                    }
+                    s += 2 * p;
+                }
+            };
+            if p > 1 && ns > 2 {
+                pool::each(p, &work);
+            } else {
+                // one piece: every slab of this parity, in the same order of slabs
+                let mut s = parity;
+                while s < ns {
+                    for k in self.slabs[s] as usize..self.slabs[s + 1] as usize {
+                        f(k);
+                    }
+                    s += 2;
+                }
+            }
+        }
+    }
+
+    pub fn nodes(&self) -> usize {
+        self.x.len()
+    }
+
+    /// y = K·u (3 numbers a node), for every element.
+    pub fn apply(&self, u: &[f64], y: &mut [f64]) {
+        par::chunks(y, &|_, c| c.fill(0.0));
+        let yo = Out(y.as_mut_ptr());
+        self.each_slab(&|k| {
+            let f = self.element_forces(k, u);
+            let q = &self.el[k];
+            for n in 0..10 {
+                let b = 3 * q[n] as usize;
+                // SAFETY: inside y; no other element run at once has this node (each_slab)
+                unsafe {
+                    *yo.at().add(b) += f[n][0];
+                    *yo.at().add(b + 1) += f[n][1];
+                    *yo.at().add(b + 2) += f[n][2];
+                }
+            }
+        });
+    }
+
+    /// Element k's nodal forces K_e·u_e, in closed form. A quadratic element's displacement gradient is linear, so
+    /// its stress is σ = Σ λ_m·σ_m (σ_m the stress at corner m); with ∫λ_i·λ_j dV = V·(1 + δ_ij)/20 the forces come
+    /// to (V/20)·(4σ_n − Σσ)·g_n at corner n and (V/5)·(σ_i·g_j + σ_j·g_i + Σσ·(g_i + g_j)) at the middle of edge ij
+    /// (g: the gradients of the barycentric coordinates): what the four-point rule sums, in a third of the work.
+    #[inline]
+    pub fn element_forces(&self, k: usize, u: &[f64]) -> [[f64; 3]; 10] {
+        let q = &self.el[k];
+        let g = &self.grad[k];
+        let mut ue = [[0.0; 3]; 10];
+        for n in 0..10 {
+            let b = 3 * q[n] as usize;
+            ue[n] = [u[b], u[b + 1], u[b + 2]];
+        }
+        let (lam, mu) = self.lm[k];
+        // Σ u_i ⊗ g_i over the corners
+        let mut s = [[0.0; 3]; 3];
+        for i in 0..4 {
+            for a in 0..3 {
+                for b in 0..3 {
+                    s[a][b] += ue[i][a] * g[i][b];
+                }
+            }
+        }
+        // the stress at each corner m, from the displacement gradient there: 4·(u_m ⊗ g_m + Σ u_e ⊗ g_o) − Σ u_i ⊗ g_i,
+        // over m's edges e (o: the edge's other end)
+        let mut sig = [[0.0; 6]; 4];
+        let mut tot = [0.0; 6];
+        for m in 0..4 {
+            let mut h = [[0.0; 3]; 3];
+            for a in 0..3 {
+                for b in 0..3 {
+                    h[a][b] = ue[m][a] * g[m][b];
+                }
+            }
+            for &(e, o) in &CORNER_EDGES[m] {
+                for a in 0..3 {
+                    for b in 0..3 {
+                        h[a][b] += ue[e][a] * g[o][b];
+                    }
+                }
+            }
+            for a in 0..3 {
+                for b in 0..3 {
+                    h[a][b] = 4.0 * h[a][b] - s[a][b];
+                }
+            }
+            let tr = h[0][0] + h[1][1] + h[2][2];
+            sig[m] = [
+                lam * tr + 2.0 * mu * h[0][0],
+                lam * tr + 2.0 * mu * h[1][1],
+                lam * tr + 2.0 * mu * h[2][2],
+                mu * (h[0][1] + h[1][0]),
+                mu * (h[1][2] + h[2][1]),
+                mu * (h[2][0] + h[0][2]),
+            ];
+            for c in 0..6 {
+                tot[c] += sig[m][c];
+            }
+        }
+        let w = self.vol[k] / 20.0;
+        let mut f = [[0.0; 3]; 10];
+        for n in 0..4 {
+            let t = [0, 1, 2, 3, 4, 5].map(|c| 4.0 * sig[n][c] - tot[c]);
+            f[n] = sym_dot(&t, &g[n]).map(|v| w * v);
+        }
+        // at the middle of edge ij: (σ_i + Σσ)·g_j + (σ_j + Σσ)·g_i
+        let plus = [0, 1, 2, 3].map(|m| [0, 1, 2, 3, 4, 5].map(|c| sig[m][c] + tot[c]));
+        for (e, &(i, j)) in EDGES.iter().enumerate() {
+            let (a, b) = (sym_dot(&plus[i], &g[j]), sym_dot(&plus[j], &g[i]));
+            f[4 + e] = [0, 1, 2].map(|d| 4.0 * w * (a[d] + b[d]));
+        }
+        f
+    }
+
+    /// The stiffness's diagonal.
+    pub fn diagonal(&self) -> Vec<f64> {
+        let mut dg = vec![0.0; 3 * self.nodes()];
+        let dgo = Out(dg.as_mut_ptr());
+        self.each_slab(&|k| {
+            let q = &self.el[k];
+            let (lam, mu) = self.lm[k];
+            let w = self.vol[k] / 4.0;
+            for l in GAUSS {
+                let d = shape_grads(&self.grad[k], l);
+                for n in 0..10 {
+                    let g = d[n];
+                    let (gx, gy, gz) = (g[0] * g[0], g[1] * g[1], g[2] * g[2]);
+                    let b = 3 * q[n] as usize;
+                    // SAFETY: as in apply
+                    unsafe {
+                        *dgo.at().add(b) += w * ((lam + 2.0 * mu) * gx + mu * (gy + gz));
+                        *dgo.at().add(b + 1) += w * ((lam + 2.0 * mu) * gy + mu * (gx + gz));
+                        *dgo.at().add(b + 2) += w * ((lam + 2.0 * mu) * gz + mu * (gx + gy));
+                    }
+                }
+            }
+        });
+        dg
+    }
+
+    /// Each element's stress (xx, yy, zz, xy, yz, zx) at barycentric point l.
+    pub fn stress_at(&self, k: usize, l: [f64; 4], u: &[f64]) -> [f64; 6] {
+        let q = &self.el[k];
+        let mut ue = [[0.0; 3]; 10];
+        for n in 0..10 {
+            let b = 3 * q[n] as usize;
+            ue[n] = [u[b], u[b + 1], u[b + 2]];
+        }
+        let (lam, mu) = self.lm[k];
+        stress_of(&shape_grads(&self.grad[k], l), &ue, lam, mu)
+    }
+
+    /// The stress at each node, recovered from the elements' stresses round it (superconvergent patch recovery, after
+    /// Zienkiewicz and Zhu): at each corner node, a quadratic in space fitted by least squares to the stresses at the
+    /// middles of the elements round it and round its neighbours, each weighted by its volume, and read at the node;
+    /// at each middle node, its edge's two ends' fits read there and averaged. A patch too small or too flat for a
+    /// quadratic takes a linear fit, and one too small for that the elements' own stresses at the node averaged by
+    /// volume (nodal_mean). Nearer the true stresses than each element's own, most of all at the surface and at
+    /// corners, where an element's own stress swings most; the same on any number of threads.
+    pub fn nodal_stress(&self, u: &[f64]) -> Vec<[f64; 6]> {
+        let ne = self.el.len();
+        let nc = self.corners;
+        let nn = self.nodes();
+        // each element's middle, its stress there (the mean of its linear stress) and its volume
+        let mut mid = vec![[0.0; 10]; ne];
+        par::chunks(&mut mid, &|a, c| {
+            for (i, m) in c.iter_mut().enumerate() {
+                let k = a + i;
+                let st = self.stress_at(k, [0.25; 4], u);
+                let q = &self.el[k];
+                for d in 0..3 {
+                    m[d] = 0.25 * (self.x[q[0] as usize][d] + self.x[q[1] as usize][d] + self.x[q[2] as usize][d] + self.x[q[3] as usize][d]);
+                }
+                m[3..9].copy_from_slice(&st);
+                m[9] = self.vol[k];
+            }
+        });
+        // the elements round each corner node
+        let mut first = vec![0u32; nc + 1];
+        for q in &self.el {
+            for &v in &q[..4] {
+                first[v as usize + 1] += 1;
+            }
+        }
+        for i in 0..nc {
+            first[i + 1] += first[i];
+        }
+        let mut fill = first.clone();
+        let mut list = vec![0u32; first[nc] as usize];
+        for (k, q) in self.el.iter().enumerate() {
+            for &v in &q[..4] {
+                list[fill[v as usize] as usize] = k as u32;
+                fill[v as usize] += 1;
+            }
+        }
+        let round = |v: usize| &list[first[v] as usize..first[v + 1] as usize];
+        // the fits: per corner node, its scale and its quadratic's ten coefficients a stress component (none: NaN)
+        let mut out = vec![[0.0; 6]; nn];
+        let mut fits = vec![Fit { scale: 0.0, c: [[f64::NAN; 6]; 10] }; nc];
+        {
+            let (oo, fo) = (Out(out.as_mut_ptr()), Out(fits.as_mut_ptr()));
+            par::ranges(nc, 32, &|a, b| {
+                let mut near: Vec<u32> = Vec::new();
+                let mut patch: Vec<u32> = Vec::new();
+                for v in a..b {
+                    near.clear();
+                    for &k in round(v) {
+                        near.extend(self.el[k as usize][..4].iter().copied());
+                    }
+                    near.sort_unstable();
+                    near.dedup();
+                    patch.clear();
+                    for &w in &near {
+                        patch.extend_from_slice(round(w as usize));
+                    }
+                    patch.sort_unstable();
+                    patch.dedup();
+                    let fit = fit_patch(self.x[v], &patch, &mid);
+                    let value = match &fit {
+                        Some(f) => f.c[0],
+                        None => self.mean_at(v as u32, round(v), u),
+                    };
+                    // SAFETY: each corner node v is written by the one range holding it
+                    unsafe {
+                        *oo.at().add(v) = value;
+                        if let Some(f) = fit {
+                            *fo.at().add(v) = f;
+                        }
+                    }
+                }
+            });
+        }
+        // the middle nodes: their edge's ends (any element with it says which they are)
+        let mut ends = vec![(0u32, 0u32); nn - nc];
+        for q in &self.el {
+            for (e, &(i, j)) in EDGES.iter().enumerate() {
+                ends[q[4 + e] as usize - nc] = (q[i], q[j]);
+            }
+        }
+        par::chunks(&mut out[nc..], &|a, c| {
+            for (i, o) in c.iter_mut().enumerate() {
+                let m = nc + a + i;
+                let (p, q) = ends[a + i];
+                let at = self.x[m];
+                let (fp, fq) = (fits[p as usize].at(self.x[p as usize], at), fits[q as usize].at(self.x[q as usize], at));
+                *o = match (fp, fq) {
+                    (Some(x), Some(y)) => [0, 1, 2, 3, 4, 5].map(|c| 0.5 * (x[c] + y[c])),
+                    (Some(x), None) | (None, Some(x)) => x,
+                    // neither end has a fit: between the two ends' stresses
+                    (None, None) => {
+                        let (x, y) = (self.mean_at(p, round(p as usize), u), self.mean_at(q, round(q as usize), u));
+                        [0, 1, 2, 3, 4, 5].map(|c| 0.5 * (x[c] + y[c]))
+                    }
+                };
+            }
+        });
+        out
+    }
+
+    /// The elements' own stresses at corner node v, averaged over the elements round it by volume.
+    fn mean_at(&self, v: u32, round: &[u32], u: &[f64]) -> [f64; 6] {
+        let mut s = [0.0; 6];
+        let mut w = 0.0;
+        for &k in round {
+            let k = k as usize;
+            let i = self.el[k][..4].iter().position(|&x| x == v).unwrap();
+            let mut l = [0.0; 4];
+            l[i] = 1.0;
+            let t = self.stress_at(k, l, u);
+            for c in 0..6 {
+                s[c] += self.vol[k] * t[c];
+            }
+            w += self.vol[k];
+        }
+        if w > 0.0 {
+            for c in s.iter_mut() {
+                *c /= w;
+            }
+        }
+        s
+    }
+
+    /// The stress at each node: each element's own there, averaged over the elements round it (by volume).
+    pub fn nodal_mean(&self, u: &[f64]) -> Vec<[f64; 6]> {
+        let mut s = vec![[0.0; 6]; self.nodes()];
+        let mut w = vec![0.0; self.nodes()];
+        const AT: [[f64; 4]; 10] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.5, 0.5, 0.0, 0.0],
+            [0.0, 0.5, 0.5, 0.0],
+            [0.5, 0.0, 0.5, 0.0],
+            [0.5, 0.0, 0.0, 0.5],
+            [0.0, 0.5, 0.0, 0.5],
+            [0.0, 0.0, 0.5, 0.5],
+        ];
+        let (so, wo) = (Out(s.as_mut_ptr()), Out(w.as_mut_ptr()));
+        self.each_slab(&|k| {
+            let q = &self.el[k];
+            let v = self.vol[k];
+            for n in 0..10 {
+                let t = self.stress_at(k, AT[n], u);
+                // SAFETY: as in apply
+                unsafe {
+                    let sn = &mut *so.at().add(q[n] as usize);
+                    for c in 0..6 {
+                        sn[c] += v * t[c];
+                    }
+                    *wo.at().add(q[n] as usize) += v;
+                }
+            }
+        });
+        par::chunks(&mut s, &|a, c| {
+            for (i, si) in c.iter_mut().enumerate() {
+                let wi = w[a + i];
+                if wi > 0.0 {
+                    for v in si.iter_mut() {
+                        *v /= wi;
+                    }
+                }
+            }
+        });
+        s
+    }
+}
+
+/// A patch's fitted stress round a corner node: a polynomial in (x − node) / scale, its coefficients in the order 1, x,
+/// y, z, x², y², z², xy, yz, zx, per stress component (a linear fit has its last six zero).
+#[derive(Clone, Copy)]
+struct Fit {
+    scale: f64,
+    c: [[f64; 6]; 10],
+}
+
+impl Fit {
+    /// The fit read at p (none where the node had no fit).
+    fn at(&self, node: [f64; 3], p: [f64; 3]) -> Option<[f64; 6]> {
+        if self.c[0][0].is_nan() {
+            return None;
+        }
+        let b = basis([(p[0] - node[0]) / self.scale, (p[1] - node[1]) / self.scale, (p[2] - node[2]) / self.scale]);
+        let mut s = [0.0; 6];
+        for (i, bi) in b.iter().enumerate() {
+            for c in 0..6 {
+                s[c] += bi * self.c[i][c];
+            }
+        }
+        Some(s)
+    }
+}
+
+fn basis(x: [f64; 3]) -> [f64; 10] {
+    [1.0, x[0], x[1], x[2], x[0] * x[0], x[1] * x[1], x[2] * x[2], x[0] * x[1], x[1] * x[2], x[2] * x[0]]
+}
+
+/// The least-squares fit round a corner node at `at` to the stresses at the middles of the patch's elements, each
+/// weighted by its volume (`mid`: per element its middle, its stress there and its volume).
+fn fit_patch(at: [f64; 3], patch: &[u32], mid: &[[f64; 10]]) -> Option<Fit> {
+    if patch.len() < 6 {
+        return None;
+    }
+    let mut scale: f64 = 0.0;
+    for &k in patch {
+        let m = &mid[k as usize];
+        scale = scale.max((m[0] - at[0]).hypot(m[1] - at[1]).hypot(m[2] - at[2]));
+    }
+    if !(scale > 0.0) {
+        return None;
+    }
+    // quadratic where the patch holds well over its ten coefficients, else linear
+    for nb in [10usize, 4] {
+        if patch.len() < if nb == 10 { 14 } else { 6 } {
+            continue;
+        }
+        let mut a = [[0.0; 10]; 10];
+        let mut r = [[0.0; 6]; 10];
+        for &k in patch {
+            let m = &mid[k as usize];
+            let b = basis([(m[0] - at[0]) / scale, (m[1] - at[1]) / scale, (m[2] - at[2]) / scale]);
+            let w = m[9];
+            for i in 0..nb {
+                let wb = w * b[i];
+                for j in 0..=i {
+                    a[i][j] += wb * b[j];
+                }
+                for c in 0..6 {
+                    r[i][c] += wb * m[3 + c];
+                }
+            }
+        }
+        if let Some(c) = cholesky_solve(&mut a, &mut r, nb) {
+            let mut f = Fit { scale, c: [[0.0; 6]; 10] };
+            f.c[..nb].copy_from_slice(&c[..nb]);
+            return Some(f);
+        }
+    }
+    None
+}
+
+/// Solves the symmetric system held in a's lower triangle (n × n) for the six right-hand sides in r, by Cholesky:
+/// none when a pivot falls under 1e-10 of the largest diagonal (a patch too flat for the fit).
+fn cholesky_solve(a: &mut [[f64; 10]; 10], r: &mut [[f64; 6]; 10], n: usize) -> Option<[[f64; 6]; 10]> {
+    let big = (0..n).map(|i| a[i][i]).fold(0.0, f64::max);
+    for j in 0..n {
+        let mut d = a[j][j];
+        for k in 0..j {
+            d -= a[j][k] * a[j][k];
+        }
+        if !(d > 1e-10 * big) {
+            return None;
+        }
+        let d = d.sqrt();
+        a[j][j] = d;
+        for i in j + 1..n {
+            let mut s = a[i][j];
+            for k in 0..j {
+                s -= a[i][k] * a[j][k];
+            }
+            a[i][j] = s / d;
+        }
+    }
+    // forward, then back
+    for c in 0..6 {
+        for i in 0..n {
+            let mut s = r[i][c];
+            for k in 0..i {
+                s -= a[i][k] * r[k][c];
+            }
+            r[i][c] = s / a[i][i];
+        }
+        for i in (0..n).rev() {
+            let mut s = r[i][c];
+            for k in i + 1..n {
+                s -= a[k][i] * r[k][c];
+            }
+            r[i][c] = s / a[i][i];
+        }
+    }
+    Some(*r)
+}
+
+/// The elements sorted into slabs across the mesh's longest side (see Tet10::slabs), with their moduli and Poisson's
+/// ratios in the same order: each slab about a sixty-fourth of the elements, and wider than twice the widest element.
+#[allow(clippy::type_complexity)]
+fn slabs_of(x: &[[f64; 3]], el: Vec<[u32; 10]>, e: Vec<f64>, nu: Vec<f64>) -> (Vec<[u32; 10]>, Vec<f64>, Vec<f64>, Vec<u32>) {
+    let n = el.len();
+    if n == 0 {
+        return (el, e, nu, vec![0, 0]);
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in x {
+        for a in 0..3 {
+            lo[a] = lo[a].min(p[a]);
+            hi[a] = hi[a].max(p[a]);
+        }
+    }
+    let axis = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap();
+    let mut widest: f64 = 0.0;
+    let mid: Vec<f64> = el
+        .iter()
+        .map(|q| {
+            let c: Vec<f64> = q[..4].iter().map(|&v| x[v as usize][axis]).collect();
+            let (a, b) = (c.iter().cloned().fold(f64::INFINITY, f64::min), c.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+            widest = widest.max(b - a);
+            (c[0] + c[1] + c[2] + c[3]) / 4.0
+        })
+        .collect();
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    order.sort_by(|&a, &b| mid[a as usize].total_cmp(&mid[b as usize]).then(a.cmp(&b)));
+    // cut where a slab has its share of elements and is wider than two of the widest (by its middles' spread)
+    let share = (n / 64).max(1);
+    let gap = 2.0 * widest * (1.0 + 1e-9) + 1e-12;
+    let mut slabs = vec![0u32];
+    let mut from = 0usize;
+    for i in 1..n {
+        if i - from >= share && mid[order[i - 1] as usize] - mid[order[from] as usize] > gap && mid[order[i] as usize] > mid[order[i - 1] as usize] {
+            slabs.push(i as u32);
+            from = i;
+        }
+    }
+    // the last slab too narrow: into the one before
+    if slabs.len() > 1 && mid[order[n - 1] as usize] - mid[order[from] as usize] <= gap {
+        slabs.pop();
+    }
+    slabs.push(n as u32);
+    let el2: Vec<[u32; 10]> = order.iter().map(|&k| el[k as usize]).collect();
+    let e2: Vec<f64> = order.iter().map(|&k| e[k as usize]).collect();
+    let nu2: Vec<f64> = order.iter().map(|&k| nu[k as usize]).collect();
+    // no node in two slabs of the same parity (else one slab for all)
+    let mut last = vec![[u32::MAX; 2]; x.len()];
+    for s in 0..slabs.len() - 1 {
+        for q in &el2[slabs[s] as usize..slabs[s + 1] as usize] {
+            for &v in q {
+                let l = &mut last[v as usize][s % 2];
+                if *l != u32::MAX && *l != s as u32 {
+                    return (el2, e2, nu2, vec![0, n as u32]);
+                }
+                *l = s as u32;
+            }
+        }
+    }
+    (el2, e2, nu2, slabs)
+}
+
+#[inline]
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// von Mises stress.
+pub fn mises(s: &[f64; 6]) -> f64 {
+    let (a, b, c) = (s[0] - s[1], s[1] - s[2], s[2] - s[0]);
+    (0.5 * (a * a + b * b + c * c) + 3.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])).sqrt()
+}

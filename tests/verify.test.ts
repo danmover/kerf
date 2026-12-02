@@ -4,15 +4,30 @@
 // which writes src/analysis/verify/recorded.json from this run's answers.
 
 import { writeFileSync } from "node:fs";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { useFeCore } from "../src/analysis/fe/solver";
+import { useTetMesh } from "../src/analysis/fe/structural";
 import { CASES } from "../src/analysis/verify/cases";
 import { allowedError, errors, type Recorded } from "../src/analysis/verify/score";
 import recordedJson from "../src/analysis/verify/recorded.json";
+import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
 
 const recorded = recordedJson as Recorded;
 const RECORD = process.env.VERIFY_RECORD === "1";
 const runnable = CASES.filter((c) => c.run);
 const fresh: Recorded = { at: new Date().toISOString().slice(0, 10), cases: {} };
+
+// as the app solves them: the finite element core on threads, a single solid part's strength study in tetrahedra
+beforeAll(async () => {
+  await startHelpers(3);
+  useFeCore(threadedCore(4));
+  useTetMesh(true);
+});
+afterAll(() => {
+  useTetMesh(false);
+  useFeCore(null);
+  return stopHelpers();
+});
 
 describe("verification cases", () => {
   it("names each case once, with a reference for each answer and bands the plan's are not looser than", () => {

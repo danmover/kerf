@@ -1,0 +1,422 @@
+//! A part meshed in quadratic tetrahedra for a strength study, as the app hands it in and reads it back: its surface
+//! triangles in (welded, turned outward, and grouped into the solid's faces, given or found by the angle between
+//! neighbours), the mesh out (nodes, boundary faces and the face of the part each lies on), and the solve run a few
+//! iterations at a time so the page can report progress and stop it; then the stresses at the nodes, and the movement
+//! and stress at any points (the part's own surface vertices, probes).
+
+use super::fx::FxMap;
+
+use super::features::{snap, SnapReport};
+use super::solve::{Multigrid, Pcg};
+use super::stuff::{dihedrals, stuff, NONE};
+use super::surface::Surface;
+use super::tet10::{shapes, Tet10};
+use super::par;
+use crate::pool::Out;
+
+pub struct Model {
+    pub t: Tet10,
+    /// per boundary face (as t.faces): the part's face it lies on, and the input triangle nearest its middle
+    pub face: Vec<u32>,
+    pub src: Vec<u32>,
+    pub report: SnapReport,
+    /// the lattice's spacing, mm
+    pub h: f64,
+    /// the smallest dihedral angle of any element, degrees
+    pub smallest: f64,
+    /// the surface's edges not shared by exactly two triangles (0 for a closed surface)
+    pub open_edges: usize,
+    /// the surface's volume and the mesh's, mm³
+    pub surface_volume: f64,
+    pub volume: f64,
+    pub held: Vec<bool>,
+    mg: Option<Multigrid>,
+    run: Option<Pcg>,
+    find: Option<Locator>,
+}
+
+/// Why a part could not be meshed.
+#[derive(Debug)]
+pub enum MeshError {
+    NoTriangles,
+    /// the stuffing found no inside (the lattice too coarse for the part, or the surface inside out and open)
+    Empty,
+}
+
+/// Merges points that agree to a millionth of the part's size, drops triangles left with a repeated corner, and
+/// returns the points, the triangles and each kept triangle's index in the input.
+pub fn weld(points: &[[f64; 3]], tris: &[[u32; 3]]) -> (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<u32>) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in points {
+        for a in 0..3 {
+            lo[a] = lo[a].min(p[a]);
+            hi[a] = hi[a].max(p[a]);
+        }
+    }
+    let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max).max(1e-9);
+    let q = 1e-6 * size;
+    let mut map: FxMap<[i64; 3], u32> = FxMap::default();
+    let mut out = Vec::new();
+    let idx: Vec<u32> = points
+        .iter()
+        .map(|p| {
+            let k = [((p[0] - lo[0]) / q).round() as i64, ((p[1] - lo[1]) / q).round() as i64, ((p[2] - lo[2]) / q).round() as i64];
+            *map.entry(k).or_insert_with(|| {
+                out.push(*p);
+                out.len() as u32 - 1
+            })
+        })
+        .collect();
+    let mut t = Vec::with_capacity(tris.len());
+    let mut orig = Vec::with_capacity(tris.len());
+    for (k, f) in tris.iter().enumerate() {
+        let g = f.map(|i| idx[i as usize]);
+        if g[0] != g[1] && g[1] != g[2] && g[0] != g[2] {
+            t.push(g);
+            orig.push(k as u32);
+        }
+    }
+    (out, t, orig)
+}
+
+/// Groups triangles into faces: neighbours (sharing an edge) whose normals differ by less than `angle` degrees are on
+/// the same face. Returns each triangle's face.
+pub fn faces_by_angle(s: &Surface, angle: f64) -> Vec<u32> {
+    let n = s.t.len();
+    let normal: Vec<[f64; 3]> = s
+        .t
+        .iter()
+        .map(|t| {
+            let (a, b, c) = (s.p[t[0] as usize], s.p[t[1] as usize], s.p[t[2] as usize]);
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let m = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let l = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().max(1e-300);
+            [m[0] / l, m[1] / l, m[2] / l]
+        })
+        .collect();
+    let mut by_edge: FxMap<(u32, u32), Vec<u32>> = FxMap::default();
+    for (k, t) in s.t.iter().enumerate() {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            by_edge.entry((a.min(b), a.max(b))).or_default().push(k as u32);
+        }
+    }
+    let cos = angle.to_radians().cos();
+    let mut face = vec![NONE; n];
+    let mut count = 0u32;
+    let mut stack = Vec::new();
+    for start in 0..n {
+        if face[start] != NONE {
+            continue;
+        }
+        face[start] = count;
+        stack.push(start as u32);
+        while let Some(k) = stack.pop() {
+            let t = s.t[k as usize];
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let nb = &by_edge[&(a.min(b), a.max(b))];
+                // only across an edge of two triangles: a seam where more meet is an edge of the part
+                if nb.len() != 2 {
+                    continue;
+                }
+                for &j in nb {
+                    let (nk, nj) = (normal[k as usize], normal[j as usize]);
+                    if face[j as usize] == NONE && nk[0] * nj[0] + nk[1] * nj[1] + nk[2] * nj[2] >= cos {
+                        face[j as usize] = count;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        count += 1;
+    }
+    face
+}
+
+impl Model {
+    /// Meshes a part: its points (xyz), triangles, each triangle's face (or none: found by `angle`), the lattice's
+    /// spacing h, and the material's modulus (MPa) and Poisson's ratio.
+    pub fn new(points: &[[f64; 3]], tris: &[[u32; 3]], faces: Option<&[u32]>, angle: f64, h: f64, e: f64, nu: f64) -> Result<Model, MeshError> {
+        let (p, t, orig) = weld(points, tris);
+        if t.is_empty() {
+            return Err(MeshError::NoTriangles);
+        }
+        let mut s = Surface::new(p, t);
+        if s.volume() < 0.0 {
+            let t: Vec<[u32; 3]> = s.t.iter().map(|q| [q[0], q[2], q[1]]).collect();
+            s = Surface::new(s.p.clone(), t);
+        }
+        let mut uses: FxMap<(u32, u32), u32> = FxMap::default();
+        for t in &s.t {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+        let open_edges = uses.values().filter(|&&c| c != 2).count();
+        let sface: Vec<u32> = match faces {
+            Some(f) => orig.iter().map(|&k| f[k as usize]).collect(),
+            None => faces_by_angle(&s, angle),
+        };
+        let mut m = stuff(&s, h);
+        if m.tets.is_empty() {
+            return Err(MeshError::Empty);
+        }
+        let (fset, report) = snap(&mut m, &s, &sface, 5.0);
+        let n = m.tets.len();
+        let smallest = m.tets.iter().map(|q| dihedrals(q.map(|i| m.nodes[i as usize])).0).fold(180.0, f64::min);
+        let t = Tet10::new(&m, vec![e; n], vec![nu; n]);
+        // a boundary face's face: the one face all its corners are on, else what most of them lie on
+        let face: Vec<u32> = t
+            .faces
+            .iter()
+            .map(|f| {
+                let common: Vec<u32> = fset[f[0] as usize].iter().filter(|&&x| x != NONE && fset[f[1] as usize].contains(&x) && fset[f[2] as usize].contains(&x)).cloned().collect();
+                if common.len() == 1 {
+                    return common[0];
+                }
+                let ids: Vec<u32> = f[..3].iter().map(|&v| t.tri[v as usize]).filter(|&x| x != NONE).map(|x| sface[x as usize]).collect();
+                let mut best = (0, NONE);
+                for &x in &ids {
+                    let c = ids.iter().filter(|&&y| y == x).count();
+                    if c > best.0 {
+                        best = (c, x);
+                    }
+                }
+                best.1
+            })
+            .collect();
+        // the input triangle under each boundary face's middle (on its own face where it has one)
+        let src: Vec<u32> = t
+            .faces
+            .iter()
+            .zip(&face)
+            .map(|(f, &fc)| {
+                let c = [0, 1, 2].map(|a| (t.x[f[0] as usize][a] + t.x[f[1] as usize][a] + t.x[f[2] as usize][a]) / 3.0);
+                let hit = if fc != NONE { s.closest(c, &|k| sface[k as usize] == fc) } else { None };
+                hit.or_else(|| s.closest(c, &|_| true)).map_or(NONE, |h| orig[h.0 as usize])
+            })
+            .collect();
+        let volume = t.vol.iter().sum();
+        let nn = t.nodes();
+        Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume: s.volume(), volume, held: vec![false; 3 * nn], mg: None, run: None, find: None })
+    }
+
+    /// Holds the unknowns marked (3 a node) and readies the preconditioner for them: Chebyshev smoothing of degree two
+    /// on the quadratic unknowns (twenty iterations where one took thirty-three, for five products a step to three).
+    pub fn hold(&mut self, held: Vec<bool>) {
+        assert_eq!(held.len(), 3 * self.t.nodes());
+        self.mg = Some(Multigrid::new(&self.t, &held, 2));
+        self.held = held;
+        self.run = None;
+    }
+
+    /// Starts the solve of K·u = b (x0: the held unknowns' values and a first guess at the rest).
+    pub fn start(&mut self, b: &[f64], x0: &[f64], tol: f64, max: usize) {
+        let (t, held) = (&self.t, &self.held);
+        let mg = self.mg.as_mut().expect("hold() before start()");
+        let mut apply = |u: &[f64], y: &mut [f64]| t.apply(u, y);
+        let mut pre = |r: &[f64], z: &mut [f64]| mg.apply(t, held, r, z);
+        self.run = Some(Pcg::start(&mut apply, &mut pre, held, b, x0, tol, max));
+    }
+
+    /// Up to n iterations; false once the solve is done.
+    pub fn step(&mut self, n: usize) -> bool {
+        let (t, held) = (&self.t, &self.held);
+        let (Some(mg), Some(run)) = (self.mg.as_mut(), self.run.as_mut()) else { return false };
+        let mut apply = |u: &[f64], y: &mut [f64]| t.apply(u, y);
+        let mut pre = |r: &[f64], z: &mut [f64]| mg.apply(t, held, r, z);
+        for _ in 0..n {
+            if !run.step(&mut apply, &mut pre, held) {
+                return false;
+            }
+        }
+        !run.done()
+    }
+
+    /// The solve so far: its iterations, residual, whether it reached the tolerance, and its movements.
+    pub fn state(&self) -> Option<(usize, f64, bool, &[f64])> {
+        self.run.as_ref().map(|r| (r.it, r.res, r.res <= r.tol, r.x.as_slice()))
+    }
+
+    /// The preconditioner's levels (unknowns on each).
+    pub fn levels(&self) -> Vec<usize> {
+        self.mg.as_ref().map_or(Vec::new(), |m| {
+            let mut l = vec![3 * self.t.nodes()];
+            l.extend(m.amg.sizes());
+            l
+        })
+    }
+
+    /// The element a point is in, or the one it is least outside of nearby, and the point's barycentric coordinates in
+    /// it (None far from the mesh).
+    pub fn locate(&mut self, p: [f64; 3]) -> Option<(usize, [f64; 4])> {
+        if self.find.is_none() {
+            self.find = Some(Locator::new(&self.t, self.h));
+        }
+        self.find.as_ref().unwrap().locate(&self.t, p)
+    }
+
+    /// The movement (3) and the averaged stress (6) at a point, from the movements u and the nodal stresses ns, through
+    /// the quadratic shapes of the element the point is in.
+    pub fn sample(&mut self, p: [f64; 3], u: &[f64], ns: &[[f64; 6]]) -> Option<([f64; 3], [f64; 6])> {
+        let (k, l) = self.locate(p)?;
+        Some(interpolate(&self.t, k, l, u, ns))
+    }
+
+    /// sample() at many points (3 numbers each), on the threads, into out (10 numbers a point: 1 where found, else 0
+    /// and zeros; the movement; the stress).
+    pub fn sample_all(&mut self, pts: &[f64], u: &[f64], ns: &[[f64; 6]], out: &mut [f64]) {
+        if self.find.is_none() {
+            self.find = Some(Locator::new(&self.t, self.h));
+        }
+        let (t, find) = (&self.t, self.find.as_ref().unwrap());
+        let oo = Out(out.as_mut_ptr());
+        par::ranges(pts.len() / 3, 512, &|a, b| {
+            for i in a..b {
+                // SAFETY: point i's ten numbers are its own
+                let r = unsafe { std::slice::from_raw_parts_mut(oo.at().add(10 * i), 10) };
+                match find.locate(t, [pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]]) {
+                    Some((k, l)) => {
+                        let (d, s) = interpolate(t, k, l, u, ns);
+                        r[0] = 1.0;
+                        r[1..4].copy_from_slice(&d);
+                        r[4..10].copy_from_slice(&s);
+                    }
+                    None => r.fill(0.0),
+                }
+            }
+        });
+    }
+}
+
+/// The movement and the stress at barycentric point l of element k, through its quadratic shapes.
+fn interpolate(t: &Tet10, k: usize, l: [f64; 4], u: &[f64], ns: &[[f64; 6]]) -> ([f64; 3], [f64; 6]) {
+    let n = shapes(l);
+    let mut d = [0.0; 3];
+    let mut s = [0.0; 6];
+    for (i, &v) in t.el[k].iter().enumerate() {
+        for c in 0..3 {
+            d[c] += n[i] * u[3 * v as usize + c];
+        }
+        for c in 0..6 {
+            s[c] += n[i] * ns[v as usize][c];
+        }
+    }
+    (d, s)
+}
+
+/// Elements by the boxes of a grid they overlap, to find the one a point is in.
+struct Locator {
+    lo: [f64; 3],
+    cell: f64,
+    n: [usize; 3],
+    first: Vec<u32>,
+    list: Vec<u32>,
+}
+
+impl Locator {
+    fn new(t: &Tet10, h: f64) -> Locator {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in &t.x {
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+        let cell = h.max(1e-9);
+        let n = [0, 1, 2].map(|a| (((hi[a] - lo[a]) / cell).floor() as usize + 1).max(1));
+        let range = |q: &[u32; 10]| {
+            let mut a = [usize::MAX; 3];
+            let mut b = [0usize; 3];
+            for &v in &q[..4] {
+                let p = t.x[v as usize];
+                for k in 0..3 {
+                    let c = (((p[k] - lo[k]) / cell).floor().max(0.0) as usize).min(n[k] - 1);
+                    a[k] = a[k].min(c);
+                    b[k] = b[k].max(c);
+                }
+            }
+            (a, b)
+        };
+        let cells = n[0] * n[1] * n[2];
+        let mut count = vec![0u32; cells + 1];
+        for q in &t.el {
+            let (a, b) = range(q);
+            for z in a[2]..=b[2] {
+                for y in a[1]..=b[1] {
+                    for x in a[0]..=b[0] {
+                        count[x + n[0] * (y + n[1] * z) + 1] += 1;
+                    }
+                }
+            }
+        }
+        for c in 0..cells {
+            count[c + 1] += count[c];
+        }
+        let mut fill = count.clone();
+        let mut list = vec![0u32; count[cells] as usize];
+        for (k, q) in t.el.iter().enumerate() {
+            let (a, b) = range(q);
+            for z in a[2]..=b[2] {
+                for y in a[1]..=b[1] {
+                    for x in a[0]..=b[0] {
+                        let c = x + n[0] * (y + n[1] * z);
+                        list[fill[c] as usize] = k as u32;
+                        fill[c] += 1;
+                    }
+                }
+            }
+        }
+        Locator { lo, cell, n, first: count, list }
+    }
+
+    fn locate(&self, t: &Tet10, p: [f64; 3]) -> Option<(usize, [f64; 4])> {
+        let c = [0, 1, 2].map(|a| ((p[a] - self.lo[a]) / self.cell).floor() as i64);
+        let mut best: Option<(f64, usize, [f64; 4])> = None;
+        // the point's own box, then the boxes round it while nothing holds it
+        for r in 0..3i64 {
+            for z in c[2] - r..=c[2] + r {
+                for y in c[1] - r..=c[1] + r {
+                    for x in c[0] - r..=c[0] + r {
+                        // only the shell at distance r
+                        if (x - c[0]).abs().max((y - c[1]).abs()).max((z - c[2]).abs()) != r {
+                            continue;
+                        }
+                        if x < 0 || y < 0 || z < 0 || x >= self.n[0] as i64 || y >= self.n[1] as i64 || z >= self.n[2] as i64 {
+                            continue;
+                        }
+                        let cell = x as usize + self.n[0] * (y as usize + self.n[1] * z as usize);
+                        for &k in &self.list[self.first[cell] as usize..self.first[cell + 1] as usize] {
+                            let k = k as usize;
+                            let g = &t.grad[k];
+                            let x0 = t.x[t.el[k][0] as usize];
+                            let d = [p[0] - x0[0], p[1] - x0[1], p[2] - x0[2]];
+                            let l1 = g[1][0] * d[0] + g[1][1] * d[1] + g[1][2] * d[2];
+                            let l2 = g[2][0] * d[0] + g[2][1] * d[1] + g[2][2] * d[2];
+                            let l3 = g[3][0] * d[0] + g[3][1] * d[1] + g[3][2] * d[2];
+                            let l = [1.0 - l1 - l2 - l3, l1, l2, l3];
+                            let out = -l.iter().cloned().fold(0.0, f64::min);
+                            if best.is_none_or(|b| out < b.0) {
+                                best = Some((out, k, l));
+                            }
+                        }
+                    }
+                }
+            }
+            if best.is_some_and(|b| b.0 <= 1e-9) {
+                break;
+            }
+        }
+        // a point outside every element nearby: clamp it into the nearest (its coordinates made non-negative)
+        best.map(|(_, k, l)| {
+            let mut l = l.map(|v| v.max(0.0));
+            let s: f64 = l.iter().sum();
+            for v in l.iter_mut() {
+                *v /= s;
+            }
+            (k, l)
+        })
+    }
+}

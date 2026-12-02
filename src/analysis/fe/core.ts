@@ -23,6 +23,19 @@ interface Exports {
   fe_drop(h: number): void;
   fe_threads(n: number): number;
   fe_stress(head: number, at: number): number;
+  tet_new(head: number, points: number, tris: number, faces: number): number;
+  tet_info(h: number, out: number): number;
+  tet_nodes(h: number, out: number): number;
+  tet_faces(h: number, out: number): number;
+  tet_elements(h: number, out: number): number;
+  tet_hold(h: number, held: number): number;
+  tet_apply(h: number, x: number, y: number): number;
+  tet_start(h: number, b: number, x0: number, tol: number, max: number): number;
+  tet_step(h: number, n: number): number;
+  tet_state(h: number, out: number, u: number): number;
+  tet_stress(h: number, u: number, out: number): number;
+  tet_sample(h: number, u: number, ns: number, points: number, n: number, out: number): number;
+  tet_drop(h: number): void;
 }
 
 /** A fine level as makeLevel takes it. */
@@ -267,6 +280,23 @@ export class FeCore {
     }
   }
 
+  /**
+   * A part meshed in quadratic tetrahedra on its own surface (crates/kerf-fe tet): its points and triangles, each
+   * triangle's face of the solid (or null: faces found where neighbouring triangles meet at more than `angle`
+   * degrees), the lattice's spacing h (mm) and the material. Null where the part has no inside at that spacing.
+   */
+  tet(points: Float64Array, tris: Uint32Array, faces: Uint32Array | null, angle: number, h: number, E: number, nu: number): TetModel | null {
+    const head = Float64Array.of(points.length / 3, tris.length / 3, faces ? 1 : 0, angle, h, E, nu);
+    const ins: (Numbers | null)[] = [head, points, tris, faces];
+    const at = ins.map((a) => this.put(a));
+    try {
+      const handle = this.x.tet_new(at[0], at[1], at[2], at[3]);
+      return handle < 0 ? null : new TetModel(this, handle);
+    } finally {
+      ins.forEach((a, k) => this.free(at[k], a));
+    }
+  }
+
   /** (for FeModel) */
   withFine(h: number, fine: FineInput) {
     const { args, done } = this.fineArgs(fine);
@@ -408,6 +438,209 @@ export class FeModel {
       this.core.x.fe_drop(this.handle);
       this.core.x.kerf_free(this.a, 8 * this.dofs);
       this.core.x.kerf_free(this.b, 8 * this.dofs);
+    } catch {
+      // (a core that stopped on an error holds nothing worth giving back)
+    }
+  }
+}
+
+/** What a tetrahedral mesh is (TetModel.info). */
+export interface TetInfo {
+  nodes: number;
+  corners: number;
+  elements: number;
+  faces: number;
+  h: number;
+  /** the smallest dihedral angle of any element, degrees */
+  smallest: number;
+  /** the surface's edges not shared by exactly two triangles (0: closed) */
+  openEdges: number;
+  surfaceVolume: number;
+  volume: number;
+  /** corners of the part kept sharp, and missed (the move would flatten an element) */
+  sharpCorners: number;
+  missedCorners: number;
+  /** nodes moved onto the part's edges, and boundary edges still across one */
+  edgeNodes: number;
+  across: number;
+  /** the slabs the elements run in on the threads, and the preconditioner's levels */
+  slabs: number;
+  levels: number;
+}
+
+/**
+ * A part in quadratic tetrahedra held by the core in Rust (tet_* in crates/kerf-wasm): its nodes (the corners first,
+ * then the middles of the edges) and boundary faces, the unknowns it holds, its solve stepped an iteration at a
+ * time, and its stresses and samples. Vectors are 3 numbers a node unless said.
+ */
+let tetsLive = 0;
+/** How many tetrahedral models are not given back yet (for the tests: none once a run has ended). */
+export const tetModelsLive = () => tetsLive;
+
+export class TetModel {
+  private dropped = false;
+  readonly info: TetInfo;
+
+  constructor(
+    private core: FeCore,
+    readonly handle: number,
+  ) {
+    tetsLive++;
+    const x = core.x;
+    const p = x.kerf_alloc(8 * 16);
+    try {
+      x.tet_info(handle, p);
+      const o = new Float64Array(x.memory.buffer, p, 16);
+      this.info = {
+        nodes: o[0],
+        corners: o[1],
+        elements: o[2],
+        faces: o[3],
+        h: o[4],
+        smallest: o[5],
+        openEdges: o[6],
+        surfaceVolume: o[7],
+        volume: o[8],
+        sharpCorners: o[9],
+        missedCorners: o[10],
+        edgeNodes: o[11],
+        across: o[12],
+        slabs: o[13],
+        levels: o[14],
+      };
+    } finally {
+      x.kerf_free(p, 8 * 16);
+    }
+  }
+
+  get threads(): number {
+    return this.core.threads;
+  }
+
+  private live() {
+    if (this.dropped) throw new Error("this tetrahedral model was given back");
+  }
+
+  /** Calls f with room for `n` numbers of a kind in the module, then copies them out. */
+  private out<A extends Float64Array | Uint32Array>(make: (buf: ArrayBufferLike, at: number, n: number) => A, bytes: number, n: number, f: (at: number) => number): A {
+    this.live();
+    const x = this.core.x;
+    const at = x.kerf_alloc(bytes * n);
+    try {
+      if (!f(at)) throw new Error("the finite element core no longer holds this model");
+      return make(x.memory.buffer, at, n).slice() as A;
+    } finally {
+      x.kerf_free(at, bytes * n);
+    }
+  }
+
+  private f64(n: number, f: (at: number) => number): Float64Array {
+    return this.out((b, a, k) => new Float64Array(b, a, k), 8, n, f);
+  }
+
+  /** node positions, 3 a node */
+  nodes(): Float64Array {
+    return this.f64(3 * this.info.nodes, (at) => this.core.x.tet_nodes(this.handle, at));
+  }
+
+  /** boundary faces, 8 numbers each: six nodes (corners facing out, then the middles of ab, bc, ca), the part's face, the input triangle */
+  faces(): Uint32Array {
+    return this.out((b, a, k) => new Uint32Array(b, a, k), 4, 8 * this.info.faces, (at) => this.core.x.tet_faces(this.handle, at));
+  }
+
+  /** elements, 10 nodes each */
+  elements(): Uint32Array {
+    return this.out((b, a, k) => new Uint32Array(b, a, k), 4, 10 * this.info.elements, (at) => this.core.x.tet_elements(this.handle, at));
+  }
+
+  /** Holds the unknowns marked 1 (3 a node) and builds the preconditioner. */
+  hold(held: Uint8Array) {
+    this.live();
+    const p = this.core.put(held);
+    try {
+      if (!this.core.x.tet_hold(this.handle, p)) throw new Error("the finite element core no longer holds this model");
+    } finally {
+      this.core.free(p, held);
+    }
+  }
+
+  /** K·x, not masked: on a held unknown, the force that holds it (less what is put on it there). */
+  apply(x: Float64Array): Float64Array {
+    this.live();
+    const px = this.core.put(x);
+    try {
+      return this.f64(x.length, (at) => this.core.x.tet_apply(this.handle, px, at));
+    } finally {
+      this.core.free(px, x);
+    }
+  }
+
+  /** Solves K·u = b on the free unknowns from x0 (the held ones' set values), reporting each iteration. */
+  solve(b: Float64Array, x0: Float64Array | null, opts: { tol?: number; maxIter?: number; onIter?: (it: number, rel: number) => void } = {}): { u: Float64Array; stats: SolveStats } {
+    this.live();
+    const x = this.core.x;
+    const pb = this.core.put(b);
+    const px = this.core.put(x0);
+    const st = x.kerf_alloc(32);
+    const history: number[] = [];
+    try {
+      if (!x.tet_start(this.handle, pb, px, opts.tol ?? 1e-6, opts.maxIter ?? 1000)) throw new Error("the tetrahedral model has no supports set (hold) or is gone");
+      const state = () => {
+        x.tet_state(this.handle, st, 0);
+        const o = new Float64Array(x.memory.buffer, st, 4);
+        return { it: o[0], rel: o[1], converged: o[2] === 1 };
+      };
+      let seen = 0;
+      for (;;) {
+        const more = x.tet_step(this.handle, 1);
+        const s = state();
+        if (s.it > seen) {
+          seen = s.it;
+          history.push(s.rel);
+          opts.onIter?.(s.it, s.rel);
+        }
+        if (!more) break;
+      }
+      const s = state();
+      const u = this.f64(b.length, (at) => x.tet_state(this.handle, st, at));
+      return { u, stats: { iterations: s.it, residual: s.rel, converged: s.converged, history } };
+    } finally {
+      x.kerf_free(st, 32);
+      this.core.free(pb, b);
+      this.core.free(px, x0);
+    }
+  }
+
+  /** The stress at each node (6 a node: xx, yy, zz, xy, yz, zx), averaged over the elements round it. */
+  stress(u: Float64Array): Float64Array {
+    this.live();
+    const pu = this.core.put(u);
+    try {
+      return this.f64(6 * this.info.nodes, (at) => this.core.x.tet_stress(this.handle, pu, at));
+    } finally {
+      this.core.free(pu, u);
+    }
+  }
+
+  /** At each point (3 numbers each): 10 numbers, 1 where it was found, the movement (3) and the stress (6). */
+  sample(u: Float64Array, ns: Float64Array, points: Float64Array): Float64Array {
+    this.live();
+    const n = points.length / 3;
+    const ins = [u, ns, points];
+    const at = ins.map((a) => this.core.put(a));
+    try {
+      return this.f64(10 * n, (o) => this.core.x.tet_sample(this.handle, at[0], at[1], at[2], n, o));
+    } finally {
+      ins.forEach((a, k) => this.core.free(at[k], a));
+    }
+  }
+
+  drop() {
+    if (this.dropped) return;
+    this.dropped = true;
+    tetsLive--;
+    try {
+      this.core.x.tet_drop(this.handle);
     } catch {
       // (a core that stopped on an error holds nothing worth giving back)
     }

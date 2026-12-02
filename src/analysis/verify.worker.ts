@@ -5,6 +5,7 @@
 
 import { coreLoader } from "./fe/coreWorker";
 import { useFeCore } from "./fe/solver";
+import { useTetMesh } from "./fe/structural";
 import { CASES } from "./verify/cases";
 
 export type VerifyRequest = { ids: string[] };
@@ -17,6 +18,8 @@ export type VerifyResponse =
 const post = (msg: VerifyResponse) => (self as unknown as Worker).postMessage(msg);
 
 const core = coreLoader();
+// as the analysis worker solves: a single solid part's strength study in tetrahedra on its own shape
+useTetMesh(true);
 
 self.onmessage = async (ev: MessageEvent<VerifyRequest>) => {
   for (const id of ev.data.ids) {

@@ -3,71 +3,71 @@
   "cases": {
     "nafems-le1": {
       "values": [
-        88.92101317662062
+        93.02968975699709
       ],
-      "size": "32,056 elements",
-      "seconds": 1.5
+      "size": "177,184 elements",
+      "seconds": 6.5
     },
     "nafems-le10": {
       "values": [
-        -5.93633322594465
+        -5.397207840425108
       ],
-      "size": "31,785 elements",
-      "seconds": 2.1
+      "size": "160,575 elements",
+      "seconds": 4.9
     },
     "hole-kt": {
       "values": [
-        2.937914506815095
+        3.299149090008259
       ],
-      "size": "32,400 elements",
-      "seconds": 1.2
+      "size": "166,424 elements",
+      "seconds": 5.4
     },
     "cantilever": {
       "values": [
-        0.19056472414817313
+        0.1906327725714742
       ],
-      "size": "28,224 elements",
-      "seconds": 0.7
+      "size": "150,801 elements",
+      "seconds": 4
     },
     "euler-column": {
       "values": [
-        10.79948416822188
+        10.799484231643413
       ],
       "size": "27,709 elements",
-      "seconds": 7.2
+      "seconds": 2.1
     },
     "plate-buckling": {
       "values": [
         10.18801515915235
       ],
       "size": "4,946 elements",
-      "seconds": 2.1
+      "seconds": 2.9
     },
     "scordelis-lo": {
       "values": [
         0.3094911575317383
       ],
       "size": "5,304 elements",
-      "seconds": 2.1
+      "seconds": 2.7
     },
     "nafems-fv32": {
       "values": [
-        44.57726688733022,
-        129.82797919999555,
-        162.65087025911802,
-        245.5555770422553,
-        379.15368383651094,
-        391.16961073863143
+        44.577266886772485,
+        129.82797919956076,
+        162.6508702589371,
+        245.55557704156757,
+        379.1536838355019,
+        391.16961073828986
       ],
       "size": "22,293 elements",
-      "seconds": 8.2
+      "seconds": 7.7
     },
     "heat-bar": {
       "values": [
         29.940119760565786
       ],
       "size": "28,224 elements",
-      "seconds": 0.5
+      "seconds": 0.7
     },
     "heat-fin": {
       "values": [
@@ -75,14 +75,14 @@
         26.74334716796875
       ],
       "size": "28,224 elements",
-      "seconds": 0.6
+      "seconds": 0.7
     },
     "heat-radiation": {
       "values": [
         253.18134261213578
       ],
       "size": "29,791 elements",
-      "seconds": 1.3
+      "seconds": 1.6
     },
     "pendulum": {
       "values": [
@@ -90,7 +90,7 @@
         0.004309881139321791
       ],
       "size": "60,000 steps",
-      "seconds": 0.6
+      "seconds": 0.7
     }
   }
 }

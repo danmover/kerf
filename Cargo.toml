@@ -16,3 +16,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# the finite element core's tests mesh and solve real models: unoptimised they take many minutes (CI runs them so)
+[profile.dev.package.kerf-fe]
+opt-level = 3

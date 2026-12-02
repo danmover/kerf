@@ -5,7 +5,8 @@
 
 import { CORNERS, constitutive, principal, principalPeak, vonMises, elementMatrices, elementMatricesFor, layeredConstitutive, type ElementMatrices } from "./element";
 import { infillStiffness, infillStrength, layerStiffness, type InfillPattern } from "../../mfg/infill";
-import { applyK, applyKAt, buildHierarchy, coarseningPlan, coreStress, dropHierarchy, makeLevel, pcg, restiffen, withFeModels, withFine, type Hierarchy, type NodeSprings } from "./solver";
+import { applyK, applyKAt, buildHierarchy, coarseningPlan, coreStress, dropHierarchy, feCoreFailed, feCoreNow, makeLevel, pcg, restiffen, withFeModels, withFine, type Hierarchy, type NodeSprings } from "./solver";
+import { runTet, tetCannot } from "./tetStructural";
 import { AXES, frictionStress, holdLoose, OPEN, OPEN_E, SLIP_G, STICK, touchLayer, touchResults, touchStates, type TouchLayer } from "./touching";
 import { boltLayout, boltStress, type BoltInfo, type BoltWant } from "./bolts";
 import { jacobiEigen } from "./dense";
@@ -463,7 +464,22 @@ export interface Located {
 
 export interface StructuralResult {
   label: string;
-  mesh: { h: number; cell: V3; grid: V3; elements: number; nodes: number; dofs: number; levels: number; partial: number };
+  mesh: {
+    h: number;
+    cell: V3;
+    grid: V3;
+    elements: number;
+    nodes: number;
+    dofs: number;
+    levels: number;
+    partial: number;
+    /**
+     * Solved in quadratic tetrahedra on the part's own shape (tetStructural.ts), not voxels: their order, the lattice's
+     * spacing (mm, about the elements' size), the smallest angle between two of an element's faces (degrees), the part's
+     * corners kept sharp and those that could not be, and the nodes moved onto its edges.
+     */
+    tets?: { order: 2; size: number; smallest: number; sharpCorners: number; missedCorners: number; edgeNodes: number };
+  };
   solve: {
     iterations: number;
     residual: number;
@@ -719,6 +735,29 @@ export function runStructural(inp: StructuralInput, progress: Progress = () => u
   return withFeModels(() => structural(inp, progress));
 }
 
+let tetMesh = false;
+/**
+ * Solve a study of one part in quadratic tetrahedra on its own shape where they cover it (tetStructural.ts; it needs
+ * the finite element core in Rust), or always in voxels (off, the default). The analysis workers turn it on.
+ */
+export function useTetMesh(on: boolean) {
+  tetMesh = on;
+}
+
+/** The study in tetrahedra, or null to solve it in voxels: they do not cover it, there is no core, or it did not do. */
+function tetStudy(inp: StructuralInput, progress: Progress): StructuralResult | null {
+  const core = tetMesh && !tetCannot(inp) ? feCoreNow() : null;
+  if (!core) return null;
+  try {
+    return runTet(inp, core, progress);
+  } catch (e) {
+    // the voxels then say what is wrong with the set-up, in their own words; a core that stopped (out of its memory,
+    // most likely) is no use for the rest of the run, so the TypeScript solves it, as it did before there was a core
+    if (e instanceof WebAssembly.RuntimeError || e instanceof RangeError) feCoreFailed();
+    return null;
+  }
+}
+
 function structural(inp: StructuralInput, progress: Progress): StructuralResult {
   if (!inp.parts.length) throw new FeaError("Nothing to analyse: the analysis names no parts with built geometry.");
   if (inp.inputWarnings?.length) {
@@ -801,6 +840,9 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   const diag = Math.hypot(...ext);
   const volume = meshes.reduce((s, m) => s + meshVolume(m), 0);
   if (inp.h !== undefined && !(Number.isFinite(inp.h) && inp.h >= MIN_ELEMENT_SIZE)) throw new FeaError(`resolution: the element size must be at least ${MIN_ELEMENT_SIZE} mm.`);
+  // one part on its own, as far as the tetrahedra go: on its own shape, to its exact faces
+  const tets = tetStudy(inp, progress);
+  if (tets) return warnings.length ? { ...tets, warnings: [...warnings, ...tets.warnings] } : tets;
   const { cells: cellsN, raised } = sizeGrid(ext, volume, inp.target, inp.h);
   if (!cellsN) throw new FeaError("These parts are too large and thin to analyse in one go here. Analyse fewer parts at once, or the thin part on its own.");
   const hv: V3 = [ext[0] / cellsN[0], ext[1] / cellsN[1], ext[2] / cellsN[2]];

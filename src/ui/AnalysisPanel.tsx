@@ -1498,10 +1498,10 @@ function ResultCards({ spec, r }: { spec: StructuralSpec; r: StructuralResult })
         <div className="k">Model</div>
         <div className="v">
           {r.mesh.elements.toLocaleString()}
-          <small>{r.beams ? "beam elements" : r.shells ? "shell triangles" : "elements"}</small>
+          <small>{r.beams ? "beam elements" : r.shells ? "shell triangles" : r.mesh.tets ? "tetrahedra" : "elements"}</small>
         </div>
         <div className="s">
-          {r.beams ? `${r.beams.members.length} members, ${r.beams.joints} joints` : r.shells ? `up to ${fmtNum(r.mesh.h, 2)} mm, on ${r.shells.parts.length} wall${r.shells.parts.length === 1 ? "" : "s"}` : `${r.mesh.cell.map((c) => fmtNum(c, 2)).join(" × ")} mm cells`} · {fmtNum(r.solve.ms.total / 1000, 1)} s
+          {r.beams ? `${r.beams.members.length} members, ${r.beams.joints} joints` : r.shells ? `up to ${fmtNum(r.mesh.h, 2)} mm, on ${r.shells.parts.length} wall${r.shells.parts.length === 1 ? "" : "s"}` : r.mesh.tets ? `quadratic, about ${fmtNum(r.mesh.tets.size, 2)} mm, on the part's own shape` : `${r.mesh.cell.map((c) => fmtNum(c, 2)).join(" × ")} mm cells`} · {fmtNum(r.solve.ms.total / 1000, 1)} s
         </div>
       </div>
     </div>
@@ -1770,7 +1770,7 @@ function ConvergenceBox({ run, r }: { run: StructuralRun; r?: StructuralResult }
       )}
       <div className="mono dim" style={{ fontSize: 10.5, marginTop: 4 }}>
         residual per iteration (log)
-        {r && ` · ${r.mesh.levels} grid levels · ${r.mesh.dofs.toLocaleString()} unknowns`}
+        {r && ` · ${r.mesh.levels} ${r.mesh.tets ? "solver" : "grid"} levels · ${r.mesh.dofs.toLocaleString()} unknowns`}
         {balance !== null && ` · reactions balance loads within ${balance < 1e-3 ? "0.1" : fmtNum(balance * 100, 1)}%`}
       </div>
     </div>

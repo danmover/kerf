@@ -1,0 +1,15 @@
+//! Quadratic tetrahedra on a part's own shape (step 5.3 of Kerf v2): a mesher that fills a lattice to the part's
+//! surface (`stuff`), on the surface's triangles (`surface`).
+
+pub mod amg;
+pub mod features;
+pub mod fx;
+pub mod par;
+pub mod solve;
+pub mod study;
+pub mod stuff;
+pub mod surface;
+pub mod tet10;
+
+#[cfg(test)]
+mod tests;

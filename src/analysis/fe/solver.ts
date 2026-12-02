@@ -161,6 +161,14 @@ export function coreStress(i: StressInput): StressOutput | null {
   }
 }
 
+/** The finite element core in Rust the worker gave (useFeCore), or null. */
+export const feCoreNow = (): FeCore | null => core;
+
+/** The core failed in a way that leaves it unusable (out of its memory, most likely): the TypeScript solves from now on. */
+export function feCoreFailed() {
+  core = null;
+}
+
 /** How many models the core in Rust holds (for the tests: none once a run has ended). */
 export const feModelsLive = () => live.size;
 
