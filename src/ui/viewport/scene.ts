@@ -189,6 +189,12 @@ const SAMPLE_WAIT_MS = 250;
 const SAMPLE_SLOW_MS = 12;
 const INPUT_QUIET_MS = 300;
 /**
+ * While the pointer moves over the view, a hover may change at any frame, and is shown in the frame that follows:
+ * that frame draws no sample making the picture finer, nor starts the picture again for rounded edges that came,
+ * unless none was drawn for this long (ms). Each held a hover up by as long as a sample takes (see draw and frame).
+ */
+const POINTING_WAIT_MS = 250;
+/**
  * While the model changes frame after frame (a design coming in, meshes arriving a few at a time, a part dragged), the
  * sky map is drawn again at most this often (ms), and once more when it has stood still as long (see beforeSample).
  */
@@ -699,6 +705,10 @@ export class SceneController {
   private still!: StillShadows;
   /** the sample the scene is being drawn for (beforeSample) */
   private sampleNow = 0;
+  /** the pointer moved over the view since the last frame (see POINTING_WAIT_MS) */
+  private pointing = false;
+  /** since when rounded edges that came wait for the pointer to rest (null: none waiting) */
+  private edgesHeld: number | null = null;
   private groundMat: THREE.ShadowMaterial;
   /** each light's share of the light, for the shadow catcher (key first, then the casters) */
   private shadowWeights: { value: number[] };
@@ -1225,6 +1235,7 @@ export class SceneController {
     // anything done to the view by hand wakes it (the controls move the camera from these at once)
     const wake = () => this.wake();
     for (const ev of ["pointerdown", "pointermove", "pointerup", "wheel", "keydown", "contextmenu", "dblclick", "touchstart"]) el.addEventListener(ev, wake, { passive: true });
+    el.addEventListener("pointermove", () => (this.pointing = true), { passive: true });
     window.addEventListener("keydown", wake, { passive: true });
     this.unwake = () => window.removeEventListener("keydown", wake);
     this.controls.addEventListener("change", wake);
@@ -1235,6 +1246,7 @@ export class SceneController {
       this.raf = requestAnimationFrame(loop);
       try {
         during("3D view: drawing a frame", () => this.frame());
+        this.pointing = false;
         this.failedFrames = 0;
       } catch (e) {
         this.frameFailed(e);
@@ -1256,7 +1268,7 @@ export class SceneController {
    * light set waiting for the card) and no overlay is busy.
    */
   private idle(): boolean {
-    if (this.changed || this.needComposite || this.frameMoving || this.filming || !this.lit || this.shadersHeld !== null || this.lightingDue || this.skyOwed || this.coarseSince !== null) return false;
+    if (this.changed || this.needComposite || this.frameMoving || this.filming || !this.lit || this.shadersHeld !== null || this.lightingDue || this.skyOwed || this.coarseSince !== null || this.edgesCame) return false;
     if (this.controls.autoRotate || this.camAnim || this.zoomGlide || this.keyGlide || this.driving || this.growTo || this.visit) return false;
     if (this.explodeTween || this.assembly || this.playing || this.shots.length || this.maskDirty) return false;
     if (this.outlinesAt || this.batchSweepAt || this.sortSoonAt || this.lodDue || this.togetherDue.length || this.outlines.busy || this.decorTogether.busy || this.batchesDirty) return false;
@@ -4737,8 +4749,15 @@ export class SceneController {
     // Rounded edges found since the last frame: the view's picture starts again with them. They cast no shadow, so
     // the shadows stay as drawn, and so does a picture being drawn between frames (the edges of a large assembly
     // arrive a mesh at a time for seconds, and it would start again at each).
-    if (this.edgesCame || finer) {
+    // (while the pointer moves over the view, the edges wait a moment: see POINTING_WAIT_MS)
+    let edges = this.edgesCame;
+    if (edges && this.pointing && !this.changed && !this.sceneMoved) {
+      this.edgesHeld ??= now;
+      if (now - this.edgesHeld < POINTING_WAIT_MS) edges = false;
+    }
+    if (edges || finer) {
       this.edgesCame = false;
+      this.edgesHeld = null;
       this.changed = true;
     }
     // Nothing changed since the last frame but where the camera is (a turn, a zoom, a glide): nothing new is drawn, so
@@ -4915,7 +4934,8 @@ export class SceneController {
     // that would show it too (the robot dog's samples after a change: about 0.1 s each on dan's PC, for seconds).
     const finer = this.pipe.samples >= 1;
     // (and none while the sky map waits for the model to stand still: the picture starts again with it)
-    const later = finer && (this.skyOwed || (workWaiting() && now - this.sampledAt < SAMPLE_WAIT_MS) || (this.finerMs > SAMPLE_SLOW_MS && inputLately(INPUT_QUIET_MS)));
+    const pointing = this.pointing && now - this.sampledAt < POINTING_WAIT_MS;
+    const later = finer && (this.skyOwed || pointing || (workWaiting() && now - this.sampledAt < SAMPLE_WAIT_MS) || (this.finerMs > SAMPLE_SLOW_MS && inputLately(INPUT_QUIET_MS)));
     if (this.pipe.samples < rasterMax && !later) {
       this.sampledAt = now;
       const t = performance.now();

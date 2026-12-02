@@ -808,9 +808,28 @@ export class WiringOverlay implements SceneOverlay {
     this.xrayMat.clippingPlanes = this.planes;
     // a faded cable does not show through: only the ones in focus do
     for (const x of this.xrays) x.copy.visible = this.mode === "solid" && !(x.wire && (this.dimmed(x.wire) || (this.shown && !this.shown.has(x.wire))));
-    // drawn together while every cable looks alike; otherwise each draws itself, as just set
-    if (!this.alike()) this.unmerge();
-    else if (this.merged.whole) this.showMerged();
+    // Drawn together while every cable looks alike; a hovered cable, all else alike, is left out and draws itself, lit
+    // (each of the robot dog's 314 pieces drew itself while one was hovered, and all were copied together again
+    // after); otherwise each draws itself, as just set.
+    if (this.alike()) {
+      if (this.merged.whole) this.showMerged();
+    } else if (this.hovered && this.alikeBut() && this.leaveOutWire(this.hovered)) this.showMerged();
+    else this.unmerge();
+  }
+
+  /** As alike, but for a hovered cable. */
+  private alikeBut(): boolean {
+    return this.wires.size > 0 && this.mode !== "solid" && !this.tint && !this.picked && !this.pickedLink && !this.lit && !this.shown;
+  }
+
+  /** A cable's pieces (its runs and plugs) left out of what is drawn together, to draw themselves (see leaveOut). */
+  private leaveOutWire(id: string): boolean {
+    const o = this.wires.get(id);
+    if (!o || !this.merged.whole) return false;
+    const units: THREE.Object3D[] = [...o.segs.map((sg) => sg.cable), ...o.plugs];
+    if (!this.merged.leaveOut(units.flatMap((u) => ((u as THREE.Mesh).isMesh ? [u] : u.children)))) return false;
+    for (const u of units) if (!this.apart.includes(u)) this.apart.push(u);
+    return true;
   }
 
   /** Every cable drawn alike and all of them shown: nothing picked, hovered, lit or filtered, no colours of their own, nothing shown through parts. */

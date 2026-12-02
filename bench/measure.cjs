@@ -168,10 +168,11 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
   /**
    * The handles stage's targets on the design: a hover answered within a frame at 120 Hz (8.3 ms), and dragging a
    * part's move arrow and turn ring at 120 frames a second, the model built again once, when the drag ends. Each move
-   * of the pointer over the parts, how long the page's handlers took (the hover's ray is cast in them); each change
-   * of the part hovered, how long from the pointer event to the end of the frame that drew it, and that frame's work
-   * with the handlers'. A drag: the gaps between frames, the view's work in each, and how often the design's text and
-   * model changed while dragging and after letting go. Best with UNCAPPED=1, so frames are not held to the screen.
+   * of the pointer over the parts (once the model is at rest, its picture finished), how long the page's handlers
+   * took (the hover's ray is cast in them); each change of the part hovered, how long from the pointer event to the
+   * end of the frame that drew it, that frame's work with the handlers', and what else it drew. A drag: the gaps
+   * between frames, the view's work in each, and how often the design's text and model changed while dragging and
+   * after letting go. Best with UNCAPPED=1, so frames are not held to the screen.
    */
   const handles = async () => {
     // the view's frames timed (the work in each, by phase), and the hover each one drew
@@ -185,6 +186,8 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
         const shown = this.display.hovered;
         // changed outside a pointer event (a move held over to the next frame): the last move made it
         if (H && shown !== H.known) { H.known = shown; H.cause = H.last; H.handlerOf = 0; }
+        // (what the frame had waiting: a picture started again, rounded edges or finer meshes that came, or none)
+        const why = this.changed ? 'changed' : this.edgesCame ? 'edges' : this.finerCame ? 'meshes' : this.pipe.samples === 0 ? 'new' : 'finer';
         W.cur = { model: 0, overlay: 0, other: 0, overlayDraws: 0 };
         try {
           return own.call(this);
@@ -193,7 +196,13 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
           (W.by[window.__m.phase] ??= []).push(b - a);
           (W.split[window.__m.phase] ??= []).push(W.cur);
           W.cur = null;
-          if (H && shown !== H.drawn) { H.drawn = shown; H.changes.push([b - H.cause, b - a + H.handlerOf]); }
+          if (H && shown !== H.drawn) {
+            H.drawn = shown;
+            H.changes.push([b - H.cause, b - a + H.handlerOf]);
+            // the hover's frame drew the model too: why
+            const k = (W.split[window.__m.phase].at(-1)?.model ?? 0) > 0 ? why : 'only the hover';
+            H.drew[k] = (H.drew[k] ?? 0) + 1;
+          }
         }
       };
       // the frame's drawing split by what is drawn: the model (its samples, shadows and masks), the overlay scene
@@ -222,12 +231,21 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
     };
     const view = await page.evaluate(() => { const r = window.__kerfViewport.renderer.domElement.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; });
     await page.waitForTimeout(3000);
+    // the model at rest first, as the targets have it: its rounded edges and finer meshes all come, its picture
+    // finished, the view asleep (at most half a minute; else what keeps it awake is noted)
+    const rest0 = Date.now();
+    let rested = false;
+    for (let i = 0; i < 150 && !rested; i++) {
+      rested = await page.evaluate(() => !!window.__kerfViewport.sleeping);
+      if (!rested) await page.waitForTimeout(200);
+    }
+    const rest = { asleep: rested, afterMs: Date.now() - rest0, awake: rested ? null : await page.evaluate(whyAwake) };
 
     // 1. over the parts, as a person moves the pointer across them: rows across the middle of the view
     await phase('hover');
     await page.evaluate(() => {
       const v = window.__kerfViewport;
-      const H = (window.__work.hover = { last: 0, cause: 0, t0: 0, handlerOf: 0, known: v.display.hovered, drawn: v.display.hovered, changes: [], handlers: [] });
+      const H = (window.__work.hover = { last: 0, cause: 0, t0: 0, handlerOf: 0, known: v.display.hovered, drawn: v.display.hovered, changes: [], handlers: [], drew: {} });
       window.addEventListener('pointermove', (e) => { H.t0 = performance.now(); H.last = e.timeStamp; }, { capture: true });
       window.addEventListener('pointermove', (e) => {
         const ms = performance.now() - H.t0;
@@ -247,14 +265,17 @@ async function until(page, fn, arg, { timeout = 600_000, every = 100 } = {}) {
       }
     }
     await page.waitForTimeout(500);
-    const hov = await page.evaluate(() => { const H = window.__work.hover; window.__work.hover = null; return { handlers: H.handlers, toShown: H.changes.map((c) => c[0]), work: H.changes.map((c) => c[1]) }; });
+    const hov = await page.evaluate(() => { const H = window.__work.hover; window.__work.hover = null; return { handlers: H.handlers, toShown: H.changes.map((c) => c[0]), work: H.changes.map((c) => c[1]), drew: H.drew }; });
     out.phases.hover = {
+      restedFirst: rest,
       moves: hov.handlers.length,
       hoverChanges: hov.toShown.length,
       moveHandlersMs: spread(hov.handlers),
       eventToFrameShownMs: spread(hov.toShown),
       shownWithin8_3ms: hov.toShown.filter((x) => x <= 8.3).length,
       handlersAndFrameMs: spread(hov.work),
+      // what each hover's frame drew besides the hover: the model's picture started again (and what for) or made finer
+      hoverFramesDrew: hov.drew,
       frameWorkMs: await workIn('hover'),
       drawing: await drawingIn('hover'),
     };

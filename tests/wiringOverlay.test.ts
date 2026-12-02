@@ -121,6 +121,16 @@ describe("the cables in the 3D view", () => {
     o.setFocus(null, null);
     still(400);
     expect(together()).toBeDefined();
+    // a cable hovered: it draws itself, lit, while the rest stay drawn together; once no longer, it is copied back in
+    o.setFocus(null, h.wires[0].id);
+    expect(together()).toBeDefined();
+    const lit = ownDraws();
+    expect(lit).toBeGreaterThan(0);
+    expect(lit).toBeLessThan(own);
+    o.setFocus(null, null);
+    for (let i = 0; i < 400 && ownDraws(); i++) frame((t += 16));
+    expect(ownDraws()).toBe(0);
+    expect(together()).toBeDefined();
     // a part moves: its plugs and cables follow it at once, each drawn by itself, while the rest stays drawn together
     // (the part with the fewest cables on it)
     const ends = new Map<string, number>();
