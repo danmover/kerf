@@ -1317,12 +1317,23 @@ pub fn estimate_lambda(l: &mut Level) -> f64 {
     let mut x = std::mem::take(&mut l.r);
     let mut y = std::mem::take(&mut l.t);
     let mut z = std::mem::take(&mut l.s);
-    let mut seed: u64 = 12345;
-    for i in 0..x.len() {
-        let v = seed as f64 * 1103515245.0 + 12345.0;
-        seed = (v as u64) & 0x7fff_ffff;
-        x[i] = if l.free[i] != 0 { (seed as f64 / 2147483647.0 - 0.5) as f32 } else { 0.0 };
-    }
+    // the start vector: dof i takes the (i + 1)th seed, from the table of its lead and cycle, on the threads
+    let table = seed_table();
+    let n = x.len();
+    let pieces = pool::threads().max(1);
+    let (xo, free) = (Out(x.as_mut_ptr()), &l.free);
+    pool::each(pieces, &|p| {
+        let (a, b) = (n * p / pieces, n * (p + 1) / pieces);
+        let mut k = seed_at(a + 1);
+        for i in a..b {
+            // SAFETY: i < n, inside x, and only this piece writes it
+            unsafe { *xo.at().add(i) = if free[i] != 0 { table[k] } else { 0.0 } };
+            k += 1;
+            if k == SEED_LEAD + SEED_CYCLE {
+                k = SEED_LEAD;
+            }
+        }
+    });
     let mut lam = 1.0;
     let mut out = None;
     let mut part = Vec::new();
@@ -1356,6 +1367,33 @@ pub fn estimate_lambda(l: &mut Level) -> f64 {
     l.t = y;
     l.s = z;
     out.unwrap_or(lam)
+}
+
+/// The damping estimate's start seeds, as solver.ts estimateLambda makes them one after another (each seed·1103515245
+/// + 12345 in f64, then its low 31 bits, as JavaScript's & takes them), run into a cycle of SEED_CYCLE seeds after
+/// the first SEED_LEAD: so the kth seed is the table's at seed_at(k), and the vector can be filled on the threads.
+const SEED_LEAD: usize = 5938;
+const SEED_CYCLE: usize = 10466;
+
+/// The number each seed gives, from seed 0 (12345) to the end of its first cycle.
+fn seed_table() -> Vec<f32> {
+    let mut t = Vec::with_capacity(SEED_LEAD + SEED_CYCLE);
+    let mut seed: u64 = 12345;
+    for _ in 0..SEED_LEAD + SEED_CYCLE {
+        t.push((seed as f64 / 2147483647.0 - 0.5) as f32);
+        let v = seed as f64 * 1103515245.0 + 12345.0;
+        seed = (v as u64) & 0x7fff_ffff;
+    }
+    t
+}
+
+/// Where the kth seed is in seed_table.
+fn seed_at(k: usize) -> usize {
+    if k < SEED_LEAD + SEED_CYCLE {
+        k
+    } else {
+        SEED_LEAD + (k - SEED_LEAD) % SEED_CYCLE
+    }
 }
 
 /// Which axes to merge at each multigrid level, and how far to pad the fine grid so every merge is exact
@@ -1692,6 +1730,17 @@ mod tests {
             got.push(seed);
         }
         assert_eq!(got, vec![1406932606, 654583808, 1358247936]);
+    }
+
+    #[test]
+    fn the_seed_table_gives_the_seeds_one_after_another() {
+        let t = seed_table();
+        let mut seed: u64 = 12345;
+        for k in 0..1_000_000 {
+            assert_eq!(t[seed_at(k)].to_bits(), ((seed as f64 / 2147483647.0 - 0.5) as f32).to_bits(), "seed {k}");
+            let v = seed as f64 * 1103515245.0 + 12345.0;
+            seed = (v as u64) & 0x7fff_ffff;
+        }
     }
 
     #[test]
