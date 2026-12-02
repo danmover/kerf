@@ -10,7 +10,7 @@
 //! (`Real`), as the TypeScript keeps them in Float32Arrays: the V-cycle only preconditions, and its element products,
 //! most of the solve's time, run about 1.7 times as fast in single precision.
 
-use crate::element::element;
+use crate::element::{blocks, element};
 use crate::pool::{self, Out};
 
 /// Elements of a level that share one element matrix.
@@ -23,6 +23,11 @@ pub struct Group {
     pub kt: Vec<f64>,
     /// kt rounded to single precision, for the multigrid's products
     pub kt32: Vec<f32>,
+    /// k in the basis of the box's mirror symmetries (element::blocks): eight 3×3 blocks, which give the product in
+    /// a quarter of the arithmetic; None for a matrix they do not give
+    pub blocks: Option<[f64; 72]>,
+    /// the blocks rounded to single precision
+    pub blocks32: Option<[f32; 72]>,
     pub kdiag: Vec<f64>,
     /// node index of each element's (0,0,0) corner
     pub act: Vec<u32>,
@@ -39,7 +44,9 @@ impl Group {
             }
         }
         let kt32 = kt.iter().map(|&v| v as f32).collect();
-        Group { k, kt, kt32, kdiag, act, stiff }
+        let blocks = blocks(&k);
+        let blocks32 = blocks.map(|m| m.map(|v| v as f32));
+        Group { k, kt, kt32, blocks, blocks32, kdiag, act, stiff }
     }
 }
 
@@ -105,7 +112,7 @@ pub struct Level {
 /// f32 for the multigrid's vectors. Every step works in f64 and rounds once to the vector's precision as it stores a
 /// number (as the TypeScript's Float32Array stores round), except the element product, which works in the vectors'
 /// own precision (Math.fround at every step in the TypeScript): that is where single precision saves time.
-pub trait Real: Copy + Default + PartialEq + Send + Sync + 'static + std::ops::Add<Output = Self> + std::ops::Mul<Output = Self> {
+pub trait Real: Copy + Default + PartialEq + Send + Sync + 'static + std::ops::Add<Output = Self> + std::ops::Sub<Output = Self> + std::ops::Mul<Output = Self> {
     const ZERO: Self;
     /// v rounded to this precision (to nearest, ties to even, as a Float32Array store rounds it)
     fn of(v: f64) -> Self;
@@ -113,6 +120,8 @@ pub trait Real: Copy + Default + PartialEq + Send + Sync + 'static + std::ops::A
     fn wide(self) -> f64;
     /// the group's element matrix column by column, in this precision
     fn kt(g: &Group) -> &[Self];
+    /// the group's element matrix as mirror-symmetry blocks (Group::blocks), in this precision, if it has them
+    fn blocks(g: &Group) -> Option<&[Self; 72]>;
     /// t = K·u for one element, each row's sum taken left to right in this precision, each product rounded before it
     /// is added
     fn rows(kt: &[Self], u: &[Self; 24], t: &mut [Self; 24]);
@@ -133,6 +142,10 @@ impl Real for f64 {
         &g.kt
     }
     #[inline(always)]
+    fn blocks(g: &Group) -> Option<&[f64; 72]> {
+        g.blocks.as_ref()
+    }
+    #[inline(always)]
     fn rows(kt: &[f64], u: &[f64; 24], t: &mut [f64; 24]) {
         rows64(kt, u, t)
     }
@@ -151,6 +164,10 @@ impl Real for f32 {
     #[inline(always)]
     fn kt(g: &Group) -> &[f32] {
         &g.kt32
+    }
+    #[inline(always)]
+    fn blocks(g: &Group) -> Option<&[f32; 72]> {
+        g.blocks32.as_ref()
     }
     #[inline(always)]
     fn rows(kt: &[f32], u: &[f32; 24], t: &mut [f32; 24]) {
@@ -423,11 +440,103 @@ fn check<T: Real>(g: &Group, nxn: usize, nxy: usize, len: usize) {
 /// (except y where no element of this range has a corner); held has room for 12·(mid − lo) numbers.
 #[allow(clippy::too_many_arguments)]
 unsafe fn ebe_part<T: Real>(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[T], y: *mut T, held: *mut T) {
+    match T::blocks(g) {
+        // four single-precision elements side by side, or two double (a 128-bit vector's lanes)
+        Some(m) if std::mem::size_of::<T>() == 4 => ebe_blocks::<T, 4>(m, g, nxn, nxy, lo, mid, hi, x, y, held),
+        Some(m) => ebe_blocks::<T, 2>(m, g, nxn, nxy, lo, mid, hi, x, y, held),
+        None => {
+            let kt = &T::kt(g)[..576];
+            ebe_with(g, nxn, nxy, lo, mid, hi, x, y, held, |u, t| T::rows(kt, u, t), lo)
+        }
+    }
+}
+
+/// ebe_part by the blocks m, W elements at a time, each lane of the arithmetic one element's (the compiler makes the
+/// lanes vector lanes): every element's numbers come out as fac gives them, and each adds into y in element order, so
+/// y gets the same sums as one element at a time. The last few go one at a time.
+///
+/// # Safety
+/// As ebe_part's.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn ebe_blocks<T: Real, const W: usize>(m: &[T; 72], g: &Group, nxn: usize, nxy: usize, lo: usize, mid: usize, hi: usize, x: &[T], y: *mut T, held: *mut T) {
     let o = dof_offsets(nxn, nxy);
-    let kt = &T::kt(g)[..576];
+    let mut q0 = lo;
+    while q0 + W <= hi {
+        let d: [usize; W] = std::array::from_fn(|e| 3 * *g.act.get_unchecked(q0 + e) as usize);
+        let s: [T; W] = std::array::from_fn(|e| T::of(*g.stiff.get_unchecked(q0 + e)));
+        let mut v = [[T::ZERO; W]; 24];
+        for a in 0..8 {
+            for c in 0..3 {
+                for e in 0..W {
+                    v[3 * a + c][e] = *x.get_unchecked(d[e] + o[a] + c);
+                }
+            }
+        }
+        wht_lanes(&mut v);
+        let mut t = [[T::ZERO; W]; 24];
+        for l in 0..8 {
+            let b = &m[9 * l..9 * l + 9];
+            for e in 0..W {
+                let (g0, g1, g2) = (v[3 * (l ^ 1)][e], v[3 * (l ^ 2) + 1][e], v[3 * (l ^ 4) + 2][e]);
+                t[3 * (l ^ 1)][e] = b[0] * g0 + b[1] * g1 + b[2] * g2;
+                t[3 * (l ^ 2) + 1][e] = b[3] * g0 + b[4] * g1 + b[5] * g2;
+                t[3 * (l ^ 4) + 2][e] = b[6] * g0 + b[7] * g1 + b[8] * g2;
+            }
+        }
+        wht_lanes(&mut t);
+        for e in 0..W {
+            let q = q0 + e;
+            let first = if q < mid && !held.is_null() {
+                let h = held.add(12 * (q - lo));
+                for r in 0..12 {
+                    *h.add(r) = s[e] * t[r][e];
+                }
+                4
+            } else {
+                0
+            };
+            for a in first..8 {
+                let p = y.add(d[e] + o[a]);
+                *p = *p + s[e] * t[3 * a][e];
+                *p.add(1) = *p.add(1) + s[e] * t[3 * a + 1][e];
+                *p.add(2) = *p.add(2) + s[e] * t[3 * a + 2][e];
+            }
+        }
+        q0 += W;
+    }
+    ebe_with(g, nxn, nxy, q0.min(hi), mid, hi, x, y, held, |u, t| fac(m, u, t), lo);
+}
+
+/// wht on W elements side by side.
+#[inline(always)]
+fn wht_lanes<T: Real, const W: usize>(v: &mut [[T; W]; 24]) {
+    for h in [1, 2, 4] {
+        for a in 0..8 {
+            if a & h == 0 {
+                for c in 0..3 {
+                    for e in 0..W {
+                        let (p, q) = (v[3 * a + c][e], v[3 * (a + h) + c][e]);
+                        v[3 * a + c][e] = p + q;
+                        v[3 * (a + h) + c][e] = p - q;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// ebe_part with the element's K·u worked out by `kernel`, from element `from` on (held counted from lo).
+///
+/// # Safety
+/// As ebe_part's.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn ebe_with<T: Real, F: Fn(&[T; 24], &mut [T; 24])>(g: &Group, nxn: usize, nxy: usize, from: usize, mid: usize, hi: usize, x: &[T], y: *mut T, held: *mut T, kernel: F, lo: usize) {
+    let o = dof_offsets(nxn, nxy);
     let mut u = [T::ZERO; 24];
     let mut t = [T::ZERO; 24];
-    for q in lo..hi {
+    for q in from..hi {
         let d = 3 * *g.act.get_unchecked(q) as usize;
         let s = T::of(*g.stiff.get_unchecked(q));
         for a in 0..8 {
@@ -436,7 +545,7 @@ unsafe fn ebe_part<T: Real>(g: &Group, nxn: usize, nxy: usize, lo: usize, mid: u
             u[3 * a + 1] = *x.get_unchecked(b + 1);
             u[3 * a + 2] = *x.get_unchecked(b + 2);
         }
-        T::rows(kt, &u, &mut t);
+        kernel(&u, &mut t);
         let first = if q < mid && !held.is_null() {
             let h = held.add(12 * (q - lo));
             for r in 0..12 {
@@ -520,6 +629,42 @@ fn ebe_threads<T: Real>(l: &Level, x: &[T], y: &mut [T]) {
                 release(g, l.nxn, nxy, lo, mid, yo.at(), ho.at().add(a[s]));
             }
         });
+    }
+}
+
+/// t = K·u for one element through K's mirror-symmetry blocks m (element::blocks): u's Walsh–Hadamard transform over
+/// the corners, component by component; each block times the three numbers it joins; the transform back. About a
+/// quarter of the arithmetic of the 24×24 product, every step rounded to this precision as it is taken, in this order
+/// (as ebe.gen.ts ebeBlocks and ebeBlocks32 take them: the sums of the blocks' rows left to right, no fused
+/// multiply-add).
+#[inline(always)]
+pub fn fac<T: Real>(m: &[T; 72], u: &[T; 24], t: &mut [T; 24]) {
+    let mut v = *u;
+    wht(&mut v);
+    for l in 0..8 {
+        let (g0, g1, g2) = (v[3 * (l ^ 1)], v[3 * (l ^ 2) + 1], v[3 * (l ^ 4) + 2]);
+        let b = &m[9 * l..9 * l + 9];
+        t[3 * (l ^ 1)] = b[0] * g0 + b[1] * g1 + b[2] * g2;
+        t[3 * (l ^ 2) + 1] = b[3] * g0 + b[4] * g1 + b[5] * g2;
+        t[3 * (l ^ 4) + 2] = b[6] * g0 + b[7] * g1 + b[8] * g2;
+    }
+    wht(t);
+}
+
+/// The Walsh–Hadamard transform over an element's eight corners of each component, in place, unscaled: butterflies
+/// (a, a + h) → (a + (a + h), a − (a + h)) for h = 1, 2, 4.
+#[inline(always)]
+fn wht<T: Real>(v: &mut [T; 24]) {
+    for h in [1, 2, 4] {
+        for a in 0..8 {
+            if a & h == 0 {
+                for c in 0..3 {
+                    let (p, q) = (v[3 * a + c], v[3 * (a + h) + c]);
+                    v[3 * a + c] = p + q;
+                    v[3 * (a + h) + c] = p - q;
+                }
+            }
+        }
     }
 }
 

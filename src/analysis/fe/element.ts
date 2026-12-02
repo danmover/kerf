@@ -131,6 +131,39 @@ export function invert(M: Float64Array, n: number): Float64Array {
   return inv;
 }
 
+/**
+ * The element matrix K (24×24, row by row, corner a = dx + 2dy + 4dz with xyz each) in the basis of the box's mirror
+ * symmetries: for a component c and a sign pattern p over the corners (−1 at corner a where p & a has an odd number
+ * of bits), the basis vector is ±1 on component c of every corner. Mirroring the box in x, y or z maps the element to
+ * itself, so K only couples basis vectors that mirror alike, and those come in eight threes: block l (0..8) joins
+ * (c, l ^ 2^c) for c = x, y, z. The blocks are 3×3, row by row, block l at 9l, with the 1/64 of the transform there
+ * and back folded in; each entry is the sum over a then b of sign·sign·K, in that order (as the core's
+ * element::blocks sums it). null when K couples anything else by more than 1e-12 of its largest coupling (a material
+ * whose own axes slant to the box's), as then the blocks would not give K. ebeProduct works through them: a quarter
+ * of the arithmetic.
+ */
+export function elementBlocks(K: ArrayLike<number>): Float64Array | null {
+  const sgn = (p: number, a: number) => {
+    const b = p & a;
+    return ((b ^ (b >> 1) ^ (b >> 2)) & 1) === 1 ? -1 : 1;
+  };
+  const m = new Float64Array(72);
+  let inside = 0,
+    outside = 0;
+  for (let r = 0; r < 3; r++)
+    for (let c = 0; c < 3; c++)
+      for (let pr = 0; pr < 8; pr++)
+        for (let pc = 0; pc < 8; pc++) {
+          let s = 0;
+          for (let a = 0; a < 8; a++) for (let b = 0; b < 8; b++) s += sgn(pr, a) * sgn(pc, b) * K[24 * (3 * a + r) + 3 * b + c];
+          if ((pr ^ (1 << r)) === (pc ^ (1 << c))) {
+            m[9 * (pr ^ (1 << r)) + 3 * r + c] = s / 64;
+            inside = Math.max(inside, Math.abs(s));
+          } else outside = Math.max(outside, Math.abs(s));
+        }
+  return outside <= 1e-12 * inside ? m : null;
+}
+
 const cache = new Map<string, ElementMatrices>();
 
 export function elementMatrices(nuIn: number, sx = 1, sy = sx, sz = sx): ElementMatrices {

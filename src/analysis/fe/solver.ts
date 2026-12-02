@@ -345,17 +345,9 @@ function applyKV(L: Level, x: Vec, y: Vec) {
 /** applyK on single-precision vectors: the element products summed in single precision (ebeProduct32). */
 function applyK32(L: Level, x: Float32Array, y: Float32Array, masked = true) {
   y.fill(0);
-  ebeProduct32(singleK(L.K), L.act, L.stiff, L.NX, L.NX * L.NY, x, y);
-  for (const c of L.extra) ebeProduct32(singleK(c.K), c.act, c.stiff, L.NX, L.NX * L.NY, x, y);
+  ebeProduct32(L.K, L.act, L.stiff, L.NX, L.NX * L.NY, x, y);
+  for (const c of L.extra) ebeProduct32(c.K, c.act, c.stiff, L.NX, L.NX * L.NY, x, y);
   springsAndMask(L, x, y, masked);
-}
-
-/** Each element matrix rounded to single precision, for ebeProduct32 (made once a matrix). */
-const singles = new WeakMap<Float64Array, Float32Array>();
-function singleK(K: Float64Array): Float32Array {
-  let k = singles.get(K);
-  if (!k) singles.set(K, (k = new Float32Array(K)));
-  return k;
 }
 
 /** The springs' part of y = K x (each sum in doubles, then added to y), and y zeroed on held dofs when masked. */

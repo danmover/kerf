@@ -195,6 +195,41 @@ pub fn element_for(d: &[f64; 36], sx: f64, sy: f64, sz: f64) -> Element {
     Element { k, diag }
 }
 
+/// The element matrix k (24×24, row by row, corner a = dx + 2dy + 4dz with xyz each) in the basis of the box's mirror
+/// symmetries: for a component c and a sign pattern p over the corners (−1 at corner a where p·a has an odd number of
+/// bits), the basis vector is ±1 on component c of every corner. Mirroring the box in x, y or z maps the element to
+/// itself, so k only couples basis vectors that mirror alike, and those come in eight threes: block l (0..8) joins
+/// (c, l ^ 2^c) for c = x, y, z. The blocks are 3×3, row by row, block l at 9l, with the 1/64 of the transform there
+/// and back folded in; each entry is the sum over a then b of sign·sign·k, in that order (as element.ts elementBlocks
+/// sums it). None when k couples anything else by more than 1e-12 of its largest coupling (a material whose own axes
+/// slant to the box's), as then the blocks would not give k.
+pub fn blocks(k: &[f64]) -> Option<[f64; 72]> {
+    let sgn = |p: usize, a: usize| if (p & a).count_ones() & 1 == 1 { -1.0 } else { 1.0 };
+    let mut m = [0.0; 72];
+    let (mut inside, mut outside) = (0.0f64, 0.0f64);
+    for r in 0..3 {
+        for c in 0..3 {
+            for pr in 0..8 {
+                for pc in 0..8 {
+                    let mut s = 0.0;
+                    for a in 0..8 {
+                        for b in 0..8 {
+                            s += sgn(pr, a) * sgn(pc, b) * k[24 * (3 * a + r) + 3 * b + c];
+                        }
+                    }
+                    if pr ^ (1 << r) == pc ^ (1 << c) {
+                        m[9 * (pr ^ (1 << r)) + 3 * r + c] = s / 64.0;
+                        inside = inside.max(s.abs());
+                    } else {
+                        outside = outside.max(s.abs());
+                    }
+                }
+            }
+        }
+    }
+    (outside <= 1e-12 * inside).then_some(m)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +258,30 @@ mod tests {
                 assert!(f.abs() < 1e-12 * scale, "row {i}: {f}");
             }
         }
+    }
+
+    #[test]
+    fn the_blocks_give_the_element_matrix() {
+        for (nu, sx, sy, sz) in [(0.3, 1.0, 1.0, 1.0), (0.33, 1.5, 1.0, 0.75), (0.45, 0.2, 3.0, 1.0)] {
+            let e = element(nu, sx, sy, sz);
+            let m = blocks(&e.k).expect("an isotropic box is mirror symmetric");
+            let big = e.k.iter().fold(0.0f64, |a, &v| a.max(v.abs()));
+            // k u for each unit u, through the blocks, against k's column
+            for j in 0..24 {
+                let mut u = [0.0; 24];
+                u[j] = 1.0;
+                let mut t = [0.0; 24];
+                crate::grid::fac(&m, &u, &mut t);
+                for i in 0..24 {
+                    assert!((t[i] - e.k[24 * i + j]).abs() < 1e-14 * big, "{nu} {sx}×{sy}×{sz}: ({i}, {j}) {} against {}", t[i], e.k[24 * i + j]);
+                }
+            }
+        }
+        // a material whose stiff axis slants to the box's couples the threes: no blocks
+        let mut d = constitutive(0.3);
+        d[3] = 0.2;
+        d[18] = 0.2;
+        assert!(blocks(&element_for(&d, 1.0, 1.0, 1.0).k).is_none());
     }
 
     #[test]
