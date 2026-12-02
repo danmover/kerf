@@ -1,0 +1,592 @@
+// The verification cases: published benchmarks with known answers, set up in code and solved by Kerf's own solvers,
+// so the app can show Kerf's answer next to the published one (Settings → Simulation) and CI can fail a solver that
+// drifts (tests/verify.test.ts, against what recorded.json holds). Each solver row of the master plan's accuracy table
+// has its benchmarks here; those today's solvers cannot set up yet say which stage brings them.
+//
+// Units are Kerf's: mm, N, MPa, kg, s, °C (W/(m·K) for conductivity, as the materials give it).
+
+import { runStructural, type FeaPart, type StructuralInput, type StructuralResult } from "../fe/structural";
+import type { ThermalInput } from "../fe/thermal";
+import type { V3 } from "../fe/voxel";
+import { mechMaterial, type MechMaterial } from "../materials";
+import { thermalMaterial } from "../thermalMaterials";
+import { RESOLUTION_TARGET, type RegionSpec } from "../spec";
+import { MechSystem } from "../../sim/mech/system";
+import { FRAME, type MechModel } from "../../sim/mech/model";
+import { alongPath, quarterEllipse, roofMesh, stripPlate, type Shape, type V2 } from "./shapes";
+
+export type VerifySolver = "stress" | "shells" | "contact" | "buckling" | "modes" | "heat" | "flow" | "airflow" | "motion";
+
+export const SOLVER_NAMES: Record<VerifySolver, string> = {
+  stress: "Stress",
+  shells: "Shells",
+  contact: "Contact",
+  buckling: "Buckling",
+  modes: "Vibration",
+  heat: "Heat",
+  flow: "Cooling flow",
+  airflow: "Airflow",
+  motion: "Mechanisms",
+};
+
+export interface Quantity {
+  /** what is read, in words */
+  name: string;
+  unit: string;
+  /** the published answer */
+  reference: number;
+  /** judged by its difference from the reference in its unit (a drift that should be nil), not as a share of it */
+  absolute?: boolean;
+  /** bands of its own, where the plan gives this one a different band from the rest of its case */
+  plan?: number;
+  target?: number;
+}
+
+export interface VerifyCase {
+  id: string;
+  title: string;
+  solver: VerifySolver;
+  /** where the published answer comes from */
+  source: string;
+  /** the set-up in a sentence or two */
+  setup: string;
+  quantities: Quantity[];
+  /** the master plan's band and this stage's tighter target: shares of the reference (differences, for absolute ones) */
+  plan: number;
+  target: number;
+  /** solves it on today's solvers; absent while they cannot, and `pending` says which stage brings it, and why */
+  run?: () => CaseRun;
+  pending?: { stage: string; why: string };
+}
+
+export interface CaseRun {
+  values: number[];
+  /** what it was solved on: elements, steps */
+  size: string;
+}
+
+const STANDARD = RESOLUTION_TARGET.standard;
+/** the NAFEMS benchmarks' steel */
+const NAFEMS_STEEL: MechMaterial = { ...mechMaterial("Steel"), name: "NAFEMS steel", E: 210000, nu: 0.3 };
+
+const part = (name: string, s: Shape): FeaPart => ({ id: name, name, mesh: s.mesh, material: 0 });
+const faceOf = (name: string, s: Shape, f: string, within?: Extract<RegionSpec, { t: "box" }>): RegionSpec => ({ t: "tris", part: name, tris: s.faces[f], name: f, ...(within ? { within } : {}) });
+const sideOf = (name: string, dir: V3): RegionSpec => ({ t: "face", part: name, dir });
+/** a slab of space round z = 0: where a plate's middle is held so it stays put without being held flat */
+const MIDPLANE: Extract<RegionSpec, { t: "box" }> = { t: "box", at: [0, 0, 0], size: [1e7, 1e7, 0] };
+
+/** the elements a case's solve asks for: the standard setting, unless a study of finer meshes asks for more */
+let elementTarget = STANDARD;
+export function atResolution<T>(target: number, fn: () => T): T {
+  const was = elementTarget;
+  elementTarget = target;
+  try {
+    return fn();
+  } finally {
+    elementTarget = was;
+  }
+}
+
+function solve(over: Partial<StructuralInput> & Pick<StructuralInput, "parts">): StructuralResult {
+  return runStructural({ label: "verification", materials: [NAFEMS_STEEL], supports: [], loads: [], target: elementTarget, printed: false, buildDir: [0, 0, 1], safety: 2, ...over });
+}
+const size = (r: StructuralResult) => `${r.mesh.elements.toLocaleString("en")} elements`;
+function probe(r: StructuralResult, i = 0) {
+  const p = r.probes?.[i];
+  if (!p) throw new Error(`probe ${i + 1} is off the parts`);
+  return p;
+}
+
+/** The surface vertex of a result nearest a point: its index in the part's fields. */
+function nearestVertex(r: StructuralResult, p: V3, pi = 0): number {
+  const f = r.parts[pi];
+  let best = 0,
+    bd = Infinity;
+  for (let v = 0; v < f.positions.length / 3; v++) {
+    const d = Math.hypot(f.positions[3 * v] - p[0], f.positions[3 * v + 1] - p[1], f.positions[3 * v + 2] - p[2]);
+    if (d < bd) [bd, best] = [d, v];
+  }
+  return best;
+}
+
+/** A box's surface with each face split into a grid, so results can be read along it. */
+function gridBox(lo: V3, hi: V3, div: V3) {
+  const pos: number[] = [];
+  const idx: number[] = [];
+  for (let a = 0; a < 3; a++)
+    for (const side of [0, 1]) {
+      const u = (a + 1) % 3,
+        v = (a + 2) % 3;
+      const nu = div[u],
+        nv = div[v];
+      const base = pos.length / 3;
+      for (let j = 0; j <= nv; j++)
+        for (let i = 0; i <= nu; i++) {
+          const p = [0, 0, 0];
+          p[a] = side ? hi[a] : lo[a];
+          p[u] = lo[u] + ((hi[u] - lo[u]) * i) / nu;
+          p[v] = lo[v] + ((hi[v] - lo[v]) * j) / nv;
+          pos.push(...p);
+        }
+      for (let j = 0; j < nv; j++)
+        for (let i = 0; i < nu; i++) {
+          const q = base + i + (nu + 1) * j;
+          if (side) idx.push(q, q + 1, q + nu + 2, q, q + nu + 2, q + nu + 1);
+          else idx.push(q, q + nu + 2, q + 1, q, q + nu + 1, q + nu + 2);
+        }
+    }
+  return { positions: new Float64Array(pos), indices: new Uint32Array(idx) };
+}
+
+/** A box's surface, two triangles a face, outward (as the thin-wall tests build their plates). */
+function quadBox(lo: V3, hi: V3) {
+  const [x0, y0, z0] = lo,
+    [x1, y1, z1] = hi;
+  const P: number[] = [];
+  const T: number[] = [];
+  const quad = (a: V3, b: V3, c: V3, d: V3) => {
+    const o = P.length / 3;
+    P.push(...a, ...b, ...c, ...d);
+    T.push(o, o + 1, o + 2, o, o + 2, o + 3);
+  };
+  quad([x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]);
+  quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]);
+  quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]);
+  quad([x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]);
+  quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]);
+  quad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]);
+  return { positions: new Float32Array(P), indices: new Uint32Array(T) };
+}
+
+/** NAFEMS LE1 and LE10's plan: a quarter of an elliptic ring, inner half-axes 2000 × 1000, outer 3250 × 2750. */
+const ellipticRing = (z0: number, z1: number) => stripPlate(quarterEllipse(2000, 1000, 64), quarterEllipse(3250, 2750, 64), z0, z1);
+
+/** Peterson's net-section factor for a central hole in a plate of finite width (Howland's solution as fitted). */
+const holeKtNet = (dw: number) => 2 + 0.284 * (1 - dw) - 0.6 * (1 - dw) ** 2 + 1.32 * (1 - dw) ** 3;
+
+/** The complete elliptic integral of the first kind, K(k), by the arithmetic-geometric mean. */
+function ellipticK(k: number): number {
+  let a = 1,
+    b = Math.sqrt(1 - k * k);
+  for (let i = 0; i < 30 && Math.abs(a - b) > 1e-15; i++) [a, b] = [(a + b) / 2, Math.sqrt(a * b)];
+  return Math.PI / (2 * a);
+}
+
+const G = 9.80665;
+const PENDULUM = { L: 0.5, m: 1, Ic: 1e-6, swing: (20 * Math.PI) / 180, seconds: 60, dt: 1e-3 };
+
+/** Hertz: a sphere of radius R pressed on a flat of the same steel with force F, the peak pressure. */
+function hertzPeak(F: number, R: number, E: number, nu: number): number {
+  const Es = E / (2 * (1 - nu * nu));
+  return ((6 * F * Es * Es) / (Math.PI ** 3 * R * R)) ** (1 / 3);
+}
+
+function heat(over: Partial<ThermalInput>): ThermalInput {
+  return { heat: [], fixed: [], cooling: 0, coolingText: "none", films: [], ambient: 20, ...over };
+}
+
+export const CASES: VerifyCase[] = [
+  {
+    id: "nafems-le1",
+    title: "NAFEMS LE1: elliptic membrane",
+    solver: "stress",
+    source: "NAFEMS, The Standard NAFEMS Benchmarks (1990), test LE1",
+    setup: "A quarter of an elliptic ring 100 mm thick, pulled outward round its outer edge at 10 MPa and held by symmetry along its straight edges. Read: the hoop stress at the narrow end of the hole.",
+    quantities: [{ name: "σyy at D (2000, 0)", unit: "MPa", reference: 92.7 }],
+    plan: 0.02,
+    target: 0.01,
+    run: () => {
+      const s = ellipticRing(-50, 50);
+      const r = solve({
+        parts: [part("ring", s)],
+        supports: [
+          { region: faceOf("ring", s, "start"), dir: [0, 1, 0] },
+          { region: faceOf("ring", s, "end"), dir: [1, 0, 0] },
+          { region: faceOf("ring", s, "start", MIDPLANE), dir: [0, 0, 1] },
+          { region: faceOf("ring", s, "end", MIDPLANE), dir: [0, 0, 1] },
+        ],
+        loads: [{ t: "pressure", region: faceOf("ring", s, "outer"), p: -10 }],
+        probes: [[2000, 0, 0]],
+      });
+      return { values: [probe(r).stress[1]], size: size(r) };
+    },
+  },
+  {
+    id: "nafems-le10",
+    title: "NAFEMS LE10: thick plate under pressure",
+    solver: "stress",
+    source: "NAFEMS, The Standard NAFEMS Benchmarks (1990), test LE10",
+    setup: "The same elliptic ring 600 mm thick, 1 MPa on its top face, its outer face held across and along at its middle. Read: the stress across the ring at the top of the hole's narrow end.",
+    quantities: [{ name: "σyy at D (2000, 0, 300)", unit: "MPa", reference: -5.38 }],
+    plan: 0.02,
+    target: 0.01,
+    run: () => {
+      const s = ellipticRing(-300, 300);
+      const r = solve({
+        parts: [part("plate", s)],
+        supports: [
+          { region: faceOf("plate", s, "start"), dir: [0, 1, 0] },
+          { region: faceOf("plate", s, "end"), dir: [1, 0, 0] },
+          { region: faceOf("plate", s, "outer"), dir: [1, 0, 0] },
+          { region: faceOf("plate", s, "outer"), dir: [0, 1, 0] },
+          { region: faceOf("plate", s, "outer", MIDPLANE), dir: [0, 0, 1] },
+        ],
+        loads: [{ t: "pressure", region: faceOf("plate", s, "top"), p: 1 }],
+        probes: [[2000, 0, 300]],
+      });
+      return { values: [probe(r).stress[1]], size: size(r) };
+    },
+  },
+  {
+    id: "hole-kt",
+    title: "Plate with a hole in tension",
+    solver: "stress",
+    source: "Pilkey and Pilkey, Peterson's Stress Concentration Factors, 3rd ed. (2008), finite-width plate with a central hole",
+    setup: "A plate 100 mm wide and 5 mm thick with a 25 mm hole, pulled at 100 MPa (a quarter of it, by symmetry). Read: the peak stress at the hole's edge over the pull, its stress concentration factor.",
+    quantities: [{ name: "Kt (gross section)", unit: "", reference: holeKtNet(0.25) / 0.75 }],
+    plan: 0.05,
+    target: 0.03,
+    run: () => {
+      const r0 = 12.5,
+        W = 50,
+        L = 150;
+      const n = 96;
+      const hole = Array.from({ length: n + 1 }, (_, i) => [r0 * Math.cos((Math.PI / 2) * (i / n)), r0 * Math.sin((Math.PI / 2) * (i / n))] as V2);
+      // the outline from the far end's foot, round the corner, to the top edge's middle: the corner falls on a step
+      const outline = alongPath([[L, 0], [L, W], [0, W]], n);
+      const s = stripPlate(hole, outline, -2.5, 2.5, (i) => ((outline[i][0] + outline[i + 1][0]) / 2 > L - 1e-6 ? "far end" : "side"));
+      const r = solve({
+        parts: [part("plate", s)],
+        supports: [
+          { region: faceOf("plate", s, "start"), dir: [0, 1, 0] },
+          { region: faceOf("plate", s, "end"), dir: [1, 0, 0] },
+          { region: faceOf("plate", s, "start", MIDPLANE), dir: [0, 0, 1] },
+          { region: faceOf("plate", s, "end", MIDPLANE), dir: [0, 0, 1] },
+        ],
+        loads: [{ t: "pressure", region: faceOf("plate", s, "far end"), p: -100 }],
+        probes: [[0, r0, 0]],
+      });
+      return { values: [probe(r).stress[0] / 100], size: size(r) };
+    },
+  },
+  {
+    id: "cantilever",
+    title: "End-loaded cantilever",
+    solver: "stress",
+    source: "Timoshenko and Gere, Mechanics of Materials: bending PL³/3EI plus shear PL/κGA, κ = 5/6",
+    setup: "A steel bar 100 × 10 × 10 mm held at one end, 100 N down on the other. Read: how far its loaded end moves.",
+    quantities: [{ name: "end movement", unit: "mm", reference: (100 * 100 ** 3) / (3 * 210000 * (10 ** 4 / 12)) + (100 * 100) / ((5 / 6) * (210000 / 2.6) * 100) }],
+    plan: 0.02,
+    target: 0.01,
+    run: () => {
+      const r = solve({
+        parts: [{ id: "bar", name: "bar", mesh: gridBox([0, 0, 0], [100, 10, 10], [20, 4, 4]), material: 0 }],
+        supports: [{ region: sideOf("bar", [-1, 0, 0]) }],
+        loads: [{ t: "force", region: sideOf("bar", [1, 0, 0]), f: [0, 0, -100] }],
+        probes: [[100, 5, 5]],
+      });
+      return { values: [-probe(r).disp[2]], size: size(r) };
+    },
+  },
+  {
+    id: "hertz",
+    title: "Hertz contact: a ball on a flat",
+    solver: "contact",
+    source: "Johnson, Contact Mechanics (1985), eq. 4.23",
+    setup: "A steel ball 20 mm across pressed on a steel block with 100 N. Read: the peak contact pressure.",
+    quantities: [{ name: "peak pressure", unit: "MPa", reference: hertzPeak(100, 10, 210000, 0.3) }],
+    plan: 0.05,
+    target: 0.03,
+    pending: { stage: "5.6", why: "surface-to-surface contact on the exact mesh. Today's one-cell contact layer is too coarse to give a pressure peak to compare." },
+  },
+  {
+    id: "euler-column",
+    title: "Euler column, fixed at its foot",
+    solver: "buckling",
+    source: "Timoshenko and Gere, Theory of Elastic Stability (1961): P = π²EI / 4L²",
+    setup: "A steel column 10 × 10 mm and 200 mm tall, held at its foot, 1000 N down on its top. Read: the load factor it buckles at.",
+    quantities: [{ name: "buckling factor", unit: "", reference: (Math.PI ** 2 * 210000 * (10 ** 4 / 12)) / (4 * 200 * 200) / 1000 }],
+    plan: 0.03,
+    target: 0.01,
+    run: () => {
+      const r = solve({
+        parts: [{ id: "col", name: "col", mesh: gridBox([0, 0, 0], [10, 10, 200], [4, 4, 20]), material: 0 }],
+        supports: [{ region: sideOf("col", [0, 0, -1]) }],
+        loads: [{ t: "force", region: sideOf("col", [0, 0, 1]), f: [0, 0, -1000] }],
+        buckling: { modes: 1 },
+      });
+      return { values: [r.buckling!.factors[0]], size: size(r) };
+    },
+  },
+  {
+    id: "plate-buckling",
+    title: "Square plate pushed on two edges",
+    solver: "buckling",
+    source: "Timoshenko and Gere, Theory of Elastic Stability (1961): N = kπ²D / b², k = 4",
+    setup: "An aluminium plate 200 × 200 × 2 mm, simply supported all round, pushed on two opposite edges with 1000 N. Read: the load factor it buckles at (as a thin wall).",
+    quantities: [{ name: "buckling factor", unit: "", reference: ((4 * Math.PI ** 2 * ((70000 * 8) / (12 * (1 - 0.09)))) / 200 ** 2) * (200 / 1000) }],
+    plan: 0.03,
+    target: 0.01,
+    run: () => {
+      const a = 200,
+        t = 2;
+      const AL: MechMaterial = { ...NAFEMS_STEEL, name: "aluminium", E: 70000, nu: 0.3 };
+      const held = (dir: V3) => ({ region: sideOf("plate", dir), dir: [0, 0, 1] as V3 });
+      const pin = (at: V3, dir: V3) => ({ region: { t: "sphere", at, r: 1 } as RegionSpec, dir });
+      const r = solve({
+        parts: [{ id: "plate", name: "plate", mesh: quadBox([0, 0, 0], [a, a, t]), material: 0, shell: { kind: "sheet", t } }],
+        materials: [AL],
+        elements: "shells",
+        supports: [held([-1, 0, 0]), held([1, 0, 0]), held([0, -1, 0]), held([0, 1, 0]), pin([a / 2, a / 2, t], [1, 0, 0]), pin([a / 2, a / 2, t], [0, 1, 0]), pin([a / 2 + 40, a / 2, t], [0, 1, 0])],
+        loads: [
+          { t: "force", region: sideOf("plate", [1, 0, 0]), f: [-1000, 0, 0] },
+          { t: "force", region: sideOf("plate", [-1, 0, 0]), f: [1000, 0, 0] },
+        ],
+        buckling: { modes: 1 },
+      });
+      return { values: [r.buckling!.factors[0]], size: size(r) };
+    },
+  },
+  {
+    id: "scordelis-lo",
+    title: "Scordelis–Lo roof",
+    solver: "shells",
+    source: "MacNeal and Harder, A proposed standard set of problems to test finite element accuracy (1985)",
+    setup: "A cylindrical roof of radius 25 and length 50 spanning 80°, 0.25 thick, under its own weight of 90 per unit area, held by diaphragms at its ends. Read: how far the middle of a free edge sags.",
+    quantities: [{ name: "sag at the free edge's middle", unit: "", reference: 0.3024 }],
+    plan: 0.02,
+    target: 0.01,
+    run: () => {
+      const R = 25,
+        L = 50,
+        t = 0.25,
+        th = (40 * Math.PI) / 180;
+      const mat: MechMaterial = { ...NAFEMS_STEEL, name: "roof", E: 4.32e8, nu: 0, density: 90 / (t * 1e-6 * G) };
+      const end = (dir: V3) => [{ region: sideOf("roof", dir), dir: [0, 1, 0] as V3 }, { region: sideOf("roof", dir), dir: [0, 0, 1] as V3 }];
+      const r = solve({
+        parts: [{ id: "roof", name: "roof", mesh: roofMesh(R, L, th, t, 32, 8), material: 0, shell: { kind: "wall" } }],
+        materials: [mat],
+        elements: "shells",
+        supports: [...end([-1, 0, 0]), ...end([1, 0, 0]), { region: { t: "sphere", at: [L / 2, 0, R + t / 2], r: 0.6 }, dir: [1, 0, 0] }],
+        accel: [0, 0, -1],
+      });
+      const v = nearestVertex(r, [L / 2, (R + t / 2) * Math.sin(th), (R + t / 2) * Math.cos(th)]);
+      return { values: [-r.parts[0].disp[3 * v + 2]], size: size(r) };
+    },
+  },
+  {
+    id: "pinched-hemisphere",
+    title: "Pinched hemisphere with an 18° hole",
+    solver: "shells",
+    source: "MacNeal and Harder (1985); converged answer from Simo, Fox and Rifai (1989)",
+    setup: "A hemisphere of radius 10 and wall 0.04 with an 18° hole at its top, pinched in and out by four loads at its rim. Read: how far a load's point moves.",
+    quantities: [{ name: "movement under a load", unit: "", reference: 0.0924 }],
+    plan: 0.02,
+    target: 0.01,
+    pending: { stage: "5.5", why: "quadratic shells. Its symmetry planes need holds that stop a shell's edge turning, which today's supports cannot give." },
+  },
+  {
+    id: "nafems-fv32",
+    title: "NAFEMS FV32: tapered membrane's modes",
+    solver: "modes",
+    source: "NAFEMS, Selected Benchmarks for Natural Frequency Analysis (1987), test FV32",
+    setup: "A steel plate 10 m long tapering from 5 m to 1 m, clamped along its wide end, free to vibrate in its own plane. Read: its first six natural frequencies.",
+    quantities: [44.623, 130.03, 162.7, 246.05, 379.9, 391.44].map((f, i) => ({ name: `mode ${i + 1}`, unit: "Hz", reference: f })),
+    plan: 0.01,
+    target: 0.005,
+    run: () => {
+      const lower: V2[] = Array.from({ length: 65 }, (_, i) => [(10000 * i) / 64, (2000 * i) / 64]);
+      const upper: V2[] = Array.from({ length: 65 }, (_, i) => [(10000 * i) / 64, 5000 - (2000 * i) / 64]);
+      const s = stripPlate(lower, upper, -25, 25);
+      const r = solve({
+        parts: [part("membrane", s)],
+        materials: [{ ...NAFEMS_STEEL, E: 200000, density: 8 }],
+        supports: [
+          { region: faceOf("membrane", s, "start"), dir: [1, 0, 0] },
+          { region: faceOf("membrane", s, "start"), dir: [0, 1, 0] },
+          { region: faceOf("membrane", s, "bottom"), dir: [0, 0, 1] },
+        ],
+        modes: 6,
+      });
+      return { values: r.modal!.modes.map((m) => m.freq), size: size(r) };
+    },
+  },
+  {
+    id: "heat-bar",
+    title: "Heat along a bar",
+    solver: "heat",
+    source: "Incropera et al., Fundamentals of Heat and Mass Transfer: Fourier's law, ΔT = QL / kA",
+    setup: "5 W into one end of an aluminium bar 100 × 10 × 10 mm, its other end held at 20 °C, its sides sealed. Read: how much hotter the heated end gets.",
+    quantities: [{ name: "temperature rise", unit: "K", reference: (5 * 100) / ((thermalMaterial("Aluminum 6061").k / 1000) * 100) }],
+    plan: 0.01,
+    target: 0.005,
+    run: () => {
+      const r = solve({
+        parts: [{ id: "bar", name: "bar", mesh: gridBox([0, 0, 0], [100, 10, 10], [20, 4, 4]), material: 0 }],
+        materials: [mechMaterial("Aluminum 6061")],
+        thermalMaterials: [thermalMaterial("Aluminum 6061")],
+        thermal: heat({ heat: [{ region: sideOf("bar", [1, 0, 0]), watts: 5, label: "heater" }], fixed: [{ region: sideOf("bar", [-1, 0, 0]), temp: 20 }] }),
+      });
+      return { values: [r.thermal!.maxTemp.value - 20], size: size(r) };
+    },
+  },
+  {
+    id: "heat-fin",
+    title: "Cooling fin",
+    solver: "heat",
+    source: "Incropera et al., Fundamentals of Heat and Mass Transfer: the fin equation with a cooled tip (table 3.4, case A)",
+    setup: "A steel bar 100 × 10 × 10 mm with its base held at 80 °C in 20 °C air, 25 W/m²K on every other face. Read: the heat it draws from its base, and its tip's temperature.",
+    quantities: (() => {
+      const k = thermalMaterial("Steel").k / 1000,
+        h = 25e-6,
+        A = 100,
+        P = 40,
+        L = 100;
+      const m = Math.sqrt((h * P) / (k * A));
+      const [c, s, b] = [Math.cosh(m * L), Math.sinh(m * L), h / (m * k)];
+      return [
+        { name: "heat drawn", unit: "W", reference: (Math.sqrt(h * P * k * A) * 60 * (s + b * c)) / (c + b * s) },
+        { name: "tip temperature rise", unit: "K", reference: 60 / (c + b * s) },
+      ];
+    })(),
+    plan: 0.01,
+    target: 0.005,
+    run: () => {
+      const r = solve({
+        parts: [{ id: "bar", name: "bar", mesh: gridBox([0, 0, 0], [100, 10, 10], [20, 4, 4]), material: 0 }],
+        materials: [mechMaterial("Steel")],
+        thermalMaterials: [thermalMaterial("Steel")],
+        thermal: heat({ cooling: 25, coolingText: "breeze", fixed: [{ region: sideOf("bar", [-1, 0, 0]), temp: 80 }] }),
+      });
+      const tip = r.parts[0].temp![nearestVertex(r, [100, 5, 5])];
+      return { values: [r.thermal!.balance!.film, tip - 20], size: size(r) };
+    },
+  },
+  {
+    id: "heat-radiation",
+    title: "A block cooled by radiation alone",
+    solver: "heat",
+    source: "Incropera et al., Fundamentals of Heat and Mass Transfer: Stefan–Boltzmann, Q = εσA(T⁴ − T∞⁴)",
+    setup: "A copper block 20 mm on a side making 10 W, emissivity 0.9, in surroundings at 20 °C with no air cooling. Read: how much hotter than its surroundings it settles.",
+    quantities: [{ name: "temperature rise", unit: "K", reference: (10 / (0.9 * 5.670374e-14 * 2400) + 293.15 ** 4) ** 0.25 - 293.15 }],
+    plan: 0.01,
+    target: 0.005,
+    run: () => {
+      const r = solve({
+        parts: [{ id: "block", name: "block", mesh: gridBox([0, 0, 0], [20, 20, 20], [4, 4, 4]), material: 0 }],
+        materials: [mechMaterial("Copper")],
+        thermalMaterials: [thermalMaterial("Copper")],
+        thermal: heat({ emissivity: 0.9, coolingText: "radiation only", heat: [{ part: "block", watts: 10, label: "chip" }] }),
+      });
+      return { values: [r.thermal!.maxTemp.value - 20], size: size(r) };
+    },
+  },
+  {
+    id: "radiation-plates",
+    title: "Radiation between two plates",
+    solver: "heat",
+    source: "Incropera et al., Fundamentals of Heat and Mass Transfer: large parallel plates, q = σ(T₁⁴ − T₂⁴) / (1/ε₁ + 1/ε₂ − 1)",
+    setup: "Two large parallel plates at 400 K and 300 K, both of emissivity 0.8. Read: the heat flux between them.",
+    quantities: [{ name: "heat flux", unit: "W/m²", reference: (5.670374e-8 * (400 ** 4 - 300 ** 4)) / (1 / 0.8 + 1 / 0.8 - 1) }],
+    plan: 0.01,
+    target: 0.005,
+    pending: { stage: "5.8", why: "radiation between surfaces with view factors. Today's heat solver radiates only to its surroundings." },
+  },
+  {
+    id: "backward-step",
+    title: "Backward-facing step",
+    solver: "flow",
+    source: "Driver and Seegmiller (1985), as kept by NASA's Turbulence Modeling Resource",
+    setup: "Turbulent flow over a step down at a step-height Reynolds number of 36,000. Read: where the flow joins the wall again, in step heights.",
+    quantities: [{ name: "reattachment", unit: "step heights", reference: 6.26 }],
+    plan: 0.1,
+    target: 0.05,
+    pending: { stage: "5.9", why: "k-ω SST turbulence on a grid cut to the walls." },
+  },
+  {
+    id: "heated-duct",
+    title: "Heated duct",
+    solver: "flow",
+    source: "Incropera et al., Fundamentals of Heat and Mass Transfer: Dittus–Boelter, Nu = 0.023 Re^0.8 Pr^0.4",
+    setup: "Fully developed turbulent air flow heated in a round duct at Re 50,000, Pr 0.7. Read: the Nusselt number.",
+    quantities: [{ name: "Nusselt number", unit: "", reference: 0.023 * 50000 ** 0.8 * 0.7 ** 0.4 }],
+    plan: 0.1,
+    target: 0.05,
+    pending: { stage: "5.9", why: "k-ω SST turbulence with heat carried at the walls." },
+  },
+  {
+    id: "sphere-drag",
+    title: "Drag of a sphere",
+    solver: "airflow",
+    source: "Achenbach (1972), Experiments on the flow past spheres at very high Reynolds numbers",
+    setup: "A sphere in a wind tunnel at Re 100,000. Read: its drag coefficient.",
+    quantities: [{ name: "drag coefficient", unit: "", reference: 0.5 }],
+    plan: 0.1,
+    target: 0.05,
+    pending: { stage: "5.9", why: "finer cells near walls and a better wall model. The wind tunnel runs on the graphics card, so it is solved in the app." },
+  },
+  {
+    id: "cylinder-drag",
+    title: "Drag of a long cylinder",
+    solver: "airflow",
+    source: "White, Fluid Mechanics: long circular cylinder with a laminar boundary layer",
+    setup: "A long cylinder across the flow at Re 100,000. Read: its drag coefficient.",
+    quantities: [{ name: "drag coefficient", unit: "", reference: 1.2 }],
+    plan: 0.1,
+    target: 0.05,
+    pending: { stage: "5.9", why: "the same wind tunnel work as the sphere." },
+  },
+  {
+    id: "pendulum",
+    title: "Pendulum released at 20°",
+    solver: "motion",
+    source: "Exact period 4√(I/mgL)·K(sin(θ₀/2)), K the complete elliptic integral; energy kept",
+    setup: "A 1 kg bob on a 0.5 m arm, released 20° from hanging, swung for 60 s at the app's 1 ms step. Read: its period, and how far its energy drifts as a share of the swing's.",
+    quantities: [
+      { name: "period", unit: "s", reference: 4 * Math.sqrt((PENDULUM.m * PENDULUM.L ** 2 + PENDULUM.Ic) / (PENDULUM.m * G * PENDULUM.L)) * ellipticK(Math.sin(PENDULUM.swing / 2)) },
+      { name: "energy drift", unit: "", reference: 0, absolute: true, plan: 0.01, target: 0.005 },
+    ],
+    plan: 0.001,
+    target: 0.0005,
+    run: () => {
+      const { L, m, Ic, swing, seconds, dt } = PENDULUM;
+      const model: MechModel = {
+        bodies: [{ id: "bob", label: "bob", parts: [], mass: m, com: [L * Math.sin(swing), 0, -L * Math.cos(swing)], inertia: [Ic, 0, 0, 0, Ic, 0, 0, 0, Ic], points: [], boxes: [] }],
+        joints: [{ kind: "pivot", name: "arm", body: "bob", on: FRAME, at: [0, 0, 0], axis: [0, 1, 0] }],
+        drives: [],
+        links: [],
+        springs: [],
+        loads: [],
+        wheels: [],
+        tracks: [],
+        loose: [],
+        ground: null,
+        base: "fixed",
+        gravity: [0, 0, -G],
+        mounts: {},
+        power: {},
+        notes: [],
+      };
+      const sys = new MechSystem(model);
+      const bob = sys.bodies.get("bob")!;
+      const e0 = sys.solver.energy();
+      const swingEnergy = m * G * L * (1 - Math.cos(swing));
+      const crossings: number[] = [];
+      let drift = 0;
+      let x = bob.x[0];
+      const steps = Math.round(seconds / dt);
+      for (let i = 1; i <= steps; i++) {
+        sys.step(dt);
+        const nx = bob.x[0];
+        // passing under the pivot, to the step's fraction
+        if ((x < 0 && nx >= 0) || (x > 0 && nx <= 0)) crossings.push((i - 1 + x / (x - nx)) * dt);
+        x = nx;
+        drift = Math.max(drift, Math.abs(sys.solver.energy() - e0) / swingEnergy);
+      }
+      const period = (2 * (crossings[crossings.length - 1] - crossings[0])) / (crossings.length - 1);
+      return { values: [period, drift], size: `${steps.toLocaleString("en")} steps` };
+    },
+  },
+];
+
+export const caseById = (id: string) => CASES.find((c) => c.id === id);

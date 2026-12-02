@@ -486,7 +486,8 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
           }
         }
       }
-    } else {
+    } else if (r.t === "tris") throw new FeaError(`${describeRegion(r)}: faces named by their triangles are for solids, not thin walls.`);
+    else {
       for (let v = 0; v < nn; v++) {
         const pad = 0.5 * nT[v] + 0.05 * hMean;
         const p = posOf(v),

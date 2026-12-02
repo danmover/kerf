@@ -28,6 +28,10 @@
 /assets/fea.worker-*
   Content-Security-Policy: default-src 'none'; script-src 'self'
 
+# The verification worker: the benchmark cases on the solvers, plain arithmetic, no network.
+/assets/verify.worker-*
+  Content-Security-Policy: default-src 'none'; script-src 'self'
+
 # The airflow worker: WebGPU compute or plain arithmetic, no network.
 /assets/aero.worker-*
   Content-Security-Policy: default-src 'none'; script-src 'self'

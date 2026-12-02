@@ -19,6 +19,7 @@ import { useAccount } from "../cloud/account";
 import { VoiceSettings } from "./voice/VoiceSettings";
 import { AgentSettings } from "./agents/AgentSettings";
 import { BenchSection } from "./BenchSection";
+import { VerifySection } from "./VerifySection";
 import { LessonsSection } from "./LessonsSection";
 import { ChatGPTSection, OpenAIKeySection } from "./ChatGPTSettings";
 import { forgetOpenAIKey } from "../persist/openaiVault";
@@ -40,6 +41,7 @@ const TABS: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
   { id: "voice", label: "Voice", icon: <Icon.Mic size={14} /> },
   { id: "app", label: "Display", icon: <Icon.Eye size={14} /> },
   { id: "making", label: "Making", icon: <Icon.Factory size={14} /> },
+  { id: "simulation", label: "Simulation", icon: <Icon.Stress size={14} /> },
   { id: "data", label: "Data", icon: <Icon.Layers size={14} /> },
   { id: "about", label: "About", icon: <Icon.Info size={14} /> },
 ];
@@ -68,6 +70,7 @@ export function SettingsModal() {
           {shown === "voice" && <VoiceSettings />}
           {shown === "app" && <AppSettings />}
           {shown === "making" && <MakingSettings />}
+          {shown === "simulation" && <VerifySection />}
           {shown === "data" && <DataSettings />}
           {shown === "about" && <About />}
         </div>

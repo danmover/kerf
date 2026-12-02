@@ -153,3 +153,97 @@ export function boxMesh(lo: V3, hi: V3): TriMesh {
   for (const [a, b, c, d] of f) idx.push(a, b, c, a, c, d);
   return { positions: new Float64Array(p), indices: new Uint32Array(idx) };
 }
+
+/** The squared distance from p to the triangle a, b, c (its nearest point: a corner, an edge or the inside). */
+export function triangleDist2(p: V3, a: V3, b: V3, c: V3): number {
+  const sub = (u: V3, v: V3): V3 => [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+  const dot = (u: V3, v: V3) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+  const ab = sub(b, a),
+    ac = sub(c, a),
+    ap = sub(p, a);
+  const d1 = dot(ab, ap),
+    d2 = dot(ac, ap);
+  let q: V3;
+  if (d1 <= 0 && d2 <= 0) q = a;
+  else {
+    const bp = sub(p, b);
+    const d3 = dot(ab, bp),
+      d4 = dot(ac, bp);
+    if (d3 >= 0 && d4 <= d3) q = b;
+    else {
+      const cp = sub(p, c);
+      const d5 = dot(ab, cp),
+        d6 = dot(ac, cp);
+      if (d6 >= 0 && d5 <= d6) q = c;
+      else {
+        const vc = d1 * d4 - d3 * d2;
+        const vb = d5 * d2 - d1 * d6;
+        const va = d3 * d6 - d5 * d4;
+        if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+          const v = d1 / (d1 - d3);
+          q = [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]];
+        } else if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+          const w = d2 / (d2 - d6);
+          q = [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]];
+        } else if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+          const w = (d4 - d3) / (d4 - d3 + (d5 - d6));
+          q = [b[0] + w * (c[0] - b[0]), b[1] + w * (c[1] - b[1]), b[2] + w * (c[2] - b[2])];
+        } else {
+          const den = 1 / (va + vb + vc);
+          const v = vb * den,
+            w = vc * den;
+          q = [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w];
+        }
+      }
+    }
+  }
+  const d = sub(p, q);
+  return dot(d, d);
+}
+
+/**
+ * Which way the faces near a point face, for the faces a set-up made in code names by its triangles (RegionSpec
+ * "tris"): the sum of the normals (by area) of those of a mesh's triangles (by their indices) within `reach` of the
+ * point, or null when none is. The triangles are sorted into cells `reach` wide or wider.
+ */
+export function nearTriangles(m: TriMesh, tris: ArrayLike<number>, reach: number): (p: V3) => V3 | null {
+  const P = m.positions,
+    I = m.indices;
+  const cell = Math.max(2 * reach, 1e-9);
+  const corner = (t: number, k: number): V3 => {
+    const v = 3 * I[3 * t + k];
+    return [P[v], P[v + 1], P[v + 2]];
+  };
+  const cells = new Map<string, number[]>();
+  for (let i = 0; i < tris.length; i++) {
+    const t = tris[i];
+    const c = [corner(t, 0), corner(t, 1), corner(t, 2)];
+    const lo = [0, 1, 2].map((a) => Math.floor((Math.min(c[0][a], c[1][a], c[2][a]) - reach) / cell));
+    const hi = [0, 1, 2].map((a) => Math.floor((Math.max(c[0][a], c[1][a], c[2][a]) + reach) / cell));
+    for (let x = lo[0]; x <= hi[0]; x++)
+      for (let y = lo[1]; y <= hi[1]; y++)
+        for (let z = lo[2]; z <= hi[2]; z++) {
+          const key = `${x},${y},${z}`;
+          const list = cells.get(key);
+          if (list) list.push(t);
+          else cells.set(key, [t]);
+        }
+  }
+  const r2 = reach * reach;
+  return (p) => {
+    const list = cells.get(`${Math.floor(p[0] / cell)},${Math.floor(p[1] / cell)},${Math.floor(p[2] / cell)}`);
+    if (!list) return null;
+    let n: V3 | null = null;
+    for (const t of list) {
+      const [a, b, c] = [corner(t, 0), corner(t, 1), corner(t, 2)];
+      if (triangleDist2(p, a, b, c) > r2) continue;
+      const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+        v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+      n ??= [0, 0, 0];
+      n[0] += (u[1] * v[2] - u[2] * v[1]) / 2;
+      n[1] += (u[2] * v[0] - u[0] * v[2]) / 2;
+      n[2] += (u[0] * v[1] - u[1] * v[0]) / 2;
+    }
+    return n;
+  };
+}

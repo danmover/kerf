@@ -708,7 +708,8 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
       for (const [n, rr] of reach) best = Math.max(best, dot(nodePos[n], dir) + rr);
       const tol = 1e-4 * scaleLen + 0.01;
       for (const [n, rr] of reach) if (dot(nodePos[n], dir) + rr >= best - tol) picked.push(n);
-    } else {
+    } else if (r.t === "tris") throw new FeaError(`${describeRegion(r)}: faces named by their triangles are for solids, not beams.`);
+    else {
       ms = allMems;
       for (let n = 0; n < nn; n++) {
         const pad = Math.max(0, ...memOfNode[n].map((mi) => mems[mi].size / 2));

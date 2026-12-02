@@ -165,6 +165,7 @@ const SETTINGS_FIND: { tab: SettingsTab; title: string; detail: string; keywords
   { tab: "voice", title: "Voice input", detail: "Talk to Claude instead of typing", keywords: "speech microphone dictate talk" },
   { tab: "app", title: "Display", detail: "Theme, viewport, motion and graphics card", keywords: "theme dark light viewport graphics gpu motion animation" },
   { tab: "making", title: "Making: your tools and parts", detail: "Processes you can use, your machines, parts you have and costs", keywords: "workshop 3d printer cnc laser own machines processes parts on hand inventory labour" },
+  { tab: "simulation", title: "Simulation: how accurate the solvers are", detail: "Published benchmarks (NAFEMS and textbook cases) with Kerf's answers next to theirs", keywords: "simulation verification benchmark nafems accuracy solver stress analysis fea validation error published reference" },
   { tab: "data", title: "Data and backups", detail: "Back up or import every project", keywords: "backup export import storage restore" },
   { tab: "about", title: "About Kerf", detail: "Version, licences and help", keywords: "version licence license help" },
 ];

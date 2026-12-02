@@ -14,7 +14,12 @@ export type RegionSpec =
   | ({ t: "box"; at: V3; size: V3 } & Within)
   | ({ t: "cyl"; at: V3; axis: V3; d: number; length: number } & Within)
   /** the outermost surface of the analysed parts along a direction (what hits the floor first) */
-  | { t: "extreme"; dir: V3 };
+  | { t: "extreme"; dir: V3 }
+  /**
+   * Faces of a part given as its mesh's triangles (their indices): for set-ups made in code, which know their shapes'
+   * faces (the verification cases, analysis/verify). Solids only; kept to a zone by within, as zones are.
+   */
+  | ({ t: "tris"; part: string; tris: number[]; name?: string } & Within);
 
 /** A zone kept to the part of it inside another zone (a curved seat that stops short of the necks beside it). */
 export interface Within {
@@ -732,5 +737,7 @@ export function describeRegion(r: RegionSpec): string {
       return `zone ⌀${n(r.d)} mm along ${d(r.axis)} at ${p(r.at)}${r.within ? `, within the ${describeRegion(r.within)}` : ""}`;
     case "extreme":
       return `the side that lands first (${d(r.dir)})`;
+    case "tris":
+      return `${r.part} ${r.name ?? "faces"}${r.within ? `, within the ${describeRegion(r.within)}` : ""}`;
   }
 }

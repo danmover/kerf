@@ -9,7 +9,7 @@ import { applyK, buildHierarchy, coarseningPlan, makeLevel, pcg, restiffen, with
 import { AXES, frictionStress, holdLoose, OPEN, OPEN_E, SLIP_G, STICK, touchLayer, touchResults, touchStates, type TouchLayer } from "./touching";
 import { boltLayout, boltStress, type BoltInfo, type BoltWant } from "./bolts";
 import { jacobiEigen } from "./dense";
-import { meshBounds, meshVolume, voxelizeMesh, type TriMesh, type V3 } from "./voxel";
+import { meshBounds, meshVolume, nearTriangles, voxelizeMesh, type TriMesh, type V3 } from "./voxel";
 import { sampleInterior, type ResultVolume } from "./volume";
 import { joulePower, solveCurrent, type CurrentGrid, type CurrentSolve } from "./electric";
 import { rhoAt, type ElectricMaterial } from "../electricMaterials";
@@ -119,6 +119,11 @@ export interface StructuralInput {
   buckling?: { modes: number };
   /** an accuracy check: solve again with smaller elements and compare (run by runConverged) */
   converge?: boolean;
+  /**
+   * Points to read the whole result at (the verification cases, analysis/verify): the stress tensor and the movement
+   * there, from the grid's nodes round each point, weighted by how near they are, over those that carry material.
+   */
+  probes?: V3[];
   /** fatigue over the part's life: the loads as written scaled by a history, against each material's S-N curve */
   fatigue?: FatigueInput;
   /** topology optimisation: find the stiffest shape that keeps a share of the material, then analyse that shape */
@@ -497,6 +502,8 @@ export interface StructuralResult {
   }[];
   gravity: { vector: V3; at: V3 } | null;
   parts: PartField[];
+  /** at each of the input's probes: the stress (MPa; xx, yy, zz, xy, yz, zx) and the movement (mm); null off the parts */
+  probes?: ({ stress: number[]; disp: V3 } | null)[];
   /** the fields inside the parts, for a section through them */
   interior?: ResultVolume;
   ranges: { stress: [number, number]; disp: [number, number]; strain: [number, number]; safety: [number, number]; temp?: [number, number]; life?: [number, number]; current?: [number, number] };
@@ -978,8 +985,17 @@ export function runStructural(inp: StructuralInput, progress: Progress = () => u
         for (let v = 0; v < P.length; v += 3) maxProj = Math.max(maxProj, P[v] * dir[0] + P[v + 1] * dir[1] + P[v + 2] * dir[2]);
       }
     } else if (r.t === "cyl") axis = norm(r.axis);
+    // faces named by their triangles: the grid's surface within reach of them, which a cell only partly full can put
+    // more than a cell's width out (the cell faces that face another way are left out below)
+    let nearFaces: ((p: V3) => V3 | null) | null = null;
+    if (r.t === "tris") {
+      const idx = partsByName.get(r.part) ?? groupsByName.get(r.part);
+      if (!idx) throw new FeaError(`${describeRegion(r)}: "${r.part}" is not one of the analysed parts (${[...partsByName.keys()].join(", ")}).`);
+      partSet = new Set(idx);
+      nearFaces = nearTriangles(inp.parts[idx[0]].mesh, r.tris, 1.75 * hmax);
+    }
     // a zone kept to where it overlaps another
-    const within = r.t === "sphere" || r.t === "box" || r.t === "cyl" ? r.within : undefined;
+    const within = r.t === "sphere" || r.t === "box" || r.t === "cyl" || r.t === "tris" ? r.within : undefined;
     const inZone = (z: NonNullable<typeof within>, p: V3): boolean => {
       switch (z.t) {
         case "sphere":
@@ -1012,6 +1028,8 @@ export function runStructural(inp: StructuralInput, progress: Progress = () => u
           const rad = Math.hypot(v[0] - s * axis[0], v[1] - s * axis[1], v[2] - s * axis[2]);
           return rad <= r.d / 2 + pad;
         }
+        case "tris":
+          return nearFaces!(p) !== null;
       }
     };
     // a quarter of each exposed cell face goes to each of its corners
@@ -1025,6 +1043,16 @@ export function runStructural(inp: StructuralInput, progress: Progress = () => u
       if (r.t === "face" && dot(nrm, dir) <= 0.5) continue;
       if (r.t === "extreme" && dot(nrm, dir) <= 0.2) continue;
       const n0 = elemNode0(e);
+      if (nearFaces) {
+        // faces given by their triangles take the cell faces that face their way, every step of a curved one's stairs,
+        // and none of the cells across their edges (a top's along a side it names)
+        const sum: V3 = [0, 0, 0];
+        for (const a of FACE_CORNERS[d]) {
+          const tn = nearFaces(nodePos(n0 + off[a]));
+          if (tn) for (let k = 0; k < 3; k++) sum[k] += tn[k];
+        }
+        if (dot(nrm, sum) <= 0.02 * Math.hypot(...sum)) continue;
+      }
       for (const a of FACE_CORNERS[d]) {
         const n = n0 + off[a];
         if (!inside(nodePos(n))) continue;
@@ -3175,10 +3203,35 @@ export function runStructural(inp: StructuralInput, progress: Progress = () => u
     } satisfies ResultVolume;
   })();
 
+  // the whole result at the points asked for: from the eight nodes round each, by nearness, over those with material
+  const probes = inp.probes?.map((at) => {
+    const n = [nx, ny, nz];
+    const f = [0, 1, 2].map((a) => (at[a] - origin[a]) / hv[a]);
+    if (f.some((x, a) => !(x >= 0 && x <= n[a]))) return null;
+    const c = f.map((x, a) => Math.min(Math.floor(x), n[a] - 1));
+    const t = f.map((x, a) => x - c[a]);
+    const stress = [0, 0, 0, 0, 0, 0];
+    const disp: V3 = [0, 0, 0];
+    let sum = 0;
+    for (let k = 0; k < 2; k++)
+      for (let j = 0; j < 2; j++)
+        for (let i = 0; i < 2; i++) {
+          const q = c[0] + i + NX * (c[1] + j + NY * (c[2] + k));
+          const w = (i ? t[0] : 1 - t[0]) * (j ? t[1] : 1 - t[1]) * (k ? t[2] : 1 - t[2]);
+          if (!(nodeW[q] > 0) || !(w > 0)) continue;
+          for (let r = 0; r < 6; r++) stress[r] += w * nodeS[6 * q + r];
+          for (let a = 0; a < 3; a++) disp[a] += w * u[3 * q + a];
+          sum += w;
+        }
+    if (!(sum > 0)) return null;
+    return { stress: stress.map((v) => v / sum), disp: disp.map((v) => v / sum) as V3 };
+  });
+
   const tEnd = now();
   progress("Done", 1);
   return {
     label: inp.label,
+    ...(probes ? { probes } : {}),
     ...(topology ? { topology } : {}),
     interior,
     mesh: { h, cell: hv, grid: [nx, ny, nz], elements: nActive, nodes: fine.free.length / 3, dofs: fine.free.reduce((s, v) => s + v, 0), levels: H.levels.length, partial: partialShare },
