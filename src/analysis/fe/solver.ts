@@ -216,34 +216,51 @@ export function makeLevel(
     NZ = nz + 1;
   const nn = NX * NY * NZ;
   const nc = classes ? classes.mats.length + 1 : 1;
+  const cls = classes ? classes.cls : null;
   const counts = new Int32Array(nc);
-  for (let e = 0; e < dense.length; e++) if (dense[e] > 0) counts[classes ? classes.cls[e] : 0]++;
+  if (cls) {
+    for (let e = 0; e < dense.length; e++) if (dense[e] > 0) counts[cls[e]]++;
+  } else {
+    let m = 0;
+    for (let e = 0; e < dense.length; e++) if (dense[e] > 0) m++;
+    counts[0] = m;
+  }
   const acts = Array.from(counts, (c) => new Int32Array(c));
   const stiffs = Array.from(counts, (c) => new Float64Array(c));
   const qs = new Int32Array(nc);
   const nodeOn = new Uint8Array(nn);
-  const off = offsets({ NX, NY });
+  const NXY = NX * NY;
   for (let k = 0; k < nz; k++)
-    for (let j = 0; j < ny; j++)
+    for (let j = 0; j < ny; j++) {
+      const r = nx * (j + ny * k),
+        m = NX * (j + NY * k);
       for (let i = 0; i < nx; i++) {
-        const e = i + nx * (j + ny * k);
-        if (!(dense[e] > 0)) continue;
-        const n0 = i + NX * (j + NY * k);
-        const c = classes ? classes.cls[e] : 0;
+        const d = dense[r + i];
+        if (!(d > 0)) continue;
+        const n0 = m + i;
+        const c = cls ? cls[r + i] : 0;
         acts[c][qs[c]] = n0;
-        stiffs[c][qs[c]++] = dense[e];
-        for (let a = 0; a < 8; a++) nodeOn[n0 + off[a]] = 1;
+        stiffs[c][qs[c]++] = d;
+        // its eight corners
+        nodeOn[n0] = nodeOn[n0 + 1] = nodeOn[n0 + NX] = nodeOn[n0 + NX + 1] = 1;
+        nodeOn[n0 + NXY] = nodeOn[n0 + NXY + 1] = nodeOn[n0 + NXY + NX] = nodeOn[n0 + NXY + NX + 1] = 1;
       }
+    }
   const act = acts[0];
   const stiff = stiffs[0];
   const extra: ElemClass[] = classes ? classes.mats.map((m, c) => ({ K: m.K, Kdiag: m.diag, act: acts[c + 1], stiff: stiffs[c + 1] })).filter((x) => x.act.length) : [];
   const free = new Uint8Array(3 * nn);
   const fixed: number[] = [];
-  for (let n = 0; n < nn; n++) {
-    if (!nodeOn[n]) continue;
-    for (let c = 0; c < 3; c++) {
-      if (bc[3 * n + c]) fixed.push(3 * n + c);
-      else free[3 * n + c] = 1;
+  // four nodes at a time where none is on (most of a grid round a part)
+  const on4 = new Uint32Array(nodeOn.buffer, 0, nn >> 2);
+  for (let q = 0; q < nn; q += 4) {
+    if (q + 4 <= nn && !on4[q >> 2]) continue;
+    for (let n = q; n < q + 4 && n < nn; n++) {
+      if (!nodeOn[n]) continue;
+      for (let c = 0; c < 3; c++) {
+        if (bc[3 * n + c]) fixed.push(3 * n + c);
+        else free[3 * n + c] = 1;
+      }
     }
   }
   const em = elementMatrices(nu, dims[0], dims[1], dims[2]);

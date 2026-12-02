@@ -904,23 +904,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   const { island, islandSize } = islandsOf(active, nx, ny, nz, nActive);
 
   // ---------- exposed faces ----------
-  const exposed = () => {
-    const fe: number[] = [];
-    const fd: number[] = [];
-    for (let k = 0; k < nz; k++)
-      for (let j = 0; j < ny; j++)
-        for (let i = 0; i < nx; i++) {
-          const e = eIndex(i, j, k);
-          if (!active[e]) continue;
-          const nb = [i > 0 ? e - 1 : -1, i < nx - 1 ? e + 1 : -1, j > 0 ? e - nx : -1, j < ny - 1 ? e + nx : -1, k > 0 ? e - nx * ny : -1, k < nz - 1 ? e + nx * ny : -1];
-          for (let d = 0; d < 6; d++)
-            if (nb[d] < 0 || !active[nb[d]]) {
-              fe.push(e);
-              fd.push(d);
-            }
-        }
-    return { fe: Int32Array.from(fe), fd: Uint8Array.from(fd) };
-  };
+  const exposed = () => exposedFaces(active, nx, ny, nz);
   let faces = exposed();
 
   // ---------- regions ----------
@@ -2234,8 +2218,12 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   let largeResult: LargeResult | undefined;
   const largeBlock = touchOn ? "touching faces" : freePins.length ? "pins with clearance" : bolts.length ? "tightened bolts" : inp.modes ? "natural frequencies" : inp.drop ? "a drop" : inp.buckling ? "buckling" : inp.fatigue ? "fatigue" : inp.topology ? "topology optimisation" : inp.thermal || inp.uniformTemp !== undefined ? "temperatures" : null;
   if (inp.large !== false && stats.residual <= UNRELIABLE_RESIDUAL) {
-    const uLin = u.slice();
-    if (uSet) for (let i = 0; i < uLin.length; i++) if (uSet[i]) uLin[i] = uSet[i];
+    // (u itself when nothing is set: what follows only reads it)
+    let uLin = u;
+    if (uSet) {
+      uLin = u.slice();
+      for (let i = 0; i < uLin.length; i++) if (uSet[i]) uLin[i] = uSet[i];
+    }
     const linearTurn = maxTurn(fine, uLin);
     if (largeBlock) {
       if (inp.large) warnings.push(`large_deflection: is not solved with ${largeBlock} yet, so this is the small-deflection answer.`);
@@ -3744,11 +3732,14 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
         pieces.set(id, p);
       }
     };
-    // (only the held nodes: a list made for every node took 0.1 s on a million)
-    const hasMore = new Uint8Array(nn);
-    for (const n of heldDirs.keys()) hasMore[n] = 1;
-    for (let n = 0; n < nn; n++) {
-      if (!bc[3 * n] && !bc[3 * n + 1] && !bc[3 * n + 2] && !hasMore[n]) continue;
+    // only the held nodes, in order: those with a held dof merged with those springs and pins hold (a list made for
+    // every node took 0.1 s on a million, a pass over them all 20 ms)
+    const heldNodes = nodesOf(heldDofs(bc));
+    const moreNodes = Int32Array.from(heldDirs.keys()).sort();
+    for (let p = 0, q = 0; p < heldNodes.length || q < moreNodes.length; ) {
+      const n = q === moreNodes.length || (p < heldNodes.length && heldNodes[p] <= moreNodes[q]) ? heldNodes[p] : moreNodes[q];
+      if (p < heldNodes.length && heldNodes[p] === n) p++;
+      if (q < moreNodes.length && moreNodes[q] === n) q++;
       const held = [0, 1, 2].filter((d) => bc[3 * n + d]).map((d) => AXES[d]);
       const more = heldDirs.get(n);
       if (held.length || more) visit(n, more ? [...held, ...more] : held);
@@ -4569,12 +4560,28 @@ function activeCells(fill: Float32Array, active: Uint8Array): number {
 }
 /** Adds each direction's entries of a nodal vector (3 per node) to s, node by node. */
 function addPerDirection(s: V3, v: Float64Array, nn: number) {
-  for (let n = 0; n < nn; n++) for (let d = 0; d < 3; d++) s[d] += v[3 * n + d];
+  let x = s[0],
+    y = s[1],
+    z = s[2];
+  for (let o = 0; o < 3 * nn; o += 3) {
+    x += v[o];
+    y += v[o + 1];
+    z += v[o + 2];
+  }
+  s[0] = x;
+  s[1] = y;
+  s[2] = z;
 }
-/** A copy of v with 0 wherever the dof is not solved for. */
+/** A 0/1 (or 0/any) byte mask as 32-bit words, four entries each, for skipping runs of zeros; its last length % 4 entries are left out. */
+function maskWords(a: Uint8Array): Uint32Array {
+  return a.byteOffset & 3 ? new Uint32Array(0) : new Uint32Array(a.buffer, a.byteOffset, a.length >> 2);
+}
+/** v with 0 wherever the dof is not solved for, as a new vector. */
 function onFree(v: Float64Array, free: Uint8Array): Float64Array {
-  const o = v.slice();
-  for (let i = 0; i < o.length; i++) if (!free[i]) o[i] = 0;
+  const o = new Float64Array(v.length);
+  const w = maskWords(free);
+  for (let q = 0; q < w.length; q++) if (w[q]) for (let i = 4 * q; i < 4 * q + 4; i++) if (free[i]) o[i] = v[i];
+  for (let i = 4 * w.length; i < v.length; i++) if (free[i]) o[i] = v[i];
   return o;
 }
 /**
@@ -4788,12 +4795,11 @@ function addHeldReaction(r: V3, held: Int32Array, free: Uint8Array, Ku: Float64A
 }
 /** The held dofs (bc set), in order. */
 function heldDofs(bc: Uint8Array): Int32Array {
-  let m = 0;
-  for (let i = 0; i < bc.length; i++) m += bc[i] ? 1 : 0;
-  const out = new Int32Array(m);
-  m = 0;
-  for (let i = 0; i < bc.length; i++) if (bc[i]) out[m++] = i;
-  return out;
+  const out: number[] = [];
+  const w = maskWords(bc);
+  for (let q = 0; q < w.length; q++) if (w[q]) for (let i = 4 * q; i < 4 * q + 4; i++) if (bc[i]) out.push(i);
+  for (let i = 4 * w.length; i < bc.length; i++) if (bc[i]) out.push(i);
+  return Int32Array.from(out);
 }
 /** The nodes of a list of dofs in order, each once. */
 function nodesOf(dofs: Int32Array): Int32Array {
@@ -4804,10 +4810,21 @@ function nodesOf(dofs: Int32Array): Int32Array {
   }
   return Int32Array.from(out);
 }
-/** How many entries of a 0/1 mask are 1. */
+/** How many entries of a 0/1 mask are 1 (the sum of its bytes). */
 function countSet(a: Uint8Array): number {
+  const w = maskWords(a);
   let s = 0;
-  for (let i = 0; i < a.length; i++) s += a[i];
+  // two bytes summed per 16-bit lane, at most 510 a word: 64 words stay under 2^15 a lane, so no lane spills over
+  for (let q = 0; q < w.length; ) {
+    const end = Math.min(w.length, q + 64);
+    let acc = 0;
+    for (; q < end; q++) {
+      const x = w[q];
+      acc += (x & 0xff00ff) + ((x >>> 8) & 0xff00ff);
+    }
+    s += (acc & 0xffff) + (acc >>> 16);
+  }
+  for (let i = 4 * w.length; i < a.length; i++) s += a[i];
   return s;
 }
 /** How many active cells are less than 90 % full. */
@@ -4835,28 +4852,51 @@ function islandsOf(active: Uint8Array, nx: number, ny: number, nz: number, nActi
       tail = 0;
     queue[tail++] = e0;
     island[e0] = id;
-    const take = (f: number) => {
-      if (active[f] && island[f] < 0) {
-        island[f] = id;
-        queue[tail++] = f;
-      }
-    };
     while (head < tail) {
       const e = queue[head++];
-      const i = e % nx,
-        j = Math.floor(e / nx) % ny,
-        k = Math.floor(e / nxy);
+      const k = (e / nxy) | 0,
+        r = e - k * nxy,
+        j = (r / nx) | 0,
+        i = r - j * nx;
       // the six face neighbours in turn: −x +x −y +y −z +z
-      if (i > 0) take(e - 1);
-      if (i < nx - 1) take(e + 1);
-      if (j > 0) take(e - nx);
-      if (j < ny - 1) take(e + nx);
-      if (k > 0) take(e - nxy);
-      if (k < nz - 1) take(e + nxy);
+      let f = e - 1;
+      if (i > 0 && active[f] && island[f] < 0) (island[f] = id), (queue[tail++] = f);
+      f = e + 1;
+      if (i < nx - 1 && active[f] && island[f] < 0) (island[f] = id), (queue[tail++] = f);
+      f = e - nx;
+      if (j > 0 && active[f] && island[f] < 0) (island[f] = id), (queue[tail++] = f);
+      f = e + nx;
+      if (j < ny - 1 && active[f] && island[f] < 0) (island[f] = id), (queue[tail++] = f);
+      f = e - nxy;
+      if (k > 0 && active[f] && island[f] < 0) (island[f] = id), (queue[tail++] = f);
+      f = e + nxy;
+      if (k < nz - 1 && active[f] && island[f] < 0) (island[f] = id), (queue[tail++] = f);
     }
     islandSize.push(tail);
   }
   return { island, islandSize };
+}
+
+/**
+ * The faces of active cells with no active cell beyond: the cell, and the side (−x +x −y +y −z +z as 0–5), cell by
+ * cell in order.
+ */
+function exposedFaces(active: Uint8Array, nx: number, ny: number, nz: number): { fe: Int32Array; fd: Uint8Array } {
+  const fe: number[] = [];
+  const fd: number[] = [];
+  const nxy = nx * ny;
+  for (let k = 0; k < nz; k++)
+    for (let j = 0; j < ny; j++)
+      for (let i = 0, e = nx * (j + ny * k); i < nx; i++, e++) {
+        if (!active[e]) continue;
+        if (i === 0 || !active[e - 1]) fe.push(e), fd.push(0);
+        if (i === nx - 1 || !active[e + 1]) fe.push(e), fd.push(1);
+        if (j === 0 || !active[e - nx]) fe.push(e), fd.push(2);
+        if (j === ny - 1 || !active[e + nx]) fe.push(e), fd.push(3);
+        if (k === 0 || !active[e - nxy]) fe.push(e), fd.push(4);
+        if (k === nz - 1 || !active[e + nxy]) fe.push(e), fd.push(5);
+      }
+  return { fe: Int32Array.from(fe), fd: Uint8Array.from(fd) };
 }
 
 /** Surface area of a triangle mesh, mm². */

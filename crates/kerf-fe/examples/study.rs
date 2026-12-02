@@ -49,8 +49,8 @@ fn main() {
     let t_level = ms(t0);
     // the hierarchy's parts, as build_hierarchy makes them (then the real thing, timed whole)
     {
-        let t = Instant::now();
         let mut levels = vec![fine.clone()];
+        let t = Instant::now();
         for &s in &shifts {
             let c = coarsen(levels.last().unwrap(), s, nu);
             levels.push(c);
