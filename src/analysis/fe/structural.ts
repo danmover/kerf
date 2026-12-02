@@ -864,14 +864,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
     progress("Meshing", 0.02 + (0.18 * (pi + 1)) / inp.parts.length);
   });
   const active = new Uint8Array(ne);
-  let nActive = 0;
-  for (let e = 0; e < ne; e++) {
-    if (fill[e] > 1) fill[e] = 1;
-    if (fill[e] >= FILL_MIN) {
-      active[e] = 1;
-      nActive++;
-    }
-  }
+  let nActive = activeCells(fill, active);
   if (nActive < 8) throw new FeaError(`The parts are too small for ${fmt(h)} mm elements. Use a smaller element size, for example resolution: ${fmt(h / 3)}mm.`);
 
   // ---------- bolts tightened before the loads: each shank stands free in its hole ----------
@@ -908,32 +901,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   const off = [0, 1, NX, NX + 1, NX * NY, NX * NY + 1, NX * NY + NX, NX * NY + NX + 1];
 
   // ---------- islands (face-connected pieces) ----------
-  const island = new Int32Array(ne).fill(-1);
-  const islandSize: number[] = [];
-  {
-    const queue = new Int32Array(nActive);
-    for (let e0 = 0; e0 < ne; e0++) {
-      if (!active[e0] || island[e0] >= 0) continue;
-      const id = islandSize.length;
-      let head = 0,
-        tail = 0;
-      queue[tail++] = e0;
-      island[e0] = id;
-      while (head < tail) {
-        const e = queue[head++];
-        const i = e % nx,
-          j = Math.floor(e / nx) % ny,
-          k = Math.floor(e / (nx * ny));
-        const nb = [i > 0 ? e - 1 : -1, i < nx - 1 ? e + 1 : -1, j > 0 ? e - nx : -1, j < ny - 1 ? e + nx : -1, k > 0 ? e - nx * ny : -1, k < nz - 1 ? e + nx * ny : -1];
-        for (const f of nb)
-          if (f >= 0 && active[f] && island[f] < 0) {
-            island[f] = id;
-            queue[tail++] = f;
-          }
-      }
-      islandSize.push(tail);
-    }
-  }
+  const { island, islandSize } = islandsOf(active, nx, ny, nz, nActive);
 
   // ---------- exposed faces ----------
   const exposed = () => {
@@ -1581,13 +1549,16 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   const matCount = new Array(inp.materials.length).fill(0);
   let mass = 0;
   let solidVolume = 0;
-  for (let e = 0; e < ne; e++) {
-    if (!active[e]) continue;
-    matCount[matOf(e)]++;
-    const v = fill[e] * hx * hy * hz;
-    solidVolume += v;
-    mass += (v / 1000) * inp.materials[matOf(e)].density * mPrint[e];
-  }
+  const countMaterials = () => {
+    for (let e = 0; e < ne; e++) {
+      if (!active[e]) continue;
+      matCount[matOf(e)]++;
+      const v = fill[e] * hx * hy * hz;
+      solidVolume += v;
+      mass += (v / 1000) * inp.materials[matOf(e)].density * mPrint[e];
+    }
+  };
+  countMaterials();
   // ---------- carried masses (kg per node) ----------
   const extra = new Float64Array(nn);
   let extraKg = 0;
@@ -1653,7 +1624,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
     gravity = { vector: [mtot * a[0] * G0, mtot * a[1] * G0, mtot * a[2] * G0], at: [c[0] / mtot, c[1] / mtot, c[2] / mtot] };
   }
   const applied: V3 = [0, 0, 0];
-  for (let n = 0; n < nn; n++) for (let d = 0; d < 3; d++) applied[d] += f[3 * n + d];
+  addPerDirection(applied, f, nn);
 
   // ---------- thermal expansion against the supports ----------
   // Each element's thermal strain α·ΔT is uniform (from its corners' mean temperature), so the incompatible modes
@@ -1960,13 +1931,17 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   // ---------- solve ----------
   progress("Setting up the solver", 0.22);
   const dense = new Float64Array(ne);
-  for (let e = 0; e < ne; e++) if (active[e]) dense[e] = inp.materials[matOf(e)].E * fill[e] * kfac[e] * kPrint[e];
+  // (the long loops below each run in a short function of their own, as V8 runs a long loop in this very long one
+  // several times slower)
+  const setDense = () => {
+    for (let e = 0; e < ne; e++) if (active[e]) dense[e] = inp.materials[matOf(e)].E * fill[e] * kfac[e] * kPrint[e];
+  };
+  setDense();
   // ---------- topology optimisation: the shape to keep, which the rest of the analysis then checks ----------
   const topo = inp.topology ? shapeFor(inp.topology) : null;
   let fine = makeLevel(nx, ny, nz, hv, nu, dense, bc, [0, 0, 0], classMats.length ? { cls, mats: classMats } : undefined, springs);
   let H = buildHierarchy(fine, plan.shifts, nu);
-  const fs = Float64Array.from(f);
-  for (let i = 0; i < fs.length; i++) if (!fine.free[i]) fs[i] = 0;
+  const fs = onFree(f, fine.free);
   const tSetup = now();
 
   // ---------- natural frequencies ----------
@@ -2065,7 +2040,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
       return out;
     }
     if (!uSet && !fT && !fB) return fs;
-    const out = Float64Array.from(fs);
+    const out = fs.slice();
     // what touching faces carry (friction along sliding faces), and the tightened bolts' prestress
     if (fT) for (let i = 0; i < out.length; i++) if (fine.free[i]) out[i] += fT[i];
     if (fB) for (let i = 0; i < out.length; i++) if (fine.free[i]) out[i] += fB[i];
@@ -2259,7 +2234,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   let largeResult: LargeResult | undefined;
   const largeBlock = touchOn ? "touching faces" : freePins.length ? "pins with clearance" : bolts.length ? "tightened bolts" : inp.modes ? "natural frequencies" : inp.drop ? "a drop" : inp.buckling ? "buckling" : inp.fatigue ? "fatigue" : inp.topology ? "topology optimisation" : inp.thermal || inp.uniformTemp !== undefined ? "temperatures" : null;
   if (inp.large !== false && stats.residual <= UNRELIABLE_RESIDUAL) {
-    const uLin = Float64Array.from(u);
+    const uLin = u.slice();
     if (uSet) for (let i = 0; i < uLin.length; i++) if (uSet[i]) uLin[i] = uSet[i];
     const linearTurn = maxTurn(fine, uLin);
     if (largeBlock) {
@@ -2548,7 +2523,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
     const ct = sp.contact;
     if (ct) info.contact = contactCheck(sp, ct, sel, Ku, f, bc, nodePos);
   });
-  for (let n = 0; n < nn; n++) for (let d = 0; d < 3; d++) if (bc[3 * n + d] && fine.free[3 * n + d] === 0 && Ku[3 * n + d] !== 0) reaction[d] += Ku[3 * n + d] - f[3 * n + d];
+  addHeldReaction(reaction, bc, fine.free, Ku, f, nn);
   for (let d = 0; d < 3; d++) reaction[d] += springPush[d];
   // the bolts' tension loads the parts too (inside them, so it adds nothing to the balance but what the solve leaves)
   const appliedMag = Math.hypot(...applied) + bolts.reduce((t, b) => t + (b.p !== 0 ? b.target : 0), 0) || 1;
@@ -2795,70 +2770,73 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   const layerN = new Float32Array(nn);
   /** per node: the share of the solid's strength (1, or less in a printed part's infill) */
   const strN = new Float32Array(nn).fill(1);
-  for (let n = 0; n < nn; n++) {
-    const w = nodeW[n];
-    if (!(w > 0)) continue;
-    const o = 6 * n;
-    const wE = nodeWE ? nodeWE[n] || 1 : w;
-    for (let r = 0; r < 6; r++) {
-      nodeS[o + r] /= w;
-      nodeE[o + r] /= wE;
-    }
-    const str = Math.min(1, nodeStr[n] / w);
-    strN[n] = str;
-    const s = vonMises(nodeS, o);
-    vm[n] = s;
-    const pe = principal(nodeE[o], nodeE[o + 1], nodeE[o + 2], nodeE[o + 3] / 2, nodeE[o + 4] / 2, nodeE[o + 5] / 2);
-    strainN[n] = Math.abs(pe[0]) >= Math.abs(pe[2]) ? pe[0] : pe[2];
-    const mi = nodeMat[n];
-    const m = inp.materials[mi];
-    // a hot plastic is weaker: the allowable falls with the temperature there; so is a printed part's infill
-    const al = allow[mi].value * derate(n, mi) * str;
-    let sf = s > 1e-9 ? al / (s * sAbs) : 1e6;
-    let mode = 0;
-    let sn = 0;
-    const lb = layerDir(n);
-    if (lb) {
-      // the pull across the layers (n·σ·n along the build direction) and the slide along them (the rest of σ·n)
-      const { normal, shear } = layerStress(o, lb);
-      sn = normal;
-      // the most it pulls the layers apart over the history, and the most it slides them
-      const pull = Math.max(sn * sHi, sn * sLo);
-      layerN[n] = pull;
-      const Sn = al * m.layerFactor;
-      const q = (Math.max(pull, 0) / Sn) ** 2 + ((shear * sAbs) / (LAYER_SHEAR * Sn)) ** 2;
-      if (q > 1e-18) {
-        const sfl = 1 / Math.sqrt(q);
-        if (sfl < sf) {
-          sf = sfl;
-          mode = 1;
-        }
+  const nodal = () => {
+    for (let n = 0; n < nn; n++) {
+      const w = nodeW[n];
+      if (!(w > 0)) continue;
+      const o = 6 * n;
+      const wE = nodeWE ? nodeWE[n] || 1 : w;
+      for (let r = 0; r < 6; r++) {
+        nodeS[o + r] /= w;
+        nodeE[o + r] /= wE;
       }
-    }
-    sfStatic[n] = Math.min(sf, 1e6);
-    staticMode[n] = mode;
-    if (fat && sfFat && fatMode && lifeN) {
-      // a weaker infill takes the same damage at a stress lowered by its share of the strength (the S-N curve scales with it)
-      const bulk = fat.at(mi, false, fat.equivalent(mi, nodeS, o, s) / str);
-      let fsf = bulk.sf;
-      let dmg = bulk.damage;
-      let fm = 2;
+      const str = Math.min(1, nodeStr[n] / w);
+      strN[n] = str;
+      const s = vonMises(nodeS, o);
+      vm[n] = s;
+      const pe = principal(nodeE[o], nodeE[o + 1], nodeE[o + 2], nodeE[o + 3] / 2, nodeE[o + 4] / 2, nodeE[o + 5] / 2);
+      strainN[n] = Math.abs(pe[0]) >= Math.abs(pe[2]) ? pe[0] : pe[2];
+      const mi = nodeMat[n];
+      const m = inp.materials[mi];
+      // a hot plastic is weaker: the allowable falls with the temperature there; so is a printed part's infill
+      const al = allow[mi].value * derate(n, mi) * str;
+      let sf = s > 1e-9 ? al / (s * sAbs) : 1e6;
+      let mode = 0;
+      let sn = 0;
+      const lb = layerDir(n);
       if (lb) {
-        const lay = fat.at(mi, true, sn / str);
-        if (lay.sf < fsf) {
-          fsf = lay.sf;
-          fm = 3;
+        // the pull across the layers (n·σ·n along the build direction) and the slide along them (the rest of σ·n)
+        const { normal, shear } = layerStress(o, lb);
+        sn = normal;
+        // the most it pulls the layers apart over the history, and the most it slides them
+        const pull = Math.max(sn * sHi, sn * sLo);
+        layerN[n] = pull;
+        const Sn = al * m.layerFactor;
+        const q = (Math.max(pull, 0) / Sn) ** 2 + ((shear * sAbs) / (LAYER_SHEAR * Sn)) ** 2;
+        if (q > 1e-18) {
+          const sfl = 1 / Math.sqrt(q);
+          if (sfl < sf) {
+            sf = sfl;
+            mode = 1;
+          }
         }
-        dmg = Math.max(dmg, lay.damage);
       }
-      sfFat[n] = Math.min(fsf, 1e6);
-      fatMode[n] = fm;
-      lifeN[n] = dmg > 0 ? fat.design / dmg : Infinity;
-      const useFat = sfFat[n] < sfStatic[n];
-      sfN[n] = useFat ? sfFat[n] : sfStatic[n];
-      sfMode[n] = useFat ? fm : mode;
+      sfStatic[n] = Math.min(sf, 1e6);
+      staticMode[n] = mode;
+      if (fat && sfFat && fatMode && lifeN) {
+        // a weaker infill takes the same damage at a stress lowered by its share of the strength (the S-N curve scales with it)
+        const bulk = fat.at(mi, false, fat.equivalent(mi, nodeS, o, s) / str);
+        let fsf = bulk.sf;
+        let dmg = bulk.damage;
+        let fm = 2;
+        if (lb) {
+          const lay = fat.at(mi, true, sn / str);
+          if (lay.sf < fsf) {
+            fsf = lay.sf;
+            fm = 3;
+          }
+          dmg = Math.max(dmg, lay.damage);
+        }
+        sfFat[n] = Math.min(fsf, 1e6);
+        fatMode[n] = fm;
+        lifeN[n] = dmg > 0 ? fat.design / dmg : Infinity;
+        const useFat = sfFat[n] < sfStatic[n];
+        sfN[n] = useFat ? sfFat[n] : sfStatic[n];
+        sfMode[n] = useFat ? fm : mode;
+      }
     }
-  }
+  };
+  nodal();
 
   // nodes next to supports and loads, where idealised boundary conditions distort stress
   const nearBC = new Uint8Array(nn);
@@ -2872,7 +2850,10 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
         for (let b = Math.max(0, j - R); b <= Math.min(NY - 1, j + R); b++)
           for (let a = Math.max(0, i - R); a <= Math.min(NX - 1, i + R); a++) nearBC[a + NX * (b + NY * c)] = 1;
     };
-    for (let n = 0; n < nn; n++) if (bc[3 * n] | bc[3 * n + 1] | bc[3 * n + 2]) mark(n);
+    const markHeld = () => {
+      for (let n = 0; n < nn; n++) if (bc[3 * n] | bc[3 * n + 1] | bc[3 * n + 2]) mark(n);
+    };
+    markHeld();
     for (const n of loadNodes) mark(n);
   }
 
@@ -2894,28 +2875,31 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   // thread yields a little where it starts, as real ones do), not by the peak stress in its voxels
   const tightPart = bolts.length ? new Uint8Array(inp.parts.length) : null;
   for (const b of bolts) if (b.p !== 0) tightPart![b.part] = 1;
-  for (let n = 0; n < nn; n++) {
-    if (!(nodeW[n] > 0)) continue;
-    const d = Math.hypot(u[3 * n], u[3 * n + 1], u[3 * n + 2]);
-    if (iD < 0 || d > dMax) {
-      dMax = d;
-      iD = n;
+  const extremes = () => {
+    for (let n = 0; n < nn; n++) {
+      if (!(nodeW[n] > 0)) continue;
+      const d = Math.hypot(u[3 * n], u[3 * n + 1], u[3 * n + 2]);
+      if (iD < 0 || d > dMax) {
+        dMax = d;
+        iD = n;
+      }
+      if (tightPart && nodePart[n] >= 0 && tightPart[nodePart[n]]) continue;
+      if (iS < 0 || vm[n] > vm[iS]) iS = n;
+      if (iE < 0 || Math.abs(strainN[n]) > Math.abs(strainN[iE])) iE = n;
+      if (iF < 0 || sfN[n] < sfN[iF]) iF = n;
+      if (!nearBC[n] && (iA < 0 || vm[n] > vm[iA])) iA = n;
+      if (!nearBC[n] && (iFA < 0 || sfN[n] < sfN[iFA])) iFA = n;
+      if (anyLayered && (iL < 0 || layerN[n] > layerN[iL])) iL = n;
+      if (fat && sfFat && lifeN) {
+        if (iSt < 0 || sfStatic[n] < sfStatic[iSt]) iSt = n;
+        if (!nearBC[n] && (iStA < 0 || sfStatic[n] < sfStatic[iStA])) iStA = n;
+        if (iFt < 0 || sfFat[n] < sfFat[iFt]) iFt = n;
+        if (!nearBC[n] && (iFtA < 0 || sfFat[n] < sfFat[iFtA])) iFtA = n;
+        if (iLife < 0 || lifeN[n] < lifeN[iLife]) iLife = n;
+      }
     }
-    if (tightPart && nodePart[n] >= 0 && tightPart[nodePart[n]]) continue;
-    if (iS < 0 || vm[n] > vm[iS]) iS = n;
-    if (iE < 0 || Math.abs(strainN[n]) > Math.abs(strainN[iE])) iE = n;
-    if (iF < 0 || sfN[n] < sfN[iF]) iF = n;
-    if (!nearBC[n] && (iA < 0 || vm[n] > vm[iA])) iA = n;
-    if (!nearBC[n] && (iFA < 0 || sfN[n] < sfN[iFA])) iFA = n;
-    if (anyLayered && (iL < 0 || layerN[n] > layerN[iL])) iL = n;
-    if (fat && sfFat && lifeN) {
-      if (iSt < 0 || sfStatic[n] < sfStatic[iSt]) iSt = n;
-      if (!nearBC[n] && (iStA < 0 || sfStatic[n] < sfStatic[iStA])) iStA = n;
-      if (iFt < 0 || sfFat[n] < sfFat[iFt]) iFt = n;
-      if (!nearBC[n] && (iFtA < 0 || sfFat[n] < sfFat[iFtA])) iFtA = n;
-      if (iLife < 0 || lifeN[n] < lifeN[iLife]) iLife = n;
-    }
-  }
+  };
+  extremes();
 
   // hot spots: the highest-stress surface regions, spread apart
   const surfaceNode = new Uint8Array(nn);
@@ -3130,8 +3114,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   ranges.disp[1] = Math.max(ranges.disp[1], dMax);
 
   // ---------- warnings about accuracy ----------
-  let partial = 0;
-  for (let e = 0; e < ne; e++) if (active[e] && fill[e] < 0.9) partial++;
+  const partial = countPartial(active, fill);
   const partialShare = partial / Math.max(nActive, 1);
   if (partialShare > 0.55) warnings.push(`Many elements are only partly filled: walls are thin compared with the ${fmt(h)} mm elements, so stiffness and stress are rough. Use resolution: "fine" before relying on the numbers.`);
   if (iS >= 0 && nearBC[iS] && iA >= 0 && vm[iA] < 0.85 * vm[iS])
@@ -3294,7 +3277,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
     ...(probes ? { probes } : {}),
     ...(topology ? { topology } : {}),
     interior,
-    mesh: { h, cell: hv, grid: [nx, ny, nz], elements: nActive, nodes: fine.free.length / 3, dofs: fine.free.reduce((s, v) => s + v, 0), levels: H.depth, partial: partialShare },
+    mesh: { h, cell: hv, grid: [nx, ny, nz], elements: nActive, nodes: fine.free.length / 3, dofs: countSet(fine.free), levels: H.depth, partial: partialShare },
     solve: {
       iterations: stats.iterations,
       residual: stats.residual,
@@ -3600,7 +3583,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
         }
       if (mt > 0) gravity = { vector: [mt * a[0] * G0, mt * a[1] * G0, mt * a[2] * G0], at: [c[0] / mt, c[1] / mt, c[2] / mt] };
       for (let d = 0; d < 3; d++) applied[d] = 0;
-      for (let n = 0; n < nn; n++) for (let d = 0; d < 3; d++) applied[d] += f[3 * n + d];
+      addPerDirection(applied, f, nn);
     }
     const massBefore = mass;
     nActive = 0;
@@ -3841,7 +3824,11 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
         pieces.set(id, p);
       }
     };
+    // (only the held nodes: a list made for every node took 0.1 s on a million)
+    const hasMore = new Uint8Array(nn);
+    for (const n of heldDirs.keys()) hasMore[n] = 1;
     for (let n = 0; n < nn; n++) {
+      if (!bc[3 * n] && !bc[3 * n + 1] && !bc[3 * n + 2] && !hasMore[n]) continue;
       const held = [0, 1, 2].filter((d) => bc[3 * n + d]).map((d) => AXES[d]);
       const more = heldDirs.get(n);
       if (held.length || more) visit(n, more ? [...held, ...more] : held);
@@ -4643,6 +4630,91 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
 }
 
 const clampI = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
+
+/**
+ * Small loops over every node or cell, each a function of its own: a long loop in the study's own (very long)
+ * function runs several times slower than the same loop in a short one.
+ */
+/** Clamps each cell's fill to 1 and marks the cells full enough to keep; how many. */
+function activeCells(fill: Float32Array, active: Uint8Array): number {
+  let n = 0;
+  for (let e = 0; e < fill.length; e++) {
+    if (fill[e] > 1) fill[e] = 1;
+    if (fill[e] >= FILL_MIN) {
+      active[e] = 1;
+      n++;
+    }
+  }
+  return n;
+}
+/** Adds each direction's entries of a nodal vector (3 per node) to s, node by node. */
+function addPerDirection(s: V3, v: Float64Array, nn: number) {
+  for (let n = 0; n < nn; n++) for (let d = 0; d < 3; d++) s[d] += v[3 * n + d];
+}
+/** A copy of v with 0 wherever the dof is not solved for. */
+function onFree(v: Float64Array, free: Uint8Array): Float64Array {
+  const o = v.slice();
+  for (let i = 0; i < o.length; i++) if (!free[i]) o[i] = 0;
+  return o;
+}
+/** Adds, per direction, what the held dofs left out of the solve push back with (K·u − f there) to r. */
+function addHeldReaction(r: V3, bc: Uint8Array, free: Uint8Array, Ku: Float64Array, f: Float64Array, nn: number) {
+  for (let n = 0; n < nn; n++) for (let d = 0; d < 3; d++) if (bc[3 * n + d] && free[3 * n + d] === 0 && Ku[3 * n + d] !== 0) r[d] += Ku[3 * n + d] - f[3 * n + d];
+}
+/** How many entries of a 0/1 mask are 1. */
+function countSet(a: Uint8Array): number {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i];
+  return s;
+}
+/** How many active cells are less than 90 % full. */
+function countPartial(active: Uint8Array, fill: Float64Array | Float32Array): number {
+  let s = 0;
+  for (let e = 0; e < active.length; e++) if (active[e] && fill[e] < 0.9) s++;
+  return s;
+}
+
+/**
+ * Each active cell's island (its face-connected piece, numbered in the order of each piece's first cell), and how
+ * many cells each has. (A function of its own: a long loop inside the study's long function runs several times
+ * slower, and a list of neighbours made per cell took 0.1–0.2 s on a million cells.)
+ */
+function islandsOf(active: Uint8Array, nx: number, ny: number, nz: number, nActive: number): { island: Int32Array; islandSize: number[] } {
+  const ne = nx * ny * nz,
+    nxy = nx * ny;
+  const island = new Int32Array(ne).fill(-1);
+  const islandSize: number[] = [];
+  const queue = new Int32Array(nActive);
+  for (let e0 = 0; e0 < ne; e0++) {
+    if (!active[e0] || island[e0] >= 0) continue;
+    const id = islandSize.length;
+    let head = 0,
+      tail = 0;
+    queue[tail++] = e0;
+    island[e0] = id;
+    const take = (f: number) => {
+      if (active[f] && island[f] < 0) {
+        island[f] = id;
+        queue[tail++] = f;
+      }
+    };
+    while (head < tail) {
+      const e = queue[head++];
+      const i = e % nx,
+        j = Math.floor(e / nx) % ny,
+        k = Math.floor(e / nxy);
+      // the six face neighbours in turn: −x +x −y +y −z +z
+      if (i > 0) take(e - 1);
+      if (i < nx - 1) take(e + 1);
+      if (j > 0) take(e - nx);
+      if (j < ny - 1) take(e + nx);
+      if (k > 0) take(e - nxy);
+      if (k < nz - 1) take(e + nxy);
+    }
+    islandSize.push(tail);
+  }
+  return { island, islandSize };
+}
 
 /** Surface area of a triangle mesh, mm². */
 function meshArea(m: TriMesh): number {

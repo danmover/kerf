@@ -578,21 +578,96 @@ export function largeEffect(H: Hierarchy, f: Float64Array, set: Float64Array | n
 /** The most any element of the fine level turns at displacement u, radians. */
 export function maxTurn(L: Level, u: Float64Array): number {
   const fr = elementFrame(L.dims, L.NX, L.NY);
+  const g = fr.g;
   const ue = new Float64Array(24);
   const R = new Float64Array(9);
-  let most = 0;
-  for (const G of [{ act: L.act }, ...L.extra]) {
+  const groups = [{ act: L.act }, ...L.extra];
+  // The polar decomposition of every element took 0.2 s on 300k. Most elements cannot turn as far as the most found:
+  // with H = F − I = E + W (stretch and spin parts), Q the turn by W's angle φ, and R the closest turn to F,
+  // |R − Q| ≤ |R − F| + |F − Q| ≤ 2|F − Q| ≤ 2(|E| + |e^W − I − W|) (Frobenius) and |e^W − I − W| ≤ 0.75 φ² for φ ≤ 1;
+  // so R turns at most φ + 2 asin(δ/√2) ≤ φ + √2 δ / √(1 − δ²/2), δ = |E| + 0.75 φ². An element whose bound (with
+  // room for rounding) is under the most found is skipped: it cannot change the most, which is as before to the bit.
+  // Elements past |H| = 0.5 are always worked out.
+  const bound: Float64Array[] = [];
+  let first = -1,
+    firstG = 0,
+    firstPhi = -1;
+  groups.forEach((G, gi) => {
+    const b = new Float64Array(G.act.length);
     for (let e = 0; e < G.act.length; e++) {
       const d0 = 3 * G.act[e];
+      let h0 = 0,
+        h1 = 0,
+        h2 = 0,
+        h3 = 0,
+        h4 = 0,
+        h5 = 0,
+        h6 = 0,
+        h7 = 0,
+        h8 = 0;
       for (let a = 0; a < 8; a++) {
         const o = d0 + fr.off[a];
-        ue[3 * a] = u[o];
-        ue[3 * a + 1] = u[o + 1];
-        ue[3 * a + 2] = u[o + 2];
+        const ux = u[o],
+          uy = u[o + 1],
+          uz = u[o + 2];
+        const gx = g[3 * a],
+          gy = g[3 * a + 1],
+          gz = g[3 * a + 2];
+        h0 += ux * gx;
+        h1 += ux * gy;
+        h2 += ux * gz;
+        h3 += uy * gx;
+        h4 += uy * gy;
+        h5 += uy * gz;
+        h6 += uz * gx;
+        h7 += uz * gy;
+        h8 += uz * gz;
       }
-      if (corotate(fr, ue, R)) most = Math.max(most, turnAngle(R));
+      const hh = h0 * h0 + h1 * h1 + h2 * h2 + h3 * h3 + h4 * h4 + h5 * h5 + h6 * h6 + h7 * h7 + h8 * h8;
+      if (!(hh < 0.25)) {
+        b[e] = Infinity;
+        continue;
+      }
+      // spin: W's axial vector; stretch: E = (H + Hᵀ)/2
+      const w0 = (h7 - h5) / 2,
+        w1 = (h2 - h6) / 2,
+        w2 = (h3 - h1) / 2;
+      const phi = Math.sqrt(w0 * w0 + w1 * w1 + w2 * w2);
+      const e01 = (h1 + h3) / 2,
+        e02 = (h2 + h6) / 2,
+        e12 = (h5 + h7) / 2;
+      const eF = Math.sqrt(h0 * h0 + h4 * h4 + h8 * h8 + 2 * (e01 * e01 + e02 * e02 + e12 * e12));
+      const del = eF + 0.75 * phi * phi;
+      b[e] = (phi + (Math.SQRT2 * del) / Math.sqrt(1 - (del * del) / 2)) * (1 + 1e-9) + 1e-7;
+      if (phi > firstPhi) {
+        firstPhi = phi;
+        first = e;
+        firstG = gi;
+      }
     }
-  }
+    bound.push(b);
+  });
+  const turn = (G: { act: Int32Array }, e: number): number => {
+    const d0 = 3 * G.act[e];
+    for (let a = 0; a < 8; a++) {
+      const o = d0 + fr.off[a];
+      ue[3 * a] = u[o];
+      ue[3 * a + 1] = u[o + 1];
+      ue[3 * a + 2] = u[o + 2];
+    }
+    return corotate(fr, ue, R) ? turnAngle(R) : -1;
+  };
+  // the element spinning most first, so that most of the rest are skipped
+  let most = 0;
+  if (first >= 0) most = Math.max(most, Math.max(0, turn(groups[firstG], first)));
+  groups.forEach((G, gi) => {
+    const b = bound[gi];
+    for (let e = 0; e < G.act.length; e++) {
+      if (b[e] < most) continue;
+      const t = turn(G, e);
+      if (t >= 0 || Number.isNaN(t)) most = Math.max(most, t);
+    }
+  });
   return most;
 }
 

@@ -364,7 +364,7 @@ export class FeModel {
         opts.onIter?.(s.it, s.rel);
       }
       x.fe_pcg_state(this.handle, st, this.a);
-      const u = Float64Array.from(this.vec(this.a));
+      const u = this.vec(this.a).slice();
       return { u, stats: { iterations: s.it, residual: s.rel, converged: s.converged, history } };
     } finally {
       x.kerf_free(st, 32);
