@@ -12,7 +12,7 @@
 
 import { elementMatrices, type ElementMatrices } from "./element";
 import { ebeProduct } from "./ebe.gen";
-import type { FeCore, FeModel, FineInput } from "./core";
+import type { FeCore, FeModel, FineInput, StressInput, StressOutput } from "./core";
 
 /** Elements of a level that use another element matrix (a printed plastic, stiffer along its layers than across). */
 export interface ElemClass {
@@ -122,6 +122,21 @@ export function withFeModels<T>(f: () => T): T {
         m.drop();
         live.delete(m);
       }
+  }
+}
+
+/**
+ * Stress recovery by the core in Rust (core.ts stress: the same sums as the strength study's own loop, on the core's
+ * threads), or null without a core, or where it failed: out of its memory, most likely, which leaves it unusable, so
+ * the TypeScript recovers them and solves the rest of the run, as it did before there was a core.
+ */
+export function coreStress(i: StressInput): StressOutput | null {
+  if (!core) return null;
+  try {
+    return core.stress(i);
+  } catch {
+    core = null;
+    return null;
   }
 }
 

@@ -101,8 +101,8 @@ describe.each([
       const info = M.info();
       expect(H.levels.length).toBeGreaterThanOrEqual(3);
       expect(info.levels).toBe(H.levels.length);
-      expect(info.coarseUnknowns).toBe(H.coarse.n);
-      expect(info.coarseBand).toBe(H.coarse.bw);
+      expect(info.coarseUnknowns).toBe(H.coarse!.n);
+      expect(info.coarseBand).toBe(H.coarse!.bw);
       same(info.omega, H.levels.map((l) => l.omega));
       same(info.free, H.levels.map((l) => l.free.reduce((a, v) => a + v, 0)));
       // springs coupling a node's directions are smoothed by blocks here: the test has some

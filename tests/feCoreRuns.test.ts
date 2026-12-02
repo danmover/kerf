@@ -11,6 +11,8 @@ import { feModelsLive, useFeCore } from "../src/analysis/fe/solver";
 import { runStructural, type FeaPart, type StructuralInput, type StructuralResult } from "../src/analysis/fe/structural";
 import type { TriMesh, V3 } from "../src/analysis/fe/voxel";
 import { mechMaterial } from "../src/analysis/materials";
+import { thermalMaterial } from "../src/analysis/thermalMaterials";
+import { stressAreaOf } from "../src/analysis/fe/bolts";
 import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
 
 const wasm = readFileSync(new URL("../src/geom/kerf_geom.wasm", import.meta.url));
@@ -213,6 +215,55 @@ describe("strength studies on the finite element core in Rust", { timeout: 18000
       }),
     );
     expect(rs.topology).toBeTruthy();
+  });
+
+  // (the stresses: the core recovers them, with everything the study sets on its cells)
+  it("a printed bracket, warmed: its layers' own elements, infill, and thermal strain in the stresses", () => {
+    const { rs } = both(bracket({ materials: [mechMaterial("PLA")], thermalMaterials: [thermalMaterial("PLA")], printed: true, buildDir: [1, 0, 0], uniformTemp: 45, target: 3000 }));
+    expect(rs.minSafety.mode).toBeTruthy();
+  });
+
+  it("an L-bracket shaken, whose strains follow each node's stiffness", () => {
+    both(bracket({ loads: [], shake: { lo: 20, hi: 400, accel: 1, dir: [0, 0, 1] }, damping: 0.02, modes: 4, target: 3000 }));
+  });
+
+  it("a tightened bolt clamping two plates pushed past what friction holds: its tension and the friction in the stresses", () => {
+    const cyl = (cx: number, cy: number, pieces: [number, number, number][], n = 32): TriMesh => {
+      const pos: number[] = [],
+        idx: number[] = [];
+      for (const [r, z0, z1] of pieces) {
+        const b = pos.length / 3;
+        for (let i = 0; i < n; i++) {
+          const t = (2 * Math.PI * i) / n;
+          pos.push(cx + r * Math.cos(t), cy + r * Math.sin(t), z0, cx + r * Math.cos(t), cy + r * Math.sin(t), z1);
+        }
+        const cb = pos.length / 3;
+        pos.push(cx, cy, z0, cx, cy, z1);
+        for (let i = 0; i < n; i++) {
+          const j = (i + 1) % n,
+            bi = b + 2 * i,
+            bj = b + 2 * j;
+          idx.push(bi, bj, bj + 1, bi, bj + 1, bi + 1, cb + 1, bi + 1, bj + 1, cb, bj, bi);
+        }
+      }
+      return { positions: new Float64Array(pos), indices: new Uint32Array(idx) };
+    };
+    const M8 = 0.75 * stressAreaOf(8, 1.25) * 580;
+    const { rs } = both(() =>
+      study({
+        parts: [
+          { ...part("screw", cyl(30, 30, [[6.5, 20, 28], [4, 4, 20.01]])), joining: true, bolt: { headTop: [30, 30, 28], outward: [0, 0, 1], size: "M8", headD: 13, grade: "8.8" } },
+          part("top", gridBox([0, 0, 10], [60, 60, 20], [4, 4, 4])),
+          part("base", gridBox([0, 0, 0], [60, 60, 10], [4, 4, 4])),
+        ],
+        supports: [{ region: face("base", [0, 0, -1]) }],
+        loads: [{ t: "force", region: face("top", [1, 0, 0]), f: [-0.6 * M8, 0, 0] }],
+        preload: [{ part: "screw" }],
+        target: 8000,
+      }),
+    );
+    expect(rs.bolts?.[0].preload).toBeGreaterThan(0);
+    expect(rs.touching?.[0].sliding).toBeGreaterThan(0);
   });
 
   it("a cantilever bent far, solved on its tangent stiffness with the multigrid", () => {

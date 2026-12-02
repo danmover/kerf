@@ -132,3 +132,76 @@ fn the_same_numbers_on_any_number_of_threads() {
     }
     set_threads(1);
 }
+
+/// Everything stress recovery gives, from one run.
+#[derive(PartialEq, Debug)]
+struct Recovered {
+    s: Vec<u64>,
+    e: Vec<u64>,
+    w: Vec<u64>,
+    we: Vec<u64>,
+    ee: Vec<u64>,
+    strength: Vec<u64>,
+    mat_w: Vec<u32>,
+    mat: Vec<i16>,
+    part: Vec<i16>,
+    list: Vec<i32>,
+    cells: Vec<u64>,
+}
+
+fn bits(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn stresses_the_same_on_any_number_of_threads() {
+    use kerf_fe::stress::{recover, Cells, Nodal, Setup, StressMats};
+    let m = bracket();
+    set_threads(1);
+    let mut h = hierarchy(&m);
+    let f: Vec<f64> = m.f.iter().zip(&h.levels[0].free).map(|(&f, &k)| if k != 0 { f } else { 0.0 }).collect();
+    let u = solve(&mut h, &f).u;
+    let cells = m.nx * m.ny * m.nz;
+    let nn = (m.nx + 1) * (m.ny + 1) * (m.nz + 1);
+    let mut seed = 11u64;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let active: Vec<u8> = m.dense.iter().map(|&d| (d > 0.0) as u8).collect();
+    let owner: Vec<i16> = (0..cells).map(|e| if active[e] != 0 { (e % m.nx >= 14) as i16 } else { -1 }).collect();
+    let fill: Vec<f32> = (0..cells).map(|_| (0.2 + 0.8 * rnd()) as f32).collect();
+    let kfac: Vec<f32> = (0..cells).map(|_| (0.5 + rnd()) as f32).collect();
+    let kprint: Vec<f32> = (0..cells).map(|_| (0.7 + 0.3 * rnd()) as f32).collect();
+    let sprint: Vec<f32> = (0..cells).map(|_| (0.6 + 0.4 * rnd()) as f32).collect();
+    let eth: Vec<f64> = (0..cells).map(|_| 1e-4 * (rnd() - 0.5)).collect();
+    let loose: Vec<u8> = (0..cells).map(|e| (e % 13 == 0) as u8).collect();
+    let mats: Vec<StressMats> = (0..3).map(|_| StressMats { strain_gauss: (0..1152).map(|_| rnd() - 0.5).collect(), d: (0..36).map(|_| rnd()).collect() }).collect();
+    let extrap: Vec<f64> = (0..64).map(|_| rnd() - 0.3).collect();
+    let mut adds = Vec::new();
+    for e in (0..cells).filter(|&e| active[e] != 0 && e % 17 == 3) {
+        adds.push((e, [rnd(), rnd(), rnd(), rnd(), rnd(), rnd()]));
+        if e % 2 == 0 {
+            adds.push((e, [rnd(), -rnd(), rnd(), 0.0, rnd(), -rnd()]));
+        }
+    }
+    let c = Cells { n: [m.nx, m.ny, m.nz], active: &active, cls: &m.cls, owner: &owner, fill: &fill, kfac: &kfac, kprint: &kprint, sprint: &sprint, eth: Some(&eth), loose: Some(&loose) };
+    let s = Setup { mats: &mats, extrap: &extrap, part_mat: &[1, 0], e_mod: &[70000.0, 200000.0], adds: &adds };
+    let run = || {
+        let n_act = active.iter().filter(|&&a| a != 0).count();
+        let (mut ns, mut ne, mut w, mut we, mut ee, mut st) = (vec![9.0; 6 * nn], vec![9.0; 6 * nn], vec![9.0; nn], vec![9.0; nn], vec![9.0; nn], vec![9.0; nn]);
+        let (mut mw, mut mt, mut pt) = (vec![9f32; nn], vec![9i16; nn], vec![9i16; nn]);
+        // room for all but the last few active cells
+        let (mut list, mut cs) = (vec![0i32; n_act - 3], vec![0.0; 6 * (n_act - 3)]);
+        let mut out = Nodal { s: &mut ns, e: &mut ne, w: &mut w, we: Some(&mut we), ee: Some(&mut ee), strength: &mut st, mat_w: &mut mw, mat: &mut mt, part: &mut pt, cells: Some((&mut list, &mut cs)) };
+        recover(&c, &s, &u, &mut out);
+        Recovered { s: bits(&ns), e: bits(&ne), w: bits(&w), we: bits(&we), ee: bits(&ee), strength: bits(&st), mat_w: mw.iter().map(|x| x.to_bits()).collect(), mat: mt, part: pt, list, cells: bits(&cs) }
+    };
+    let one = run();
+    assert!(one.w.iter().any(|&x| f64::from_bits(x) > 0.0) && one.mat.iter().all(|&x| x == -1 || x == 0 || x == 1));
+    for threads in [2, 3, 4, 7] {
+        set_threads(threads);
+        assert!(run() == one, "{threads} threads: stresses differ");
+    }
+    set_threads(1);
+}

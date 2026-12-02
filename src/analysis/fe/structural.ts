@@ -5,7 +5,7 @@
 
 import { CORNERS, constitutive, principal, vonMises, elementMatrices, elementMatricesFor, layeredConstitutive, type ElementMatrices } from "./element";
 import { infillStiffness, infillStrength, layerStiffness, type InfillPattern } from "../../mfg/infill";
-import { applyK, buildHierarchy, coarseningPlan, dropHierarchy, makeLevel, pcg, restiffen, withFeModels, withFine, type Hierarchy, type NodeSprings } from "./solver";
+import { applyK, buildHierarchy, coarseningPlan, coreStress, dropHierarchy, makeLevel, pcg, restiffen, withFeModels, withFine, type Hierarchy, type NodeSprings } from "./solver";
 import { AXES, frictionStress, holdLoose, OPEN, OPEN_E, SLIP_G, STICK, touchLayer, touchResults, touchStates, type TouchLayer } from "./touching";
 import { boltLayout, boltStress, type BoltInfo, type BoltWant } from "./bolts";
 import { jacobiEigen } from "./dense";
@@ -2555,29 +2555,73 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   const equilibrium = Math.hypot(applied[0] + reaction[0], applied[1] + reaction[1], applied[2] + reaction[2]) / appliedMag;
 
   // ---------- stress recovery ----------
-  const nodeS = new Float64Array(6 * nn);
-  const nodeE = new Float64Array(6 * nn);
-  const nodeW = new Float64Array(nn);
+  // large deflection: each element's strain is what is left once its turn is taken off, turned back after
+  const frame = large ? elementFrame(hv, nx + 1, ny + 1) : null;
+  const wantCells = !!(inp.buckling || inp.prestress);
+  // by the core in Rust where there is one, on its threads (the same sums as the loop below, which does it otherwise),
+  // but for large deflection's turns
+  const byCore = frame
+    ? null
+    : coreStress({
+        n: [nx, ny, nz],
+        u,
+        active,
+        cls,
+        owner,
+        fill,
+        kfac,
+        kPrint,
+        sPrint,
+        eth: cellT ? Float64Array.from({ length: ne }, (_, e) => (active[e] ? thermalStrain(e) : 0)) : null,
+        loose: layerIx ? Uint8Array.from({ length: ne }, (_, e) => (active[e] && layerIx[e] >= 0 && touch!.state[layerIx[e]] !== STICK ? 1 : 0)) : null,
+        mats: [em, ...classMats],
+        partMat: Int16Array.from(inp.parts, (p) => p.material),
+        E: Float64Array.from(inp.materials, (m) => m.E),
+        adds: (() => {
+          // the friction a sliding contact cell carries, then a tightened bolt's tension, as the loop adds them
+          const adds: number[] = [];
+          if (layerIx || boltOf)
+            for (let e = 0; e < ne; e++) {
+              if (!active[e]) continue;
+              const lc = layerIx ? layerIx[e] : -1;
+              if (lc >= 0 && frictionStress(touch!, lc, sg0)) adds.push(e, ...sg0);
+              const bi = boltOf ? boltOf[e] : -1;
+              if (bi >= 0) {
+                boltStress(bolts[bi], sgB);
+                adds.push(e, ...sgB);
+              }
+            }
+          return Float64Array.from(adds);
+        })(),
+        cells: wantCells ? nActive : 0,
+        moduli: !!vib,
+        strainWeights: touchOn,
+      });
+  const nodeS = byCore ? byCore.s : new Float64Array(6 * nn);
+  const nodeE = byCore ? byCore.e : new Float64Array(6 * nn);
+  const nodeW = byCore ? byCore.w : new Float64Array(nn);
   /** strain weights: as nodeW, without the layer cells of sliding or parted contacts (their strain is the slide or the gap) */
-  const nodeWE = touchOn ? new Float64Array(nn) : null;
-  const nodeMat = new Int16Array(nn).fill(-1);
-  const nodeMatW = new Float32Array(nn);
+  const nodeWE = touchOn ? (byCore ? byCore.we! : new Float64Array(nn)) : null;
+  const nodeMat = byCore ? byCore.mat : new Int16Array(nn).fill(-1);
+  const nodeMatW = byCore ? byCore.matW : new Float32Array(nn);
   /** the part that has the most of each node, and the share of the solid's strength there (a printed part's infill is weaker) */
-  const nodePart = new Int16Array(nn).fill(-1);
-  const nodeStr = new Float64Array(nn);
+  const nodePart = byCore ? byCore.part : new Int16Array(nn).fill(-1);
+  const nodeStr = byCore ? byCore.strength : new Float64Array(nn);
   /** shaking: each node's stiffness (the elements' moduli, weighted like the stresses), for its strains */
-  const nodeEe = vib ? new Float64Array(nn) : null;
+  const nodeEe = vib ? (byCore ? byCore.ee! : new Float64Array(nn)) : null;
   const ue = new Float64Array(24);
   const sg = new Float64Array(48);
   const eg = new Float64Array(48);
-  // large deflection: each element's strain is what is left once its turn is taken off, turned back after
-  const frame = large ? elementFrame(hv, nx + 1, ny + 1) : null;
   const Rot = new Float64Array(9);
   /** buckling: each active element and its stress (at its centre, times its fill) */
-  const cellList = inp.buckling || inp.prestress ? new Int32Array(nActive) : null;
-  const cellStress = inp.buckling || inp.prestress ? new Float64Array(6 * nActive) : null;
+  const cellList = wantCells ? (byCore ? byCore.cellList! : new Int32Array(nActive)) : null;
+  const cellStress = wantCells ? (byCore ? byCore.cellStress! : new Float64Array(6 * nActive)) : null;
   let cellN = 0;
-  for (let e = 0; e < ne; e++) {
+  if (byCore && wantCells) {
+    for (let e = 0; e < ne; e++) if (active[e]) cellN++;
+    cellN = Math.min(cellN, nActive);
+  }
+  for (let e = 0; e < ne && !byCore; e++) {
     if (!active[e]) continue;
     const n0 = elemNode0(e);
     for (let a = 0; a < 8; a++) {

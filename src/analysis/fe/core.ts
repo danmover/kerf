@@ -22,6 +22,7 @@ interface Exports {
   fe_info(h: number, out: number): number;
   fe_drop(h: number): void;
   fe_threads(n: number): number;
+  fe_stress(head: number, at: number): number;
 }
 
 /** A fine level as makeLevel takes it. */
@@ -49,7 +50,55 @@ export interface FeInfo {
   free: number[];
 }
 
-type Numbers = Float64Array | Uint8Array | Uint32Array | Int32Array;
+type Numbers = Float64Array | Float32Array | Uint8Array | Int16Array | Uint32Array | Int32Array;
+
+/** What stress recovery takes (the strength study's stress loop), a number a cell unless said. */
+export interface StressInput {
+  /** cells along x, y and z */
+  n: [number, number, number];
+  /** displacements, 3 a node */
+  u: Float64Array;
+  active: Uint8Array;
+  /** the element class: mats[cls] */
+  cls: Uint8Array;
+  owner: Int16Array;
+  fill: Float32Array;
+  kfac: Float32Array;
+  kPrint: Float32Array;
+  sPrint: Float32Array;
+  /** thermal strain α·ΔT, where there are temperatures */
+  eth: Float64Array | null;
+  /** 1 where a cell's strain is left out (a contact cell sliding or apart), where there are contacts */
+  loose: Uint8Array | null;
+  /** the isotropic element, then the classes' */
+  mats: ElementMatrices[];
+  /** each part's material, and each material's Young's modulus */
+  partMat: Int16Array;
+  E: Float64Array;
+  /** stresses set on cells, 7 each (the cell, then Voigt), by cell, added in this order */
+  adds: Float64Array;
+  /** room for the active cells' stresses (0: not wanted) */
+  cells: number;
+  /** Σ fill·E at each node wanted */
+  moduli: boolean;
+  /** Σ fill without the loose cells wanted */
+  strainWeights: boolean;
+}
+
+/** Stress recovery's sums at the nodes (6 a node for s and e, else 1), and the active cells' stresses. */
+export interface StressOutput {
+  s: Float64Array;
+  e: Float64Array;
+  w: Float64Array;
+  strength: Float64Array;
+  we: Float64Array | null;
+  ee: Float64Array | null;
+  matW: Float32Array;
+  mat: Int16Array;
+  part: Int16Array;
+  cellList: Int32Array | null;
+  cellStress: Float64Array | null;
+}
 
 /**
  * For a worker: the core's module compiled from Kerf's own file (src/geom/kerf_geom.wasm), or null where it cannot
@@ -155,6 +204,50 @@ export class FeCore {
     } finally {
       this.free(shp, sh);
       done();
+    }
+  }
+
+  /** Stress recovery (structural.ts's stress loop), sum for sum, on the core's threads. */
+  stress(i: StressInput): StressOutput {
+    const x = this.x;
+    const nn = (i.n[0] + 1) * (i.n[1] + 1) * (i.n[2] + 1);
+    const mats = new Float64Array(1188 * i.mats.length);
+    i.mats.forEach((m, k) => {
+      m.strainGauss.forEach((T, g) => mats.set(T, 1188 * k + 144 * g));
+      mats.set(m.D, 1188 * k + 1152);
+    });
+    const flags = (i.eth ? 1 : 0) | (i.loose ? 2 : 0) | (i.cells ? 4 : 0) | (i.moduli ? 8 : 0) | (i.strainWeights ? 16 : 0);
+    const head = Float64Array.of(i.n[0], i.n[1], i.n[2], i.mats.length, i.E.length, i.partMat.length, i.adds.length / 7, flags, i.cells);
+    const ins: (Numbers | null)[] = [i.u, i.active, i.cls, i.owner, i.fill, i.kfac, i.kPrint, i.sPrint, i.eth, i.loose, mats, i.mats[0].extrap, i.partMat, i.E, i.adds];
+    // the outs' sizes in bytes (0: left out)
+    const outs = [48 * nn, 48 * nn, 8 * nn, 8 * nn, i.strainWeights ? 8 * nn : 0, i.moduli ? 8 * nn : 0, 4 * nn, 2 * nn, 2 * nn, 4 * i.cells, 48 * i.cells];
+    const inAt = ins.map((a) => this.put(a));
+    const outAt = outs.map((b) => (b ? x.kerf_alloc(b) : 0));
+    const headAt = this.put(head);
+    const at = new Uint32Array([...inAt, ...outAt]);
+    const atAt = this.put(at);
+    try {
+      if (!x.fe_stress(headAt, atAt)) throw new Error("the finite element core did not recover the stresses");
+      const buf = x.memory.buffer;
+      const f64 = (k: number, n: number) => (outAt[k] ? new Float64Array(buf, outAt[k], n).slice() : null);
+      return {
+        s: f64(0, 6 * nn)!,
+        e: f64(1, 6 * nn)!,
+        w: f64(2, nn)!,
+        strength: f64(3, nn)!,
+        we: f64(4, nn),
+        ee: f64(5, nn),
+        matW: new Float32Array(buf, outAt[6], nn).slice(),
+        mat: new Int16Array(buf, outAt[7], nn).slice(),
+        part: new Int16Array(buf, outAt[8], nn).slice(),
+        cellList: outAt[9] ? new Int32Array(buf, outAt[9], i.cells).slice() : null,
+        cellStress: f64(10, 6 * i.cells),
+      };
+    } finally {
+      ins.forEach((a, k) => this.free(inAt[k], a));
+      outs.forEach((b, k) => outAt[k] && x.kerf_free(outAt[k], b));
+      this.free(headAt, head);
+      this.free(atAt, at);
     }
   }
 
