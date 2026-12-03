@@ -131,61 +131,50 @@ impl Tet10 {
     /// The quadratic mesh on a corner mesh's tetrahedra, with each element's modulus and Poisson's ratio.
     pub fn new(m: &TetMesh, e: Vec<f64>, nu: Vec<f64>) -> Tet10 {
         let corners = m.nodes.len();
-        let mut x = m.nodes.clone();
-        let mut tri = m.tri.clone();
-        let mut mid: FxMap<(u32, u32), u32> = map(3 * m.tets.len() / 2 + 16);
-        let mut el = Vec::with_capacity(m.tets.len());
         // the elements in slabs, near ones together in each, and the middle nodes numbered as they are met in that
         // order: what a product of the stiffness reads and adds to is then close by in memory
         let (order, slabs) = slabs_of(&m.nodes, &m.tets);
         let e: Vec<f64> = order.iter().map(|&k| e[k as usize]).collect();
         let nu: Vec<f64> = order.iter().map(|&k| nu[k as usize]).collect();
-        for t in order.iter().map(|&k| &m.tets[k as usize]) {
-            let mut q = [0u32; 10];
-            q[..4].copy_from_slice(t);
-            for (k, &(i, j)) in EDGES.iter().enumerate() {
-                let (a, b) = (t[i].min(t[j]), t[i].max(t[j]));
-                q[4 + k] = *mid.entry((a, b)).or_insert_with(|| {
-                    let (pa, pb) = (x[a as usize], x[b as usize]);
-                    x.push([(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0, (pa[2] + pb[2]) / 2.0]);
-                    tri.push(NONE);
-                    x.len() as u32 - 1
-                });
-            }
-            el.push(q);
-        }
-        let mut grad = Vec::with_capacity(el.len());
-        let mut vol = Vec::with_capacity(el.len());
-        for q in &el {
-            let (g, v) = gradients([x[q[0] as usize], x[q[1] as usize], x[q[2] as usize], x[q[3] as usize]]);
-            grad.push(g);
-            vol.push(v);
+        let tets: Vec<[u32; 4]> = order.iter().map(|&k| m.tets[k as usize]).collect();
+        let (el, ends) = middles(corners, &tets);
+        let mut x = m.nodes.clone();
+        x.extend(ends.iter().map(|&(a, b)| {
+            let (pa, pb) = (m.nodes[a as usize], m.nodes[b as usize]);
+            [(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0, (pa[2] + pb[2]) / 2.0]
+        }));
+        let mut tri = m.tri.clone();
+        tri.resize(x.len(), NONE);
+        let mut grad = vec![[[0.0; 3]; 4]; el.len()];
+        let mut vol = vec![0.0; el.len()];
+        {
+            let vo = Out(vol.as_mut_ptr());
+            par::chunks(&mut grad, &|o, c| {
+                for (i, g) in c.iter_mut().enumerate() {
+                    let q = &el[o + i];
+                    let (gq, v) = gradients([x[q[0] as usize], x[q[1] as usize], x[q[2] as usize], x[q[3] as usize]]);
+                    *g = gq;
+                    // SAFETY: element o + i's volume is this chunk's own
+                    unsafe { *vo.at().add(o + i) = v };
+                }
+            });
         }
         // the boundary: faces of one element only, turned to face out
-        let mut seen: FxMap<[u32; 3], (u32, usize)> = map(2 * el.len() + 16);
-        for (k, q) in el.iter().enumerate() {
-            for f in 0..4 {
-                let mut c = [q[(f + 1) % 4], q[(f + 2) % 4], q[(f + 3) % 4]];
-                c.sort_unstable();
-                seen.entry(c).and_modify(|s| s.0 += 1).or_insert((1, k * 4 + f));
-            }
-        }
         let mut faces = Vec::new();
-        let mut keys: Vec<_> = seen.into_iter().filter(|(_, s)| s.0 == 1).map(|(_, s)| s.1).collect();
-        keys.sort_unstable();
-        for kf in keys {
+        for kf in boundary(&el) {
             let (k, f) = (kf / 4, kf % 4);
             let q = &el[k];
             // the face opposite corner f; out of the element is away from corner f
-            let (mut a, mut b, c) = (q[(f + 1) % 4], q[(f + 2) % 4], q[(f + 3) % 4]);
-            let (pa, pb, pc, pf) = (x[a as usize], x[b as usize], x[c as usize], x[q[f] as usize]);
+            let (mut i, mut j, l) = ((f + 1) % 4, (f + 2) % 4, (f + 3) % 4);
+            let (pa, pb, pc, pf) = (x[q[i] as usize], x[q[j] as usize], x[q[l] as usize], x[q[f] as usize]);
             let nrm = cross(sub(pb, pa), sub(pc, pa));
             let out = sub(pa, pf);
             if nrm[0] * out[0] + nrm[1] * out[1] + nrm[2] * out[2] < 0.0 {
-                std::mem::swap(&mut a, &mut b);
+                std::mem::swap(&mut i, &mut j);
             }
-            let m = |u: u32, v: u32| mid[&(u.min(v), u.max(v))];
-            faces.push([a, b, c, m(a, b), m(b, c), m(c, a)]);
+            // an edge's middle: the element's own, from its two corners' places in it
+            let m = |u: usize, v: usize| q[4 + EDGES.iter().position(|&e| e == (u.min(v), u.max(v))).unwrap()];
+            faces.push([q[i], q[j], q[l], m(i, j), m(j, l), m(l, i)]);
         }
         // a boundary edge's middle is on the surface where its ends are on the same triangle
         for f in &faces {
@@ -679,6 +668,103 @@ fn cholesky_solve(a: &mut [[f64; 10]; 10], r: &mut [[f64; 6]; 10], n: usize) -> 
     Some(*r)
 }
 
+/// Each element's ten nodes (its corners, then its edges' middles, numbered from `corners` in the order they are
+/// first met element by element) and each middle's edge in that order. On the threads: each finds, in the order met,
+/// the edges whose lower end falls to it, and the lists are then merged in that order.
+fn middles(corners: usize, tets: &[[u32; 4]]) -> (Vec<[u32; 10]>, Vec<(u32, u32)>) {
+    let n = tets.len();
+    let p = if n >= 2 * par::BLOCK { par::pieces() } else { 1 };
+    // per piece: its edges in the order first met (where: element × 6 + edge); and per element's edge, its place in
+    // its piece's list
+    let mut found: Vec<Vec<(usize, (u32, u32))>> = vec![Vec::new(); p];
+    let mut place = vec![0u32; 6 * n];
+    {
+        let (fo, po) = (Out(found.as_mut_ptr()), Out(place.as_mut_ptr()));
+        par::each_piece(p, &|t| {
+            let mut list = Vec::with_capacity(3 * n / (2 * p) + 16);
+            let mut at: FxMap<(u32, u32), u32> = map(3 * n / (2 * p) + 16);
+            par::blocks(0, n, 4096, &mut |a, b| {
+                for (i, q) in tets[a..b].iter().enumerate() {
+                    for (k, &(u, v)) in EDGES.iter().enumerate() {
+                        let ab = (q[u].min(q[v]), q[u].max(q[v]));
+                        if par::share(ab.0, p) == t {
+                            let w = 6 * (a + i) + k;
+                            let l = *at.entry(ab).or_insert_with(|| {
+                                list.push((w, ab));
+                                list.len() as u32 - 1
+                            });
+                            // SAFETY: an element's edge goes to one piece only, which writes its place
+                            unsafe { *po.at().add(w) = l };
+                        }
+                    }
+                }
+            });
+            // SAFETY: piece t writes only its own entry
+            unsafe { *fo.at().add(t) = list };
+        });
+    }
+    // merged in the order met: each edge's number
+    let mut ends = Vec::with_capacity(found.iter().map(|f| f.len()).sum());
+    let mut number: Vec<Vec<u32>> = found.iter().map(|f| vec![0u32; f.len()]).collect();
+    let mut next = vec![0usize; p];
+    loop {
+        let mut first: Option<(usize, usize)> = None;
+        for t in 0..p {
+            if let Some(&(w, _)) = found[t].get(next[t]) {
+                if first.is_none_or(|f| w < f.0) {
+                    first = Some((w, t));
+                }
+            }
+        }
+        let Some((_, t)) = first else { break };
+        number[t][next[t]] = (corners + ends.len()) as u32;
+        ends.push(found[t][next[t]].1);
+        next[t] += 1;
+    }
+    let mut el = vec![[0u32; 10]; n];
+    par::chunks(&mut el, &|o, c| {
+        for (i, q) in c.iter_mut().enumerate() {
+            let t4 = &tets[o + i];
+            q[..4].copy_from_slice(t4);
+            for (k, &(u, v)) in EDGES.iter().enumerate() {
+                q[4 + k] = number[par::share(t4[u].min(t4[v]), p)][place[6 * (o + i) + k] as usize];
+            }
+        }
+    });
+    (el, ends)
+}
+
+/// The boundary's faces: those of one element only, as element × 4 + the corner each is opposite, in that order. On
+/// the threads, each counting the faces whose lowest corner falls to it.
+fn boundary(el: &[[u32; 10]]) -> Vec<usize> {
+    let n = el.len();
+    let p = if n >= 2 * par::BLOCK { par::pieces() } else { 1 };
+    let mut once: Vec<Vec<usize>> = vec![Vec::new(); p];
+    {
+        let oo = Out(once.as_mut_ptr());
+        par::each_piece(p, &|t| {
+            let mut seen: FxMap<[u32; 3], (u32, usize)> = map(2 * n / p + 16);
+            par::blocks(0, n, 4096, &mut |a, b| {
+                for (k, q) in el[a..b].iter().enumerate() {
+                    for f in 0..4 {
+                        let mut c = [q[(f + 1) % 4], q[(f + 2) % 4], q[(f + 3) % 4]];
+                        c.sort_unstable();
+                        if par::share(c[0], p) == t {
+                            seen.entry(c).and_modify(|s| s.0 += 1).or_insert((1, (a + k) * 4 + f));
+                        }
+                    }
+                }
+            });
+            let keys = seen.into_values().filter(|s| s.0 == 1).map(|s| s.1).collect();
+            // SAFETY: piece t writes only its own entry
+            unsafe { *oo.at().add(t) = keys };
+        });
+    }
+    let mut keys = once.concat();
+    keys.sort_unstable();
+    keys
+}
+
 /// The elements' order (`tets`, a corner mesh's) in slabs across the mesh's longest side (see Tet10::slabs), and where
 /// each slab starts: each slab about a sixty-fourth of the elements and wider than twice the widest element, its
 /// elements in Morton order of their middles (a curve through space that keeps near ones near in the order).
@@ -706,8 +792,18 @@ fn slabs_of(x: &[[f64; 3]], tets: &[[u32; 4]]) -> (Vec<u32>, Vec<u32>) {
             [0, 1, 2].map(|d| (x[q[0] as usize][d] + x[q[1] as usize][d] + x[q[2] as usize][d] + x[q[3] as usize][d]) / 4.0)
         })
         .collect();
-    let mut order: Vec<u32> = (0..n as u32).collect();
-    order.sort_by(|&a, &b| mid[a as usize][axis].total_cmp(&mid[b as usize][axis]).then(a.cmp(&b)));
+    // by the middles along the axis, then by number: as total_cmp orders them, its order of the bits as integers
+    let mut by: Vec<(u64, u32)> = mid
+        .iter()
+        .enumerate()
+        .map(|(k, c)| {
+            let b = c[axis].to_bits() as i64;
+            let t = b ^ ((((b >> 63) as u64) >> 1) as i64);
+            ((t as u64) ^ (1 << 63), k as u32)
+        })
+        .collect();
+    by.sort_unstable();
+    let mut order: Vec<u32> = by.into_iter().map(|(_, k)| k).collect();
     // cut where a slab has its share of elements and is wider than two of the widest (by its middles' spread)
     let at = |i: usize| mid[order[i] as usize][axis];
     let share = (n / 64).max(1);
@@ -751,10 +847,21 @@ fn slabs_of(x: &[[f64; 3]], tets: &[[u32; 4]]) -> (Vec<u32>, Vec<u32>) {
         }
         k
     };
-    let keys: Vec<u64> = mid.iter().map(|&c| key(c)).collect();
-    for s in 0..slabs.len() - 1 {
-        order[slabs[s] as usize..slabs[s + 1] as usize].sort_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]).then(a.cmp(&b)));
-    }
+    let ns = slabs.len() - 1;
+    let p = if ns > 1 { par::pieces().min(ns) } else { 1 };
+    let oo = Out(order.as_mut_ptr());
+    par::each_piece(p, &|t| {
+        for s in (t..ns).step_by(p) {
+            let (a, b) = (slabs[s] as usize, slabs[s + 1] as usize);
+            // SAFETY: slab s's part of the order is this piece's own
+            let part = unsafe { std::slice::from_raw_parts_mut(oo.at().add(a), b - a) };
+            let mut by: Vec<(u64, u32)> = part.iter().map(|&k| (key(mid[k as usize]), k)).collect();
+            by.sort_unstable();
+            for (o, (_, k)) in part.iter_mut().zip(by) {
+                *o = k;
+            }
+        }
+    });
     (order, slabs)
 }
 

@@ -8,6 +8,8 @@
 //! wedge off the part there; only where that too would turn one flat does the edge stay bevelled.
 
 use super::fx::{map, FxMap};
+use super::par;
+use crate::pool::Out;
 
 use super::stuff::{dihedrals, volume6, TetMesh, NONE, SHAPED};
 use super::surface::Surface;
@@ -217,12 +219,13 @@ pub fn snap(m: &mut TetMesh, s: &Surface, face: &[u32], min_angle: f64) -> (Vec<
         // Filled over: the two boundary faces on such an edge can leave a gap between them and the part's faces where
         // the mesh cuts a convex edge or corner short; the tetrahedron of their four corners fills it, when it lies
         // outside the mesh, keeps its angles, and its faces open onto nothing but the gap.
-        let faces = boundary_faces(m);
+        // the faces as the mesh has them now (the ears below are new tetrahedra past these)
+        let faces = Faces { n0: m.tets.len() };
         for &(u, w) in &across {
             if touched[u as usize] || touched[w as usize] {
                 continue;
             }
-            if let Some(t) = ear(m, &faces, &round, &fset, u, w, min_angle) {
+            if let Some(t) = ear(m, faces, &round, &fset, u, w, min_angle) {
                 let k = m.tets.len() as u32;
                 m.tets.push(t);
                 m.class.push(SHAPED);
@@ -318,18 +321,36 @@ fn outward(t: [u32; 4]) -> [[u32; 3]; 4] {
     [[t[1], t[2], t[3]], [t[0], t[3], t[2]], [t[0], t[1], t[3]], [t[0], t[2], t[1]]]
 }
 
-/// The mesh's faces by their sorted corners: how many tetrahedra have each, and a boundary face turned out.
-fn boundary_faces(m: &TetMesh) -> FxMap<[u32; 3], (u32, [u32; 3])> {
-    let mut faces: FxMap<[u32; 3], (u32, [u32; 3])> = map(2 * m.tets.len() + 16);
-    for t in &m.tets {
-        for f in outward(*t) {
-            let mut key = f;
-            key.sort_unstable();
-            let e = faces.entry(key).or_insert((0, f));
-            e.0 += 1;
+/// The mesh's faces as its first n0 tetrahedra have them.
+#[derive(Clone, Copy)]
+struct Faces {
+    n0: usize,
+}
+
+impl Faces {
+    /// Face `key` (its corners sorted): how many of the tetrahedra have it and, from the first that does, the face
+    /// turned out of it; none where none has it. From the tetrahedra round its first corner (`round`, each list in
+    /// order), not a map of every face.
+    fn get(&self, m: &TetMesh, round: &[Vec<u32>], key: &[u32; 3]) -> Option<(u32, [u32; 3])> {
+        let mut found: Option<(u32, [u32; 3])> = None;
+        for &k in &round[key[0] as usize] {
+            if k as usize >= self.n0 {
+                continue;
+            }
+            let t = m.tets[k as usize];
+            for f in outward(t) {
+                let mut s = f;
+                s.sort_unstable();
+                if s == *key {
+                    match &mut found {
+                        Some(e) => e.0 += 1,
+                        None => found = Some((1, f)),
+                    }
+                }
+            }
         }
+        found
     }
-    faces
 }
 
 fn normal(m: &TetMesh, f: [u32; 3]) -> [f64; 3] {
@@ -342,7 +363,7 @@ fn normal(m: &TetMesh, f: [u32; 3]) -> [f64; 3] {
 /// two boundary faces on it, when each face's far corner is outside the other, the tetrahedron keeps its angles, no
 /// node of the mesh round it is inside it, each of its faces is new or a boundary face it closes (with it outside
 /// that face), and its one new edge does not cross the part's edge itself.
-fn ear(m: &TetMesh, faces: &FxMap<[u32; 3], (u32, [u32; 3])>, round: &[Vec<u32>], fset: &[FaceSet], u: u32, w: u32, min_angle: f64) -> Option<[u32; 4]> {
+fn ear(m: &TetMesh, faces: Faces, round: &[Vec<u32>], fset: &[FaceSet], u: u32, w: u32, min_angle: f64) -> Option<[u32; 4]> {
     // the two boundary faces on the edge
     let mut on: Vec<[u32; 3]> = Vec::new();
     for &k in &round[u as usize] {
@@ -354,7 +375,7 @@ fn ear(m: &TetMesh, faces: &FxMap<[u32; 3], (u32, [u32; 3])>, round: &[Vec<u32>]
             if f.contains(&u) && f.contains(&w) {
                 let mut key = f;
                 key.sort_unstable();
-                if faces.get(&key).is_some_and(|e| e.0 == 1) {
+                if faces.get(m, round, &key).is_some_and(|e| e.0 == 1) {
                     on.push(f);
                 }
             }
@@ -386,7 +407,7 @@ fn ear(m: &TetMesh, faces: &FxMap<[u32; 3], (u32, [u32; 3])>, round: &[Vec<u32>]
     for (i, f) in outward(t).into_iter().enumerate() {
         let mut key = f;
         key.sort_unstable();
-        if let Some(&(c, g)) = faces.get(&key) {
+        if let Some((c, g)) = faces.get(m, round, &key) {
             if c != 1 || !ahead(g, t[i]) {
                 return None;
             }
@@ -413,24 +434,38 @@ fn ear(m: &TetMesh, faces: &FxMap<[u32; 3], (u32, [u32; 3])>, round: &[Vec<u32>]
 
 /// A tetrahedral mesh's boundary edges (sorted) and which nodes are on its boundary.
 fn boundary_of(m: &TetMesh) -> (Vec<(u32, u32)>, Vec<bool>) {
-    let mut count: FxMap<[u32; 3], u32> = map(2 * m.tets.len() + 16);
-    for t in &m.tets {
-        for f in [[t[0], t[1], t[2]], [t[0], t[1], t[3]], [t[0], t[2], t[3]], [t[1], t[2], t[3]]] {
-            let mut f = f;
-            f.sort_unstable();
-            *count.entry(f).or_insert(0) += 1;
-        }
+    // the faces of one tetrahedron, counted on the threads: each piece the faces whose lowest corner falls to it
+    let n = m.tets.len();
+    let p = if n >= 2 * par::BLOCK { par::pieces() } else { 1 };
+    let mut once: Vec<Vec<[u32; 3]>> = vec![Vec::new(); p];
+    {
+        let oo = Out(once.as_mut_ptr());
+        par::each_piece(p, &|piece| {
+            let mut count: FxMap<[u32; 3], u32> = map(2 * n / p + 16);
+            par::blocks(0, n, 4096, &mut |a, b| {
+                for t in &m.tets[a..b] {
+                    for f in [[t[0], t[1], t[2]], [t[0], t[1], t[3]], [t[0], t[2], t[3]], [t[1], t[2], t[3]]] {
+                        let mut f = f;
+                        f.sort_unstable();
+                        if par::share(f[0], p) == piece {
+                            *count.entry(f).or_insert(0) += 1;
+                        }
+                    }
+                }
+            });
+            let faces = count.into_iter().filter(|&(_, c)| c == 1).map(|(f, _)| f).collect();
+            // SAFETY: piece writes only its own entry
+            unsafe { *oo.at().add(piece) = faces };
+        });
     }
     let mut bedges: Vec<(u32, u32)> = Vec::new();
     let mut on_boundary = vec![false; m.nodes.len()];
-    for (f, &c) in &count {
-        if c == 1 {
-            for (a, b) in [(f[0], f[1]), (f[1], f[2]), (f[0], f[2])] {
-                bedges.push((a, b));
-            }
-            for &v in f {
-                on_boundary[v as usize] = true;
-            }
+    for f in once.iter().flatten() {
+        for (a, b) in [(f[0], f[1]), (f[1], f[2]), (f[0], f[2])] {
+            bedges.push((a, b));
+        }
+        for &v in f {
+            on_boundary[v as usize] = true;
         }
     }
     bedges.sort_unstable();

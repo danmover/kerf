@@ -47,6 +47,13 @@ pub fn blocks(a: usize, b: usize, block: usize, f: &mut dyn FnMut(usize, usize))
     }
 }
 
+/// Which of p pieces things keyed by node v go to (a scramble of v, without a division): for maps built on the
+/// threads, each piece keeping the keys whose lowest node falls to it.
+#[inline]
+pub fn share(v: u32, p: usize) -> usize {
+    (((v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) * p as u64 >> 32) as usize
+}
+
 /// How many pieces to cut n things of work into: the threads, or one when there are too few things to share.
 pub fn pieces_for(n: usize) -> usize {
     if n >= 2 * BLOCK {

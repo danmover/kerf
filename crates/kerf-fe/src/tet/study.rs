@@ -164,7 +164,23 @@ impl Model {
         }
         let (fset, report) = snap(&mut m, &s, &sface, 5.0);
         let n = m.tets.len();
-        let smallest = m.tets.iter().map(|q| dihedrals(q.map(|i| m.nodes[i as usize])).0).fold(180.0, f64::min);
+        // the smallest angle between faces of any element (a least is the same in any order, so on the threads)
+        let smallest = {
+            let p = if n >= 2 * par::BLOCK { par::pieces() } else { 1 };
+            let mut least = vec![180.0f64; p];
+            let lo = Out(least.as_mut_ptr());
+            par::each_piece(p, &|t| {
+                let mut l = 180.0f64;
+                par::blocks(n * t / p, n * (t + 1) / p, 4096, &mut |a, b| {
+                    for q in &m.tets[a..b] {
+                        l = l.min(dihedrals(q.map(|i| m.nodes[i as usize])).0);
+                    }
+                });
+                // SAFETY: piece t writes only its own entry
+                unsafe { *lo.at().add(t) = l };
+            });
+            least.into_iter().fold(180.0, f64::min)
+        };
         let t = Tet10::new(&m, vec![e; n], vec![nu; n]);
         // a boundary face's face: the one face all its corners are on, else what most of them lie on
         let face: Vec<u32> = t
