@@ -361,7 +361,7 @@ pub fn linear_stiffness(t: &Tet10, dof1: &[u32], n1: usize) -> Csr {
         len[r + 1] += len[r];
     }
     let nnz = len[n1] as usize;
-    let mut m = Csr { rows: n1, cols: n1, ptr: len, col: vec![0; nnz], val: vec![0.0; nnz] };
+    let mut m = Csr { rows: n1, cols: n1, ptr: len, col: vec![0; nnz], val: vec![0.0; nnz], run: Vec::new() };
     {
         let (co, vo, ptr) = (Out(m.col.as_mut_ptr()), Out(m.val.as_mut_ptr()), &m.ptr);
         par::ranges(nc, 1024, &|a, b| {

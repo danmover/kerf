@@ -10,6 +10,10 @@ use crate::pool::Out;
 /// coarse level's few long rows): fewer, and handing them out costs more than it saves.
 const SHARE_ENTRIES: usize = 1 << 18;
 
+/// The most rows with the same columns taken at once in a product (a node's three unknowns on the finest level, an
+/// aggregate's six below): the columns, and the other matrix's or vector's entries there, are read once for them all.
+const GROUP: usize = 6;
+
 /// A product's rows in the making: a dense row, which of its entries are this row's, and the rows so far.
 struct Rows {
     acc: Vec<f64>,
@@ -28,6 +32,8 @@ pub struct Csr {
     pub ptr: Vec<u32>,
     pub col: Vec<u32>,
     pub val: Vec<f64>,
+    /// per row, how many rows from it on have its columns (at most GROUP); empty until `group`
+    pub run: Vec<u8>,
 }
 
 impl Csr {
@@ -52,14 +58,79 @@ impl Csr {
 
     /// Rows a.. of self · x, to y (a slice as long as the rows).
     fn rows_times(&self, x: &[f64], a: usize, y: &mut [f64]) {
-        for (i, yi) in y.iter_mut().enumerate() {
-            let r = a + i;
-            let mut s = 0.0;
-            for k in self.ptr[r] as usize..self.ptr[r + 1] as usize {
-                s += self.val[k] * x[self.col[k] as usize];
+        if self.run.is_empty() {
+            for (i, yi) in y.iter_mut().enumerate() {
+                let r = a + i;
+                let mut s = 0.0;
+                for k in self.ptr[r] as usize..self.ptr[r + 1] as usize {
+                    s += self.val[k] * x[self.col[k] as usize];
+                }
+                *yi = s;
             }
-            *yi = s;
+            return;
         }
+        let e = a + y.len();
+        let mut r = a;
+        while r < e {
+            let m = (self.run[r] as usize).min(e - r);
+            let y = &mut y[r - a..r - a + m];
+            match m {
+                1 => self.group_times::<1>(x, r, y),
+                2 => self.group_times::<2>(x, r, y),
+                3 => self.group_times::<3>(x, r, y),
+                4 => self.group_times::<4>(x, r, y),
+                5 => self.group_times::<5>(x, r, y),
+                _ => self.group_times::<GROUP>(x, r, y),
+            }
+            r += m;
+        }
+    }
+
+    /// Rows r..r + M of self · x, rows with the same columns: each sum in the order of its row, as one row's alone.
+    #[inline(always)]
+    fn group_times<const M: usize>(&self, x: &[f64], r: usize, y: &mut [f64]) {
+        let k0 = self.ptr[r] as usize;
+        let cols = &self.col[k0..self.ptr[r + 1] as usize];
+        let base: [usize; M] = std::array::from_fn(|t| self.ptr[r + t] as usize);
+        assert!(y.len() == M && base[M - 1] + cols.len() <= self.val.len());
+        let mut s = [0.0; M];
+        for (q, &c) in cols.iter().enumerate() {
+            let xc = x[c as usize];
+            for t in 0..M {
+                // SAFETY: row r + t has as many entries as row r (the same columns), inside val (checked above)
+                s[t] += unsafe { *self.val.get_unchecked(base[t] + q) } * xc;
+            }
+        }
+        y.copy_from_slice(&s);
+    }
+
+    /// Whether rows r and q have the same columns.
+    #[inline]
+    fn same_cols(&self, r: usize, q: usize) -> bool {
+        let (a0, a1, b0, b1) = (self.ptr[r] as usize, self.ptr[r + 1] as usize, self.ptr[q] as usize, self.ptr[q + 1] as usize);
+        a1 - a0 == b1 - b0 && self.col[a0..a1] == self.col[b0..b1]
+    }
+
+    /// Finds the runs of rows with the same columns, for products with vectors to take them together.
+    pub fn group(&mut self) {
+        let n = self.rows;
+        let mut run = vec![0u8; n];
+        {
+            let me = &*self;
+            // first whether each row's columns are the next one's
+            par::chunks(&mut run, &|o, c| {
+                for (i, v) in c.iter_mut().enumerate() {
+                    let r = o + i;
+                    *v = (r + 1 < n && me.same_cols(r, r + 1)) as u8;
+                }
+            });
+        }
+        let mut next = 0u8;
+        for v in run.iter_mut().rev() {
+            next = if *v == 1 { (next + 1).min(GROUP as u8) } else { 1 };
+            *v = next;
+        }
+        self.run = run;
     }
 
     /// Where piece t of `pieces` starts (piece `pieces`: the end), the rows cut so each piece holds about as many
@@ -134,7 +205,7 @@ impl Csr {
                 }
             });
         });
-        Csr { rows: cols, cols: rows, ptr, col, val }
+        Csr { rows: cols, cols: rows, ptr, col, val, run: Vec::new() }
     }
 
     /// self · b (Gustavson: each row summed in a dense row, its columns then sorted), its rows split across the threads
@@ -142,6 +213,17 @@ impl Csr {
     /// rather than as they come (a browser's threads share one heap and wait on one another for it), and the pieces
     /// are then copied to their places on the threads.
     pub fn matmul(&self, b: &Csr) -> Csr {
+        self.product(b, None)
+    }
+
+    /// The smoothed step to a coarser level, p + s[r]·(self · p)[r] row by row, made as the product is (without the
+    /// product itself): what adding the product's rows to p's would give.
+    pub fn smooth(&self, p: &Csr, s: &[f64]) -> Csr {
+        self.product(p, Some((p, s)))
+    }
+
+    /// self · b, or plus.0 + plus.1[r]·(self · b)[r] row by row.
+    fn product(&self, b: &Csr, plus: Option<(&Csr, &[f64])>) -> Csr {
         let rows = self.rows;
         // the work: about self's entries times b's a row
         let work = self.val.len() as f64 * (b.val.len() as f64 / b.rows.max(1) as f64);
@@ -151,12 +233,12 @@ impl Csr {
             let oo = Out(outs.as_mut_ptr());
             par::each_piece(pieces, &|t| {
                 let (r0, r1) = (self.cut(t, pieces), self.cut(t + 1, pieces));
-                let mut s = Rows { acc: vec![0.0; b.cols], mark: vec![u32::MAX; b.cols], cols: Vec::new(), len: Vec::with_capacity(r1 - r0), col: Vec::new(), val: Vec::new() };
+                let mut s = Rows { acc: vec![0.0; GROUP * b.cols], mark: vec![u32::MAX; b.cols], cols: Vec::new(), len: Vec::with_capacity(r1 - r0), col: Vec::new(), val: Vec::new() };
                 // in blocks of rows, so a browser moves the work to its faster code early (see par::ranges)
                 let mut r = r0;
                 while r < r1 {
                     let e = (r + 256).min(r1);
-                    self.product_rows(b, r, e, &mut s);
+                    self.product_rows(b, plus, r, e, &mut s);
                     if r == r0 && e < r1 {
                         let want = (s.col.len() as f64 / (e - r0) as f64 * (r1 - r0) as f64 * 1.25) as usize + 1024;
                         s.col.reserve(want.saturating_sub(s.col.len()));
@@ -196,95 +278,99 @@ impl Csr {
             col.set_len(nnz);
             val.set_len(nnz);
         }
-        Csr { rows, cols: b.cols, ptr, col, val }
+        Csr { rows, cols: b.cols, ptr, col, val, run: Vec::new() }
     }
 
     /// Rows r0..r1 of self · b, onto the ends of s's lists.
     #[inline(never)]
-    fn product_rows(&self, b: &Csr, r0: usize, r1: usize, s: &mut Rows) {
-        assert!(s.acc.len() >= b.cols && s.mark.len() >= b.cols);
-        for r in r0..r1 {
-            s.cols.clear();
-            let tag = r as u32;
-            let (k0, k1) = (self.ptr[r] as usize, self.ptr[r + 1] as usize);
-            for (&j, &a) in self.col[k0..k1].iter().zip(&self.val[k0..k1]) {
-                let (q0, q1) = (b.ptr[j as usize] as usize, b.ptr[j as usize + 1] as usize);
-                for (&c, &v) in b.col[q0..q1].iter().zip(&b.val[q0..q1]) {
-                    // SAFETY: b's columns are under b.cols, and acc and mark are at least that long
-                    unsafe {
-                        let m = s.mark.get_unchecked_mut(c as usize);
-                        let acc = s.acc.get_unchecked_mut(c as usize);
-                        if *m != tag {
-                            *m = tag;
-                            *acc = 0.0;
-                            s.cols.push(c);
+    fn product_rows(&self, b: &Csr, plus: Option<(&Csr, &[f64])>, r0: usize, r1: usize, s: &mut Rows) {
+        assert!(s.acc.len() >= GROUP * b.cols && s.mark.len() >= b.cols);
+        let mut r = r0;
+        while r < r1 {
+            // the rows from r on with r's columns: one pass over b's rows serves them all
+            let mut m = 1;
+            while m < GROUP && r + m < r1 && self.same_cols(r, r + m) {
+                m += 1;
+            }
+            match m {
+                1 => self.product_group::<1>(b, plus, r, s),
+                2 => self.product_group::<2>(b, plus, r, s),
+                3 => self.product_group::<3>(b, plus, r, s),
+                4 => self.product_group::<4>(b, plus, r, s),
+                5 => self.product_group::<5>(b, plus, r, s),
+                _ => self.product_group::<GROUP>(b, plus, r, s),
+            }
+            r += m;
+        }
+    }
+
+    /// Rows r..r + M of self · b, rows with the same columns, onto the ends of s's lists: each entry summed in the
+    /// order of its row, as one row's alone.
+    #[inline(always)]
+    fn product_group<const M: usize>(&self, b: &Csr, plus: Option<(&Csr, &[f64])>, r: usize, s: &mut Rows) {
+        s.cols.clear();
+        let tag = r as u32;
+        let k0 = self.ptr[r] as usize;
+        let len = self.ptr[r + 1] as usize - k0;
+        let base: [usize; M] = std::array::from_fn(|t| self.ptr[r + t] as usize);
+        assert!(base[M - 1] + len <= self.val.len());
+        for q in 0..len {
+            let j = self.col[k0 + q] as usize;
+            // SAFETY: row r + t has as many entries as row r, inside val (checked above)
+            let a: [f64; M] = std::array::from_fn(|t| unsafe { *self.val.get_unchecked(base[t] + q) });
+            let (q0, q1) = (b.ptr[j] as usize, b.ptr[j + 1] as usize);
+            for (&c, &v) in b.col[q0..q1].iter().zip(&b.val[q0..q1]) {
+                // SAFETY: b's columns are under b.cols; mark is that long, and acc GROUP times that
+                unsafe {
+                    let mk = s.mark.get_unchecked_mut(c as usize);
+                    let acc = s.acc.as_mut_ptr().add(M * c as usize);
+                    if *mk != tag {
+                        *mk = tag;
+                        for t in 0..M {
+                            *acc.add(t) = 0.0;
                         }
-                        *acc += a * v;
+                        s.cols.push(c);
+                    }
+                    for t in 0..M {
+                        *acc.add(t) += a[t] * v;
                     }
                 }
             }
-            s.cols.sort_unstable();
-            for &c in &s.cols {
+        }
+        s.cols.sort_unstable();
+        for t in 0..M {
+            let Some((p, f)) = plus else {
+                for &c in &s.cols {
+                    s.col.push(c);
+                    s.val.push(s.acc[M * c as usize + t]);
+                }
+                s.len.push(s.cols.len() as u32);
+                continue;
+            };
+            // merged with p's row in column order: p's entry, f times the product's, or both added
+            let (row, f) = (r + t, f[r + t]);
+            let (mut i, ie, mut j) = (p.ptr[row] as usize, p.ptr[row + 1] as usize, 0);
+            let mut n = 0;
+            while i < ie || j < s.cols.len() {
+                let ci = if i < ie { p.col[i] } else { u32::MAX };
+                let cj = if j < s.cols.len() { s.cols[j] } else { u32::MAX };
+                let (c, v) = if ci < cj {
+                    i += 1;
+                    (ci, p.val[i - 1])
+                } else if cj < ci {
+                    j += 1;
+                    (cj, f * s.acc[M * cj as usize + t])
+                } else {
+                    i += 1;
+                    j += 1;
+                    (ci, p.val[i - 1] + f * s.acc[M * cj as usize + t])
+                };
                 s.col.push(c);
-                s.val.push(s.acc[c as usize]);
+                s.val.push(v);
+                n += 1;
             }
-            s.len.push(s.cols.len() as u32);
+            s.len.push(n);
         }
-    }
-
-    /// a + s[r]·b row by row (both with each row's columns in order), on the threads: each row's length, then each row.
-    pub fn add_scaled(&self, b: &Csr, s: &[f64]) -> Csr {
-        let rows = self.rows;
-        let mut ptr = vec![0u32; rows + 1];
-        par::chunks(&mut ptr[1..], &|o, c| {
-            for (i, l) in c.iter_mut().enumerate() {
-                *l = self.merge_row(b, o + i, 0.0, &mut |_, _| {}) as u32;
-            }
-        });
-        for r in 0..rows {
-            ptr[r + 1] += ptr[r];
-        }
-        let nnz = ptr[rows] as usize;
-        let mut m = Csr { rows, cols: self.cols, ptr, col: vec![0; nnz], val: vec![0.0; nnz] };
-        let (co, vo, ptr) = (Out(m.col.as_mut_ptr()), Out(m.val.as_mut_ptr()), &m.ptr);
-        par::ranges(rows, 1024, &|a, e| {
-            for r in a..e {
-                let mut o = ptr[r] as usize;
-                self.merge_row(b, r, s[r], &mut |c, v| {
-                    // SAFETY: row r's places are its own
-                    unsafe {
-                        *co.at().add(o) = c;
-                        *vo.at().add(o) = v;
-                    }
-                    o += 1;
-                });
-            }
-        });
-        m
-    }
-
-    /// Row r of self + s·b, entry by entry in column order, to `out`; returns how many.
-    fn merge_row(&self, b: &Csr, r: usize, s: f64, out: &mut dyn FnMut(u32, f64)) -> usize {
-        let (mut i, ie) = (self.ptr[r] as usize, self.ptr[r + 1] as usize);
-        let (mut j, je) = (b.ptr[r] as usize, b.ptr[r + 1] as usize);
-        let mut n = 0;
-        while i < ie || j < je {
-            let ci = if i < ie { self.col[i] } else { u32::MAX };
-            let cj = if j < je { b.col[j] } else { u32::MAX };
-            if ci < cj {
-                out(ci, self.val[i]);
-                i += 1;
-            } else if cj < ci {
-                out(cj, s * b.val[j]);
-                j += 1;
-            } else {
-                out(ci, self.val[i] + s * b.val[j]);
-                i += 1;
-                j += 1;
-            }
-            n += 1;
-        }
-        n
     }
 }
 
@@ -533,18 +619,20 @@ impl Amg {
             if pt.cols as f64 > 0.8 * n as f64 {
                 break;
             }
+            a.group();
             let d = a.diag();
             let dinv: Vec<f64> = d.iter().map(|&v| if v > 0.0 { 1.0 / v } else { 0.0 }).collect();
             let am = |x: &[f64], y: &mut [f64]| a.matvec(x, y);
             let t = top(&am, &dinv, 12);
             // P = (I − ω·D⁻¹·A)·P_tent, ω = 4/3 over the top
-            let ap = a.matmul(&pt);
             let omega = 4.0 / 3.0 / t;
             let scale: Vec<f64> = dinv.iter().map(|&d| -omega * d).collect();
-            let p = pt.add_scaled(&ap, &scale);
-            let r = p.transpose();
+            let mut p = a.smooth(&pt, &scale);
+            let mut r = p.transpose();
             let ap = a.matmul(&p);
             let ac = r.matmul(&ap);
+            p.group();
+            r.group();
             levels.push(Level { a, dinv, top: t, p, r });
             a = ac;
             node = cnode;
@@ -849,7 +937,7 @@ fn tentative(node: &[u32], agg: &[u32], count: usize, b: &[[f64; 6]]) -> (Csr, V
         ptr[i + 1] += ptr[i];
     }
     let nnz = ptr[n] as usize;
-    let mut p = Csr { rows: n, cols, ptr, col: vec![0; nnz], val: vec![0.0; nnz] };
+    let mut p = Csr { rows: n, cols, ptr, col: vec![0; nnz], val: vec![0.0; nnz], run: Vec::new() };
     {
         let (co, vo, ptr) = (Out(p.col.as_mut_ptr()), Out(p.val.as_mut_ptr()), &p.ptr);
         par::ranges(n, 4096, &|a, e| {
