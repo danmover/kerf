@@ -377,66 +377,103 @@ impl Csr {
 /// The largest eigenvalue of D⁻¹·A (A symmetric, D its diagonal; `dinv` 0 where an unknown is held), from `steps` of
 /// Lanczos on D^-½·A·D^-½ from a fixed start of mixed signs (a start of one sign is mostly the stiffness's smoothest
 /// movements, which tell nothing about its top), times 1.05: within a few hundredths of it for steps of ten or so.
-pub fn top(a: &dyn Fn(&[f64], &mut [f64]), dinv: &[f64], steps: usize) -> f64 {
+pub fn top(a: &dyn Fn(&[f64], &mut [f64]), dinv: &[f64], held: Option<&[bool]>, steps: usize) -> f64 {
     let n = dinv.len();
-    let sq: Vec<f64> = dinv.iter().map(|&d| d.max(0.0).sqrt()).collect();
+    let mut sq = vec![0.0; n];
+    par::chunks(&mut sq, &|o, c| {
+        for (i, x) in c.iter_mut().enumerate() {
+            *x = dinv[o + i].max(0.0).sqrt();
+        }
+    });
     // the start: a fixed scramble of ±1 (zero where held)
-    let mut v: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut v = vec![0.0; n];
+    par::chunks(&mut v, &|o, c| {
+        for (i, x) in c.iter_mut().enumerate() {
+            let mut h = ((o + i) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             h ^= h >> 31;
             h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
             h ^= h >> 29;
-            if sq[i] == 0.0 {
+            *x = if sq[o + i] == 0.0 {
                 0.0
             } else if h & 1 == 0 {
                 1.0
             } else {
                 -1.0
-            }
-        })
-        .collect();
-    let nv = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            };
+        }
+    });
+    // a count of ones, the same in any order
+    let nv = par::dot(&v, &v).sqrt();
     if nv == 0.0 {
         return 1.0;
     }
-    for x in v.iter_mut() {
-        *x /= nv;
+    let mut sv = vec![0.0; n];
+    {
+        let vo = Out(v.as_mut_ptr());
+        par::chunks(&mut sv, &|o, c| {
+            for (i, x) in c.iter_mut().enumerate() {
+                // SAFETY: the same index of v, each chunk its own
+                unsafe {
+                    *vo.at().add(o + i) /= nv;
+                    *x = sq[o + i] * *vo.at().add(o + i);
+                }
+            }
+        });
     }
     let mut prev = vec![0.0; n];
     let mut w = vec![0.0; n];
-    let mut sv = vec![0.0; n];
     let (mut alpha, mut beta) = (Vec::new(), Vec::new());
     let mut b_last = 0.0;
+    // each step's passes over the vectors as few as they can be, each sum in the blocks par::dot sums in
     for _ in 0..steps.max(1) {
-        par::chunks(&mut sv, &|o, c| {
-            for (i, x) in c.iter_mut().enumerate() {
-                *x = sq[o + i] * v[o + i];
-            }
-        });
         a(&sv, &mut w);
-        par::chunks(&mut w, &|o, c| {
-            for (i, x) in c.iter_mut().enumerate() {
-                *x = sq[o + i] * *x - b_last * prev[o + i];
-            }
-        });
-        let al = par::dot(&w, &v);
-        par::chunks(&mut w, &|o, c| {
-            for (i, x) in c.iter_mut().enumerate() {
-                *x -= al * v[o + i];
-            }
-        });
+        let al = {
+            let (wo, v, prev) = (Out(w.as_mut_ptr()), &v, &prev);
+            par::sum(n, &|s, e| {
+                let mut t = 0.0;
+                for i in s..e {
+                    // SAFETY: block s..e's own entries of w
+                    unsafe {
+                        let wi = if held.is_some_and(|h| h[i]) { 0.0 } else { *wo.at().add(i) };
+                        let wi = sq[i] * wi - b_last * prev[i];
+                        *wo.at().add(i) = wi;
+                        t += wi * v[i];
+                    }
+                }
+                t
+            })
+        };
+        let b = {
+            let (wo, v) = (Out(w.as_mut_ptr()), &v);
+            par::sum(n, &|s, e| {
+                let mut t = 0.0;
+                for i in s..e {
+                    // SAFETY: as above
+                    unsafe {
+                        let wi = wo.at().add(i);
+                        *wi -= al * v[i];
+                        t += *wi * *wi;
+                    }
+                }
+                t
+            })
+            .sqrt()
+        };
         alpha.push(al);
-        let b = par::norm(&w);
         if b <= 1e-12 * al.abs().max(1e-300) {
             break;
         }
         beta.push(b);
         b_last = b;
         std::mem::swap(&mut prev, &mut v);
-        par::chunks(&mut v, &|o, c| {
+        let (vo, w) = (Out(v.as_mut_ptr()), &w);
+        par::chunks(&mut sv, &|o, c| {
             for (i, x) in c.iter_mut().enumerate() {
-                *x = w[o + i] / b;
+                // SAFETY: the same index of v, each chunk its own
+                unsafe {
+                    *vo.at().add(o + i) = w[o + i] / b;
+                    *x = sq[o + i] * *vo.at().add(o + i);
+                }
             }
         });
     }
@@ -505,53 +542,49 @@ pub fn chebyshev(a: &dyn Fn(&[f64], &mut [f64]), dinv: &[f64], (lo, hi): (f64, f
     w.d.resize(n, 0.0);
     w.ad.resize(n, 0.0);
     let Work { r, d, ad } = w;
-    if zero {
-        par::chunks(r, &|o, c| c.copy_from_slice(&b[o..o + c.len()]));
-        par::chunks(x, &|_, c| c.fill(0.0));
-    } else {
+    // a held unknown's residual is nothing, whatever `a` gives there
+    let free = |k: usize| held.is_none_or(|h| !h[k]);
+    if !zero {
         a(x, r);
-        par::chunks(r, &|o, c| {
-            for (i, v) in c.iter_mut().enumerate() {
-                *v = b[o + i] - *v;
-            }
-        });
-    }
-    if let Some(h) = held {
-        par::mask(r, h);
     }
     {
-        let xo = crate::pool::Out(x.as_mut_ptr());
-        let r = &*r;
+        // r = b − A·x (b from nothing), and the first step, in one pass
+        let (ro, xo) = (Out(r.as_mut_ptr()), Out(x.as_mut_ptr()));
         par::chunks(d, &|o, c| {
             for (i, v) in c.iter_mut().enumerate() {
-                *v = dinv[o + i] * r[o + i] / theta;
-                // SAFETY: the same index of x, each chunk its own
-                unsafe { *xo.at().add(o + i) += *v };
+                let k = o + i;
+                // SAFETY: the same index of r and x, each chunk its own
+                unsafe {
+                    let rk = if !free(k) {
+                        0.0
+                    } else if zero {
+                        b[k]
+                    } else {
+                        b[k] - *ro.at().add(k)
+                    };
+                    *ro.at().add(k) = rk;
+                    *v = dinv[k] * rk / theta;
+                    let xk = if zero { 0.0 } else { *xo.at().add(k) };
+                    *xo.at().add(k) = xk + *v;
+                }
             }
         });
     }
     let mut rho = delta / theta;
     for _ in 1..degree {
         a(d, ad);
-        {
-            let ad = &*ad;
-            par::chunks(r, &|o, c| {
-                for (i, v) in c.iter_mut().enumerate() {
-                    *v -= ad[o + i];
-                }
-            });
-        }
-        if let Some(h) = held {
-            par::mask(r, h);
-        }
         let next = 1.0 / (2.0 * theta / delta - rho);
-        let xo = crate::pool::Out(x.as_mut_ptr());
-        let r = &*r;
+        let (ro, xo, ad) = (Out(r.as_mut_ptr()), Out(x.as_mut_ptr()), &*ad);
         par::chunks(d, &|o, c| {
             for (i, v) in c.iter_mut().enumerate() {
-                *v = next * rho * *v + 2.0 * next / delta * dinv[o + i] * r[o + i];
+                let k = o + i;
                 // SAFETY: as above
-                unsafe { *xo.at().add(o + i) += *v };
+                unsafe {
+                    let rk = if free(k) { *ro.at().add(k) - ad[k] } else { 0.0 };
+                    *ro.at().add(k) = rk;
+                    *v = next * rho * *v + 2.0 * next / delta * dinv[k] * rk;
+                    *xo.at().add(k) += *v;
+                }
             }
         });
         rho = next;
@@ -623,7 +656,7 @@ impl Amg {
             let d = a.diag();
             let dinv: Vec<f64> = d.iter().map(|&v| if v > 0.0 { 1.0 / v } else { 0.0 }).collect();
             let am = |x: &[f64], y: &mut [f64]| a.matvec(x, y);
-            let t = top(&am, &dinv, 12);
+            let t = top(&am, &dinv, None, 12);
             // P = (I − ω·D⁻¹·A)·P_tent, ω = 4/3 over the top
             let omega = 4.0 / 3.0 / t;
             let scale: Vec<f64> = dinv.iter().map(|&d| -omega * d).collect();

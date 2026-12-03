@@ -73,32 +73,68 @@ impl Pcg {
             return false;
         }
         apply(&self.p, &mut self.q);
-        par::mask(&mut self.q, held);
-        let pq = par::dot(&self.p, &self.q);
+        // each pass below does what took two (held entries put to nothing, a sum), each sum in par::dot's blocks
+        let n = self.q.len();
+        let pq = {
+            let (p, qo) = (&self.p, Out(self.q.as_mut_ptr()));
+            par::sum(n, &|s, e| {
+                let mut t = 0.0;
+                for i in s..e {
+                    // SAFETY: block s..e's own entries of q
+                    unsafe {
+                        if held[i] {
+                            *qo.at().add(i) = 0.0;
+                        }
+                        t += p[i] * *qo.at().add(i);
+                    }
+                }
+                t
+            })
+        };
         if pq <= 0.0 || self.rz == 0.0 {
             self.broke = true;
             return false;
         }
         let alpha = self.rz / pq;
-        {
+        let rr = {
             let (p, q) = (&self.p, &self.q);
-            let ro = Out(self.r.as_mut_ptr());
-            par::chunks(&mut self.x, &|o, c| {
-                for (i, v) in c.iter_mut().enumerate() {
-                    *v += alpha * p[o + i];
-                    // SAFETY: the same index of r, each chunk its own
-                    unsafe { *ro.at().add(o + i) -= alpha * q[o + i] };
+            let (xo, ro) = (Out(self.x.as_mut_ptr()), Out(self.r.as_mut_ptr()));
+            par::sum(n, &|s, e| {
+                let mut t = 0.0;
+                for i in s..e {
+                    // SAFETY: block s..e's own entries of x and r
+                    unsafe {
+                        *xo.at().add(i) += alpha * p[i];
+                        let ri = ro.at().add(i);
+                        *ri -= alpha * q[i];
+                        t += *ri * *ri;
+                    }
                 }
-            });
-        }
-        self.res = par::norm(&self.r) / self.bn;
+                t
+            })
+        };
+        self.res = rr.sqrt() / self.bn;
         self.it += 1;
         if self.done() {
             return false;
         }
         m(&self.r, &mut self.z);
-        par::mask(&mut self.z, held);
-        let rz2 = par::dot(&self.r, &self.z);
+        let rz2 = {
+            let (r, zo) = (&self.r, Out(self.z.as_mut_ptr()));
+            par::sum(n, &|s, e| {
+                let mut t = 0.0;
+                for i in s..e {
+                    // SAFETY: block s..e's own entries of z
+                    unsafe {
+                        if held[i] {
+                            *zo.at().add(i) = 0.0;
+                        }
+                        t += r[i] * *zo.at().add(i);
+                    }
+                }
+                t
+            })
+        };
         let beta = rz2 / self.rz;
         self.rz = rz2;
         let z = &self.z;
@@ -144,11 +180,8 @@ impl Multigrid {
         let n2 = 3 * t.nodes();
         let d = t.diagonal();
         let dinv: Vec<f64> = (0..n2).map(|i| if held[i] || d[i] <= 0.0 { 0.0 } else { 1.0 / d[i] }).collect();
-        let a2 = |u: &[f64], y: &mut [f64]| {
-            t.apply(u, y);
-            par::mask(y, held);
-        };
-        let tp = top(&a2, &dinv, 12);
+        let a2 = |u: &[f64], y: &mut [f64]| t.apply(u, y);
+        let tp = top(&a2, &dinv, Some(held), 12);
         let corners = t.corners;
         let mut mids = vec![(0u32, 0u32); t.nodes() - corners];
         for q in &t.el {
@@ -217,10 +250,8 @@ impl Multigrid {
 
     /// z ≈ A⁻¹·r: smoothing, the linear model's correction, smoothing.
     pub fn apply(&mut self, t: &Tet10, held: &[bool], r: &[f64], z: &mut [f64]) {
-        let a2 = |u: &[f64], y: &mut [f64]| {
-            t.apply(u, y);
-            par::mask(y, held);
-        };
+        // the stiffness's product, its held entries left as they come: each step after it takes them as nothing
+        let a2 = |u: &[f64], y: &mut [f64]| t.apply(u, y);
         chebyshev(&a2, &self.dinv, (self.top / RATIO, self.top), self.degree, r, z, true, Some(held), &mut self.work);
         a2(z, &mut self.res);
         par::chunks(&mut self.res, &|o, c| {

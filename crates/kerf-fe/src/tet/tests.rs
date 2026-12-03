@@ -824,7 +824,7 @@ fn perf_breakdown() {
             }
         }
     };
-    let top = super::amg::top(&a2, &dinv, 12);
+    let top = super::amg::top(&a2, &dinv, None, 12);
     let t_top = t0.elapsed().as_secs_f64();
     if std::env::var("PERF_TOPS").is_ok() {
         let power = |steps: usize| {
@@ -846,7 +846,7 @@ fn perf_breakdown() {
             }
             lam
         };
-        println!("top of D⁻¹A: power 12 {:.4}, power 60 {:.4}; Lanczos (×1.05) 6 {:.4}, 10 {:.4}, 20 {:.4}, 40 {:.4}", power(12), power(60), super::amg::top(&a2, &dinv, 6), super::amg::top(&a2, &dinv, 10), super::amg::top(&a2, &dinv, 20), super::amg::top(&a2, &dinv, 40));
+        println!("top of D⁻¹A: power 12 {:.4}, power 60 {:.4}; Lanczos (×1.05) 6 {:.4}, 10 {:.4}, 20 {:.4}, 40 {:.4}", power(12), power(60), super::amg::top(&a2, &dinv, None, 6), super::amg::top(&a2, &dinv, None, 10), super::amg::top(&a2, &dinv, None, 20), super::amg::top(&a2, &dinv, None, 40));
     }
     let t0 = Instant::now();
     let mut dof1 = vec![u32::MAX; 3 * t.corners];
