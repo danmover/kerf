@@ -372,28 +372,62 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     // the strain tensor (its shears half the engineering ones) from Hooke's law
     return principalPeak((sx - mat.nu * (sy + sz)) / mat.E, (sy - mat.nu * (sz + sx)) / mat.E, (sz - mat.nu * (sx + sy)) / mat.E, s[o + 3] / (2 * G), s[o + 4] / (2 * G), s[o + 5] / (2 * G));
   };
+  // the strain's size at each node (no principal value is larger), and where it is largest
+  const strainSize = new Float64Array(nn);
+  let iBig = 0;
+  // the strain tensor's size (Frobenius), from the stresses at o as strainOf works it
+  const strainBound = (s: ArrayLike<number>, o: number) => {
+    const sx = s[o],
+      sy = s[o + 1],
+      sz = s[o + 2];
+    const ex = (sx - mat.nu * (sy + sz)) / mat.E,
+      ey = (sy - mat.nu * (sz + sx)) / mat.E,
+      ez = (sz - mat.nu * (sx + sy)) / mat.E;
+    const gxy = s[o + 3] / (2 * G),
+      gyz = s[o + 4] / (2 * G),
+      gzx = s[o + 5] / (2 * G);
+    return Math.sqrt(ex * ex + ey * ey + ez * ez + 2 * (gxy * gxy + gyz * gyz + gzx * gzx));
+  };
   for (let n = 0; n < nn; n++) {
     vm[n] = vonMises(S, 6 * n);
-    strainN[n] = strainOf(S, 6 * n);
     sfN[n] = vm[n] > 0 ? Math.min(allow.value / vm[n], 1e6) : 1e6;
+    strainSize[n] = strainBound(S, 6 * n);
+    if (strainSize[n] > strainSize[iBig]) iBig = n;
+  }
+  // the largest principal strain: worked out only where the size could reach the largest one's found so far (a
+  // principal value is never larger than the size, and a node short of it by a ten-thousandth never holds the
+  // largest), the first of the largest as a pass over every node finds it
+  const floor = Math.abs(Math.fround(strainOf(S, 6 * iBig)));
+  let iE = 0;
+  strainN[0] = strainOf(S, 0);
+  for (let n = 1; n < nn; n++) {
+    if (!(strainSize[n] * 1.0001 >= floor)) continue;
+    strainN[n] = strainOf(S, 6 * n);
+    if (Math.abs(strainN[n]) > Math.abs(strainN[iE])) iE = n;
   }
   // nodes within two elements of a support or load, where the idealised fixing distorts the stress
   const nearBC = near(X, nn, [...supportSel.flatMap((s) => [...s.held.keys()]), ...loadNodes], 2 * h);
   let iD = 0,
     iS = 0,
-    iE = 0,
     iF = 0,
     iA = -1,
     iFA = -1,
     dMax = 0;
+  // the largest movement: by its square first, then the hypot (as reported) only of those within a few parts in 10⁹
+  // of it, the first of the largest as a hypot of each finds it (a square is within a few parts in 10¹⁶ of its hypot's)
+  const sq = (n: number) => u[3 * n] * u[3 * n] + u[3 * n + 1] * u[3 * n + 1] + u[3 * n + 2] * u[3 * n + 2];
+  let dMax2 = 0;
+  for (let n = 0; n < nn; n++) dMax2 = Math.max(dMax2, sq(n));
+  const dCut = dMax2 * (1 - 1e-9);
   for (let n = 0; n < nn; n++) {
-    const d = Math.hypot(u[3 * n], u[3 * n + 1], u[3 * n + 2]);
-    if (d > dMax) {
-      dMax = d;
-      iD = n;
+    if (sq(n) >= dCut) {
+      const d = Math.hypot(u[3 * n], u[3 * n + 1], u[3 * n + 2]);
+      if (d > dMax) {
+        dMax = d;
+        iD = n;
+      }
     }
     if (vm[n] > vm[iS]) iS = n;
-    if (Math.abs(strainN[n]) > Math.abs(strainN[iE])) iE = n;
     if (sfN[n] < sfN[iF]) iF = n;
     if (!nearBC[n] && (iA < 0 || vm[n] > vm[iA])) iA = n;
     if (!nearBC[n] && (iFA < 0 || sfN[n] < sfN[iFA])) iFA = n;
@@ -658,25 +692,54 @@ function tetVolume(X: Float64Array, a: number, b: number, c: number, d: number):
  */
 function maxTurn(X: Float64Array, E: Uint32Array, u: Float64Array): number {
   let most = 0;
+  // the largest square of the curl so far: an element short of it by more than a few parts in 10⁹ turns less than
+  // the most so far, so needs no hypot
+  let most2 = 0;
   const ne = E.length / 10;
+  // (in plain numbers rather than small arrays, a pass over every element)
   for (let e = 0; e < ne; e++) {
-    const q = E.subarray(10 * e, 10 * e + 4);
-    const p0 = 3 * q[0];
-    const a = [X[3 * q[1]] - X[p0], X[3 * q[1] + 1] - X[p0 + 1], X[3 * q[1] + 2] - X[p0 + 2]];
-    const b = [X[3 * q[2]] - X[p0], X[3 * q[2] + 1] - X[p0 + 1], X[3 * q[2] + 2] - X[p0 + 2]];
-    const c = [X[3 * q[3]] - X[p0], X[3 * q[3] + 1] - X[p0 + 1], X[3 * q[3] + 2] - X[p0 + 2]];
-    const det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1]);
+    const p0 = 3 * E[10 * e],
+      p1 = 3 * E[10 * e + 1],
+      p2 = 3 * E[10 * e + 2],
+      p3 = 3 * E[10 * e + 3];
+    const a0 = X[p1] - X[p0],
+      a1 = X[p1 + 1] - X[p0 + 1],
+      a2 = X[p1 + 2] - X[p0 + 2];
+    const b0 = X[p2] - X[p0],
+      b1 = X[p2 + 1] - X[p0 + 1],
+      b2 = X[p2 + 2] - X[p0 + 2];
+    const c0 = X[p3] - X[p0],
+      c1 = X[p3 + 1] - X[p0 + 1],
+      c2 = X[p3 + 2] - X[p0 + 2];
+    const det = a0 * (b1 * c2 - b2 * c1) - b0 * (a1 * c2 - a2 * c1) + c0 * (a1 * b2 - a2 * b1);
     if (!(Math.abs(det) > 0)) continue;
     // the gradients of the barycentric coordinates 1..3 (rows of J⁻¹), and of 0
-    const g1 = [(b[1] * c[2] - b[2] * c[1]) / det, (b[2] * c[0] - b[0] * c[2]) / det, (b[0] * c[1] - b[1] * c[0]) / det];
-    const g2 = [(c[1] * a[2] - c[2] * a[1]) / det, (c[2] * a[0] - c[0] * a[2]) / det, (c[0] * a[1] - c[1] * a[0]) / det];
-    const g3 = [(a[1] * b[2] - a[2] * b[1]) / det, (a[2] * b[0] - a[0] * b[2]) / det, (a[0] * b[1] - a[1] * b[0]) / det];
-    const g0 = [-(g1[0] + g2[0] + g3[0]), -(g1[1] + g2[1] + g3[1]), -(g1[2] + g2[2] + g3[2])];
-    const g = [g0, g1, g2, g3];
-    // ∂u_i/∂x_j
-    const du = [0, 0, 0, 0, 0, 0, 0, 0, 0];
-    for (let k = 0; k < 4; k++) for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) du[3 * i + j] += u[3 * q[k] + i] * g[k][j];
-    const w = 0.5 * Math.hypot(du[7] - du[5], du[2] - du[6], du[3] - du[1]);
+    const g10 = (b1 * c2 - b2 * c1) / det,
+      g11 = (b2 * c0 - b0 * c2) / det,
+      g12 = (b0 * c1 - b1 * c0) / det;
+    const g20 = (c1 * a2 - c2 * a1) / det,
+      g21 = (c2 * a0 - c0 * a2) / det,
+      g22 = (c0 * a1 - c1 * a0) / det;
+    const g30 = (a1 * b2 - a2 * b1) / det,
+      g31 = (a2 * b0 - a0 * b2) / det,
+      g32 = (a0 * b1 - a1 * b0) / det;
+    const g00 = -(g10 + g20 + g30),
+      g01 = -(g11 + g21 + g31),
+      g02 = -(g12 + g22 + g32);
+    // ∂u_i/∂x_j where the turn needs them (i ≠ j)
+    const du01 = 0 + u[p0] * g01 + u[p1] * g11 + u[p2] * g21 + u[p3] * g31;
+    const du02 = 0 + u[p0] * g02 + u[p1] * g12 + u[p2] * g22 + u[p3] * g32;
+    const du10 = 0 + u[p0 + 1] * g00 + u[p1 + 1] * g10 + u[p2 + 1] * g20 + u[p3 + 1] * g30;
+    const du12 = 0 + u[p0 + 1] * g02 + u[p1 + 1] * g12 + u[p2 + 1] * g22 + u[p3 + 1] * g32;
+    const du20 = 0 + u[p0 + 2] * g00 + u[p1 + 2] * g10 + u[p2 + 2] * g20 + u[p3 + 2] * g30;
+    const du21 = 0 + u[p0 + 2] * g01 + u[p1 + 2] * g11 + u[p2 + 2] * g21 + u[p3 + 2] * g31;
+    const cx = du21 - du12,
+      cy = du02 - du20,
+      cz = du10 - du01;
+    const curl2 = cx * cx + cy * cy + cz * cz;
+    if (!(curl2 >= most2 * (1 - 1e-9))) continue;
+    most2 = Math.max(most2, curl2);
+    const w = 0.5 * Math.hypot(cx, cy, cz);
     if (w > most) most = w;
   }
   return most;
@@ -712,6 +775,14 @@ function near(X: Float64Array, nn: number, from: number[], r: number): Uint8Arra
   const fill = first.slice(0, -1);
   const item = new Int32Array(list.length);
   for (const n of list) item[fill[cellOf(n)]++] = n;
+  // the cells with a given node in them or next to them: a node in any other has none of them within r
+  const close = new Uint8Array(dx * dy * dz);
+  for (const n of list) {
+    const c = cellOf(n);
+    const [i, j, k] = [c % dx, Math.floor(c / dx) % dy, Math.floor(c / (dx * dy))];
+    for (let c2 = Math.max(k - 1, 0); c2 <= Math.min(k + 1, dz - 1); c2++)
+      for (let b = Math.max(j - 1, 0); b <= Math.min(j + 1, dy - 1); b++) for (let a = Math.max(i - 1, 0); a <= Math.min(i + 1, dx - 1); a++) close[a + dx * (b + dy * c2)] = 1;
+  }
   const r2 = r * r;
   for (let n = 0; n < nn; n++) {
     const x = X[3 * n],
@@ -720,7 +791,7 @@ function near(X: Float64Array, nn: number, from: number[], r: number): Uint8Arra
     const i = Math.floor((x - o[0]) / cell),
       j = Math.floor((y - o[1]) / cell),
       k = Math.floor((z - o[2]) / cell);
-    if (i < 0 || j < 0 || k < 0 || i >= dx || j >= dy || k >= dz) continue;
+    if (i < 0 || j < 0 || k < 0 || i >= dx || j >= dy || k >= dz || !close[i + dx * (j + dy * k)]) continue;
     search: for (let c = Math.max(k - 1, 0); c <= Math.min(k + 1, dz - 1); c++)
       for (let b = Math.max(j - 1, 0); b <= Math.min(j + 1, dy - 1); b++)
         for (let a = Math.max(i - 1, 0); a <= Math.min(i + 1, dx - 1); a++) {
