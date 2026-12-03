@@ -579,10 +579,22 @@ fn fit_patch(at: [f64; 3], patch: &[u32], mid: &[[f64; 10]]) -> Option<Fit> {
     if patch.len() < 6 {
         return None;
     }
+    // the farthest middle's distance: the squares find the farthest few, and of those the largest hypot is the
+    // largest of all (a square is within a few parts in 10¹⁶ of its hypot's square), a hypot being slow
+    let mut far: f64 = 0.0;
+    for &k in patch {
+        let m = &mid[k as usize];
+        let (x, y, z) = (m[0] - at[0], m[1] - at[1], m[2] - at[2]);
+        far = far.max(x * x + y * y + z * z);
+    }
+    let cut = far * (1.0 - 1e-9);
     let mut scale: f64 = 0.0;
     for &k in patch {
         let m = &mid[k as usize];
-        scale = scale.max((m[0] - at[0]).hypot(m[1] - at[1]).hypot(m[2] - at[2]));
+        let (x, y, z) = (m[0] - at[0], m[1] - at[1], m[2] - at[2]);
+        if x * x + y * y + z * z >= cut {
+            scale = scale.max(x.hypot(y).hypot(z));
+        }
     }
     if !(scale > 0.0) {
         return None;
@@ -592,22 +604,7 @@ fn fit_patch(at: [f64; 3], patch: &[u32], mid: &[[f64; 10]]) -> Option<Fit> {
         if patch.len() < if nb == 10 { 14 } else { 6 } {
             continue;
         }
-        let mut a = [[0.0; 10]; 10];
-        let mut r = [[0.0; 6]; 10];
-        for &k in patch {
-            let m = &mid[k as usize];
-            let b = basis([(m[0] - at[0]) / scale, (m[1] - at[1]) / scale, (m[2] - at[2]) / scale]);
-            let w = m[9];
-            for i in 0..nb {
-                let wb = w * b[i];
-                for j in 0..=i {
-                    a[i][j] += wb * b[j];
-                }
-                for c in 0..6 {
-                    r[i][c] += wb * m[3 + c];
-                }
-            }
-        }
+        let (mut a, mut r) = if nb == 10 { moments::<10>(at, scale, patch, mid) } else { moments::<4>(at, scale, patch, mid) };
         if let Some(c) = cholesky_solve(&mut a, &mut r, nb) {
             let mut f = Fit { scale, c: [[0.0; 6]; 10] };
             f.c[..nb].copy_from_slice(&c[..nb]);
@@ -615,6 +612,29 @@ fn fit_patch(at: [f64; 3], patch: &[u32], mid: &[[f64; 10]]) -> Option<Fit> {
         }
     }
     None
+}
+
+/// A fit's normal equations over the first NB terms of the basis (the lower triangle) and its right-hand sides, each
+/// middle weighted by its element's volume: NB fixed, so the sums unroll.
+#[inline(never)]
+fn moments<const NB: usize>(at: [f64; 3], scale: f64, patch: &[u32], mid: &[[f64; 10]]) -> ([[f64; 10]; 10], [[f64; 6]; 10]) {
+    let mut a = [[0.0; 10]; 10];
+    let mut r = [[0.0; 6]; 10];
+    for &k in patch {
+        let m = &mid[k as usize];
+        let b = basis([(m[0] - at[0]) / scale, (m[1] - at[1]) / scale, (m[2] - at[2]) / scale]);
+        let w = m[9];
+        for i in 0..NB {
+            let wb = w * b[i];
+            for j in 0..=i {
+                a[i][j] += wb * b[j];
+            }
+            for c in 0..6 {
+                r[i][c] += wb * m[3 + c];
+            }
+        }
+    }
+    (a, r)
 }
 
 /// Solves the symmetric system held in a's lower triangle (n × n) for the six right-hand sides in r, by Cholesky:

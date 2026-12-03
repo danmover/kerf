@@ -6,6 +6,10 @@
 use super::par;
 use crate::pool::Out;
 
+/// Entries a matrix with fewer rows than two blocks needs to be shared by its entries in a product with a vector (a
+/// coarse level's few long rows): fewer, and handing them out costs more than it saves.
+const SHARE_ENTRIES: usize = 1 << 18;
+
 /// A product's rows in the making: a dense row, which of its entries are this row's, and the rows so far.
 struct Rows {
     acc: Vec<f64>,
@@ -27,17 +31,45 @@ pub struct Csr {
 }
 
 impl Csr {
+    /// y = self · x, on the threads: by rows, or where the rows are few but long (a coarse level's), by entries. Each
+    /// row is summed in order on one thread, so the same on any number of them.
     pub fn matvec(&self, x: &[f64], y: &mut [f64]) {
-        par::chunks(&mut y[..self.rows], &|a, c| {
-            for (i, yi) in c.iter_mut().enumerate() {
-                let r = a + i;
-                let mut s = 0.0;
-                for k in self.ptr[r] as usize..self.ptr[r + 1] as usize {
-                    s += self.val[k] * x[self.col[k] as usize];
-                }
-                *yi = s;
+        let y = &mut y[..self.rows];
+        let pieces = par::pieces().min(self.rows);
+        if self.rows < 2 * par::BLOCK && self.val.len() >= SHARE_ENTRIES && pieces > 1 {
+            let yo = Out(y.as_mut_ptr());
+            par::each_piece(pieces, &|t| {
+                par::blocks(self.cut(t, pieces), self.cut(t + 1, pieces), 256, &mut |a, e| {
+                    // SAFETY: rows a..e are this piece's own, and inside y
+                    let c = unsafe { std::slice::from_raw_parts_mut(yo.at().add(a), e - a) };
+                    self.rows_times(x, a, c);
+                });
+            });
+            return;
+        }
+        par::chunks(y, &|a, c| self.rows_times(x, a, c));
+    }
+
+    /// Rows a.. of self · x, to y (a slice as long as the rows).
+    fn rows_times(&self, x: &[f64], a: usize, y: &mut [f64]) {
+        for (i, yi) in y.iter_mut().enumerate() {
+            let r = a + i;
+            let mut s = 0.0;
+            for k in self.ptr[r] as usize..self.ptr[r + 1] as usize {
+                s += self.val[k] * x[self.col[k] as usize];
             }
-        });
+            *yi = s;
+        }
+    }
+
+    /// Where piece t of `pieces` starts (piece `pieces`: the end), the rows cut so each piece holds about as many
+    /// entries.
+    fn cut(&self, t: usize, pieces: usize) -> usize {
+        if t >= pieces {
+            return self.rows;
+        }
+        let at = (self.val.len() as u64 * t as u64 / pieces as u64) as u32;
+        self.ptr[..self.rows].partition_point(|&q| q < at)
     }
 
     pub fn diag(&self) -> Vec<f64> {
@@ -105,60 +137,90 @@ impl Csr {
         Csr { rows: cols, cols: rows, ptr, col, val }
     }
 
-    /// self · b (Gustavson: each row summed in a dense row, its columns then sorted), rows split across the threads.
+    /// self · b (Gustavson: each row summed in a dense row, its columns then sorted), its rows split across the threads
+    /// by their entries where the work is worth sharing. Each piece makes room for its rows once, from its first block's,
+    /// rather than as they come (a browser's threads share one heap and wait on one another for it), and the pieces
+    /// are then copied to their places on the threads.
     pub fn matmul(&self, b: &Csr) -> Csr {
-        let pieces = if self.rows >= 2048 { par::pieces() } else { 1 };
+        let rows = self.rows;
+        // the work: about self's entries times b's a row
+        let work = self.val.len() as f64 * (b.val.len() as f64 / b.rows.max(1) as f64);
+        let pieces = if work >= 2e5 { par::pieces().min(rows.max(1)) } else { 1 };
         let mut outs: Vec<(Vec<u32>, Vec<u32>, Vec<f64>)> = vec![(Vec::new(), Vec::new(), Vec::new()); pieces];
-        let oo = Out(outs.as_mut_ptr());
-        let work = |p: usize| {
-            let (r0, r1) = (self.rows * p / pieces, self.rows * (p + 1) / pieces);
-            let mut s = Rows { acc: vec![0.0; b.cols], mark: vec![u32::MAX; b.cols], cols: Vec::new(), len: Vec::with_capacity(r1 - r0), col: Vec::new(), val: Vec::new() };
-            // in blocks of rows, so a browser moves the work to its faster code early (see par::ranges)
-            let mut r = r0;
-            while r < r1 {
-                let e = (r + 256).min(r1);
-                self.product_rows(b, r, e, &mut s);
-                r = e;
-            }
-            // SAFETY: piece p writes only its own entry
-            unsafe { *oo.at().add(p) = (s.len, s.col, s.val) };
-        };
-        if pieces > 1 {
-            crate::pool::each(pieces, &work);
-        } else {
-            work(0);
+        {
+            let oo = Out(outs.as_mut_ptr());
+            par::each_piece(pieces, &|t| {
+                let (r0, r1) = (self.cut(t, pieces), self.cut(t + 1, pieces));
+                let mut s = Rows { acc: vec![0.0; b.cols], mark: vec![u32::MAX; b.cols], cols: Vec::new(), len: Vec::with_capacity(r1 - r0), col: Vec::new(), val: Vec::new() };
+                // in blocks of rows, so a browser moves the work to its faster code early (see par::ranges)
+                let mut r = r0;
+                while r < r1 {
+                    let e = (r + 256).min(r1);
+                    self.product_rows(b, r, e, &mut s);
+                    if r == r0 && e < r1 {
+                        let want = (s.col.len() as f64 / (e - r0) as f64 * (r1 - r0) as f64 * 1.25) as usize + 1024;
+                        s.col.reserve(want.saturating_sub(s.col.len()));
+                        s.val.reserve(want.saturating_sub(s.val.len()));
+                    }
+                    r = e;
+                }
+                // SAFETY: piece t writes only its own entry
+                unsafe { *oo.at().add(t) = (s.len, s.col, s.val) };
+            });
         }
-        let mut m = Csr { rows: self.rows, cols: b.cols, ptr: vec![0; self.rows + 1], col: Vec::new(), val: Vec::new() };
-        let total: usize = outs.iter().map(|o| o.1.len()).sum();
-        m.col.reserve(total);
-        m.val.reserve(total);
+        let mut ptr = vec![0u32; rows + 1];
+        let mut start = vec![0usize; pieces + 1];
         let mut r = 0;
-        for (len, col, val) in outs {
-            for l in len {
-                m.ptr[r + 1] = m.ptr[r] + l;
+        for (t, (len, col, _)) in outs.iter().enumerate() {
+            for &l in len {
+                ptr[r + 1] = ptr[r] + l;
                 r += 1;
             }
-            m.col.extend(col);
-            m.val.extend(val);
+            start[t + 1] = start[t] + col.len();
         }
-        m
+        let nnz = start[pieces];
+        let (mut col, mut val): (Vec<u32>, Vec<f64>) = (Vec::with_capacity(nnz), Vec::with_capacity(nnz));
+        {
+            let (co, vo, outs, start) = (Out(col.as_mut_ptr()), Out(val.as_mut_ptr()), &outs, &start);
+            par::each_piece(pieces, &|t| {
+                let (c, v) = (&outs[t].1, &outs[t].2);
+                // SAFETY: piece t's places are start[t]..start[t + 1], inside the room made
+                unsafe {
+                    std::ptr::copy_nonoverlapping(c.as_ptr(), co.at().add(start[t]), c.len());
+                    std::ptr::copy_nonoverlapping(v.as_ptr(), vo.at().add(start[t]), v.len());
+                }
+            });
+        }
+        // SAFETY: the pieces' places cover 0..nnz
+        unsafe {
+            col.set_len(nnz);
+            val.set_len(nnz);
+        }
+        Csr { rows, cols: b.cols, ptr, col, val }
     }
 
     /// Rows r0..r1 of self · b, onto the ends of s's lists.
     #[inline(never)]
     fn product_rows(&self, b: &Csr, r0: usize, r1: usize, s: &mut Rows) {
+        assert!(s.acc.len() >= b.cols && s.mark.len() >= b.cols);
         for r in r0..r1 {
             s.cols.clear();
-            for k in self.ptr[r] as usize..self.ptr[r + 1] as usize {
-                let (j, a) = (self.col[k] as usize, self.val[k]);
-                for q in b.ptr[j] as usize..b.ptr[j + 1] as usize {
-                    let c = b.col[q];
-                    if s.mark[c as usize] != r as u32 {
-                        s.mark[c as usize] = r as u32;
-                        s.acc[c as usize] = 0.0;
-                        s.cols.push(c);
+            let tag = r as u32;
+            let (k0, k1) = (self.ptr[r] as usize, self.ptr[r + 1] as usize);
+            for (&j, &a) in self.col[k0..k1].iter().zip(&self.val[k0..k1]) {
+                let (q0, q1) = (b.ptr[j as usize] as usize, b.ptr[j as usize + 1] as usize);
+                for (&c, &v) in b.col[q0..q1].iter().zip(&b.val[q0..q1]) {
+                    // SAFETY: b's columns are under b.cols, and acc and mark are at least that long
+                    unsafe {
+                        let m = s.mark.get_unchecked_mut(c as usize);
+                        let acc = s.acc.get_unchecked_mut(c as usize);
+                        if *m != tag {
+                            *m = tag;
+                            *acc = 0.0;
+                            s.cols.push(c);
+                        }
+                        *acc += a * v;
                     }
-                    s.acc[c as usize] += a * b.val[q];
                 }
             }
             s.cols.sort_unstable();
