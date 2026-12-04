@@ -3,7 +3,7 @@
 
 use super::joined::{Joined, OPEN, SLIP, STICK, STICK_TOL};
 use super::study::Model;
-use super::tests::{box_model, faces_where};
+use super::tests::{box_model, cylinder, faces_where, ring, surface_model};
 use super::tet10::Tet10;
 
 /// Holds the unknowns marked, solves from x0 and gives the movements (as state() does).
@@ -356,4 +356,27 @@ fn loose_blocks_are_held_where_they_touch() {
             assert!((fn_ + p * 100.0).abs() < 1e-6 * p * 100.0, "the three carry {fn_}");
         }
     }
+}
+
+#[test]
+fn pin_in_its_hole_touches_all_round() {
+    // a round pin in a tube's hole, each meshed alone (its own spacing) on the round face its 48 sides stand for: their
+    // elements' faces are flat, chords of it, so where they meet the two stand off or into each other by up to how
+    // far each one's chords stand off the round face (0.16 mm, as the mortar reads it, before they were taken so); a
+    // face bulging out in one hollow is taken as touching within that, so the pin touches all round as drawn (where a
+    // ball on a flat, both bulging or one flat, touches only at a point)
+    let (e, nu) = (210000.0, 0.3);
+    let pin = surface_model(&cylinder(5.0, 0.0, 20.0, 48), 1.6, e, nu);
+    let tube = surface_model(&ring(5.0, 10.0, 0.0, 20.0, 48), 2.1, e, nu);
+    let ts = [&pin.t, &tube.t];
+    let mut j = Joined::new(&ts, &[pin.h, tube.h]);
+    let nc = j.contacts(&ts, &[(0, 1, 0.3, true)], 1e-9);
+    // the pin's round face (finer: its nodes are the contact's), each node facing out from the axis
+    let round = j.contact.iter().filter(|c| c.n[2].abs() < 0.5).count();
+    let all = j.contact.iter().filter(|c| c.n[2].abs() < 0.5 && c.g0 == 0.0).count();
+    let worst = j.contact.iter().map(|c| c.g0).fold(0.0f64, f64::max);
+    println!("pin in its hole: {nc} contact nodes, {round} on the round face, {all} of them touching as drawn (widest gap {worst:.1e} mm)");
+    assert!(round > 200, "{round} contact nodes on the round face");
+    assert_eq!(all, round, "every node round the pin touches as drawn");
+    assert!(j.contact_states().iter().all(|&s| s == STICK), "touching with friction: all stuck to begin with");
 }

@@ -853,6 +853,52 @@ struct Mortar {
 }
 
 /// Each boundary face's three neighbours across its corner edges (ab, bc, ca; MAX: none).
+/// How far each boundary face of a part stands off the smooth face it is laid on: more than nothing where that bulges
+/// out of the part (a pin's side), less where it is hollow (its hole's). The elements' sides are straight and their
+/// corners on the smooth face, so on a round face each face is a chord of it; the smooth face's normal at each corner
+/// (its faces' there, by their areas, but those turned 30° or more from this one: across a sharp edge) leans out from
+/// the face's middle where it bulges and in where it is hollow, and a sixth of how far, summed over the corners (each
+/// lean times the corner's way from the middle), is how far a ball's face stands off it at its middle (ρ²/2R); nothing
+/// on a flat face.
+fn face_bows(t: &Tet10) -> Vec<f64> {
+    let (cnt, list) = own_faces(t);
+    let geo: Vec<(V, f64, V)> = t
+        .faces
+        .iter()
+        .map(|q| {
+            let (p0, p1, p2) = (t.x[q[0] as usize], t.x[q[1] as usize], t.x[q[2] as usize]);
+            let nf = cross(sub(p1, p0), sub(p2, p0));
+            let l = dot(nf, nf).sqrt();
+            let n = if l > 0.0 { nf.map(|x| x / l) } else { [0.0; 3] };
+            (n, 0.5 * l, [0, 1, 2].map(|k| (p0[k] + p1[k] + p2[k]) / 3.0))
+        })
+        .collect();
+    t.faces
+        .iter()
+        .enumerate()
+        .map(|(f, q)| {
+            let (nf, _, cf) = geo[f];
+            let mut s = 0.0;
+            for &v in &q[..3] {
+                let mut nv = [0.0; 3];
+                for &g in &list[cnt[v as usize] as usize..cnt[v as usize + 1] as usize] {
+                    let (ng, ag, _) = geo[g as usize];
+                    if dot(ng, nf) >= 0.866 {
+                        for k in 0..3 {
+                            nv[k] += ag * ng[k];
+                        }
+                    }
+                }
+                let l = dot(nv, nv).sqrt();
+                if l > 0.0 {
+                    s += dot(sub(nv.map(|x| x / l), nf), sub(t.x[v as usize], cf));
+                }
+            }
+            s / 6.0
+        })
+        .collect()
+}
+
 fn face_neighbours(t: &Tet10) -> Vec<[u32; 3]> {
     let mut by: FxMap<(u32, u32), Vec<u32>> = FxMap::default();
     for (f, q) in t.faces.iter().enumerate() {
@@ -1898,9 +1944,10 @@ impl Joined {
     /// Makes the pairs of parts given (by their places, either way round: a, b, their friction (∞: never sliding) and
     /// whether they may lift off) touch in contact rather than glued: each node of the part that follows where it lies
     /// on the other's face a Contact, with its normal, its share of the area, how it meets the other and its gap
-    /// there (taken as nothing where the two are drawn touching: within `adjust`, mm, or how far the faces there bow,
-    /// or overlapping; and where they may not lift off). Each starts pressed (stuck where it has friction, else
-    /// sliding) where its gap is nothing, else apart; hold() after. Returns how many nodes.
+    /// there (taken as nothing where the two are drawn touching: within `adjust`, mm, or, a round face in a hollow
+    /// one, how far their flat faces stand off them, or overlapping; and where they may not lift off). Each starts
+    /// pressed (stuck where it has friction, else sliding) where its gap is nothing, else apart; hold() after. Returns
+    /// how many nodes.
     pub fn contacts(&mut self, parts: &[&Tet10], pairs: &[(u32, u32, f64, bool)], adjust: f64) -> usize {
         if self.mortar.is_none() {
             self.mortar = Some(mortar(parts, &self.first, &self.h, &self.touches));
@@ -1913,18 +1960,10 @@ impl Joined {
             parts[k].x[g as usize - first[k]]
         };
         let pair = |a: u32, b: u32| pairs.iter().find(|p| (p.0 == a && p.1 == b) || (p.0 == b && p.1 == a));
-        // how far a face bows (its middle nodes off its edges' middles): nothing on a flat face
-        let bow = |p: &Tet10, f: &[u32; 6]| {
-            (0..3)
-                .map(|e| {
-                    let (a, b, m) = (p.x[f[e] as usize], p.x[f[(e + 1) % 3] as usize], p.x[f[3 + e] as usize]);
-                    let d = [0, 1, 2].map(|k| m[k] - 0.5 * (a[k] + b[k]));
-                    dot(d, d).sqrt()
-                })
-                .fold(0.0, f64::max)
-        };
-        // each part's boundary nodes' own faces (made when first wanted)
+        // each part's boundary nodes' own faces, and how far each face stands off the round face it is laid on (made
+        // when first wanted)
         let mut own: Vec<Option<(Vec<u32>, Vec<u32>)>> = vec![None; parts.len()];
+        let mut bows: Vec<Option<Vec<f64>>> = vec![None; parts.len()];
         let mut contact = Vec::new();
         for (ti, t) in self.touches.iter().enumerate() {
             let b = part_of(t.node);
@@ -1983,15 +2022,20 @@ impl Joined {
                 _ => xv,
             };
             let g = dot(n, sub(xm, xs));
-            // Drawn touching: a gap within `adjust`, or within how far the faces here bow (each part is meshed alone,
-            // so on curved faces drawn touching their surfaces stand off or into each other by about that much), and
-            // any overlap (no press fit: the parts drawn into each other touch, as the voxels take them); and where they
-            // may not lift off, the gap is held as it is drawn (as glue holds it)
+            // Drawn touching: a gap within `adjust`, and any overlap (no press fit: the parts drawn into each other
+            // touch, as the voxels take them); and where a round face bulging out sits in one hollow (a pin in its hole,
+            // a ball in its seat), a gap within how far the two stand off the round faces they are laid on (face_bows:
+            // each part is meshed alone, its flat faces chords of the round face, so there they stand off or into each
+            // other by up to that, and the mortar reads a middle node's gap off by twice as much), by the node's own
+            // way to the other's face as well as the mortar's. Where both bulge, or one is flat, the gap is the shapes'
+            // own: a ball on a flat or on a ball touches at a point, as Hertz has it. Where they may not lift off, the
+            // gap is held as it is drawn (as glue holds it).
             let (cnt, list) = own[b].get_or_insert_with(|| own_faces(tb));
-            let mine = list[cnt[v] as usize..cnt[v + 1] as usize].iter().map(|&g| bow(tb, &tb.faces[g as usize])).fold(0.0, f64::max);
-            let ta = parts[t.part as usize];
-            let tol = adjust + mine + bow(ta, &ta.faces[t.index as usize]);
-            let g0 = if g <= tol || !lift { 0.0 } else { g };
+            let mb = bows[b].get_or_insert_with(|| face_bows(tb));
+            let mine = list[cnt[v] as usize..cnt[v + 1] as usize].iter().map(|&g| mb[g as usize]).fold(0.0, |w: f64, x| if x.abs() > w.abs() { x } else { w });
+            let theirs = bows[t.part as usize].get_or_insert_with(|| face_bows(parts[t.part as usize]))[t.index as usize];
+            let tol = adjust + if mine * theirs < 0.0 { mine.abs() + theirs.abs() } else { 0.0 };
+            let g0 = if g.min(t.gap) <= tol || !lift { 0.0 } else { g };
             contact.push(Contact { node: t.node, part: t.part, touch: ti as u32, n, d, g0, w, ends, mortar, mu, lift });
         }
         self.cstate = contact.iter().map(|c| if c.g0 <= 0.0 || !c.lift { if c.mu > 0.0 { STICK } else { SLIP } } else { OPEN }).collect();
@@ -2302,7 +2346,8 @@ impl Joined {
     /// pulling), the force along the face on it (3), its gap (mm), and how far it has slid on the other (3, mm). The
     /// forces are those the node's own part does not balance (K·u less the loads there), taken to the mortar basis (a
     /// middle node's 1 − 2α of its own, a corner's with α of its edges' middle nodes'): pressure times the node's
-    /// share of the area where the press is even, corners and middle nodes alike.
+    /// share of the area where the press is even, corners and middle nodes alike. Nothing the ways a support holds a
+    /// node (that is the support's).
     pub fn contact_read(&self, parts: &[&Tet10], u: &[f64], b: &[f64]) -> Vec<f64> {
         let nc = self.contact.len();
         let mut out = vec![0.0; 8 * nc];
@@ -2321,8 +2366,10 @@ impl Joined {
         }
         let mut ft = vec![[0.0; 3]; nc];
         for (ci, c) in self.contact.iter().enumerate() {
+            // (a way a support holds the node: what it carries that way is the support's, not the contact's; on a
+            // plane of symmetry the contact carries nothing across it)
             let v = 3 * c.node as usize;
-            let r = [y[v] - f[v], y[v + 1] - f[v + 1], y[v + 2] - f[v + 2]];
+            let r = [0, 1, 2].map(|d| if self.supports.get(v + d).copied().unwrap_or(false) { 0.0 } else { y[v + d] - f[v + d] });
             let s = if c.ends.is_some() { 1.0 - 2.0 * ALPHA } else { 1.0 };
             for d in 0..3 {
                 ft[ci][d] += s * r[d];

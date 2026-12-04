@@ -187,3 +187,69 @@ export function domeMesh(R: number, t: number, top: number, nLat: number, nLon: 
     }
   return { positions: new Float32Array(P), indices: new Uint32Array(T) };
 }
+
+/**
+ * A quarter of a ball's lower half (x, y ≥ 0), radius R, its lowest point at the origin: its round face in nLat rings
+ * of nLon cells, the rings closer the nearer the bottom (the k-th at a polar angle of 90° × (k / nLat)^grade), with the
+ * sphere's own normals at their points (the smooth face the elements are laid on), and its three flat faces (x = 0,
+ * y = 0 and the top, z = R) fanned from their middles.
+ */
+export function quarterBall(R: number, nLat: number, nLon: number, grade: number): { mesh: TriMesh; normals: Float32Array } {
+  const P: number[] = [];
+  const N: number[] = [];
+  const T: number[] = [];
+  const add = (p: number[], n: number[]) => {
+    P.push(p[0], p[1], p[2]);
+    N.push(n[0], n[1], n[2]);
+    return P.length / 3 - 1;
+  };
+  /** a triangle turned to face `out` */
+  const tri = (a: number, b: number, c: number, out: number[]) => {
+    const u = [P[3 * b] - P[3 * a], P[3 * b + 1] - P[3 * a + 1], P[3 * b + 2] - P[3 * a + 2]];
+    const v = [P[3 * c] - P[3 * a], P[3 * c + 1] - P[3 * a + 1], P[3 * c + 2] - P[3 * a + 2]];
+    const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    if (n[0] * out[0] + n[1] * out[1] + n[2] * out[2] < 0) T.push(a, c, b);
+    else T.push(a, b, c);
+  };
+  // ring k (from the bottom), point i round (azimuth 0..90°): its place and the sphere's normal there (the edges on the
+  // flat faces on them exactly)
+  const at = (k: number, i: number) => {
+    const t = (Math.PI / 2) * (k / nLat) ** grade,
+      f = (Math.PI / 2) * (i / nLon);
+    const [cf, sf] = i === nLon ? [0, 1] : [Math.cos(f), Math.sin(f)];
+    const ct = k === nLat ? 0 : Math.cos(t);
+    const d = [Math.sin(t) * cf, Math.sin(t) * sf, -ct];
+    return { p: [R * d[0], R * d[1], R + R * d[2]], n: d };
+  };
+  const pole = add([0, 0, 0], [0, 0, -1]);
+  const ring: number[][] = [];
+  for (let k = 1; k <= nLat; k++)
+    ring.push(
+      Array.from({ length: nLon + 1 }, (_, i) => {
+        const q = at(k, i);
+        return add(q.p, q.n);
+      }),
+    );
+  const outOf = (...v: number[]) => [0, 1, 2].map((j) => v.reduce((s, a) => s + P[3 * a + j], 0) / v.length - (j === 2 ? R : 0));
+  for (let i = 0; i < nLon; i++) tri(pole, ring[0][i], ring[0][i + 1], outOf(pole, ring[0][i], ring[0][i + 1]));
+  for (let k = 0; k + 1 < nLat; k++)
+    for (let i = 0; i < nLon; i++) {
+      const [a, b, c, d] = [ring[k][i], ring[k][i + 1], ring[k + 1][i + 1], ring[k + 1][i]];
+      tri(a, b, c, outOf(a, b, c));
+      tri(a, c, d, outOf(a, c, d));
+    }
+  // the flat faces, with points of their own (their own normals): fans from their middles to the round face's edge
+  const fan = (pts: number[][], n: number[]) => {
+    const c = add([0, 0, R], n);
+    const ids = pts.map((p) => add(p, n));
+    for (let q = 0; q + 1 < ids.length; q++) tri(c, ids[q], ids[q + 1], n);
+  };
+  const arc = (i: number) => [[0, 0, 0], ...Array.from({ length: nLat }, (_, k) => at(k + 1, i).p)];
+  fan(arc(nLon), [-1, 0, 0]);
+  fan(arc(0), [0, -1, 0]);
+  fan(
+    Array.from({ length: nLon + 1 }, (_, i) => at(nLat, i).p),
+    [0, 0, 1],
+  );
+  return { mesh: { positions: new Float64Array(P), indices: new Uint32Array(T) }, normals: new Float32Array(N) };
+}

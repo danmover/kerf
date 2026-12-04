@@ -29,6 +29,13 @@
       "size": "150,801 elements",
       "seconds": 2.8
     },
+    "hertz": {
+      "values": [
+        1360.2591222564297
+      ],
+      "size": "157,151 elements",
+      "seconds": 10.3
+    },
     "euler-column": {
       "values": [
         10.799484231643413

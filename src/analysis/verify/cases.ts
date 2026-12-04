@@ -13,7 +13,7 @@ import { thermalMaterial } from "../thermalMaterials";
 import { RESOLUTION_TARGET, type RegionSpec } from "../spec";
 import { MechSystem } from "../../sim/mech/system";
 import { FRAME, type MechModel } from "../../sim/mech/model";
-import { alongPath, domeMesh, quarterEllipse, roofMesh, stripPlate, type Shape, type V2 } from "./shapes";
+import { alongPath, domeMesh, quarterBall, quarterEllipse, roofMesh, stripPlate, type Shape, type V2 } from "./shapes";
 
 export type VerifySolver = "stress" | "shells" | "contact" | "buckling" | "modes" | "heat" | "flow" | "airflow" | "motion";
 
@@ -293,11 +293,32 @@ export const CASES: VerifyCase[] = [
     title: "Hertz contact: a ball on a flat",
     solver: "contact",
     source: "Johnson, Contact Mechanics (1985), eq. 4.23",
-    setup: "A steel ball 20 mm across pressed on a steel block with 100 N. Read: the peak contact pressure.",
+    setup: "A steel ball 20 mm across pressed on a steel block with 100 N, without friction (a quarter of each, held by symmetry). Read: the peak contact pressure.",
     quantities: [{ name: "peak pressure", unit: "MPa", reference: hertzPeak(100, 10, 210000, 0.3) }],
     plan: 0.05,
     target: 0.03,
-    pending: { stage: "5.6", why: "surface-to-surface contact on the exact mesh. Today's one-cell contact layer is too coarse to give a pressure peak to compare." },
+    run: () => {
+      const ball = quarterBall(10, 40, 24, 2);
+      const r = solve({
+        parts: [
+          { id: "ball", name: "ball", mesh: ball.mesh, normals: ball.normals, material: 0 },
+          { id: "block", name: "block", mesh: gridBox([0, 0, -5], [10, 10, 0], [4, 4, 2]), material: 0 },
+        ],
+        supports: [
+          { region: sideOf("block", [0, 0, -1]) },
+          ...(["ball", "block"] as const).flatMap((p) => [
+            { region: sideOf(p, [-1, 0, 0]), dir: [1, 0, 0] as V3 },
+            { region: sideOf(p, [0, -1, 0]), dir: [0, 1, 0] as V3 },
+          ]),
+        ],
+        loads: [{ t: "force", region: sideOf("ball", [0, 0, 1]), f: [0, 0, -25] }],
+        touching: { pairs: [{ a: "ball", b: "block", mu: 0, lift: true }] },
+      });
+      const t = r.touching?.[0];
+      // (the peak from looks round it as fine as the contact needs: the study's elements are wider than where it presses)
+      if (!t?.peak.band || t.peak.band.singular) throw new Error("the ball's contact pressure did not settle in finer looks");
+      return { values: [t.peak.value], size: size(r) };
+    },
   },
   {
     id: "euler-column",

@@ -1174,7 +1174,7 @@ pub fn cylinder(r: f64, z0: f64, z1: f64, n: usize) -> Surface {
 }
 
 /// A surface meshed as a part, its triangles' corners each their own.
-fn surface_model(s: &Surface, h: f64, e: f64, nu: f64) -> super::study::Model {
+pub fn surface_model(s: &Surface, h: f64, e: f64, nu: f64) -> super::study::Model {
     let mut pts = Vec::new();
     let mut tris = Vec::new();
     for t in &s.t {

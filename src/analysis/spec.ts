@@ -409,8 +409,12 @@ export interface TouchResult {
   /** total force pressing the faces together, N, and the shear force along them, N */
   force: number;
   shear: number;
-  /** highest contact pressure, MPa, and where */
-  peak: { value: number; at: V3 };
+  /**
+   * highest contact pressure, MPa (over a face of the finer part), and where; band: as the stresses' (structural.ts
+   * Band), for a pair pressed only round its peak (a ball on a flat, a pin's end), from finer looks round it pressed
+   * with the same force (each round's peak, the last the one given)
+   */
+  peak: { value: number; at: V3; band?: { rel: number; rounds: number[]; singular?: boolean } };
   /** widest gap where they came apart and longest slide, mm */
   gap: number;
   slip: number;
