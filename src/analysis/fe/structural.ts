@@ -6,7 +6,7 @@
 import { CORNERS, constitutive, principal, principalPeak, vonMises, elementMatrices, elementMatricesFor, layeredConstitutive, type ElementMatrices } from "./element";
 import { infillStiffness, infillStrength, layerStiffness, type InfillPattern } from "../../mfg/infill";
 import { applyK, applyKAt, buildHierarchy, coarseningPlan, coreStress, dropHierarchy, feCoreFailed, feCoreNow, makeLevel, pcg, restiffen, withFeModels, withFine, type Hierarchy, type NodeSprings } from "./solver";
-import { runTet, tetCannot } from "./tetStructural";
+import { runJoined, runTet, tetCannot } from "./tetStructural";
 import { AXES, frictionStress, holdLoose, OPEN, OPEN_E, SLIP_G, STICK, touchLayer, touchResults, touchStates, type TouchLayer } from "./touching";
 import { boltLayout, boltStress, type BoltInfo, type BoltWant } from "./bolts";
 import { jacobiEigen } from "./dense";
@@ -590,6 +590,11 @@ export interface StructuralResult {
   beams?: BeamResult;
   /** the walls as shells, when the analysis used shell elements */
   shells?: ShellResult;
+  /**
+   * an assembly solved in quadratic tetrahedra, glued where its parts touch (or are drawn overlapping): each pair glued,
+   * the part that follows the other second, and the area of its faces glued (mm²)
+   */
+  glued?: { parts: [string, string]; area: number }[];
   /** a sine sweep or random shaking: the stresses and movement shown are its amplitude (sine) or 3σ (random) */
   vibration?: VibrationResult;
 }
@@ -780,8 +785,8 @@ export function runStructural(inp: StructuralInput, progress: Progress = () => u
 
 let tetMesh = false;
 /**
- * Solve a study of one part in quadratic tetrahedra on its own shape where they cover it (tetStructural.ts; it needs
- * the finite element core in Rust), or always in voxels (off, the default). The analysis workers turn it on.
+ * Solve a study in quadratic tetrahedra on the parts' own shapes where they cover it (tetStructural.ts; it needs the
+ * finite element core in Rust), or always in voxels (off, the default). The analysis workers turn it on.
  */
 export function useTetMesh(on: boolean) {
   tetMesh = on;
@@ -792,7 +797,7 @@ function tetStudy(inp: StructuralInput, progress: Progress): StructuralResult | 
   const core = tetMesh && !tetCannot(inp) ? feCoreNow() : null;
   if (!core) return null;
   try {
-    return runTet(inp, core, progress);
+    return inp.parts.length > 1 ? runJoined(inp, core, progress) : runTet(inp, core, progress);
   } catch (e) {
     // the voxels then say what is wrong with the set-up, in their own words; a core that stopped (out of its memory,
     // most likely) is no use for the rest of the run, so the TypeScript solves it, as it did before there was a core
@@ -883,7 +888,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   const diag = Math.hypot(...ext);
   const volume = meshes.reduce((s, m) => s + meshVolume(m), 0);
   if (inp.h !== undefined && !(Number.isFinite(inp.h) && inp.h >= MIN_ELEMENT_SIZE)) throw new FeaError(`resolution: the element size must be at least ${MIN_ELEMENT_SIZE} mm.`);
-  // one part on its own, as far as the tetrahedra go: on its own shape, to its exact faces
+  // in tetrahedra where they cover it: on the parts' own shapes, to their exact faces
   const tets = tetStudy(inp, progress);
   if (tets) return warnings.length ? { ...tets, warnings: [...warnings, ...tets.warnings] } : tets;
   const { cells: cellsN, raised } = sizeGrid(ext, volume, inp.target, inp.h);

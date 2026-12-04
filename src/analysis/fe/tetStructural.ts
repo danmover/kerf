@@ -1,14 +1,15 @@
 // A linear static strength study of one part in quadratic tetrahedra on the part's own shape (step 5.3 of Kerf v2):
 // the core in Rust meshes the part's surface (crates/kerf-fe tet: a lattice stuffed to the surface, the part's edges
 // and corners kept sharp), the supports and loads go on the mesh's boundary faces (which lie on the part's faces, so
-// a load on a face covers all of it), the core solves, and the results are sampled back onto the part's surface. The
-// voxel solve (structural.ts) still takes what this does not cover yet: several parts, printed parts, heat, natural
-// frequencies, buckling, contacts, bolts, pins, springs, fatigue, large deflection; tetCannot says which.
+// a load on a face covers all of it), the core solves, and the results are sampled back onto the part's surface. An
+// assembly's parts are each meshed so and solved as one, glued where they touch (runJoined, step 5.5). The voxel solve
+// (structural.ts) still takes what this does not cover yet: printed parts, heat, natural frequencies, buckling,
+// contacts, bolts, pins, springs, fatigue, large deflection; tetCannot says which.
 
 import { principalPeak, vonMises } from "./element";
 import { allowableStress } from "../materials";
 import { describeRegion, UNRELIABLE_RESIDUAL, type RegionSpec } from "../spec";
-import type { FeCore, TetModel } from "./core";
+import type { FeCore, JoinedTets, TetModel } from "./core";
 import { FeaError, shareTorque, turnOf, type Band, type Located, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
 import type { ResultVolume } from "./volume";
 import type { V3 } from "./voxel";
@@ -34,10 +35,9 @@ const G0 = 9.80665;
 /** Why the tetrahedral solve cannot take this study (null: it can). */
 export function tetCannot(inp: StructuralInput): string | null {
   if (inp.elements) return `${inp.elements} elements`;
-  if (inp.parts.length !== 1) return "more than one part";
-  const p = inp.parts[0];
-  if (p.print || inp.printed) return "a printed part";
-  if (p.beam || p.shell) return "a frame member or wall";
+  if (!inp.parts.length) return "no parts";
+  if (inp.printed || inp.parts.some((p) => p.print)) return "a printed part";
+  if (inp.parts.some((p) => p.beam || p.shell)) return "a frame member or wall";
   if (inp.thermal || inp.uniformTemp !== undefined) return "temperatures";
   if (inp.modes || inp.buckling || inp.shake || inp.random) return "natural frequencies or buckling";
   if (inp.drop) return "a drop";
@@ -414,6 +414,845 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   };
 }
 
+// ---------- several parts, glued where they touch ----------
+// An assembly's parts are each meshed on their own shape (at the assembly's lattice spacing; a part too thin for it,
+// finer) and solved as one in the core (JoinedTets): where a part's boundary lies on another's, its nodes follow the
+// other's face (glued, as the voxels glue parts that touch), and where parts are drawn overlapping (a screw's thread in
+// its tapped hole, an insert in its boss) through the overlap. The supports and loads go on the assembly's outside, as
+// with voxels: face() on the parts it names, extreme() on all of them, zones on any part's surface, never on faces where
+// two parts lie on each other. The peak's band comes from looks that take in every part round it, glued as in the study.
+
+/** Why the last runJoined left its study to the voxels ("" where it did not), for the tests and the panel. */
+export let joinedWhy = "";
+const none = (why: string): null => {
+  joinedWhy = why;
+  return null;
+};
+
+/**
+ * a part too thin or small for the assembly's lattice spacing (a screw, a pin) is meshed this much finer each time, up
+ * to THIN_TRIES spacings in all, while it comes to no more than THIN_SHARE of the assembly's elements at its spacing
+ */
+const THIN_STEP = 1.5;
+const THIN_TRIES = 5;
+const THIN_SHARE = 0.5;
+
+/** One part of an assembly as solved: its place in the input, its model and lattice spacing, where its nodes and boundary faces start over all the parts', its nodes and faces, and its material. */
+interface Piece {
+  k: number;
+  part: StructuralInput["parts"][number];
+  mat: StructuralInput["materials"][number];
+  allow: number;
+  hooke: Hooke;
+  m: TetModel;
+  h: number;
+  node0: number;
+  face0: number;
+  X: Float64Array;
+  F: Uint32Array;
+}
+
+/**
+ * An assembly's parts' meshes as regions are picked from them: each part's input part, lattice spacing, where its nodes
+ * and faces start over all of them, its nodes, faces and their geometry, and the faces to pass over (on another part);
+ * the study's parts (for the names, and how far out face() and extreme() go), and its size.
+ */
+interface Over {
+  parts: { part: StructuralInput["parts"][number]; h: number; node0: number; face0: number; X: Float64Array; F: Uint32Array; nf: number; g: ReturnType<typeof faceGeometry>; skip: Uint8Array | null }[];
+  all: StructuralInput["parts"];
+  diag: number;
+}
+
+/**
+ * The study of an assembly in quadratic tetrahedra, glued where its parts touch, or null where they do not do for it
+ * (as runTet), or where a part is held by no support, itself or through the parts it is glued to (the voxels say so).
+ */
+export function runJoined(inp: StructuralInput, core: FeCore, progress: Progress): StructuralResult | null {
+  joinedWhy = "";
+  if (!core.joins) return none("the core cannot join parts");
+  const t0 = now();
+  const lo: V3 = [Infinity, Infinity, Infinity],
+    hi: V3 = [-Infinity, -Infinity, -Infinity];
+  for (const part of inp.parts) {
+    const P = part.mesh.positions;
+    for (let i = 0; i < P.length; i += 3)
+      for (let a = 0; a < 3; a++) {
+        lo[a] = Math.min(lo[a], P[i + a]);
+        hi[a] = Math.max(hi[a], P[i + a]);
+      }
+  }
+  const diag = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+  const vols = inp.parts.map((p) => Math.abs(surfaceVolume(p.mesh.positions, p.mesh.indices)));
+  const vol = vols.reduce((s, v) => s + v, 0);
+  if (!vols.every((v) => v > 0) || !(diag > 0)) return none("a part has no volume");
+  // one lattice spacing for the whole assembly, from its volume (as for one part)
+  const h = inp.h !== undefined ? inp.h * LATTICE_PER_SIZE : Math.cbrt((12 * vol) / Math.min(inp.target * TETS_PER_TARGET, MAX_TETS));
+  if ((12 * vol) / h ** 3 > MAX_TETS) return none("too many elements");
+  const models: TetModel[] = [];
+  const hs: number[] = [];
+  try {
+    let tets = 0;
+    for (let k = 0; k < inp.parts.length; k++) {
+      progress(`Meshing the parts in tetrahedra (${k + 1} of ${inp.parts.length})`, 0.02 + (0.06 * k) / inp.parts.length);
+      const part = inp.parts[k];
+      const mat = inp.materials[part.material];
+      let got: TetModel | null = null;
+      let hk = h;
+      for (let tries = 0; tries < THIN_TRIES; tries++, hk /= THIN_STEP) {
+        const est = (12 * vols[k]) / hk ** 3;
+        if (tets + est > MAX_TETS || (tries > 0 && est > (THIN_SHARE * 12 * vol) / h ** 3)) break;
+        const m = core.tet(Float64Array.from(part.mesh.positions), Uint32Array.from(part.mesh.indices), null, FACE_ANGLE, hk, mat.E, mat.nu, part.normals ? Float64Array.from(part.normals) : null);
+        if (!m) continue;
+        // an open surface fills wrongly at any spacing; a mesh far off the surface's volume has missed a thin part
+        if (m.info.openEdges > 0) {
+          m.drop();
+          return none(`${part.name}'s surface is open`);
+        }
+        if (Math.abs(m.info.volume - m.info.surfaceVolume) > 0.02 * m.info.surfaceVolume) {
+          m.drop();
+          continue;
+        }
+        got = m;
+        break;
+      }
+      if (!got) return none(`${part.name} could not be meshed (down to ${(hk * THIN_STEP).toFixed(3)} mm)`);
+      models.push(got);
+      hs.push(hk);
+      tets += got.info.elements;
+    }
+    const j = core.join(models);
+    if (!j) return none("the core could not join the parts");
+    try {
+      return solveJoined(core, j, models, hs, inp, t0, h, lo, hi, diag, progress);
+    } finally {
+      j.drop();
+    }
+  } finally {
+    for (const m of models) m.drop();
+  }
+}
+
+function solveJoined(
+  core: FeCore,
+  j: JoinedTets,
+  models: TetModel[],
+  hs: number[],
+  inp: StructuralInput,
+  t0: number,
+  h: number,
+  lo: V3,
+  hi: V3,
+  diag: number,
+  progress: Progress,
+): StructuralResult | null {
+  const pieces: Piece[] = [];
+  let nn = 0;
+  let nf = 0;
+  models.forEach((m, k) => {
+    const part = inp.parts[k];
+    const mat = inp.materials[part.material];
+    const hooke = { E: mat.E, nu: mat.nu, G: mat.E / (2 * (1 + mat.nu)) };
+    pieces.push({ k, part, mat, allow: allowableStress(mat, inp.cycles).value, hooke, m, h: hs[k], node0: nn, face0: nf, X: m.nodes(), F: m.faces() });
+    nn += m.info.nodes;
+    nf += m.info.faces;
+  });
+  const buried = j.buried();
+  const over: Over = {
+    parts: pieces.map((p) => {
+      const nfp = p.m.info.faces;
+      return { part: p.part, h: p.h, node0: p.node0, face0: p.face0, X: p.X, F: p.F, nf: nfp, g: faceGeometry(p.X, p.F, nfp), skip: buried.subarray(p.face0, p.face0 + nfp) };
+    }),
+    all: inp.parts,
+    diag,
+  };
+  const { X, F } = overMesh(over, nn, nf);
+  const pos = (n: number): V3 => [X[3 * n], X[3 * n + 1], X[3 * n + 2]];
+  const pieceOf = (n: number) => pieces[pieceAt(pieces, n)];
+  const tMesh = now();
+  const { fArea } = faceGeometry(X, F, nf);
+  const select = (r: RegionSpec): Sel => selectOver(over, r);
+
+  // ---------- supports ----------
+  const held = new Uint8Array(3 * nn);
+  const uSet = new Float64Array(3 * nn);
+  let moved = false;
+  const subSupports: SubSupport[] = [];
+  const subLoads: SubLoad[] = [];
+  const supportSel = inp.supports.map((s, i) => {
+    const sel = select(s.region);
+    if (!sel.held.size) throw new FeaError(`Support ${i + 1} (${describeRegion(s.region)}) does not touch the parts' outside. Move the zone onto a part.`);
+    return sel;
+  });
+  const supportInfo: StructuralResult["supports"] = inp.supports.map((s, i) => {
+    const sel = supportSel[i];
+    let comps = [0, 1, 2];
+    let dir: V3 | undefined;
+    if (s.dir) {
+      const a = norm(s.dir);
+      const k = [0, 1, 2].reduce((b, c) => (Math.abs(a[c]) > Math.abs(a[b]) ? c : b), 0);
+      comps = [k];
+      dir = a;
+    }
+    const extra: Partial<StructuralResult["supports"][number]> = {};
+    if (s.move) {
+      const mv: V3 = s.dir ? [0, 0, 0] : [...s.move];
+      if (s.dir) mv[comps[0]] = Math.hypot(...s.move) * (Math.sign(s.move[comps[0]]) || 1);
+      for (const n of sel.held.keys()) for (const k of comps) uSet[3 * n + k] = mv[k];
+      extra.kind = "move";
+      extra.moved = mv;
+      moved = true;
+    }
+    subSupports.push({ region: s.region, comps, value: extra.moved ?? [0, 0, 0] });
+    let c: V3 = [0, 0, 0];
+    for (const n of sel.held.keys()) {
+      for (const k of comps) held[3 * n + k] = 1;
+      const p = pos(n);
+      c = [c[0] + p[0], c[1] + p[1], c[2] + p[2]];
+    }
+    const count = sel.held.size;
+    const list = [...sel.held];
+    const step = Math.max(1, Math.floor(list.length / 260));
+    const markers: number[] = [];
+    for (let q = 0; q < list.length; q += step) {
+      const [n, a] = list[q];
+      const l = Math.hypot(...a) || 1;
+      markers.push(...pos(n), a[0] / l, a[1] / l, a[2] / l);
+    }
+    return { region: describeRegion(s.region), dir, at: [c[0] / count, c[1] / count, c[2] / count] as V3, nodes: count, reaction: [0, 0, 0] as V3, markers: Float32Array.from(markers), ...extra };
+  });
+  // a part that no support holds, itself or through the parts it is glued to, would fly away: the voxels say so
+  const root = pieces.map((_, i) => i);
+  const find = (i: number): number => (root[i] === i ? i : (root[i] = find(root[i])));
+  for (const pr of j.pairs) root[find(pr.from)] = find(pr.to);
+  const heldSets = new Set<number>();
+  for (const sel of supportSel) for (const n of sel.held.keys()) heldSets.add(find(pieceOf(n).k));
+  const loose = pieces.find((p) => !heldSets.has(find(p.k)));
+  if (loose) return none(`${loose.part.name} is held by no support, itself or through the parts it is glued to`);
+
+  // ---------- loads ----------
+  const f = new Float64Array(3 * nn);
+  const loadNodes: number[] = [];
+  const loadInfo: StructuralResult["loads"] = [];
+  inp.loads.forEach((ld, i) => {
+    if (ld.t === "air") return;
+    const sel = select(ld.region);
+    if (!sel.nodes.length) throw new FeaError(`Load ${i + 1} (${ld.t} on ${describeRegion(ld.region)}) does not touch the parts' outside. Move the zone onto a part.`);
+    const tot = sel.w.reduce((s, v) => s + v, 0);
+    let R: V3 = [0, 0, 0];
+    let c: V3 = [0, 0, 0];
+    sel.nodes.forEach((n, s) => {
+      const p = pos(n);
+      c = [c[0] + p[0] * sel.w[s], c[1] + p[1] * sel.w[s], c[2] + p[2] * sel.w[s]];
+    });
+    for (const k of sel.faces) for (let q = 0; q < 6; q++) loadNodes.push(F[8 * k + q]);
+    c = [c[0] / tot, c[1] / tot, c[2] / tot];
+    if (ld.t === "force") subLoads.push({ region: ld.region, traction: [ld.f[0] / tot, ld.f[1] / tot, ld.f[2] / tot] });
+    else if (ld.t === "pressure") subLoads.push({ region: ld.region, p: ld.p });
+    if (ld.t === "force") {
+      sel.nodes.forEach((n, s) => {
+        const k = sel.w[s] / tot;
+        for (let d = 0; d < 3; d++) f[3 * n + d] += ld.f[d] * k;
+      });
+      R = [...ld.f] as V3;
+    } else if (ld.t === "pressure") {
+      sel.nodes.forEach((n, s) => {
+        for (let d = 0; d < 3; d++) {
+          const v = -ld.p * sel.av[3 * s + d];
+          f[3 * n + d] += v;
+          R[d] += v;
+        }
+      });
+    } else if (ld.t === "bearing") {
+      const b = bearing(ld, i, sel, pos, f);
+      subLoads.push({ region: ld.region, field: b.field });
+      loadInfo.push({ kind: "bearing", region: describeRegion(ld.region), at: c, vector: [...ld.f] as V3, magnitude: Math.hypot(...ld.f), area: b.area || sel.area, nodes: sel.nodes.length, axis: b.axis, pressure: b.pressure });
+      return;
+    } else {
+      const ax = norm(ld.axis);
+      const T: V3 = [ld.torque * ax[0], ld.torque * ax[1], ld.torque * ax[2]];
+      const pushes = shareTorque(sel.nodes.map(pos), sel.w, T);
+      if (!pushes) throw new FeaError(`Load ${i + 1}: the torque zone sits on its own axis, so it has no lever arm. Put the zone on a surface away from the axis (for example a bore or a flange).`);
+      const { c: tc, om } = turnOf(sel.nodes.map(pos), sel.w, T)!;
+      subLoads.push({ region: ld.region, field: (p) => [om[1] * (p[2] - tc[2]) - om[2] * (p[1] - tc[1]), om[2] * (p[0] - tc[0]) - om[0] * (p[2] - tc[2]), om[0] * (p[1] - tc[1]) - om[1] * (p[0] - tc[0])] });
+      sel.nodes.forEach((n, s) => {
+        for (let d = 0; d < 3; d++) {
+          f[3 * n + d] += pushes[s][d];
+          R[d] += pushes[s][d];
+        }
+      });
+    }
+    if (ld.t === "torque") loadInfo.push({ kind: ld.t, region: describeRegion(ld.region), at: ld.at ?? c, vector: R, magnitude: Math.abs(ld.torque), area: sel.area, nodes: sel.nodes.length, axis: norm(ld.torque < 0 ? [-ld.axis[0], -ld.axis[1], -ld.axis[2]] : ld.axis) });
+    else loadInfo.push({ kind: ld.t, region: describeRegion(ld.region), at: c, vector: R, magnitude: Math.hypot(...R), area: sel.area, nodes: sel.nodes.length });
+  });
+  // gravity: each part's body force from its own density (grams for the mass, as structural.ts gives it)
+  let mass = 0;
+  for (const p of pieces) mass += (p.m.info.volume / 1000) * p.mat.density;
+  let gravity: StructuralResult["gravity"] = null;
+  const accel = inp.accel && Math.hypot(...inp.accel) > 0 ? inp.accel : null;
+  if (accel) {
+    const cm: V3 = [0, 0, 0];
+    let mt = 0;
+    for (const p of pieces) {
+      const rho = p.mat.density * 1e-6;
+      const g: V3 = [rho * accel[0] * G0, rho * accel[1] * G0, rho * accel[2] * G0];
+      const b = bodyForce(p.X, p.m.elements(), p.m.info.elements, g, rho, f.subarray(3 * p.node0, 3 * (p.node0 + p.m.info.nodes)));
+      for (let d = 0; d < 3; d++) cm[d] += b.cm[d] * b.mt;
+      mt += b.mt;
+    }
+    gravity = { vector: [mt * accel[0] * G0, mt * accel[1] * G0, mt * accel[2] * G0], at: [cm[0] / mt, cm[1] / mt, cm[2] / mt] };
+  }
+  const applied = sum3(f, null);
+  // ---------- solve ----------
+  progress("Setting up the solve", 0.1);
+  j.hold(held);
+  const glue = j.held();
+  const tSetup = now();
+  const b = new Float64Array(3 * nn);
+  for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : f[i];
+  const tol = inp.tol ?? 1e-6;
+  const { u, stats } = j.solve(b, moved ? uSet : null, {
+    tol,
+    maxIter: 1000,
+    onIter: (it, rel) => progress("Solving", 0.15 + 0.75 * Math.min(1, Math.log(rel) / Math.log(tol)), { iter: it, residual: rel }),
+  });
+  const tSolve = now();
+  if (!(stats.residual <= UNRELIABLE_RESIDUAL)) return none(`the solve did not converge (${stats.residual.toExponential(1)})`);
+  const us = pieces.map((p) => u.subarray(3 * p.node0, 3 * (p.node0 + p.m.info.nodes)));
+  if (inp.large !== false && pieces.some((p, i) => p.m.turn(us[i]) > TURN_LOOK)) return none("a part turns more than a degree (the voxels check large deflection)");
+  // ---------- reactions ----------
+  // what holds each held unknown, less the loads on it, those on the nodes that follow it handed to it
+  const Ku = j.apply(u);
+  const fb = j.fold(f);
+  const reaction = sum3(Ku, held, fb);
+  inp.supports.forEach((_, si) => {
+    const R: V3 = [0, 0, 0];
+    for (const n of supportSel[si].held.keys()) for (let d = 0; d < 3; d++) if (held[3 * n + d]) R[d] += Ku[3 * n + d] - fb[3 * n + d];
+    supportInfo[si].reaction = R;
+  });
+  const own = supportSel.map((sel, si) => {
+    const R: V3 = [0, 0, 0];
+    for (const n of sel.held.keys()) for (const d of subSupports[si].comps) R[d] += Ku[3 * n + d] - fb[3 * n + d];
+    return Math.hypot(...R);
+  });
+  markNarrow(supportSel, own, supportInfo, X, F, nf, fArea, h);
+  const appliedMag = Math.hypot(...applied) || 1;
+  const equilibrium = Math.hypot(applied[0] + reaction[0], applied[1] + reaction[1], applied[2] + reaction[2]) / appliedMag;
+  // ---------- stresses, onto each part's surface, the probes and the inside ----------
+  progress("Stresses", 0.92);
+  const probeAt = inp.probes ?? [];
+  const grid = interiorGrid(lo, hi, h);
+  const nGrid = grid.n[0] * grid.n[1] * grid.n[2];
+  const gpts = new Float64Array(3 * nGrid);
+  gridPoints(gpts, 0, grid);
+  const bcOf: number[][] = pieces.map(() => []);
+  for (const s of supportSel)
+    for (const n of s.held.keys()) {
+      const p = pieceOf(n);
+      bcOf[p.k].push(n - p.node0);
+    }
+  for (const n of loadNodes) {
+    const p = pieceOf(n);
+    bcOf[p.k].push(n - p.node0);
+  }
+  const post = pieces.map((p, i) => {
+    const PF = p.part.mesh.positions;
+    const nv = PF.length / 3;
+    // the grid's points near the part (the core takes those within a couple of elements outside it too)
+    const gi = pointsNear(gpts, p.X, 2 * p.h);
+    const pts = new Float64Array(3 * (nv + probeAt.length + gi.length));
+    pts.set(PF);
+    probeAt.forEach((q, k) => pts.set(q, 3 * (nv + k)));
+    let o = 3 * (nv + probeAt.length);
+    for (const g of gi) {
+      pts[o++] = gpts[3 * g];
+      pts[o++] = gpts[3 * g + 1];
+      pts[o++] = gpts[3 * g + 2];
+    }
+    const from = Uint32Array.from(bcOf[i]);
+    const r = 2 * p.h;
+    return { nv, gi, after: p.m.after(us[i], from, r, from.length ? nearCell(p.X, from, r) : r, p.allow, p.hooke, pts) };
+  });
+  const vm = new Float32Array(nn);
+  const sfN = new Float32Array(nn);
+  const nearBC = new Uint8Array(nn);
+  let iS = -1,
+    iF = -1,
+    iA = -1,
+    iFA = -1;
+  post.forEach(({ after: a }, i) => {
+    const o = pieces[i].node0;
+    vm.set(a.vm, o);
+    sfN.set(a.sf, o);
+    nearBC.set(a.near, o);
+    if (iS < 0 || vm[o + a.top] > vm[iS]) iS = o + a.top;
+    if (iF < 0 || sfN[o + a.least] < sfN[iF]) iF = o + a.least;
+    if (a.topAway >= 0 && (iA < 0 || vm[o + a.topAway] > vm[iA])) iA = o + a.topAway;
+    if (a.leastAway >= 0 && (iFA < 0 || sfN[o + a.leastAway] < sfN[iFA])) iFA = o + a.leastAway;
+  });
+  let iE = 0,
+    strainPeak = 0,
+    iD = 0,
+    dMax = -1;
+  post.forEach(({ after: a }, i) => {
+    const p = pieces[i];
+    const s = largestStrain(a.size, a.big, (nodes) => p.m.stressRows(nodes), p.hooke);
+    if (i === 0 || Math.abs(s.strainPeak) > Math.abs(strainPeak)) {
+      strainPeak = s.strainPeak;
+      iE = p.node0 + s.iE;
+    }
+    const d = largestMove(us[i], a.moved, a.movedFirst, p.m.info.nodes);
+    if (d.dMax > dMax) {
+      dMax = d.dMax;
+      iD = p.node0 + d.iD;
+    }
+  });
+  // the hot spots on the assembly's outside, not where its parts lie on each other
+  const outside: number[] = [];
+  for (let k = 0; k < nf; k++) if (!buried[k]) for (let q = 0; q < 8; q++) outside.push(F[8 * k + q]);
+  const cand = hotCandidates(Uint32Array.from(outside), outside.length / 8, vm, 0.3 * vm[iS], nn);
+  const spots: number[] = [];
+  for (const n of cand) {
+    if (spots.length >= 3) break;
+    const p = pos(n);
+    if (spots.every((s) => dist(pos(s), p) > Math.max(6 * h, 0.12 * diag))) spots.push(n);
+  }
+  const safetyAt = (n: number) => {
+    const p = pieceOf(n);
+    return { value: sfN[n], at: pos(n), mode: "yield" as const, allowable: p.allow, material: p.mat.name };
+  };
+  const ranges: StructuralResult["ranges"] = { stress: [Infinity, -Infinity], disp: [0, 0], strain: [Infinity, -Infinity], safety: [Infinity, -Infinity] };
+  const parts: PartField[] = post.map(({ nv, after: a }, i) => {
+    const p = pieces[i];
+    const s = surfaceFields(a.samples, nv, p.allow, p.hooke);
+    for (const key of ["stress", "strain", "safety"] as const) ranges[key] = [Math.min(ranges[key][0], s.ranges[key][0]), Math.max(ranges[key][1], s.ranges[key][1])];
+    ranges.disp[1] = Math.max(ranges.disp[1], s.ranges.disp[1]);
+    const { id, name, normals, mesh } = p.part;
+    return { id, name, positions: Float32Array.from(mesh.positions), normals: normals ?? null, indices: mesh.indices, disp: s.disp, stress: s.stress, strain: s.strain, safety: s.safety };
+  });
+  ranges.stress[1] = Math.max(ranges.stress[1], vm[iS]);
+  ranges.disp[1] = Math.max(ranges.disp[1], dMax);
+  // each probe from the part it is in (or least outside of)
+  const probeOwner = probeAt.map((_, k) => {
+    let best = -1;
+    let flag = Infinity;
+    post.forEach(({ nv, after: a }, i) => {
+      const fl = a.samples[10 * (nv + k)];
+      if (fl > 0 && fl < flag) [best, flag] = [i, fl];
+    });
+    return best;
+  });
+  const probes: StructuralResult["probes"] = inp.probes?.map((_, k) => {
+    const i = probeOwner[k];
+    if (i < 0) return null;
+    const s = post[i].after.samples;
+    const o = 10 * (post[i].nv + k);
+    return { stress: Array.from(s.subarray(o + 4, o + 10)), disp: [s[o + 1], s[o + 2], s[o + 3]] as V3 };
+  });
+  // ---------- the bands: looks round the deciding peak and the probes, every part there in them ----------
+  progress("Checking the peak's accuracy", 0.95);
+  const tBands = now();
+  const bc: number[] = [];
+  for (const s of supportSel) for (const n of s.held.keys()) bc.push(n);
+  for (const n of loadNodes) bc.push(n);
+  const bcAt = new Float64Array(3 * bc.length);
+  bc.forEach((n, i) => bcAt.set(pos(n), 3 * i));
+  const look: JLook = { core, pieces, us, diag, bcAt, tol, supports: subSupports, loads: subLoads, accel, all: inp.parts };
+  const spot = nearBC[iF] ? iFA : iF;
+  const peak = spot >= 0 && inp.band !== false ? settleJoined(look, pos(spot), [vm[spot]], false, pieceOf(spot).h) : null;
+  probes?.forEach((pr, k) => {
+    if (!pr || inp.band === false) return;
+    const s = settleJoined(look, probeAt[k], pr.stress, true, pieces[probeOwner[k]].h);
+    if (s) probes[k] = { stress: s.last, disp: pr.disp, band: s.band };
+  });
+  const refined = (n: number) => (!peak || n !== spot ? null : { value: peak.band.singular ? vm[n] : peak.last[0], at: peak.at, band: peak.band });
+  const stressAt = (n: number): Located => refined(n) ?? { value: vm[n], at: pos(n) };
+  const safetyOf = (n: number) => {
+    const r = refined(n);
+    return r ? { ...safetyAt(n), value: Math.min(pieceOf(n).allow / r.value, 1e6), at: r.at, band: r.band } : safetyAt(n);
+  };
+  if (peak && !peak.band.singular) ranges.stress[1] = Math.max(ranges.stress[1], peak.last[0]);
+  // the movements' band: the energy error's share over all the parts
+  let dispBand: Band | undefined;
+  if (inp.band !== false) {
+    let error = 0,
+      energy = 0;
+    for (let i = 0; i < pieces.length && energy >= 0; i++) {
+      const e = pieces[i].m.energyError(us[i]);
+      if (!e) energy = -1;
+      else [error, energy] = [error + e.error, energy + e.energy];
+    }
+    if (energy > 0) dispBand = { rel: Math.max(DISP_FLOOR, DISP_SAFETY * (error / energy)), rounds: [dMax] };
+  }
+  const msBands = now() - tBands;
+  // the fields inside, each sample from the part it is in, or the one it is least outside of
+  const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...insideOver(post, pieces, probeAt.length, nGrid) };
+  const warnings: string[] = [];
+  if (stats.residual > tol * 10) warnings.push(`The solve stopped at a residual of ${stats.residual.toExponential(1)}, short of the ${tol.toExponential(0)} asked for: the answers are rough.`);
+  const missed = pieces.reduce((s, p) => s + p.m.info.missedCorners, 0);
+  if (missed > 0) warnings.push(`${missed} of the parts' corners could not be kept sharp in the mesh without flattening an element; stresses right at them are rough.`);
+  const tEnd = now();
+  progress("Done", 1);
+  const safetyNearBC = !!nearBC[iF];
+  const sum = (f: (p: Piece) => number) => pieces.reduce((s, p) => s + f(p), 0);
+  return {
+    label: inp.label,
+    ...(probes ? { probes } : {}),
+    interior,
+    mesh: {
+      h: h / LATTICE_PER_SIZE,
+      cell: [h, h, h],
+      grid: [0, 0, 0],
+      elements: sum((p) => p.m.info.elements),
+      nodes: nn,
+      dofs: countFree(held) - glue.tied,
+      levels: glue.levels || 1,
+      partial: 0,
+      tets: {
+        order: 2,
+        size: h,
+        smallest: Math.min(...pieces.map((p) => p.m.info.smallest)),
+        sharpCorners: sum((p) => p.m.info.sharpCorners),
+        missedCorners: missed,
+        edgeNodes: sum((p) => p.m.info.edgeNodes),
+      },
+    },
+    solve: {
+      iterations: stats.iterations,
+      residual: stats.residual,
+      converged: stats.converged,
+      history: stats.history,
+      ms: { mesh: tMesh - t0, setup: tSetup - tMesh, solve: tSolve - tSetup, post: tEnd - tSolve, total: tEnd - t0, ...(inp.band !== false ? { bands: msBands } : {}) },
+      core: true,
+      ...(j.threads > 1 ? { threads: j.threads } : {}),
+    },
+    maxDisp: { value: dMax, at: pos(iD), ...(dispBand ? { band: dispBand } : {}) },
+    maxStress: { ...stressAt(iS), nearBoundary: !!nearBC[iS], away: iA >= 0 ? stressAt(iA) : null },
+    maxStrain: { value: strainPeak, at: pos(iE) },
+    minSafety: { ...safetyOf(iF), nearBoundary: safetyNearBC, away: safetyNearBC && iFA >= 0 ? safetyOf(iFA) : null },
+    layer: null,
+    hotSpots: spots.map((n) => ({ at: pos(n), stress: vm[n], safety: sfN[n] })),
+    applied,
+    reaction,
+    equilibrium,
+    mass,
+    volume: sum((p) => p.m.info.volume),
+    loads: loadInfo,
+    supports: supportInfo,
+    gravity,
+    parts,
+    ranges,
+    warnings,
+    glued: j.pairs.map((pr) => ({ parts: [pieces[pr.to].part.name, pieces[pr.from].part.name] as [string, string], area: pr.area })),
+    materials: inp.materials.map((mm) => {
+      const a = allowableStress(mm, inp.cycles);
+      return { name: mm.name, E: mm.E, yield: mm.yield, allowable: a.value, basis: a.basis, layerFactor: mm.layerFactor, assumed: !!mm.assumed };
+    }),
+  };
+}
+
+/** Which of the parts (by where their nodes start) node n is in. */
+function pieceAt(pieces: { node0: number }[], n: number): number {
+  let a = 0,
+    b = pieces.length - 1;
+  while (a < b) {
+    const m = (a + b + 1) >> 1;
+    if (pieces[m].node0 <= n) a = m;
+    else b = m - 1;
+  }
+  return a;
+}
+
+/** All the parts' nodes in turn, and their boundary faces (8 numbers a face: its six nodes over all the parts', then its part's face and input triangle as they were). */
+function overMesh(o: Over, nn: number, nf: number): { X: Float64Array; F: Uint32Array } {
+  const X = new Float64Array(3 * nn);
+  const F = new Uint32Array(8 * nf);
+  for (const q of o.parts) {
+    X.set(q.X, 3 * q.node0);
+    for (let k = 0; k < q.nf; k++) {
+      const a = 8 * (q.face0 + k);
+      for (let i = 0; i < 6; i++) F[a + i] = q.F[8 * k + i] + q.node0;
+      F[a + 6] = q.F[8 * k + 6];
+      F[a + 7] = q.F[8 * k + 7];
+    }
+  }
+  return { X, F };
+}
+
+/**
+ * A region over an assembly's parts, as the voxels take it: face() over the parts it names (or the frame's members),
+ * reaching as far out as all of them; extreme() over all the parts; faces named by their triangles on the first part
+ * named; zones on any part. Each part's outside picked as one part's is (selectRegion), in the numbering over all.
+ */
+function selectOver(o: Over, r: RegionSpec): Sel {
+  let on = o.parts;
+  let P: ArrayLike<number> = [];
+  if (r.t === "face" || r.t === "tris") {
+    const byName = o.all.filter((p) => p.name === r.part);
+    const named = byName.length ? byName : o.all.filter((p) => p.group && p.group !== p.name && p.group === r.part);
+    if (!named.length) throw new FeaError(`${r.t === "face" ? `face(${r.part}, …)` : describeRegion(r)}: "${r.part}" is not one of the analysed parts (${o.all.map((p) => p.name).join(", ")}).`);
+    const set = new Set(r.t === "tris" ? named.slice(0, 1) : named);
+    on = on.filter((q) => set.has(q.part));
+    if (r.t === "face") P = positionsOf(named);
+  } else if (r.t === "extreme") P = positionsOf(o.all);
+  const sel: Sel = { faces: [], held: new Map(), nodes: [], w: [], av: [], area: 0 };
+  for (const q of on) {
+    const s = selectRegion({ part: q.part, P, h: q.h, pad: 0.25 * q.h + 1e-6 * o.diag, X: q.X, F: q.F, nf: q.nf, ...q.g, skip: q.skip ?? undefined }, r);
+    for (const k of s.faces) sel.faces.push(q.face0 + k);
+    for (const [n, a] of s.held) sel.held.set(q.node0 + n, a);
+    s.nodes.forEach((n, i) => {
+      sel.nodes.push(q.node0 + n);
+      sel.w.push(s.w[i]);
+      sel.av.push(s.av[3 * i], s.av[3 * i + 1], s.av[3 * i + 2]);
+    });
+    sel.area += s.area;
+  }
+  return sel;
+}
+
+/** The surface points of the parts, in one array. */
+function positionsOf(parts: StructuralInput["parts"]): Float64Array {
+  const out = new Float64Array(parts.reduce((s, p) => s + p.mesh.positions.length, 0));
+  let o = 0;
+  for (const p of parts) {
+    out.set(p.mesh.positions, o);
+    o += p.mesh.positions.length;
+  }
+  return out;
+}
+
+/** The points (3 numbers each) within the box of the nodes X widened by r each way, by their numbers. */
+function pointsNear(pts: Float64Array, X: Float64Array, r: number): Uint32Array {
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < X.length; i += 3)
+    for (let a = 0; a < 3; a++) {
+      lo[a] = Math.min(lo[a], X[i + a] - r);
+      hi[a] = Math.max(hi[a], X[i + a] + r);
+    }
+  const out: number[] = [];
+  for (let q = 0; q < pts.length / 3; q++) {
+    const x = pts[3 * q],
+      y = pts[3 * q + 1],
+      z = pts[3 * q + 2];
+    if (x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] && z >= lo[2] && z <= hi[2]) out.push(q);
+  }
+  return Uint32Array.from(out);
+}
+
+/** The fields inside an assembly at the grid's nGrid points: each from the part the point is in, or of those near it, the one it is least outside of (insideFields per part). */
+function insideOver(post: { nv: number; gi: Uint32Array; after: { samples: Float64Array } }[], pieces: Piece[], nProbes: number, nGrid: number) {
+  const disp = new Float32Array(3 * nGrid);
+  const stress = new Float32Array(nGrid);
+  const strain = new Float32Array(nGrid);
+  const util = new Float32Array(nGrid);
+  const flag = new Float64Array(nGrid).fill(Infinity);
+  post.forEach(({ nv, gi, after }, i) => {
+    const p = pieces[i];
+    const s = after.samples;
+    const at = 10 * (nv + nProbes);
+    for (let k = 0; k < gi.length; k++) {
+      const o = at + 10 * k;
+      const g = gi[k];
+      if (!(s[o] > 0) || s[o] >= flag[g]) continue;
+      flag[g] = s[o];
+      for (let c = 0; c < 3; c++) disp[3 * g + c] = s[o + 1 + c];
+      const v = vonMises(s, o + 4);
+      stress[g] = v;
+      strain[g] = strainOf(s, o + 4, p.hooke);
+      util[g] = p.allow > 0 ? v / p.allow : 0;
+    }
+  });
+  return { disp, stress, strain, util };
+}
+
+/** What the looks round a peak of an assembly need of the study (as Look, part by part). */
+interface JLook {
+  core: FeCore;
+  pieces: Piece[];
+  us: Float64Array[];
+  diag: number;
+  bcAt: Float64Array;
+  tol: number;
+  supports: SubSupport[];
+  loads: SubLoad[];
+  /** the acceleration the parts are under, in g, or none */
+  accel: V3 | null;
+  all: StructuralInput["parts"];
+}
+
+/** A part's region in a look (or the whole part in the study): which of the study's parts it is of, its model and its movements. */
+interface LookPart {
+  i: number;
+  m: TetModel;
+  u: Float64Array;
+}
+
+/** settle, in an assembly: each look takes in every part round the peak (h: the lattice spacing of the part the peak or probe is in). */
+function settleJoined(L: JLook, at: V3, first: number[], probe: boolean, h: number): { last: number[]; at: V3; band: Band } | null {
+  const vals = [first];
+  const of = (v: number[]) => (probe ? vonMises(v, 0) : v[0]);
+  let c = at;
+  let parents: LookPart[] = L.pieces.map((p, i) => ({ i, m: p.m, u: L.us[i] }));
+  const own: TetModel[] = [];
+  const near = probe ? null : new NearSet(L.bcAt, c, (LOOK_REACH + 2) * h, 2 * h);
+  try {
+    for (let k = 1; k <= LOOKS; k++) {
+      const r = lookJoined(L, parents, c, (LOOK_REACH * h) / 2 ** (k - 1), 2 ** k, h, probe ? at : null, near);
+      if (!r) break;
+      for (const q of r.parts) own.push(q.m);
+      vals.push(r.value);
+      if (!probe) c = r.at;
+      parents = r.parts;
+      const n = vals.length;
+      const rounds = vals.map(of);
+      if (n >= 3 && (Math.abs(rounds[n - 1] - rounds[n - 2]) < SETTLED * Math.abs(rounds[n - 1]) || (!probe && singular(rounds)))) break;
+    }
+  } finally {
+    for (const mm of own) mm.drop();
+  }
+  if (vals.length < 2) return null;
+  const last = vals[vals.length - 1];
+  const rounds = vals.map(of);
+  const stresses = probe ? { stresses: vals } : {};
+  if (!probe && singular(rounds)) return { last, at: c, band: { rel: Infinity, rounds, singular: true } };
+  return { last, at: c, band: { rel: bandOf(rounds), rounds, ...stresses } };
+}
+
+/**
+ * One look in an assembly (lookAt, part by part): each part's region within reach R of c meshed alone with its own
+ * lattice spacing over `scale`, those regions glued where they touch, their cut faces held where the parents' movements
+ * put them, and solved as one; the value at the probe from the part it is in, or the peak over all of them.
+ */
+function lookJoined(L: JLook, parents: LookPart[], c: V3, R: number, scale: number, h: number, probe: V3 | null, near: NearSet | null): { parts: LookPart[]; value: number[]; at: V3 } | null {
+  const lo: V3 = [c[0] - R, c[1] - R, c[2] - R];
+  const hi: V3 = [c[0] + R, c[1] + R, c[2] + R];
+  const subs: { par: LookPart; m: TetModel }[] = [];
+  let kept = false;
+  let j: JoinedTets | null = null;
+  try {
+    let elements = 0;
+    for (const par of parents) {
+      const p = L.pieces[par.i];
+      const sm = par.m.sub(lo, hi, p.h / scale, p.mat.E, p.mat.nu);
+      if (!sm) continue;
+      subs.push({ par, m: sm });
+      elements += sm.info.elements;
+    }
+    if (!subs.length || elements > LOOK_MAX) return null;
+    if (subs.length > 1) {
+      j = L.core.join(subs.map((s) => s.m));
+      if (!j) return null;
+    }
+    const skip = j ? j.buried() : null;
+    const over: Over = { parts: [], all: L.all, diag: L.diag };
+    let nn = 0,
+      nf = 0;
+    for (const s of subs) {
+      const X = s.m.nodes();
+      const F = s.m.faces();
+      const k = s.m.info.faces;
+      over.parts.push({ part: L.pieces[s.par.i].part, h: L.pieces[s.par.i].h / scale, node0: nn, face0: nf, X, F, nf: k, g: faceGeometry(X, F, k), skip: skip ? skip.subarray(nf, nf + k) : null });
+      nn += s.m.info.nodes;
+      nf += k;
+    }
+    const { X, F } = overMesh(over, nn, nf);
+    // the movements to start from: the parents' everywhere, and held at them on the cut faces
+    const x0 = new Float64Array(3 * nn);
+    const held = new Uint8Array(3 * nn);
+    for (let q = 0; q < subs.length; q++) {
+      const o = over.parts[q];
+      const xs = subs[q].par.m.dispAt(subs[q].par.u, o.X);
+      for (let k = 0; k < o.nf; k++) {
+        if (o.F[8 * k + 7] !== CUT) continue;
+        for (let e = 0; e < 6; e++) {
+          const n = o.F[8 * k + e];
+          if (!Number.isFinite(xs[3 * n]) || !Number.isFinite(xs[3 * n + 1]) || !Number.isFinite(xs[3 * n + 2])) return null;
+          held[3 * (o.node0 + n)] = held[3 * (o.node0 + n) + 1] = held[3 * (o.node0 + n) + 2] = 1;
+        }
+      }
+      for (let i = 0; i < xs.length; i++) x0[3 * o.node0 + i] = Number.isFinite(xs[i]) ? xs[i] : 0;
+    }
+    const bc: number[] = [];
+    for (const s of L.supports) {
+      const sel = selectOver(over, s.region);
+      for (const n of sel.held.keys()) {
+        bc.push(n);
+        for (const k of s.comps) {
+          held[3 * n + k] = 1;
+          x0[3 * n + k] = s.value[k];
+        }
+      }
+    }
+    const f = new Float64Array(3 * nn);
+    for (const ld of L.loads) {
+      const sel = selectOver(over, ld.region);
+      if (!sel.nodes.length) continue;
+      for (const k of sel.faces) for (let q = 0; q < 6; q++) bc.push(F[8 * k + q]);
+      sel.nodes.forEach((n, s) => {
+        const t = ld.field?.([X[3 * n], X[3 * n + 1], X[3 * n + 2]], [sel.av[3 * s], sel.av[3 * s + 1], sel.av[3 * s + 2]]);
+        for (let d = 0; d < 3; d++) f[3 * n + d] += t ? t[d] * sel.w[s] : ld.traction ? ld.traction[d] * sel.w[s] : -ld.p! * sel.av[3 * s + d];
+      });
+    }
+    if (L.accel)
+      subs.forEach((s, q) => {
+        const rho = L.pieces[s.par.i].mat.density * 1e-6;
+        const o = over.parts[q];
+        const g: V3 = [rho * L.accel![0] * G0, rho * L.accel![1] * G0, rho * L.accel![2] * G0];
+        bodyForce(o.X, s.m.elements(), s.m.info.elements, g, 1, f.subarray(3 * o.node0, 3 * (o.node0 + s.m.info.nodes)));
+      });
+    const b = new Float64Array(3 * nn);
+    for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : f[i];
+    let u: Float64Array;
+    if (j) {
+      j.hold(held);
+      const r = j.solve(b, x0, { tol: L.tol, maxIter: 1000 });
+      if (!(r.stats.residual <= UNRELIABLE_RESIDUAL)) return null;
+      u = r.u;
+    } else {
+      subs[0].m.hold(held);
+      const r = subs[0].m.solve(b, x0, { tol: L.tol, maxIter: 1000 });
+      if (!(r.stats.residual <= UNRELIABLE_RESIDUAL)) return null;
+      u = r.u;
+    }
+    const looked: LookPart[] = subs.map((s, q) => ({ i: s.par.i, m: s.m, u: u.subarray(3 * over.parts[q].node0, 3 * (over.parts[q].node0 + s.m.info.nodes)) }));
+    const bcOf: number[][] = subs.map(() => []);
+    for (const n of bc) {
+      const q = pieceAt(over.parts, n);
+      bcOf[q].push(n - over.parts[q].node0);
+    }
+    const rr = 2 * h;
+    let value: number[] | null = null;
+    let where: V3 = c;
+    let flag = Infinity;
+    for (let q = 0; q < subs.length; q++) {
+      const s = subs[q];
+      const p = L.pieces[s.par.i];
+      const o = over.parts[q];
+      const from = Uint32Array.from(bcOf[q]);
+      const after = s.m.after(looked[q].u, from, rr, from.length ? nearCell(o.X, from, rr) : rr, p.allow, p.hooke, probe ? Float64Array.from(probe) : new Float64Array(0));
+      if (probe) {
+        if (after.samples[0] > 0 && after.samples[0] < flag) {
+          flag = after.samples[0];
+          value = Array.from(after.samples.subarray(4, 10));
+          where = probe;
+        }
+      } else {
+        const n = innerPeak(o.X, after.vm, after.near, near, c, R / 2);
+        if (n >= 0 && (!value || after.vm[n] > value[0])) {
+          value = [after.vm[n]];
+          where = [o.X[3 * n], o.X[3 * n + 1], o.X[3 * n + 2]];
+        }
+      }
+    }
+    if (!value) return null;
+    kept = true;
+    return { parts: looked, value, at: where };
+  } finally {
+    j?.drop();
+    if (!kept) for (const s of subs) s.m.drop();
+  }
+}
+
 // The loops over every node, every surface vertex and every sample after the solve, each in a function of its own: a
 // browser moves a long loop to its fast code while it runs only within a small function (in one as long as solveOn
 // that takes much of the loop), and the numbers come out the same either way.
@@ -444,7 +1283,11 @@ function faceGeometry(X: Float64Array, F: Uint32Array, nf: number) {
   return { fArea, fNorm, fMid };
 }
 
-/** What a region is picked from: the part, its surface's points, the lattice's spacing, a pad for zones, and a mesh's nodes and boundary faces. */
+/**
+ * What a region is picked from: the part, the surface's points face() and extreme() go as far out as (the part's, or in
+ * an assembly all the parts' they are over), the lattice's spacing, a pad for zones, a mesh's nodes and boundary faces,
+ * and in an assembly the faces to pass over (those lying on another part, inside it).
+ */
 interface RegionCtx {
   part: StructuralInput["parts"][number];
   P: ArrayLike<number>;
@@ -456,6 +1299,7 @@ interface RegionCtx {
   fArea: Float64Array;
   fNorm: Float64Array;
   fMid: Float64Array;
+  skip?: Uint8Array;
 }
 
 /** A boundary face where a submodel's box cuts the part (TetModel.sub): it has no input triangle. */
@@ -463,7 +1307,7 @@ const CUT = 4294967295;
 
 /** The boundary faces and nodes a region picks out, with each node's share of the area (for a uniform traction). */
 function selectRegion(ctx: RegionCtx, r: RegionSpec): Sel {
-  const { part, P, h, pad, X, F, nf, fArea, fNorm, fMid } = ctx;
+  const { part, P, h, pad, X, F, nf, fArea, fNorm, fMid, skip } = ctx;
   const pos = (n: number): V3 => [X[3 * n], X[3 * n + 1], X[3 * n + 2]];
   let dir: V3 = [0, 0, 1];
   let maxProj = 0;
@@ -489,7 +1333,7 @@ function selectRegion(ctx: RegionCtx, r: RegionSpec): Sel {
   const sel: Sel = { faces: [], held: new Map(), nodes: [], w: [], av: [], area: 0 };
   const at = new Map<number, number>();
   for (let k = 0; k < nf; k++) {
-    if (F[8 * k + 7] === CUT) continue;
+    if (F[8 * k + 7] === CUT || skip?.[k]) continue;
     const p: V3 = [fMid[3 * k], fMid[3 * k + 1], fMid[3 * k + 2]];
     const n: V3 = [fNorm[3 * k], fNorm[3 * k + 1], fNorm[3 * k + 2]];
     // facing its way: a face or side by its normal and how far out it is, named faces by their triangles

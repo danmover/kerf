@@ -987,3 +987,499 @@ fn model_cantilever() {
     assert!((-d[2] / want - 1.0).abs() < 0.01);
     assert!((s[0] / want_s - 1.0).abs() < 0.02);
 }
+
+/// A box meshed as a part, its triangles with every face's corners its own (as a solid's tessellation comes).
+fn box_model(lo: [f64; 3], hi: [f64; 3], h: f64, e: f64, nu: f64) -> super::study::Model {
+    let s = cuboid(lo, hi);
+    let mut pts = Vec::new();
+    let mut tris = Vec::new();
+    for t in &s.t {
+        let b = pts.len() as u32;
+        for &v in t {
+            pts.push(s.p[v as usize]);
+        }
+        tris.push([b, b + 1, b + 2]);
+    }
+    super::study::Model::new(&pts, &tris, None, None, 30.0, h, e, nu).unwrap()
+}
+
+/// Solves parts tied together: supports (3 a node over all the parts' nodes in turn) and loads b; the movements.
+fn joined_solve(parts: &[&super::study::Model], held: Vec<bool>, b: &[f64], tol: f64) -> (super::joined::Joined, Vec<f64>, usize) {
+    use super::joined::Joined;
+    let ts: Vec<&Tet10> = parts.iter().map(|m| &m.t).collect();
+    let hs: Vec<f64> = parts.iter().map(|m| m.h).collect();
+    let mut j = Joined::new(&ts, &hs);
+    j.hold(&ts, held);
+    let n = 3 * j.nodes();
+    j.start(&ts, b, &vec![0.0; n], tol, 2000);
+    while j.step(&ts, 10) {}
+    let (it, res, ok, u) = j.state().unwrap();
+    assert!(ok, "{it} iterations, residual {res}");
+    (j, u, it)
+}
+
+/// Each boundary face of part k (its six nodes, numbered over all the parts) whose corners all satisfy `on`, with its area.
+fn faces_where(m: &super::study::Model, o: u32, on: &dyn Fn([f64; 3]) -> bool) -> Vec<([u32; 6], f64)> {
+    let mut out = Vec::new();
+    for f in &m.t.faces {
+        if f[..3].iter().all(|&v| on(m.t.x[v as usize])) {
+            let (pa, pb, pc) = (m.t.x[f[0] as usize], m.t.x[f[1] as usize], m.t.x[f[2] as usize]);
+            let u = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+            let v = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+            let c = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            out.push((f.map(|v| v + o), 0.5 * (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()));
+        }
+    }
+    out
+}
+
+#[test]
+fn glued_blocks_pass_the_patch_test() {
+    // two blocks stacked, meshed apart with different lattices (the upper finer, so it follows the lower), pulled
+    // evenly: the stress is the pull everywhere, and the movement the exact linear field
+    let (e, nu, p) = (70000.0, 0.33, 1.0);
+    let a = box_model([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], 2.5, e, nu);
+    let b = box_model([0.0, 0.0, 10.0], [10.0, 10.0, 20.0], 1.9, e, nu);
+    let o = a.t.nodes() as u32;
+    let n = a.t.nodes() + b.t.nodes();
+    let mut held = vec![false; 3 * n];
+    for (m, off) in [(&a, 0u32), (&b, o)] {
+        for (v, x) in m.t.x.iter().enumerate() {
+            let g = 3 * (v + off as usize);
+            // the base held up, and the faces x = 0 and y = 0 held across them (where the exact field leaves them)
+            if x[2].abs() < 1e-9 {
+                held[g + 2] = true;
+            }
+            if x[0].abs() < 1e-9 {
+                held[g] = true;
+            }
+            if x[1].abs() < 1e-9 {
+                held[g + 1] = true;
+            }
+        }
+    }
+    let mut f = vec![0.0; 3 * n];
+    let mut area = 0.0;
+    for (q, ar) in faces_where(&b, o, &|x| (x[2] - 20.0).abs() < 1e-9) {
+        area += ar;
+        for &v in &q[3..] {
+            f[3 * v as usize + 2] += p * ar / 3.0;
+        }
+    }
+    assert!((area - 100.0).abs() < 1e-9);
+    let (j, u, it) = joined_solve(&[&a, &b], held, &f, 1e-12);
+    assert_eq!(j.pairs.len(), 1);
+    let pair = j.pairs[0];
+    assert_eq!((pair.to, pair.from), (0, 1), "the finer block follows the coarser");
+    assert!((pair.area - 100.0).abs() < 1e-6, "glued area {}", pair.area);
+    // the exact field: u = (−ν·p·x/E, −ν·p·y/E, p·z/E)
+    let mut worst: f64 = 0.0;
+    for (m, off) in [(&a, 0usize), (&b, o as usize)] {
+        for (v, x) in m.t.x.iter().enumerate() {
+            let want = [-nu * p * x[0] / e, -nu * p * x[1] / e, p * x[2] / e];
+            for d in 0..3 {
+                worst = worst.max((u[3 * (v + off) + d] - want[d]).abs());
+            }
+        }
+    }
+    let scale = p * 20.0 / e;
+    let mut sworst: f64 = 0.0;
+    for (k, (m, off)) in [(&a, 0usize), (&b, o as usize)].into_iter().enumerate() {
+        let s = m.t.nodal_stress(&u[3 * off..3 * (off + m.t.nodes())]);
+        // the worst by distance from the glued faces, in lattice spacings
+        let mut by = [0.0f64; 6];
+        for (v, r) in s.iter().enumerate() {
+            let want = [0.0, 0.0, p, 0.0, 0.0, 0.0];
+            let mut w: f64 = 0.0;
+            for c in 0..6 {
+                w = w.max((r[c] - want[c]).abs());
+            }
+            sworst = sworst.max(w);
+            let dz = ((m.t.x[v][2] - 10.0).abs() / m.h).floor() as usize;
+            by[dz.min(5)] = by[dz.min(5)].max(w);
+        }
+        println!("part {k}: worst stress error by distance from the glue (lattice spacings 0, 1, ...): {:?}", by.map(|v| (v * 1e4).round() / 1e4));
+    }
+    println!("glued blocks: {} + {} nodes, {} tied, {it} iterations; movement off by {:.1e} of its size, stress by {:.1e} of the pull", a.t.nodes(), b.t.nodes(), j.ties().len(), worst / scale, sworst / p);
+    assert!(worst < 1e-8 * scale, "movement off by {worst}");
+    assert!(sworst < 1e-6 * p, "stress off by {sworst}");
+}
+
+#[test]
+fn glued_halves_bend_as_one_bar() {
+    // the cantilever of model_cantilever cut in two at its middle, the halves meshed apart (the outer finer) and glued
+    let (e, nu) = (210000.0, 0.3);
+    let whole = box_model([0.0, 0.0, 0.0], [100.0, 10.0, 10.0], 2.5, e, nu);
+    let a = box_model([0.0, 0.0, 0.0], [50.0, 10.0, 10.0], 2.5, e, nu);
+    let b = box_model([50.0, 0.0, 0.0], [100.0, 10.0, 10.0], 2.2, e, nu);
+    let tip = |parts: &[&super::study::Model]| -> (f64, usize) {
+        let n: usize = parts.iter().map(|m| m.t.nodes()).sum();
+        let mut held = vec![false; 3 * n];
+        let mut f = vec![0.0; 3 * n];
+        let mut off = 0usize;
+        for m in parts {
+            for (v, x) in m.t.x.iter().enumerate() {
+                if x[0].abs() < 1e-9 {
+                    for d in 0..3 {
+                        held[3 * (v + off) + d] = true;
+                    }
+                }
+            }
+            for (q, ar) in faces_where(m, off as u32, &|x| (x[0] - 100.0).abs() < 1e-9) {
+                for &v in &q[3..] {
+                    f[3 * v as usize + 2] -= ar / 3.0;
+                }
+            }
+            off += m.t.nodes();
+        }
+        let (_, u, it) = joined_solve(parts, held, &f, 1e-9);
+        // the end's movement down, at its middle: the mean over the end face's nodes
+        let mut off = 0usize;
+        let (mut s, mut c) = (0.0, 0.0);
+        for m in parts {
+            for (v, x) in m.t.x.iter().enumerate() {
+                if (x[0] - 100.0).abs() < 1e-9 {
+                    s -= u[3 * (v + off) + 2];
+                    c += 1.0;
+                }
+            }
+            off += m.t.nodes();
+        }
+        (s / c, it)
+    };
+    let (w, iw) = tip(&[&whole]);
+    let (g, ig) = tip(&[&a, &b]);
+    println!("glued halves: whole bar's end moves {w:.6} ({iw} iterations), the glued halves' {g:.6} ({ig} iterations), {:+.3}%", 100.0 * (g / w - 1.0));
+    assert!((g / w - 1.0).abs() < 0.003);
+}
+
+/// A solid round bar's surface: radius r, z from z0 to z1, n sides.
+pub fn cylinder(r: f64, z0: f64, z1: f64, n: usize) -> Surface {
+    let mut p = vec![[0.0, 0.0, z0], [0.0, 0.0, z1]];
+    for z in [z0, z1] {
+        for j in 0..n {
+            let a = 2.0 * std::f64::consts::PI * j as f64 / n as f64;
+            p.push([r * a.cos(), r * a.sin(), z]);
+        }
+    }
+    let at = |s: usize, j: usize| (2 + s * n + j % n) as u32;
+    let mut t = Vec::new();
+    for j in 0..n {
+        t.push([0, at(0, j + 1), at(0, j)]);
+        t.push([1, at(1, j), at(1, j + 1)]);
+        t.push([at(0, j), at(0, j + 1), at(1, j + 1)]);
+        t.push([at(0, j), at(1, j + 1), at(1, j)]);
+    }
+    Surface::new(p, t)
+}
+
+/// A surface meshed as a part, its triangles' corners each their own.
+fn surface_model(s: &Surface, h: f64, e: f64, nu: f64) -> super::study::Model {
+    let mut pts = Vec::new();
+    let mut tris = Vec::new();
+    for t in &s.t {
+        let b = pts.len() as u32;
+        for &v in t {
+            pts.push(s.p[v as usize]);
+        }
+        tris.push([b, b + 1, b + 2]);
+    }
+    super::study::Model::new(&pts, &tris, None, None, 30.0, h, e, nu).unwrap()
+}
+
+#[test]
+fn glued_round_bar_bends_as_one() {
+    // a round bar of radius 10 as a core of radius 5 glued in a tube (their lattices each on its own box, so unlike
+    // where they meet), held at its foot and pushed sideways at its top: as the bar in one piece at the same spacing
+    // (-0.05%; -0.002% with a spacing of 1)
+    let (e, nu) = (70000.0, 0.33);
+    let whole = surface_model(&cylinder(10.0, 0.0, 40.0, 48), 1.6, e, nu);
+    let core = surface_model(&cylinder(5.0, 0.0, 40.0, 48), 1.6, e, nu);
+    let tube = surface_model(&ring(5.0, 10.0, 0.0, 40.0, 48), 1.6, e, nu);
+    let run = |parts: &[&super::study::Model]| -> (f64, Vec<f64>, usize, usize) {
+        let n: usize = parts.iter().map(|m| m.t.nodes()).sum();
+        let mut held = vec![false; 3 * n];
+        let mut f = vec![0.0; 3 * n];
+        let mut off = 0usize;
+        let mut area = 0.0;
+        for m in parts {
+            for (v, x) in m.t.x.iter().enumerate() {
+                if x[2].abs() < 1e-9 {
+                    for d in 0..3 {
+                        held[3 * (v + off) + d] = true;
+                    }
+                }
+            }
+            for (q, ar) in faces_where(m, off as u32, &|x| (x[2] - 40.0).abs() < 1e-9) {
+                area += ar;
+                for &v in &q[3..] {
+                    f[3 * v as usize] += 1000.0 * ar / 3.0;
+                }
+            }
+            off += m.t.nodes();
+        }
+        for v in f.iter_mut() {
+            *v /= area;
+        }
+        let (j, u, it) = joined_solve(parts, held, &f, 1e-9);
+        // the top's mean movement sideways, and the bending stress at points either side of the glue
+        let (mut s, mut c) = (0.0, 0.0);
+        let mut off = 0usize;
+        for m in parts {
+            for (v, x) in m.t.x.iter().enumerate() {
+                if (x[2] - 40.0).abs() < 1e-9 {
+                    s += u[3 * (v + off)];
+                    c += 1.0;
+                }
+            }
+            off += m.t.nodes();
+        }
+        let pts = [[4.2, 0.0, 15.0], [5.8, 0.0, 15.0], [0.0, 4.2, 15.0], [7.5, 0.0, 15.0]];
+        let mut sig = vec![f64::NAN; pts.len()];
+        let mut off = 0usize;
+        for m in parts {
+            let um = &u[3 * off..3 * (off + m.t.nodes())];
+            let ns = m.t.nodal_stress(um);
+            for (i, p) in pts.iter().enumerate() {
+                if let Some((k, l)) = locate_in(m, *p) {
+                    let n = super::tet10::shapes(l);
+                    sig[i] = (0..10).map(|a| n[a] * ns[m.t.el[k][a] as usize][2]).sum();
+                }
+            }
+            off += m.t.nodes();
+        }
+        (s / c, sig, it, j.ties().len())
+    };
+    let (dw, sw, iw, _) = run(&[&whole]);
+    let (dg, sg, ig, nt) = run(&[&core, &tube]);
+    println!("glued round bar: whole top moves {dw:.6} ({iw} iterations), glued {dg:.6} ({ig} iterations, {nt} tied), {:+.3}%", 100.0 * (dg / dw - 1.0));
+    for i in 0..sw.len() {
+        println!("  σzz at point {i}: whole {:.4}, glued {:.4}", sw[i], sg[i]);
+    }
+    assert!((dg / dw - 1.0).abs() < 0.002);
+    let peak = sw.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    for i in 0..sw.len() {
+        assert!((sg[i] - sw[i]).abs() < 0.005 * peak, "point {i}");
+    }
+}
+
+/// The element a point is in (by a search over every element) and its barycentric coordinates.
+fn locate_in(m: &super::study::Model, p: [f64; 3]) -> Option<(usize, [f64; 4])> {
+    for (k, q) in m.t.el.iter().enumerate() {
+        let g = &m.t.grad[k];
+        let x0 = m.t.x[q[0] as usize];
+        let r = [p[0] - x0[0], p[1] - x0[1], p[2] - x0[2]];
+        let l1 = g[1][0] * r[0] + g[1][1] * r[1] + g[1][2] * r[2];
+        let l2 = g[2][0] * r[0] + g[2][1] * r[1] + g[2][2] * r[2];
+        let l3 = g[3][0] * r[0] + g[3][1] * r[1] + g[3][2] * r[2];
+        let l = [1.0 - l1 - l2 - l3, l1, l2, l3];
+        if l.iter().all(|&v| v >= -1e-9) {
+            return Some((k, l));
+        }
+    }
+    None
+}
+
+#[test]
+fn three_glued_blocks_pass_the_patch_test() {
+    // a base with two blocks on it side by side, each touching the other: the right block follows both the base and
+    // its neighbour, whose nodes along the line the three meet follow the base in turn
+    let (e, nu, p) = (70000.0, 0.33, 1.0);
+    let a = box_model([0.0, 0.0, 0.0], [20.0, 10.0, 5.0], 2.5, e, nu);
+    let b = box_model([0.0, 0.0, 5.0], [10.0, 10.0, 15.0], 2.2, e, nu);
+    let c = box_model([10.0, 0.0, 5.0], [20.0, 10.0, 15.0], 1.9, e, nu);
+    let parts = [&a, &b, &c];
+    let n: usize = parts.iter().map(|m| m.t.nodes()).sum();
+    let mut held = vec![false; 3 * n];
+    let mut f = vec![0.0; 3 * n];
+    let mut off = 0usize;
+    for m in parts {
+        for (v, x) in m.t.x.iter().enumerate() {
+            let g = 3 * (v + off);
+            if x[2].abs() < 1e-9 {
+                held[g + 2] = true;
+            }
+            if x[0].abs() < 1e-9 {
+                held[g] = true;
+            }
+            if x[1].abs() < 1e-9 {
+                held[g + 1] = true;
+            }
+        }
+        for (q, ar) in faces_where(m, off as u32, &|x| (x[2] - 15.0).abs() < 1e-9) {
+            for &v in &q[3..] {
+                f[3 * v as usize + 2] += p * ar / 3.0;
+            }
+        }
+        off += m.t.nodes();
+    }
+    let (j, u, it) = joined_solve(&parts, held, &f, 1e-12);
+    let mut worst: f64 = 0.0;
+    let mut off = 0usize;
+    for m in parts {
+        let s = m.t.nodal_stress(&u[3 * off..3 * (off + m.t.nodes())]);
+        for r in &s {
+            let want = [0.0, 0.0, p, 0.0, 0.0, 0.0];
+            for k in 0..6 {
+                worst = worst.max((r[k] - want[k]).abs());
+            }
+        }
+        off += m.t.nodes();
+    }
+    println!("three glued blocks: pairs {:?}, {} tied, {it} iterations, stress off by {:.1e} of the pull", j.pairs.iter().map(|p| (p.to, p.from, p.nodes, (p.area * 10.0).round() / 10.0)).collect::<Vec<_>>(), j.ties().len(), worst / p);
+    assert_eq!(j.pairs.len(), 3);
+    assert!(worst < 1e-6 * p, "stress off by {worst}");
+}
+
+/// An L-shaped bar: the outline (x, z) of points pts, counter-clockwise, extruded along y from 0 to w; caps from the
+/// triangles given (by the outline's points).
+fn prism(pts: &[[f64; 2]], caps: &[[usize; 3]], w: f64) -> Surface {
+    let n = pts.len();
+    let mut p = Vec::new();
+    for y in [0.0, w] {
+        for q in pts {
+            p.push([q[0], y, q[1]]);
+        }
+    }
+    let mut t = Vec::new();
+    // the outline runs counter-clockwise seen from −y (x right, z up), so the cap at y = 0 (facing −y) turns as it does
+    for c in caps {
+        t.push([c[0] as u32, c[1] as u32, c[2] as u32]);
+        t.push([(n + c[0]) as u32, (n + c[2]) as u32, (n + c[1]) as u32]);
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        t.push([i as u32, (n + j) as u32, j as u32]);
+        t.push([i as u32, (n + i) as u32, (n + j) as u32]);
+    }
+    let s = Surface::new(p, t);
+    assert!(s.volume() > 0.0, "the prism faces in");
+    s
+}
+
+#[test]
+fn block_glued_in_a_corner_passes_the_patch_test() {
+    // a block seated in the inside corner of an L, glued on its foot and its back to the same part. Pulled up, the
+    // stress is the pull everywhere. Pulled sideways it is off along the corner's edge: the nodes there take the
+    // foot's stretch (the larger), whose multipliers cannot carry the back's pull too (4% at the edge, 1.2% a spacing
+    // off, as the dual mortar method gives at its crosspoints)
+    let (e, nu, p) = (70000.0, 0.33, 1.0);
+    let l = prism(&[[0.0, 0.0], [20.0, 0.0], [20.0, 5.0], [5.0, 5.0], [5.0, 15.0], [0.0, 15.0]], &[[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]], 10.0);
+    let a = surface_model(&l, 2.3, e, nu);
+    let b = box_model([5.0, 0.0, 5.0], [20.0, 10.0, 15.0], 1.9, e, nu);
+    let parts = [&a, &b];
+    for axis in [2usize, 0] {
+        let n: usize = parts.iter().map(|m| m.t.nodes()).sum();
+        let mut held = vec![false; 3 * n];
+        let mut f = vec![0.0; 3 * n];
+        let mut off = 0usize;
+        let far = if axis == 2 { 15.0 } else { 20.0 };
+        for m in parts {
+            for (v, x) in m.t.x.iter().enumerate() {
+                for d in 0..3 {
+                    if x[d].abs() < 1e-9 {
+                        held[3 * (v + off) + d] = true;
+                    }
+                }
+            }
+            for (q, ar) in faces_where(m, off as u32, &|x| (x[axis] - far).abs() < 1e-9) {
+                for &v in &q[3..] {
+                    f[3 * v as usize + axis] += p * ar / 3.0;
+                }
+            }
+            off += m.t.nodes();
+        }
+        let (j, u, it) = joined_solve(&parts, held, &f, 1e-12);
+        let mut worst: f64 = 0.0;
+        // and the worst a lattice spacing or more from the corner's edge (x = 5, z = 5)
+        let mut away: f64 = 0.0;
+        let mut off = 0usize;
+        for m in parts {
+            let s = m.t.nodal_stress(&u[3 * off..3 * (off + m.t.nodes())]);
+            for (v, r) in s.iter().enumerate() {
+                let mut want = [0.0; 6];
+                want[axis] = p;
+                let x = m.t.x[v];
+                let edge = ((x[0] - 5.0).powi(2) + (x[2] - 5.0).powi(2)).sqrt();
+                for k in 0..6 {
+                    worst = worst.max((r[k] - want[k]).abs());
+                    if edge >= m.h {
+                        away = away.max((r[k] - want[k]).abs());
+                    }
+                }
+            }
+            off += m.t.nodes();
+        }
+        println!("block in a corner, pulled along {axis}: {} tied, {it} iterations, stress off by {:.1e} of the pull, {:.1e} a spacing from the corner's edge", j.ties().len(), worst / p, away / p);
+        if axis == 2 {
+            assert!(worst < 1e-6 * p);
+        } else {
+            assert!(worst < 0.05 * p && away < 0.015 * p);
+        }
+    }
+}
+
+#[test]
+fn overlapping_halves_join_through_the_overlap() {
+    // the glued halves drawn overlapping by 4 mm (the outer one's end inside the inner one, deeper than the reach): the
+    // outer half's nodes in the overlap follow the inner one's elements round them, so the bar bends as one, a little
+    // stiffer for the overlap's double material (about 1.5% at the tip, from the bending moment there), and the faces
+    // inside the other part are buried
+    let (e, nu) = (210000.0, 0.3);
+    let whole = box_model([0.0, 0.0, 0.0], [100.0, 10.0, 10.0], 2.5, e, nu);
+    let a = box_model([0.0, 0.0, 0.0], [52.0, 10.0, 10.0], 2.5, e, nu);
+    let b = box_model([48.0, 0.0, 0.0], [100.0, 10.0, 10.0], 2.2, e, nu);
+    let tip = |parts: &[&super::study::Model]| -> (f64, super::joined::Joined) {
+        let n: usize = parts.iter().map(|m| m.t.nodes()).sum();
+        let mut held = vec![false; 3 * n];
+        let mut f = vec![0.0; 3 * n];
+        let mut off = 0usize;
+        for m in parts {
+            for (v, x) in m.t.x.iter().enumerate() {
+                if x[0].abs() < 1e-9 {
+                    for d in 0..3 {
+                        held[3 * (v + off) + d] = true;
+                    }
+                }
+            }
+            for (q, ar) in faces_where(m, off as u32, &|x| (x[0] - 100.0).abs() < 1e-9) {
+                for &v in &q[3..] {
+                    f[3 * v as usize + 2] -= ar / 3.0;
+                }
+            }
+            off += m.t.nodes();
+        }
+        let (j, u, _) = joined_solve(parts, held, &f, 1e-9);
+        let mut off = 0usize;
+        let (mut s, mut c) = (0.0, 0.0);
+        for m in parts {
+            for (v, x) in m.t.x.iter().enumerate() {
+                if (x[0] - 100.0).abs() < 1e-9 {
+                    s -= u[3 * (v + off) + 2];
+                    c += 1.0;
+                }
+            }
+            off += m.t.nodes();
+        }
+        (s / c, j)
+    };
+    let (w, _) = tip(&[&whole]);
+    let (g, j) = tip(&[&a, &b]);
+    println!("overlapping halves: whole bar's end moves {w:.6}, the overlapping halves' {g:.6}, {:+.3}%; {} nodes inside the other part", 100.0 * (g / w - 1.0), j.inside.len());
+    assert!(!j.inside.is_empty() && j.inside.iter().all(|t| t.part == 0));
+    assert!(g < w && g / w > 0.97);
+    // the faces inside the other part: the outer half's end at x = 48 and the inner half's at x = 52, and no other
+    for (k, m) in [&a, &b].iter().enumerate() {
+        let end = if k == 0 { 52.0 } else { 48.0 };
+        for (f, q) in m.t.faces.iter().enumerate() {
+            let c = [0, 1, 2].map(|d| (m.t.x[q[0] as usize][d] + m.t.x[q[1] as usize][d] + m.t.x[q[2] as usize][d]) / 3.0);
+            let at_end = q[..3].iter().all(|&v| (m.t.x[v as usize][0] - end).abs() < 1e-9);
+            let within = c[0] > 48.0 + 1e-6 && c[0] < 52.0 - 1e-6;
+            if at_end {
+                assert!(j.buried[k][f], "part {k}'s face at x = {end} is inside the other part");
+            } else if !within {
+                assert!(!j.buried[k][f], "part {k}'s face at {c:?} is on the outside");
+            }
+        }
+    }
+}

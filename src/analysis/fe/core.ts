@@ -42,6 +42,19 @@ interface Exports {
   tet_sub(h: number, head: number): number;
   tet_disp_at(h: number, u: number, points: number, n: number, out: number): number;
   tet_drop(h: number): void;
+  tet_join?(handles: number, n: number): number;
+  tet_join_info(h: number, out: number): number;
+  tet_join_pairs(h: number, out: number): number;
+  tet_join_touched(h: number, out: number): number;
+  tet_join_hold(h: number, held: number): number;
+  tet_join_apply(h: number, x: number, y: number): number;
+  tet_join_fold(h: number, b: number, out: number): number;
+  tet_join_start(h: number, b: number, x0: number, tol: number, max: number): number;
+  tet_join_step(h: number, n: number): number;
+  tet_join_state(h: number, out: number, u: number): number;
+  tet_join_drop(h: number): void;
+  tet_join_buried?(h: number, out: number): number;
+  tet_join_levels?(h: number): number;
   shell_new(head: number, pos: number, tris: number, dirs: number, secs: number, links: number): number;
   shell_info(h: number, out: number): number;
   shell_diag(h: number, out: number): number;
@@ -313,6 +326,28 @@ export class FeCore {
       return handle < 0 ? null : new TetModel(this, handle);
     } finally {
       ins.forEach((a, k) => this.free(at[k], a));
+    }
+  }
+
+  /** Whether the core can solve parts glued together (join). */
+  get joins(): boolean {
+    return !!this.x.tet_join;
+  }
+
+  /**
+   * Parts meshed apart (tet) solved as one, glued where they touch (crates/kerf-fe tet::joined): each part's nodes
+   * within a share of its lattice spacing of the faces of a part of coarser lattice, facing them, follow them, faces
+   * covered all over by mortar ties. The parts' models must outlive it. Null where the core does not have it.
+   */
+  join(parts: TetModel[]): JoinedTets | null {
+    if (!this.x.tet_join) return null;
+    const hs = Uint32Array.from(parts.map((m) => m.handle));
+    const at = this.put(hs);
+    try {
+      const handle = this.x.tet_join(at, hs.length);
+      return handle < 0 ? null : new JoinedTets(this, handle, parts);
+    } finally {
+      this.free(at, hs);
     }
   }
 
@@ -817,6 +852,184 @@ export class TetModel {
     tetsLive--;
     try {
       this.core.x.tet_drop(this.handle);
+    } catch {
+      // (a core that stopped on an error holds nothing worth giving back)
+    }
+  }
+}
+
+/** Two parts glued: the part followed and the part that follows it (by their places in the parts given), the nodes tied, and the area glued (mm²). */
+export interface GluedPair {
+  to: number;
+  from: number;
+  nodes: number;
+  area: number;
+}
+
+let joinsLive = 0;
+/** How many joined models are not given back yet (for the tests: none once a run has ended). */
+export function joinedLive(): number {
+  return joinsLive;
+}
+
+/**
+ * Parts solved as one, glued where they touch (FeCore.join). Unknowns are 3 a node over all the parts' nodes in turn
+ * (part k's from 3 × first[k]); a part's own movements are its slice of them, for its own model's after() and the rest.
+ */
+export class JoinedTets {
+  private dropped = false;
+  /** each part's first node over all of them (parts + 1 numbers) */
+  readonly first: number[];
+  readonly nodes: number;
+  readonly pairs: GluedPair[];
+
+  constructor(
+    private core: FeCore,
+    readonly handle: number,
+    readonly parts: TetModel[],
+  ) {
+    joinsLive++;
+    this.first = [0];
+    for (const m of parts) this.first.push(this.first[this.first.length - 1] + m.info.nodes);
+    const info = this.f64(4, (at) => core.x.tet_join_info(handle, at));
+    this.nodes = info[0];
+    const n = info[2];
+    const pr = n ? this.f64(4 * n, (at) => core.x.tet_join_pairs(handle, at)) : new Float64Array(0);
+    this.pairs = Array.from({ length: n }, (_, i) => ({ to: pr[4 * i], from: pr[4 * i + 1], nodes: pr[4 * i + 2], area: pr[4 * i + 3] }));
+  }
+
+  get threads(): number {
+    return this.core.threads;
+  }
+
+  private live() {
+    if (this.dropped) throw new Error("this joined model was given back");
+  }
+
+  private f64(n: number, f: (at: number) => number): Float64Array {
+    const x = this.core.x;
+    const at = x.kerf_alloc(8 * Math.max(1, n));
+    try {
+      if (!f(at)) throw new Error("the finite element core no longer holds this joined model");
+      return new Float64Array(x.memory.buffer, at, n).slice();
+    } finally {
+      x.kerf_free(at, 8 * Math.max(1, n));
+    }
+  }
+
+  /** A byte a node: 1 where it touches another part's face or is inside it (glued there). */
+  touched(): Uint8Array {
+    this.live();
+    const x = this.core.x;
+    const at = x.kerf_alloc(Math.max(8, this.nodes));
+    try {
+      if (!x.tet_join_touched(this.handle, at)) throw new Error("the finite element core no longer holds this joined model");
+      return new Uint8Array(x.memory.buffer, at, this.nodes).slice();
+    } finally {
+      x.kerf_free(at, Math.max(8, this.nodes));
+    }
+  }
+
+  /**
+   * A byte a boundary face, the parts' faces in turn (part k's from the sum of the earlier parts' info.faces): 1 where the
+   * face lies against another part's (glued, inside the assembly), so it is no outer face for a support or a load.
+   */
+  buried(): Uint8Array {
+    this.live();
+    const n = this.parts.reduce((a, m) => a + m.info.faces, 0);
+    const x = this.core.x;
+    if (!x.tet_join_buried) return new Uint8Array(n);
+    const at = x.kerf_alloc(Math.max(8, n));
+    try {
+      if (!x.tet_join_buried(this.handle, at)) throw new Error("the finite element core no longer holds this joined model");
+      return new Uint8Array(x.memory.buffer, at, n).slice();
+    } finally {
+      x.kerf_free(at, Math.max(8, n));
+    }
+  }
+
+  /** After hold: the unknowns tied (each following those of another part), and the preconditioner's levels. */
+  held(): { tied: number; levels: number } {
+    this.live();
+    const info = this.f64(4, (at) => this.core.x.tet_join_info(this.handle, at));
+    return { tied: info[3], levels: this.core.x.tet_join_levels?.(this.handle) ?? 0 };
+  }
+
+  /** Holds the unknowns marked 1 (3 a node), ties the rest where the parts touch, and builds the preconditioner. */
+  hold(held: Uint8Array) {
+    this.live();
+    const p = this.core.put(held);
+    try {
+      if (!this.core.x.tet_join_hold(this.handle, p)) throw new Error("the finite element core no longer holds this joined model");
+    } finally {
+      this.core.free(p, held);
+    }
+  }
+
+  /** Tᵀ·K·T·x, not masked: on a held unknown, the force that holds it (a tied one's nothing). */
+  apply(x: Float64Array): Float64Array {
+    this.live();
+    const px = this.core.put(x);
+    try {
+      return this.f64(x.length, (at) => this.core.x.tet_join_apply(this.handle, px, at));
+    } finally {
+      this.core.free(px, x);
+    }
+  }
+
+  /** Loads with those on tied nodes handed to the nodes they follow (Tᵀ·b). */
+  fold(b: Float64Array): Float64Array {
+    this.live();
+    const pb = this.core.put(b);
+    try {
+      return this.f64(b.length, (at) => this.core.x.tet_join_fold(this.handle, pb, at));
+    } finally {
+      this.core.free(pb, b);
+    }
+  }
+
+  /** Solves on the free unknowns from x0 (the held ones' set values), reporting each iteration: the movements, the tied ones' from those they follow. */
+  solve(b: Float64Array, x0: Float64Array | null, opts: { tol?: number; maxIter?: number; onIter?: (it: number, rel: number) => void } = {}): { u: Float64Array; stats: SolveStats } {
+    this.live();
+    const x = this.core.x;
+    const pb = this.core.put(b);
+    const px = this.core.put(x0);
+    const st = x.kerf_alloc(32);
+    const history: number[] = [];
+    try {
+      if (!x.tet_join_start(this.handle, pb, px, opts.tol ?? 1e-6, opts.maxIter ?? 1000)) throw new Error("the joined model has no supports set (hold) or is gone");
+      const state = () => {
+        x.tet_join_state(this.handle, st, 0);
+        const o = new Float64Array(x.memory.buffer, st, 4);
+        return { it: o[0], rel: o[1], converged: o[2] === 1 };
+      };
+      let seen = 0;
+      for (;;) {
+        const more = x.tet_join_step(this.handle, 1);
+        const s = state();
+        if (s.it > seen) {
+          seen = s.it;
+          history.push(s.rel);
+          opts.onIter?.(s.it, s.rel);
+        }
+        if (!more) break;
+      }
+      const s = state();
+      const u = this.f64(b.length, (at) => x.tet_join_state(this.handle, st, at));
+      return { u, stats: { iterations: s.it, residual: s.rel, converged: s.converged, history } };
+    } finally {
+      x.kerf_free(st, 32);
+      this.core.free(pb, b);
+      this.core.free(px, x0);
+    }
+  }
+
+  drop() {
+    if (this.dropped) return;
+    this.dropped = true;
+    joinsLive--;
+    try {
+      this.core.x.tet_join_drop(this.handle);
     } catch {
       // (a core that stopped on an error holds nothing worth giving back)
     }

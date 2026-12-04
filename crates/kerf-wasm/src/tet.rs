@@ -378,3 +378,248 @@ pub extern "C" fn tet_drop(handle: u32) {
         }
     });
 }
+
+// ---------- parts glued where they touch (kerf_fe::tet::joined) ----------
+
+use kerf_fe::tet::joined::Joined;
+use kerf_fe::tet::tet10::Tet10;
+
+/// Parts solved as one: the handles of their models (kept in TETS, which must outlive this), and the joined model.
+struct JoinSlot {
+    parts: Vec<u32>,
+    j: Joined,
+}
+
+thread_local! {
+    static JOINS: RefCell<Vec<Option<JoinSlot>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// f with the joined model under `handle` and its parts' meshes (None: no such model, or a part given back).
+fn with_join<T>(handle: u32, f: impl FnOnce(&mut Joined, &[&Tet10]) -> T) -> Option<T> {
+    JOINS.with(|js| {
+        let mut js = js.borrow_mut();
+        let slot = js.get_mut(handle as usize)?.as_mut()?;
+        TETS.with(|ts| {
+            let ts = ts.borrow();
+            let parts: Option<Vec<&Tet10>> = slot.parts.iter().map(|&p| ts.get(p as usize).and_then(|m| m.as_ref()).map(|m| &m.t)).collect();
+            parts.map(|ps| f(&mut slot.j, &ps))
+        })
+    })
+}
+
+/// Parts meshed apart (n handles of tet_new) as one model, glued where they touch (Joined::new: each part's nodes
+/// within a share of its lattice spacing of the faces of a part of coarser lattice, facing them, follow them). Returns
+/// a handle, or -1 for a handle that holds no model.
+///
+/// # Safety
+/// `handles` has n numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join(handles: *const u32, n: u32) -> i32 {
+    let hs = std::slice::from_raw_parts(handles, n as usize).to_vec();
+    let made = TETS.with(|ts| {
+        let ts = ts.borrow();
+        let models: Option<Vec<&Model>> = hs.iter().map(|&p| ts.get(p as usize).and_then(|m| m.as_ref())).collect();
+        models.map(|ms| {
+            let parts: Vec<&Tet10> = ms.iter().map(|m| &m.t).collect();
+            let h: Vec<f64> = ms.iter().map(|m| m.h).collect();
+            Joined::new(&parts, &h)
+        })
+    });
+    let Some(j) = made else { return -1 };
+    JOINS.with(|js| {
+        let mut js = js.borrow_mut();
+        let slot = Some(JoinSlot { parts: hs, j });
+        match js.iter().position(|s| s.is_none()) {
+            Some(i) => {
+                js[i] = slot;
+                i as i32
+            }
+            None => {
+                js.push(slot);
+                js.len() as i32 - 1
+            }
+        }
+    })
+}
+
+/// What the joined model is, into `out` (4 numbers): all the parts' nodes, the nodes that touch another part's face
+/// or are inside it, the pairs of parts glued, and the unknowns tied (0 before tet_join_hold). Returns 1 (0: no such
+/// model).
+///
+/// # Safety
+/// `out` has room for 4 numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_info(handle: u32, out: *mut f64) -> u32 {
+    with_join(handle, |j, _| {
+        let o = std::slice::from_raw_parts_mut(out, 4);
+        o.copy_from_slice(&[j.nodes() as f64, (j.touches.len() + j.inside.len()) as f64, j.pairs.len() as f64, j.ties().len() as f64]);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The pairs glued into `out`, 4 numbers each: the part followed and the part that follows it (by their places in the
+/// handles given), the nodes tied, and the area of its faces whose corners are all tied (mm²). Returns 1.
+///
+/// # Safety
+/// `out` has room for 4 numbers a pair (tet_join_info).
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_pairs(handle: u32, out: *mut f64) -> u32 {
+    with_join(handle, |j, _| {
+        let o = std::slice::from_raw_parts_mut(out, 4 * j.pairs.len());
+        for (i, p) in j.pairs.iter().enumerate() {
+            o[4 * i..4 * i + 4].copy_from_slice(&[p.to as f64, p.from as f64, p.nodes as f64, p.area]);
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// A byte a node over all the parts' nodes in turn into `out`: 1 where it touches another part's face or is inside it
+/// (glued there).
+/// Returns 1.
+///
+/// # Safety
+/// `out` has room for all the parts' nodes.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_touched(handle: u32, out: *mut u8) -> u32 {
+    with_join(handle, |j, _| {
+        let o = std::slice::from_raw_parts_mut(out, j.nodes());
+        o.fill(0);
+        for t in &j.touches {
+            o[t.node as usize] = 1;
+        }
+        for t in &j.inside {
+            o[t.node as usize] = 1;
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Holds the unknowns marked 1 in `held` (3 a node over all the parts' nodes), ties the rest where the parts touch,
+/// and builds the preconditioner. Returns 1.
+///
+/// # Safety
+/// `held` is 3 × all the parts' nodes bytes.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_hold(handle: u32, held: *const u8) -> u32 {
+    with_join(handle, |j, parts| {
+        let h = std::slice::from_raw_parts(held, 3 * j.nodes());
+        j.hold(parts, h.iter().map(|&b| b != 0).collect());
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// y = Tᵀ·K·T·x, the parts' stiffness glued (3 a node; not masked: a held unknown's entry is the force that holds it,
+/// a tied one's nothing). Returns 1.
+///
+/// # Safety
+/// x and y are 3 × all the parts' nodes numbers each.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_apply(handle: u32, x: *const f64, y: *mut f64) -> u32 {
+    with_join(handle, |j, parts| {
+        let n = 3 * j.nodes();
+        j.apply(parts, std::slice::from_raw_parts(x, n), std::slice::from_raw_parts_mut(y, n));
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The loads b with those on tied nodes handed to the nodes they follow (Tᵀ·b), into out. Returns 1.
+///
+/// # Safety
+/// b and out are 3 × all the parts' nodes numbers each.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_fold(handle: u32, b: *const f64, out: *mut f64) -> u32 {
+    with_join(handle, |j, _| {
+        let n = 3 * j.nodes();
+        let f = j.fold(std::slice::from_raw_parts(b, n));
+        std::slice::from_raw_parts_mut(out, n).copy_from_slice(&f);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Starts the solve as tet_start, over all the parts' unknowns. Returns 1 (0: no such model or not held).
+///
+/// # Safety
+/// b and x0 are 3 × all the parts' nodes numbers each (x0 may be null).
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_start(handle: u32, b: *const f64, x0: *const f64, tol: f64, max: u32) -> u32 {
+    with_join(handle, |j, parts| {
+        if j.levels().is_empty() {
+            return 0;
+        }
+        let n = 3 * j.nodes();
+        let b = std::slice::from_raw_parts(b, n).to_vec();
+        let x = if x0.is_null() { vec![0.0; n] } else { std::slice::from_raw_parts(x0, n).to_vec() };
+        j.start(parts, &b, &x, tol, max as usize);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Up to n iterations of the solve; 1 while it has more to do, 0 once done.
+#[no_mangle]
+pub extern "C" fn tet_join_step(handle: u32, n: u32) -> u32 {
+    with_join(handle, |j, parts| j.step(parts, n as usize) as u32).unwrap_or(0)
+}
+
+/// The solve so far into `out` (4 numbers, as tet_state) and its movements into `u` (3 a node over all the parts'
+/// nodes, the tied ones from those they follow) unless u is null. Returns 1.
+///
+/// # Safety
+/// out has room for 4 numbers, u (when not null) for 3 × all the parts' nodes.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_state(handle: u32, out: *mut f64, u: *mut f64) -> u32 {
+    with_join(handle, |j, _| {
+        let levels = j.levels().len() as f64;
+        let Some((it, res, ok, x)) = j.state() else { return 0 };
+        std::slice::from_raw_parts_mut(out, 4).copy_from_slice(&[it as f64, res, ok as u32 as f64, levels]);
+        if !u.is_null() {
+            std::slice::from_raw_parts_mut(u, x.len()).copy_from_slice(&x);
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn tet_join_drop(handle: u32) {
+    JOINS.with(|js| {
+        if let Some(slot) = js.borrow_mut().get_mut(handle as usize) {
+            *slot = None;
+        }
+    });
+}
+
+/// A byte a boundary face over all the parts' faces in turn into `out`: 1 where it lies on another part (inside the
+/// assembly, glued). Returns 1.
+///
+/// # Safety
+/// `out` has room for all the parts' boundary faces.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_buried(handle: u32, out: *mut u8) -> u32 {
+    with_join(handle, |j, _| {
+        let n: usize = j.buried.iter().map(|b| b.len()).sum();
+        let o = std::slice::from_raw_parts_mut(out, n);
+        let mut i = 0;
+        for b in &j.buried {
+            for &x in b {
+                o[i] = x as u8;
+                i += 1;
+            }
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// How many levels the joined model's preconditioner has (the quadratic unknowns', then the corners' and their
+/// coarser ones); 0 before tet_join_hold, or for no such model.
+#[no_mangle]
+pub extern "C" fn tet_join_levels(handle: u32) -> u32 {
+    with_join(handle, |j, _| j.levels().len() as u32).unwrap_or(0)
+}

@@ -1523,7 +1523,7 @@ function ResultCards({ spec, r }: { spec: StructuralSpec; r: StructuralResult })
           <small>{r.beams ? "beam elements" : r.shells ? "shell triangles" : r.mesh.tets ? "tetrahedra" : "elements"}</small>
         </div>
         <div className="s">
-          {r.beams ? `${r.beams.members.length} members, ${r.beams.joints} joints` : r.shells ? `up to ${fmtNum(r.mesh.h, 2)} mm, on ${r.shells.parts.length} wall${r.shells.parts.length === 1 ? "" : "s"}` : r.mesh.tets ? `quadratic, about ${fmtNum(r.mesh.tets.size, 2)} mm, on the part's own shape` : `${r.mesh.cell.map((c) => fmtNum(c, 2)).join(" × ")} mm cells`} · {fmtNum(r.solve.ms.total / 1000, 1)} s
+          {r.beams ? `${r.beams.members.length} members, ${r.beams.joints} joints` : r.shells ? `up to ${fmtNum(r.mesh.h, 2)} mm, on ${r.shells.parts.length} wall${r.shells.parts.length === 1 ? "" : "s"}` : r.mesh.tets ? `quadratic, about ${fmtNum(r.mesh.tets.size, 2)} mm, on ${r.parts.length > 1 ? "the parts' own shapes" : "the part's own shape"}${r.glued?.length ? `, glued at ${r.glued.length} joint${r.glued.length === 1 ? "" : "s"}` : ""}` : `${r.mesh.cell.map((c) => fmtNum(c, 2)).join(" × ")} mm cells`} · {fmtNum(r.solve.ms.total / 1000, 1)} s
         </div>
       </div>
     </div>

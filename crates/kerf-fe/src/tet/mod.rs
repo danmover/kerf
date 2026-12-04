@@ -6,6 +6,7 @@ pub mod amg;
 pub mod error;
 pub mod features;
 pub mod fx;
+pub mod joined;
 pub mod par;
 pub mod smooth;
 pub mod solve;

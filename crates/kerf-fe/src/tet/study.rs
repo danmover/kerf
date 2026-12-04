@@ -388,8 +388,10 @@ impl Model {
         out
     }
 
-    /// sample() at many points (3 numbers each), on the threads, into out (10 numbers a point: 1 where found, else 0
-    /// and zeros; the movement; the stress).
+    /// sample() at many points (3 numbers each), on the threads, into out (10 numbers a point: 1 where found in an
+    /// element, 1 and how far outside it where only near one (along the normal of the face it is furthest past), else
+    /// 0 and zeros; the movement; the stress). Where an assembly's parts each find a point, the page takes the one it is
+    /// least outside of.
     pub fn sample_all(&mut self, pts: &[f64], u: &[f64], ns: &[[f64; 6]], out: &mut [f64]) {
         if self.find.is_none() {
             self.find = Some(Locator::new(&self.t, self.h));
@@ -406,7 +408,10 @@ impl Model {
                     Some((k, l)) => {
                         last = k;
                         let (d, s) = interpolate(t, k, l, u, ns);
-                        r[0] = 1.0;
+                        let raw = Locator::coords(t, k, [pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]]);
+                        let j = (1..4).fold(0, |j, q| if raw[q] < raw[j] { q } else { j });
+                        let g = t.grad[k][j];
+                        r[0] = if raw[j] < 0.0 { 1.0 - raw[j] / (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt() } else { 1.0 };
                         r[1..4].copy_from_slice(&d);
                         r[4..10].copy_from_slice(&s);
                     }
@@ -434,7 +439,7 @@ fn interpolate(t: &Tet10, k: usize, l: [f64; 4], u: &[f64], ns: &[[f64; 6]]) -> 
 }
 
 /// Elements by the boxes of a grid they overlap, to find the one a point is in.
-struct Locator {
+pub(crate) struct Locator {
     lo: [f64; 3],
     cell: f64,
     n: [usize; 3],
@@ -443,7 +448,7 @@ struct Locator {
 }
 
 impl Locator {
-    fn new(t: &Tet10, h: f64) -> Locator {
+    pub(crate) fn new(t: &Tet10, h: f64) -> Locator {
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         for p in &t.x {
@@ -520,6 +525,13 @@ impl Locator {
             });
         });
         Locator { lo, cell, n, first, list }
+    }
+
+    /// The element p is in and its barycentric coordinates there (none under −1e-9), or None where it is in none.
+    pub(crate) fn inside(&self, t: &Tet10, p: [f64; 3]) -> Option<(usize, [f64; 4])> {
+        let (k, _) = self.locate(t, p)?;
+        let l = Self::coords(t, k, p);
+        l.iter().all(|&v| v >= -1e-9).then_some((k, l))
     }
 
     /// The barycentric coordinates of p in element k.
