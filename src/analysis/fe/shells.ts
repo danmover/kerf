@@ -533,8 +533,8 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
     const tMin = Math.min(...s.sideT);
     s.h = inp.h ?? Math.min(hAll, s.size / 8);
     const hMin = Math.max(0.6 * tMin, s.h / 12);
-    const field = sizeField(s.side, s.h, Math.min(hMin, s.h));
-    s.mesh = remesh(s.side, field);
+    // (the core lays the same triangles, to the bit, in a fraction of the time)
+    s.mesh = feCoreNow()?.remesh(s.side, s.h, Math.min(hMin, s.h)) ?? remesh(s.side, sizeField(s.side, s.h, Math.min(hMin, s.h)));
     // off the display's flat facets onto the curved surface they stand for, where the kernel gives its normals
     if (s.sideN) ontoSmooth(s.side, s.mesh, s.sideN);
     s.meshBvh = new TriBVH(s.mesh.P, s.mesh.T);

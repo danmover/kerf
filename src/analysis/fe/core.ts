@@ -4,6 +4,7 @@
 // in once and kept under a handle; vectors go in and out through two buffers of its own.
 
 import type { ElementMatrices } from "./element";
+import type { SurfaceMesh } from "./shellMesh";
 import type { NodeSprings, SolveStats } from "./solver";
 import { instantiateThreaded, type ThreadStart } from "./threads";
 
@@ -74,6 +75,9 @@ interface Exports {
   shell_buckling(h: number, n: number): number;
   shell_buckling_mul(h: number, x: number, y: number): number;
   shell_drop(h: number): void;
+  remesh_new?(head: number, pos: number, tris: number, patch: number): number;
+  remesh_info?(h: number, out: number): number;
+  remesh_take?(h: number, pos: number, tris: number, patch: number): number;
 }
 
 /** A fine level as makeLevel takes it. */
@@ -379,6 +383,40 @@ export class FeCore {
     } finally {
       ins.forEach((a, k) => this.free(at[k], a));
     }
+  }
+
+  /**
+   * An even triangle mesh over a wall's surface, its edges near the size wanted there: shellMesh.ts sizeField(src,
+   * h, hMin, grade) then remesh(src, field, iterations), the same mesh to the bit. Null where the core does not have it.
+   */
+  remesh(src: SurfaceMesh, h: number, hMin: number, grade = 0.35, iterations = 6): SurfaceMesh | null {
+    const x = this.x;
+    if (!x.remesh_new || !x.remesh_info || !x.remesh_take) return null;
+    const head = Float64Array.of(src.P.length / 3, src.T.length / 3, h, hMin, grade, iterations);
+    const ins: Numbers[] = [head, src.P, src.T, src.patch];
+    const at = ins.map((a) => this.put(a));
+    let handle = -1;
+    try {
+      handle = x.remesh_new(at[0], at[1], at[2], at[3]);
+    } finally {
+      ins.forEach((a, k) => this.free(at[k], a));
+    }
+    if (handle < 0) return null;
+    const info = new Float64Array(2);
+    const ip = this.put(info);
+    x.remesh_info(handle, ip);
+    info.set(new Float64Array(x.memory.buffer, ip, 2));
+    this.free(ip, info);
+    const out = { P: new Float64Array(3 * info[0]), T: new Int32Array(3 * info[1]), patch: new Int32Array(info[1]) };
+    const outs: Numbers[] = [out.P, out.T, out.patch];
+    const op = outs.map((a) => this.put(a));
+    try {
+      if (!x.remesh_take(handle, op[0], op[1], op[2])) return null;
+      outs.forEach((a, k) => new Uint8Array(a.buffer, a.byteOffset, a.byteLength).set(new Uint8Array(x.memory.buffer, op[k], a.byteLength)));
+    } finally {
+      outs.forEach((a, k) => this.free(op[k], a));
+    }
+    return out;
   }
 
   /** (for FeModel) */

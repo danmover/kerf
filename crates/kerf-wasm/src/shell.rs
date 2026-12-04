@@ -1,12 +1,14 @@
 //! Thin walls as shells (kerf_fe::shell) for today's app: a study's walls kept under a handle, their equations held
 //! and factored once, then solved, and each triangle's strains, the forces at the nodes and the stiffness against
 //! buckling read back. The study itself (where the walls are, their loads, holds and plies) stays in TypeScript
-//! (src/analysis/fe/shells.ts). Vectors are 6 numbers a node (three moves, three turns) unless said.
+//! (src/analysis/fe/shells.ts). Vectors are 6 numbers a node (three moves, three turns) unless said. The walls'
+//! triangles are laid here too (remesh_*).
 
 use std::cell::RefCell;
 
 use kerf_fe::shell::element::{Section, V3};
 use kerf_fe::shell::model::{Entry, ShellModel};
+use kerf_fe::shell::remesh::{remesh, size_field, Surface};
 
 thread_local! {
     static SHELLS: RefCell<Vec<Option<ShellModel>>> = const { RefCell::new(Vec::new()) };
@@ -268,4 +270,77 @@ pub extern "C" fn shell_drop(handle: u32) {
             *slot = None;
         }
     });
+}
+
+// ---------- remeshing a wall's surface ----------
+
+thread_local! {
+    static MESHES: RefCell<Vec<Option<Surface>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lays an even triangle mesh over a wall's surface, its edges near the size wanted there (shellMesh.ts sizeField
+/// and remesh, giving the same mesh to the bit). `head` holds 6 numbers: corners, triangles, h, the smallest size,
+/// how fast the size may grow per mm, and how many rounds to take. `pos` is 3 numbers a corner, `tris` 3 a triangle
+/// (counter-clockwise seen from outside), `patch` 1 a triangle (its smooth patch). Returns a handle to the mesh made,
+/// whose size `remesh_info` gives and `remesh_get` reads.
+///
+/// # Safety
+/// Each pointer is to as many numbers as `head` says.
+#[no_mangle]
+pub unsafe extern "C" fn remesh_new(head: *const f64, pos: *const f64, tris: *const u32, patch: *const i32) -> i32 {
+    let h = std::slice::from_raw_parts(head, 6);
+    let (nv, nt) = (h[0] as usize, h[1] as usize);
+    let src = Surface { p: std::slice::from_raw_parts(pos, 3 * nv).to_vec(), t: std::slice::from_raw_parts(tris, 3 * nt).to_vec(), patch: std::slice::from_raw_parts(patch, nt).to_vec() };
+    if src.t.iter().any(|&v| v as usize >= nv) {
+        return -1;
+    }
+    let field = size_field(&src.p, &src.t, &src.patch, h[2], h[3], h[4]);
+    let m = remesh(&src, &field, h[5] as usize);
+    MESHES.with(|all| {
+        let mut all = all.borrow_mut();
+        match all.iter().position(|slot| slot.is_none()) {
+            Some(i) => {
+                all[i] = Some(m);
+                i as i32
+            }
+            None => {
+                all.push(Some(m));
+                all.len() as i32 - 1
+            }
+        }
+    })
+}
+
+/// Writes 2 numbers: the mesh's corners and triangles. Returns 1.
+///
+/// # Safety
+/// `out` has room for 2 numbers.
+#[no_mangle]
+pub unsafe extern "C" fn remesh_info(handle: u32, out: *mut f64) -> u32 {
+    MESHES.with(|all| match all.borrow().get(handle as usize) {
+        Some(Some(m)) => {
+            let o = std::slice::from_raw_parts_mut(out, 2);
+            o[0] = (m.p.len() / 3) as f64;
+            o[1] = (m.t.len() / 3) as f64;
+            1
+        }
+        _ => 0,
+    })
+}
+
+/// Copies the mesh out (as `remesh_new` takes it) and lets it go. Returns 1.
+///
+/// # Safety
+/// The pointers have room for what `remesh_info` says.
+#[no_mangle]
+pub unsafe extern "C" fn remesh_take(handle: u32, pos: *mut f64, tris: *mut u32, patch: *mut i32) -> u32 {
+    MESHES.with(|all| match all.borrow_mut().get_mut(handle as usize).and_then(|slot| slot.take()) {
+        Some(m) => {
+            std::slice::from_raw_parts_mut(pos, m.p.len()).copy_from_slice(&m.p);
+            std::slice::from_raw_parts_mut(tris, m.t.len()).copy_from_slice(&m.t);
+            std::slice::from_raw_parts_mut(patch, m.patch.len()).copy_from_slice(&m.patch);
+            1
+        }
+        None => 0,
+    })
 }

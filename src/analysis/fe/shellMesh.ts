@@ -588,6 +588,12 @@ export function sizeField(m: SurfaceMesh, h: number, hMin: number, grade = 0.35)
     if (psi < 1e-3 || psi > 40 * DEG) continue;
     want[v] = Math.min(want[v], 0.5 * (((lu + lw) / 2) / psi));
   }
+  // nowhere smaller than h: h all over (as splitting would leave it, at no cost: a plate 200 mm across split to the
+  // size of its fine study's triangles took a second)
+  if (want.every((w) => w >= h)) {
+    const hc = Math.max(hMin, h);
+    return { hv: new Float64Array(nv).fill(hc), at: () => hc };
+  }
   // split every edge longer than h/2 at its middle (a split edge's halves keep its size; edges across a triangle are
   // as large as can be), each triangle into two, three or four
   const L = h / 2;
