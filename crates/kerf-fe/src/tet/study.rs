@@ -4,6 +4,7 @@
 //! iterations at a time so the page can report progress and stop it; then the stresses at the nodes, and the movement
 //! and stress at any points (the part's own surface vertices, probes).
 
+use super::after::{self, NodeFields};
 use super::fx::FxMap;
 
 use super::features::{snap, SnapReport};
@@ -33,6 +34,8 @@ pub struct Model {
     mg: Option<Multigrid>,
     run: Option<Pcg>,
     find: Option<Locator>,
+    /// the nodal stresses of the last after() (stress_rows reads them)
+    last: Vec<[f64; 6]>,
 }
 
 /// Why a part could not be meshed.
@@ -215,7 +218,7 @@ impl Model {
             .collect();
         let volume = t.vol.iter().sum();
         let nn = t.nodes();
-        Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume: s.volume(), volume, held: vec![false; 3 * nn], mg: None, run: None, find: None })
+        Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume: s.volume(), volume, held: vec![false; 3 * nn], mg: None, run: None, find: None, last: Vec::new() })
     }
 
     /// Holds the unknowns marked (3 a node) and readies the preconditioner for them: Chebyshev smoothing of degree two
@@ -278,6 +281,32 @@ impl Model {
     pub fn sample(&mut self, p: [f64; 3], u: &[f64], ns: &[[f64; 6]]) -> Option<([f64; 3], [f64; 6])> {
         let (k, l) = self.locate(p)?;
         Some(interpolate(&self.t, k, l, u, ns))
+    }
+
+    /// What follows a solve with movements u, in one go on the threads: the nodal stresses (kept for stress_rows), the
+    /// nodes within r of those in `from` (its cells `cell` across, see after::near), the per-node fields from those
+    /// with the allowable stress, Young's modulus, Poisson's ratio and the shear modulus (after::node_fields), and the
+    /// movement and stress at points (as sample_all, into out).
+    #[allow(clippy::too_many_arguments)]
+    pub fn after(&mut self, u: &[f64], from: &[u32], r: f64, cell: f64, allowable: f64, e: f64, nu: f64, g: f64, pts: &[f64], out: &mut [f64]) -> (NodeFields, Vec<u8>) {
+        let s = self.t.nodal_stress(u);
+        let near = after::near(&self.t.x, from, r, cell);
+        let f = after::node_fields(&s, u, &near, allowable, e, nu, g);
+        self.sample_all(pts, u, &s, out);
+        self.last = s;
+        (f, near)
+    }
+
+    /// The nodal stresses (6 each) of the last after() at the nodes given, into out; false before one (or for a node
+    /// past the last).
+    pub fn stress_rows(&self, nodes: &[u32], out: &mut [f64]) -> bool {
+        if nodes.iter().any(|&n| n as usize >= self.last.len()) {
+            return false;
+        }
+        for (i, &n) in nodes.iter().enumerate() {
+            out[6 * i..6 * i + 6].copy_from_slice(&self.last[n as usize]);
+        }
+        true
     }
 
     /// sample() at many points (3 numbers each), on the threads, into out (10 numbers a point: 1 where found, else 0

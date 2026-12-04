@@ -35,6 +35,9 @@ interface Exports {
   tet_state(h: number, out: number, u: number): number;
   tet_stress(h: number, u: number, out: number): number;
   tet_sample(h: number, u: number, ns: number, points: number, n: number, out: number): number;
+  tet_turn(h: number, u: number): number;
+  tet_after(h: number, head: number, u: number, from: number, points: number, vm: number, sf: number, size: number, near: number, samples: number, picks: number): number;
+  tet_stress_rows(h: number, nodes: number, n: number, out: number): number;
   tet_drop(h: number): void;
 }
 
@@ -468,6 +471,31 @@ export interface TetInfo {
   levels: number;
 }
 
+/** How many of the nodes moving within a few parts in 10⁹ of the most TetModel.after names (MOVED_FIRST in kerf_fe::tet::after). */
+const MOVED_FIRST = 64;
+
+/** What follows a tetrahedral solve, per node and at the points asked for (TetModel.after). */
+export interface TetAfter {
+  /** von Mises stress and safety factor per node */
+  vm: Float32Array;
+  sf: Float32Array;
+  /** the strain tensor's size per node (Frobenius: no principal strain is larger) */
+  size: Float64Array;
+  /** per node, 1 within r of a node given */
+  near: Uint8Array;
+  /** 10 numbers a point: 1 where it was found, the movement (3) and the stress (6) */
+  samples: Float64Array;
+  /** the nodes of the largest strain size, stress and least safety factor, and of the last two not near (-1: none) */
+  big: number;
+  top: number;
+  least: number;
+  topAway: number;
+  leastAway: number;
+  /** how many nodes move within a few parts in 10⁹ of the most, and the first of them (all where there are few) */
+  moved: number;
+  movedFirst: number[];
+}
+
 /**
  * A part in quadratic tetrahedra held by the core in Rust (tet_* in crates/kerf-wasm): its nodes (the corners first,
  * then the middles of the edges) and boundary faces, the unknowns it holds, its solve stepped an iteration at a
@@ -632,6 +660,71 @@ export class TetModel {
       return this.f64(10 * n, (o) => this.core.x.tet_sample(this.handle, at[0], at[1], at[2], n, o));
     } finally {
       ins.forEach((a, k) => this.core.free(at[k], a));
+    }
+  }
+
+  /** The most any element turns (radians) under movements u: half the curl of its movement from its corners'. */
+  turn(u: Float64Array): number {
+    this.live();
+    const pu = this.core.put(u);
+    try {
+      const w = this.core.x.tet_turn(this.handle, pu);
+      if (w < 0) throw new Error("the finite element core no longer holds this model");
+      return w;
+    } finally {
+      this.core.free(pu, u);
+    }
+  }
+
+  /**
+   * What follows a solve with movements u, in one call on the core's threads: the nodal stresses (kept in the core
+   * for stressRows), per node its von Mises stress and safety factor on `allowable`, the strain's size from the
+   * material's E, ν and G, and whether it is within r of a node of `from` (looked for in cells `cell` across, at
+   * least r), the nodes of the largest of those, and the movement and stress at the points (3 numbers each).
+   */
+  after(u: Float64Array, from: Uint32Array, r: number, cell: number, allowable: number, k: { E: number; nu: number; G: number }, points: Float64Array): TetAfter {
+    this.live();
+    const x = this.core.x;
+    const nn = this.info.nodes;
+    const n = points.length / 3;
+    const ins = [Float64Array.of(from.length, r, cell, allowable, k.E, k.nu, k.G, n), u, from, points];
+    const at = ins.map((a) => this.core.put(a));
+    const bytes = [4 * nn, 4 * nn, 8 * nn, nn, 80 * n, 8 * (6 + MOVED_FIRST)].map((b) => Math.max(8, b));
+    const outs = bytes.map((b) => x.kerf_alloc(b));
+    try {
+      if (!x.tet_after(this.handle, at[0], at[1], at[2], at[3], outs[0], outs[1], outs[2], outs[3], outs[4], outs[5])) throw new Error("the finite element core no longer holds this model");
+      // (the module's memory may have grown in the call: its buffer read after)
+      const buf = x.memory.buffer;
+      const picks = new Float64Array(buf, outs[5], 6 + MOVED_FIRST);
+      return {
+        vm: new Float32Array(buf, outs[0], nn).slice(),
+        sf: new Float32Array(buf, outs[1], nn).slice(),
+        size: new Float64Array(buf, outs[2], nn).slice(),
+        near: new Uint8Array(buf, outs[3], nn).slice(),
+        samples: new Float64Array(buf, outs[4], 10 * n).slice(),
+        big: picks[0],
+        top: picks[1],
+        least: picks[2],
+        topAway: picks[3],
+        leastAway: picks[4],
+        moved: picks[5],
+        movedFirst: Array.from(picks.subarray(6, 6 + Math.min(picks[5], MOVED_FIRST))),
+      };
+    } finally {
+      ins.forEach((a, k) => this.core.free(at[k], a));
+      outs.forEach((p, k) => x.kerf_free(p, bytes[k]));
+    }
+  }
+
+  /** The nodal stresses (6 numbers each: xx, yy, zz, xy, yz, zx) of the last after() at the nodes given. */
+  stressRows(nodes: ArrayLike<number>): Float64Array {
+    this.live();
+    const list = Uint32Array.from(nodes);
+    const pn = this.core.put(list);
+    try {
+      return this.f64(6 * list.length, (o) => this.core.x.tet_stress_rows(this.handle, pn, list.length, o));
+    } finally {
+      this.core.free(pn, list);
     }
   }
 

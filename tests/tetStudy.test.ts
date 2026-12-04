@@ -86,7 +86,7 @@ describe("strength studies on the part's own shape", () => {
     expect(one.supports[0].reaction[2]).toBeCloseTo(100, 6);
     expect(one.equilibrium).toBeLessThan(1e-6);
     // and the section through it is filled
-    expect(one.interior!.stress.some((v) => v > 0)).toBe(true);
+    expect(one.interior!.stress!.some((v) => v > 0)).toBe(true);
     for (const k of ["maxDisp", "maxStress", "minSafety"] as const) expect(three[k].value).toBe(one[k].value);
     expect(Array.from(three.parts[0].stress)).toEqual(Array.from(one.parts[0].stress));
     expect(Array.from(three.parts[0].disp)).toEqual(Array.from(one.parts[0].disp));

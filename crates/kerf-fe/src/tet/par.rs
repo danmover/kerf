@@ -1,6 +1,10 @@
 //! The tet solve's loops split across the pool's threads (crate::pool). Every sum runs in fixed blocks, each block
 //! summed in order and the blocks then added in order, and every scatter into shared nodes goes slab by slab (see
-//! Tet10's slabs), so the answers are the same to the last bit on any number of threads.
+//! Tet10's slabs), so the answers are the same to the last bit on any number of threads. The blocks (and the slabs)
+//! are handed out in turn as threads come for them, rather than a fixed share to each: a thread that starts late or
+//! is held up a while leaves the rest to the others, and which thread does a block changes nothing in the answers.
+
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::pool::{self, Out};
 
@@ -13,27 +17,51 @@ pub fn pieces() -> usize {
     pool::threads().max(1)
 }
 
-/// f(a, b) over 0..n cut into one range a thread, each range in turn in blocks of up to `block` (each index's work
-/// its own). A browser runs a function in its quick first-tier code until it has run a while, then moves its later
+/// f(a, b) over 0..n in blocks of up to `block` (each index's work its own), the blocks handed out in turn to the
+/// threads. A browser runs a function in its quick first-tier code until it has run a while, then moves its later
 /// calls (not the one running) to faster code: f called block by block, small blocks where each index is much work,
 /// is moved within its first few calls.
 pub fn ranges(n: usize, block: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     // f kept a call of its own (not folded into the loop below, which would make the loop the one long call)
     let f = std::hint::black_box(f);
-    let by = |a: usize, b: usize| {
-        let mut s = a;
-        while s < b {
-            let e = (s + block.max(1)).min(b);
+    let block = block.max(1);
+    let p = pieces();
+    if p <= 1 || n < 2 * BLOCK {
+        let mut s = 0;
+        while s < n {
+            let e = (s + block).min(n);
             f(s, e);
             s = e;
         }
-    };
-    let p = pieces();
-    if p <= 1 || n < 2 * BLOCK {
-        by(0, n);
         return;
     }
-    pool::each(p, &|i| by(n * i / p, n * (i + 1) / p));
+    in_turn(p, n.div_ceil(block), &|k| f(k * block, ((k + 1) * block).min(n)));
+}
+
+/// f(k) for each k of 0..m on p threads (the pool's), each thread taking the next k as it comes for one.
+pub fn in_turn(p: usize, m: usize, f: &(dyn Fn(usize) + Sync)) {
+    let next = AtomicUsize::new(0);
+    pool::each(p, &|_| loop {
+        let k = next.fetch_add(1, Relaxed);
+        if k >= m {
+            break;
+        }
+        f(k);
+    });
+}
+
+/// f(a, b) on this thread for blocks [a, b) of up to `block` over 0..n taken in turn from `next` (shared with the
+/// other threads of a job, each with state of its own), each a call of its own (see ranges).
+pub fn blocks_in_turn(next: &AtomicUsize, n: usize, block: usize, f: &mut dyn FnMut(usize, usize)) {
+    let f = std::hint::black_box(f);
+    let block = block.max(1);
+    loop {
+        let a = next.fetch_add(1, Relaxed).saturating_mul(block);
+        if a >= n {
+            break;
+        }
+        f(a, (a + block).min(n));
+    }
 }
 
 /// f(s, e) over a..b on this thread, in blocks of up to `block`, each a call of its own (see ranges).
@@ -92,16 +120,14 @@ pub fn sum(n: usize, f: &(dyn Fn(usize, usize) -> f64 + Sync)) -> f64 {
     let mut part = vec![0.0; nb];
     let po = Out(part.as_mut_ptr());
     let p = pieces();
-    let work = |i: usize| {
-        for k in nb * i / p..nb * (i + 1) / p {
-            // SAFETY: k < nb, and only this piece writes block k
-            unsafe { *po.at().add(k) = f(k * BLOCK, ((k + 1) * BLOCK).min(n)) };
-        }
-    };
+    // SAFETY: k < nb, and only the thread taking block k writes it
+    let work = |k: usize| unsafe { *po.at().add(k) = f(k * BLOCK, ((k + 1) * BLOCK).min(n)) };
     if p > 1 {
-        pool::each(p, &work);
+        in_turn(p, nb, &work);
     } else {
-        work(0);
+        for k in 0..nb {
+            work(k);
+        }
     }
     let mut s = 0.0;
     for v in part {

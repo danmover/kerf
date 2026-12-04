@@ -6,7 +6,7 @@ use super::fx::{map, FxMap};
 
 use super::par;
 use super::stuff::{TetMesh, NONE};
-use crate::pool::{self, Out};
+use crate::pool::Out;
 
 /// The edges of a tetrahedron, in the order of their middle nodes 4..10.
 pub const EDGES: [(usize, usize); 6] = [(0, 1), (1, 2), (0, 2), (0, 3), (1, 3), (2, 3)];
@@ -49,6 +49,8 @@ pub struct Tet10 {
     /// the elements in slabs across the mesh's longest side, slab s being el[slabs[s]..slabs[s + 1]]: each slab
     /// wider than two elements, so no node is in two slabs of the same parity and those run on threads at once
     pub slabs: Vec<u32>,
+    /// per middle node (node corners + i): its edge's ends, the lower first
+    pub ends: Vec<(u32, u32)>,
 }
 
 #[inline]
@@ -186,7 +188,7 @@ impl Tet10 {
             }
         }
         let lm = e.iter().zip(&nu).map(|(&e, &nu)| lame(e, nu)).collect();
-        Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs }
+        Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs, ends }
     }
 
     /// f(k) for every element k, slab by slab: the slabs of one parity at once on the threads, then the other's. f may
@@ -198,17 +200,16 @@ impl Tet10 {
         let ns = self.slabs.len() - 1;
         let p = par::pieces();
         for parity in 0..2 {
-            let work = |i: usize| {
-                let mut s = parity + 2 * i;
-                while s < ns {
-                    for k in self.slabs[s] as usize..self.slabs[s + 1] as usize {
-                        f(k);
-                    }
-                    s += 2 * p;
+            // the slabs of this parity in turn to the threads as they come for one (no two share a node, so which
+            // thread runs a slab changes nothing)
+            let work = |j: usize| {
+                let s = parity + 2 * j;
+                for k in self.slabs[s] as usize..self.slabs[s + 1] as usize {
+                    f(k);
                 }
             };
             if p > 1 && ns > 2 {
-                pool::each(p, &work);
+                par::in_turn(p, (ns - parity).div_ceil(2), &work);
             } else {
                 // one piece: every slab of this parity, in the same order of slabs
                 let mut s = parity;
@@ -368,20 +369,26 @@ impl Tet10 {
         let ne = self.el.len();
         let nc = self.corners;
         let nn = self.nodes();
-        // each element's middle, its stress there (the mean of its linear stress) and its volume
-        let mut mid = vec![[0.0; 10]; ne];
-        par::chunks(&mut mid, &|a, c| {
-            for (i, m) in c.iter_mut().enumerate() {
-                let k = a + i;
+        // each element's middle, its stress there (the mean of its linear stress) and its volume: made on the threads
+        // into room not cleared first (every entry is written)
+        let mut mid: Vec<[f64; 10]> = Vec::with_capacity(ne);
+        let mo = Out(mid.as_mut_ptr());
+        par::ranges(ne, par::BLOCK, &|a, b| {
+            for k in a..b {
                 let st = self.stress_at(k, [0.25; 4], u);
                 let q = &self.el[k];
+                let mut m = [0.0; 10];
                 for d in 0..3 {
                     m[d] = 0.25 * (self.x[q[0] as usize][d] + self.x[q[1] as usize][d] + self.x[q[2] as usize][d] + self.x[q[3] as usize][d]);
                 }
                 m[3..9].copy_from_slice(&st);
                 m[9] = self.vol[k];
+                // SAFETY: element k's entry, inside the room made
+                unsafe { mo.at().add(k).write(m) };
             }
         });
+        // SAFETY: every entry is written
+        unsafe { mid.set_len(ne) };
         // the elements round each corner node
         let mut first = vec![0u32; nc + 1];
         for q in &self.el {
@@ -403,11 +410,13 @@ impl Tet10 {
         let round = |v: usize| &list[first[v] as usize..first[v + 1] as usize];
         // the fits: per corner node, its scale and its quadratic's ten coefficients a stress component (none: NaN)
         let mut out = vec![[0.0; 6]; nn];
-        let mut fits = vec![Fit { scale: 0.0, c: [[f64::NAN; 6]; 10] }; nc];
+        // (every corner's fit is written below, none where it has none)
+        let mut fits: Vec<Fit> = Vec::with_capacity(nc);
         {
             let (oo, fo) = (Out(out.as_mut_ptr()), Out(fits.as_mut_ptr()));
             let p = par::pieces_for(nc);
-            par::each_piece(p, &|t| {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            par::each_piece(p, &|_| {
                 // per piece: the corner nodes met round the one in hand (each marked with it), a bit per element for the
                 // patch, and the fit's terms
                 let mut near: Vec<u32> = Vec::new();
@@ -415,7 +424,7 @@ impl Tet10 {
                 let mut patch: Vec<u32> = Vec::new();
                 let mut bits = vec![0u64; ne.div_ceil(64)];
                 let mut terms: Vec<Term> = Vec::new();
-                par::blocks(nc * t / p, nc * (t + 1) / p, 32, &mut |a, b| {
+                par::blocks_in_turn(&next, nc, 32, &mut |a, b| {
                 for v in a..b {
                     near.clear();
                     for &k in round(v) {
@@ -464,24 +473,19 @@ impl Tet10 {
                         Some(f) => f.c[0],
                         None => self.mean_at(v as u32, round(v), u),
                     };
-                    // SAFETY: each corner node v is written by the one piece holding it
+                    // SAFETY: each corner node v is written by the one thread that took its block, inside the room made
                     unsafe {
                         *oo.at().add(v) = value;
-                        if let Some(f) = fit {
-                            *fo.at().add(v) = f;
-                        }
+                        fo.at().add(v).write(fit.unwrap_or(Fit { scale: 0.0, c: [[f64::NAN; 6]; 10] }));
                     }
                 }
                 });
             });
+            // SAFETY: every corner's fit is written
+            unsafe { fits.set_len(nc) };
         }
-        // the middle nodes: their edge's ends (any element with it says which they are)
-        let mut ends = vec![(0u32, 0u32); nn - nc];
-        for q in &self.el {
-            for (e, &(i, j)) in EDGES.iter().enumerate() {
-                ends[q[4 + e] as usize - nc] = (q[i], q[j]);
-            }
-        }
+        // the middle nodes: from their edge's ends' fits
+        let ends = &self.ends;
         par::chunks(&mut out[nc..], &|a, c| {
             for (i, o) in c.iter_mut().enumerate() {
                 let m = nc + a + i;

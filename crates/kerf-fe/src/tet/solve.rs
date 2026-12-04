@@ -323,14 +323,8 @@ pub fn linear_stiffness(t: &Tet10, dof1: &[u32], n1: usize) -> Csr {
     let nc = t.corners;
     // each corner's neighbours (itself among them), in order
     let mut cnt = vec![1u32; nc + 1];
-    let mids = t.nodes() - nc;
-    let mut ends = vec![(0u32, 0u32); mids];
-    for q in &t.el {
-        for (k, &(i, j)) in super::tet10::EDGES.iter().enumerate() {
-            ends[q[4 + k] as usize - nc] = (q[i], q[j]);
-        }
-    }
-    for &(i, j) in &ends {
+    let ends = &t.ends;
+    for &(i, j) in ends {
         cnt[i as usize] += 1;
         cnt[j as usize] += 1;
     }
@@ -344,7 +338,7 @@ pub fn linear_stiffness(t: &Tet10, dof1: &[u32], n1: usize) -> Csr {
         nb[fill[v]] = v as u32;
         fill[v] += 1;
     }
-    for &(i, j) in &ends {
+    for &(i, j) in ends {
         nb[fill[i as usize]] = j;
         fill[i as usize] += 1;
         nb[fill[j as usize]] = i;
@@ -392,7 +386,8 @@ pub fn linear_stiffness(t: &Tet10, dof1: &[u32], n1: usize) -> Csr {
         len[r + 1] += len[r];
     }
     let nnz = len[n1] as usize;
-    let mut m = Csr { rows: n1, cols: n1, ptr: len, col: vec![0; nnz], val: vec![0.0; nnz], run: Vec::new() };
+    // (into room not cleared first: every entry is written below)
+    let mut m = Csr { rows: n1, cols: n1, ptr: len, col: Vec::with_capacity(nnz), val: Vec::with_capacity(nnz), run: Vec::new() };
     {
         let (co, vo, ptr) = (Out(m.col.as_mut_ptr()), Out(m.val.as_mut_ptr()), &m.ptr);
         par::ranges(nc, 1024, &|a, b| {
@@ -408,10 +403,10 @@ pub fn linear_stiffness(t: &Tet10, dof1: &[u32], n1: usize) -> Csr {
                         for c in 0..3 {
                             let col = dof1[3 * w + c];
                             if col != u32::MAX {
-                                // SAFETY: row r's entries are its own, and o stays inside them
+                                // SAFETY: row r's entries are its own, and o stays inside them (inside the room made)
                                 unsafe {
-                                    *co.at().add(o) = col;
-                                    *vo.at().add(o) = blk[k][3 * c0 + c];
+                                    co.at().add(o).write(col);
+                                    vo.at().add(o).write(blk[k][3 * c0 + c]);
                                 }
                                 o += 1;
                             }
@@ -420,6 +415,11 @@ pub fn linear_stiffness(t: &Tet10, dof1: &[u32], n1: usize) -> Csr {
                 }
             }
         });
+    }
+    // SAFETY: every row's entries are written: as many as its length counted
+    unsafe {
+        m.col.set_len(nnz);
+        m.val.set_len(nnz);
     }
     m
 }

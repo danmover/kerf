@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 
+use kerf_fe::tet::after;
 use kerf_fe::tet::study::{MeshError, Model};
 
 thread_local! {
@@ -251,6 +252,65 @@ pub unsafe extern "C" fn tet_sample(handle: u32, u: *const f64, ns: *const f64, 
         1
     })
     .unwrap_or(0)
+}
+
+/// The most any element turns (radians) under the movements u (3 a node): half the curl of its movement from its
+/// corners', as the page worked it (kerf_fe::tet::after::max_turn). -1 for no such model.
+///
+/// # Safety
+/// u is 3 × nodes numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_turn(handle: u32, u: *const f64) -> f64 {
+    with_tet(handle, |m| after::max_turn(&m.t, std::slice::from_raw_parts(u, 3 * m.t.nodes()))).unwrap_or(-1.0)
+}
+
+/// What follows a solve with movements u (3 a node), in one go on the threads (Model::after). `head` holds 8 numbers:
+/// how many nodes `from` has, r, the size of the cells for nearness, the allowable stress, Young's modulus, Poisson's
+/// ratio, the shear modulus, and how many points `points` has (3 numbers each). Into `vm` and `sf` (4-byte numbers,
+/// one a node: von Mises stress, safety factor), `size` (the strain's size, one a node), `near` (a byte a node: 1
+/// within r of a node of `from`), `samples` (10 numbers a point, as tet_sample) and `picks` (6 + MOVED_FIRST numbers:
+/// the nodes of the largest strain size, stress and least safety, of the largest stress and least safety not near
+/// (-1: none), how many nodes move within a few parts in 10⁹ of the most, and the first of them). Returns 1 (0: no
+/// such model).
+///
+/// # Safety
+/// Each pointer has room for as many numbers as said.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tet_after(handle: u32, head: *const f64, u: *const f64, from: *const u32, points: *const f64, vm: *mut f32, sf: *mut f32,
+    size: *mut f64, near: *mut u8, samples: *mut f64, picks: *mut f64) -> u32 {
+    let h = std::slice::from_raw_parts(head, 8);
+    let (nf, np) = (h[0] as usize, h[7] as usize);
+    with_tet(handle, |m| {
+        let nn = m.t.nodes();
+        let u = std::slice::from_raw_parts(u, 3 * nn);
+        let from = std::slice::from_raw_parts(from, nf);
+        let p = std::slice::from_raw_parts(points, 3 * np);
+        let o = std::slice::from_raw_parts_mut(samples, 10 * np);
+        let (f, nr) = m.after(u, from, h[1], h[2], h[3], h[4], h[5], h[6], p, o);
+        std::slice::from_raw_parts_mut(vm, nn).copy_from_slice(&f.vm);
+        std::slice::from_raw_parts_mut(sf, nn).copy_from_slice(&f.sf);
+        std::slice::from_raw_parts_mut(size, nn).copy_from_slice(&f.size);
+        std::slice::from_raw_parts_mut(near, nn).copy_from_slice(&nr);
+        let k = std::slice::from_raw_parts_mut(picks, 6 + after::MOVED_FIRST);
+        let none = |n: Option<usize>| n.map_or(-1.0, |n| n as f64);
+        k[..6].copy_from_slice(&[f.big as f64, f.top as f64, f.least as f64, none(f.top_away), none(f.least_away), f.moved as f64]);
+        for (i, &n) in f.moved_first.iter().enumerate() {
+            k[6 + i] = n as f64;
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The nodal stresses (6 numbers each) of the last tet_after at n nodes, into out. Returns 1 (0: no such model, none
+/// yet, or a node past the last).
+///
+/// # Safety
+/// nodes has n numbers, out room for 6 n.
+#[no_mangle]
+pub unsafe extern "C" fn tet_stress_rows(handle: u32, nodes: *const u32, n: usize, out: *mut f64) -> u32 {
+    with_tet(handle, |m| m.stress_rows(std::slice::from_raw_parts(nodes, n), std::slice::from_raw_parts_mut(out, 6 * n)) as u32).unwrap_or(0)
 }
 
 #[no_mangle]

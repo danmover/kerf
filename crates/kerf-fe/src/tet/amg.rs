@@ -970,22 +970,28 @@ fn tentative(node: &[u32], agg: &[u32], count: usize, b: &[[f64; 6]]) -> (Csr, V
         ptr[i + 1] += ptr[i];
     }
     let nnz = ptr[n] as usize;
-    let mut p = Csr { rows: n, cols, ptr, col: vec![0; nnz], val: vec![0.0; nnz], run: Vec::new() };
+    // (into room not cleared first: every row's places are written, as many as counted above)
+    let mut p = Csr { rows: n, cols, ptr, col: Vec::with_capacity(nnz), val: Vec::with_capacity(nnz), run: Vec::new() };
     {
         let (co, vo, ptr) = (Out(p.col.as_mut_ptr()), Out(p.val.as_mut_ptr()), &p.ptr);
         par::ranges(n, 4096, &|a, e| {
             for i in a..e {
                 let mut o = ptr[i] as usize;
                 entry(i, &mut |c, v| {
-                    // SAFETY: row i's places are its own
+                    // SAFETY: row i's places are its own, inside the room made
                     unsafe {
-                        *co.at().add(o) = c;
-                        *vo.at().add(o) = v;
+                        co.at().add(o).write(c);
+                        vo.at().add(o).write(v);
                     }
                     o += 1;
                 });
             }
         });
+    }
+    // SAFETY: every place is written
+    unsafe {
+        p.col.set_len(nnz);
+        p.val.set_len(nnz);
     }
     (p, cnode, cb)
 }

@@ -324,8 +324,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     cm = [cm[0] / mt, cm[1] / mt, cm[2] / mt];
     gravity = { vector: [mt * a[0] * G0, mt * a[1] * G0, mt * a[2] * G0], at: cm };
   }
-  const applied: V3 = [0, 0, 0];
-  for (let n = 0; n < nn; n++) for (let d = 0; d < 3; d++) applied[d] += f[3 * n + d];
+  const applied = sum3(f, null);
   // ---------- solve ----------
   progress("Setting up the solve", 0.1);
   m.hold(held);
@@ -341,14 +340,10 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const tSolve = now();
   if (!(stats.residual <= UNRELIABLE_RESIDUAL)) return null;
   // a part that turns more than a degree may want large deflection: the voxel solve checks and solves it so
-  if (inp.large !== false) {
-    const EL = E ?? m.elements();
-    if (maxTurn(X, EL, u) > TURN_LOOK) return null;
-  }
+  if (inp.large !== false && m.turn(u) > TURN_LOOK) return null;
   // ---------- reactions ----------
   const Ku = m.apply(u);
-  const reaction: V3 = [0, 0, 0];
-  for (let i = 0; i < 3 * nn; i++) if (held[i]) reaction[i % 3] += Ku[i] - f[i];
+  const reaction = sum3(Ku, held, f);
   inp.supports.forEach((_, si) => {
     const R: V3 = [0, 0, 0];
     const sel = supportSel[si];
@@ -357,96 +352,11 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   });
   const appliedMag = Math.hypot(...applied) || 1;
   const equilibrium = Math.hypot(applied[0] + reaction[0], applied[1] + reaction[1], applied[2] + reaction[2]) / appliedMag;
-  // ---------- stresses ----------
+  // ---------- stresses, and onto the part's surface, the probes and the inside ----------
   progress("Stresses", 0.92);
-  const S = m.stress(u);
   const allow = allowableStress(mat, inp.cycles);
-  const vm = new Float32Array(nn);
-  const strainN = new Float32Array(nn);
-  const sfN = new Float32Array(nn);
-  const G = mat.E / (2 * (1 + mat.nu));
-  const strainOf = (s: ArrayLike<number>, o: number) => {
-    const sx = s[o],
-      sy = s[o + 1],
-      sz = s[o + 2];
-    // the strain tensor (its shears half the engineering ones) from Hooke's law
-    return principalPeak((sx - mat.nu * (sy + sz)) / mat.E, (sy - mat.nu * (sz + sx)) / mat.E, (sz - mat.nu * (sx + sy)) / mat.E, s[o + 3] / (2 * G), s[o + 4] / (2 * G), s[o + 5] / (2 * G));
-  };
-  // the strain's size at each node (no principal value is larger), and where it is largest
-  const strainSize = new Float64Array(nn);
-  let iBig = 0;
-  // the strain tensor's size (Frobenius), from the stresses at o as strainOf works it
-  const strainBound = (s: ArrayLike<number>, o: number) => {
-    const sx = s[o],
-      sy = s[o + 1],
-      sz = s[o + 2];
-    const ex = (sx - mat.nu * (sy + sz)) / mat.E,
-      ey = (sy - mat.nu * (sz + sx)) / mat.E,
-      ez = (sz - mat.nu * (sx + sy)) / mat.E;
-    const gxy = s[o + 3] / (2 * G),
-      gyz = s[o + 4] / (2 * G),
-      gzx = s[o + 5] / (2 * G);
-    return Math.sqrt(ex * ex + ey * ey + ez * ez + 2 * (gxy * gxy + gyz * gyz + gzx * gzx));
-  };
-  for (let n = 0; n < nn; n++) {
-    vm[n] = vonMises(S, 6 * n);
-    sfN[n] = vm[n] > 0 ? Math.min(allow.value / vm[n], 1e6) : 1e6;
-    strainSize[n] = strainBound(S, 6 * n);
-    if (strainSize[n] > strainSize[iBig]) iBig = n;
-  }
-  // the largest principal strain: worked out only where the size could reach the largest one's found so far (a
-  // principal value is never larger than the size, and a node short of it by a ten-thousandth never holds the
-  // largest), the first of the largest as a pass over every node finds it
-  const floor = Math.abs(Math.fround(strainOf(S, 6 * iBig)));
-  let iE = 0;
-  strainN[0] = strainOf(S, 0);
-  for (let n = 1; n < nn; n++) {
-    if (!(strainSize[n] * 1.0001 >= floor)) continue;
-    strainN[n] = strainOf(S, 6 * n);
-    if (Math.abs(strainN[n]) > Math.abs(strainN[iE])) iE = n;
-  }
-  // nodes within two elements of a support or load, where the idealised fixing distorts the stress
-  const nearBC = near(X, nn, [...supportSel.flatMap((s) => [...s.held.keys()]), ...loadNodes], 2 * h);
-  let iD = 0,
-    iS = 0,
-    iF = 0,
-    iA = -1,
-    iFA = -1,
-    dMax = 0;
-  // the largest movement: by its square first, then the hypot (as reported) only of those within a few parts in 10⁹
-  // of it, the first of the largest as a hypot of each finds it (a square is within a few parts in 10¹⁶ of its hypot's)
-  const sq = (n: number) => u[3 * n] * u[3 * n] + u[3 * n + 1] * u[3 * n + 1] + u[3 * n + 2] * u[3 * n + 2];
-  let dMax2 = 0;
-  for (let n = 0; n < nn; n++) dMax2 = Math.max(dMax2, sq(n));
-  const dCut = dMax2 * (1 - 1e-9);
-  for (let n = 0; n < nn; n++) {
-    if (sq(n) >= dCut) {
-      const d = Math.hypot(u[3 * n], u[3 * n + 1], u[3 * n + 2]);
-      if (d > dMax) {
-        dMax = d;
-        iD = n;
-      }
-    }
-    if (vm[n] > vm[iS]) iS = n;
-    if (sfN[n] < sfN[iF]) iF = n;
-    if (!nearBC[n] && (iA < 0 || vm[n] > vm[iA])) iA = n;
-    if (!nearBC[n] && (iFA < 0 || sfN[n] < sfN[iFA])) iFA = n;
-  }
-  // hot spots: the highest-stress surface nodes, spread apart
-  const surface = new Uint8Array(nn);
-  for (let k = 0; k < nf; k++) for (let q = 0; q < 6; q++) surface[F[8 * k + q]] = 1;
-  const cand: number[] = [];
-  for (let n = 0; n < nn; n++) if (surface[n] && vm[n] >= 0.3 * vm[iS]) cand.push(n);
-  cand.sort((a, b) => vm[b] - vm[a] || a - b);
-  const spots: number[] = [];
-  for (const n of cand) {
-    if (spots.length >= 3) break;
-    const p = pos(n);
-    if (spots.every((s) => dist(pos(s), p) > Math.max(6 * h, 0.12 * diag))) spots.push(n);
-  }
-  const safetyAt = (n: number) => ({ value: sfN[n], at: pos(n), mode: "yield" as const, allowable: allow.value, material: mat.name });
-  // ---------- onto the part's surface, the probes and the inside ----------
-  // one pass of the core's sampling over all of them: its surface's vertices, the probes, then a grid through it
+  const hooke: Hooke = { E: mat.E, nu: mat.nu, G: mat.E / (2 * (1 + mat.nu)) };
+  // the core's sampling at all of them in one pass: the part's surface's vertices, the probes, then a grid through it
   const PF = part.mesh.positions;
   const nv = PF.length / 3;
   const probeAt = inp.probes ?? [];
@@ -455,36 +365,28 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const pts = new Float64Array(3 * (nv + probeAt.length + nGrid));
   pts.set(PF);
   probeAt.forEach((p, k) => pts.set(p, 3 * (nv + k)));
-  {
-    let o = 3 * (nv + probeAt.length);
-    for (let k = 0; k < grid.n[2]; k++)
-      for (let j = 0; j < grid.n[1]; j++)
-        for (let i = 0; i < grid.n[0]; i++) {
-          pts[o++] = grid.origin[0] + i * grid.step[0];
-          pts[o++] = grid.origin[1] + j * grid.step[1];
-          pts[o++] = grid.origin[2] + k * grid.step[2];
-        }
+  gridPoints(pts, 3 * (nv + probeAt.length), grid);
+  // with the stresses at the nodes and, per node, its stress, safety and strain's size, and whether it is within two
+  // elements of a support or load, where the idealised fixing distorts the stress
+  const bc: number[] = [];
+  for (const s of supportSel) for (const n of s.held.keys()) bc.push(n);
+  for (const n of loadNodes) bc.push(n);
+  const from = Uint32Array.from(bc);
+  const after = m.after(u, from, 2 * h, nearCell(X, from, 2 * h), allow.value, hooke, pts);
+  const { vm, sf: sfN, near: nearBC, samples } = after;
+  const { iE, strainPeak } = largestStrain(after.size, after.big, (nodes) => m.stressRows(nodes), hooke);
+  const { iD, dMax } = largestMove(u, after.moved, after.movedFirst, nn);
+  const [iS, iF, iA, iFA] = [after.top, after.least, after.topAway, after.leastAway];
+  // hot spots: the highest-stress surface nodes, spread apart
+  const cand = hotCandidates(F, nf, vm, 0.3 * vm[iS], nn);
+  const spots: number[] = [];
+  for (const n of cand) {
+    if (spots.length >= 3) break;
+    const p = pos(n);
+    if (spots.every((s) => dist(pos(s), p) > Math.max(6 * h, 0.12 * diag))) spots.push(n);
   }
-  const samples = m.sample(u, S, pts);
-  const disp = new Float32Array(3 * nv);
-  const stress = new Float32Array(nv);
-  const strain = new Float32Array(nv);
-  const safety = new Float32Array(nv);
-  const ranges: StructuralResult["ranges"] = { stress: [Infinity, -Infinity], disp: [0, 0], strain: [Infinity, -Infinity], safety: [Infinity, -Infinity] };
-  for (let v = 0; v < nv; v++) {
-    const o = 10 * v;
-    for (let d = 0; d < 3; d++) disp[3 * v + d] = samples[o + 1 + d];
-    stress[v] = vonMises(samples, o + 4);
-    strain[v] = strainOf(samples, o + 4);
-    safety[v] = stress[v] > 0 ? Math.min(allow.value / stress[v], 1e6) : 1e6;
-    ranges.disp[1] = Math.max(ranges.disp[1], Math.hypot(disp[3 * v], disp[3 * v + 1], disp[3 * v + 2]));
-    ranges.stress[0] = Math.min(ranges.stress[0], stress[v]);
-    ranges.stress[1] = Math.max(ranges.stress[1], stress[v]);
-    ranges.strain[0] = Math.min(ranges.strain[0], strain[v]);
-    ranges.strain[1] = Math.max(ranges.strain[1], strain[v]);
-    ranges.safety[0] = Math.min(ranges.safety[0], safety[v]);
-    ranges.safety[1] = Math.max(ranges.safety[1], safety[v]);
-  }
+  const safetyAt = (n: number) => ({ value: sfN[n], at: pos(n), mode: "yield" as const, allowable: allow.value, material: mat.name });
+  const { disp, stress, strain, safety, ranges } = surfaceFields(samples, nv, allow.value, hooke);
   // the node maxima are the reported values; keep the colour scale consistent with them (as structural.ts does)
   ranges.stress[1] = Math.max(ranges.stress[1], vm[iS]);
   ranges.disp[1] = Math.max(ranges.disp[1], dMax);
@@ -495,27 +397,11 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   });
   // the fields inside, for a section through the result: each sample from the element it is in, or from the nearest
   // within a couple of elements, which carries them a little way past the surface so the cut face blends cleanly up to it
-  const interior: ResultVolume = (() => {
-    const at = 10 * (nv + probeAt.length);
-    const d = new Float32Array(3 * nGrid);
-    const st = new Float32Array(nGrid);
-    const sn = new Float32Array(nGrid);
-    const ut = new Float32Array(nGrid);
-    for (let q = 0; q < nGrid; q++) {
-      const o = at + 10 * q;
-      if (!samples[o]) continue;
-      for (let c = 0; c < 3; c++) d[3 * q + c] = samples[o + 1 + c];
-      const v = vonMises(samples, o + 4);
-      st[q] = v;
-      sn[q] = strainOf(samples, o + 4);
-      ut[q] = allow.value > 0 ? v / allow.value : 0;
-    }
-    return { origin: grid.origin, step: grid.step, n: grid.n, disp: d, stress: st, strain: sn, util: ut };
-  })();
+  const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...insideFields(samples, 10 * (nv + probeAt.length), nGrid, allow.value, hooke) };
   const warnings: string[] = [];
   if (stats.residual > tol * 10) warnings.push(`The solve stopped at a residual of ${stats.residual.toExponential(1)}, short of the ${tol.toExponential(0)} asked for: the answers are rough.`);
   if (info.missedCorners > 0) warnings.push(`${info.missedCorners} of the part's corners could not be kept sharp in the mesh without flattening an element; stresses right at them are rough.`);
-  const freeDofs = held.reduce((s, v) => s + (v ? 0 : 1), 0);
+  const freeDofs = countFree(held);
   const tEnd = now();
   progress("Done", 1);
   const safetyNearBC = !!nearBC[iF];
@@ -546,7 +432,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     },
     maxDisp: { value: dMax, at: pos(iD) },
     maxStress: { value: vm[iS], at: pos(iS), nearBoundary: !!nearBC[iS], away: iA >= 0 ? { value: vm[iA], at: pos(iA) } : null },
-    maxStrain: { value: strainN[iE], at: pos(iE) },
+    maxStrain: { value: strainPeak, at: pos(iE) },
     minSafety: { ...safetyAt(iF), nearBoundary: safetyNearBC, away: safetyNearBC && iFA >= 0 ? safetyAt(iFA) : null },
     layer: null,
     hotSpots: spots.map((n) => ({ at: pos(n), stress: vm[n], safety: sfN[n] })),
@@ -566,6 +452,173 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
       return { name: mm.name, E: mm.E, yield: mm.yield, allowable: a.value, basis: a.basis, layerFactor: mm.layerFactor, assumed: !!mm.assumed };
     }),
   };
+}
+
+// The loops over every node, every surface vertex and every sample after the solve, each in a function of its own: a
+// browser moves a long loop to its fast code while it runs only within a small function (in one as long as solveOn
+// that takes much of the loop), and the numbers come out the same either way.
+
+/** A material's stiffness for the strains from the stresses: Young's modulus, Poisson's ratio and the shear modulus. */
+type Hooke = { E: number; nu: number; G: number };
+
+/** The principal value of largest size of the strain tensor (its shears half the engineering ones), from the stresses at s[o..o + 6] by Hooke's law. */
+function strainOf(s: ArrayLike<number>, o: number, k: Hooke): number {
+  const sx = s[o],
+    sy = s[o + 1],
+    sz = s[o + 2];
+  return principalPeak((sx - k.nu * (sy + sz)) / k.E, (sy - k.nu * (sz + sx)) / k.E, (sz - k.nu * (sx + sy)) / k.E, s[o + 3] / (2 * k.G), s[o + 4] / (2 * k.G), s[o + 5] / (2 * k.G));
+}
+
+/**
+ * The largest principal strain (by size, a 32-bit number as kept) and its node, worked out only where the strain's
+ * size could reach the largest size's node's (a principal value is never larger than the size, and a node short of it
+ * by a ten-thousandth never holds the largest), the first of the largest as a pass over every node finds it. rows:
+ * the nodes' stresses, 6 numbers each.
+ */
+function largestStrain(size: Float64Array, big: number, rows: (nodes: number[]) => Float64Array, k: Hooke) {
+  const floor = Math.abs(Math.fround(strainOf(rows([big]), 0, k)));
+  const cand = [0];
+  for (let n = 1; n < size.length; n++) if (size[n] * 1.0001 >= floor) cand.push(n);
+  const S = rows(cand);
+  let iE = 0;
+  let peak = Math.fround(strainOf(S, 0, k));
+  for (let i = 1; i < cand.length; i++) {
+    const e = Math.fround(strainOf(S, 6 * i, k));
+    if (Math.abs(e) > Math.abs(peak)) {
+      peak = e;
+      iE = cand[i];
+    }
+  }
+  return { iE, strainPeak: peak };
+}
+
+/**
+ * The node of the largest movement and its size (the hypot, as reported): of the nodes whose squares are within a few
+ * parts in 10⁹ of the largest (`first`, the core's, where it named all `moved` of them, else found here), the first
+ * of the largest hypot, as a hypot of each in turn finds it (a square is within a few parts in 10¹⁶ of its hypot's).
+ */
+function largestMove(u: Float64Array, moved: number, first: number[], nn: number) {
+  let iD = 0,
+    dMax = 0;
+  const look = (n: number) => {
+    const d = Math.hypot(u[3 * n], u[3 * n + 1], u[3 * n + 2]);
+    if (d > dMax) {
+      dMax = d;
+      iD = n;
+    }
+  };
+  if (moved <= first.length) for (const n of first) look(n);
+  else {
+    let dMax2 = 0;
+    for (let n = 0; n < nn; n++) dMax2 = Math.max(dMax2, u[3 * n] * u[3 * n] + u[3 * n + 1] * u[3 * n + 1] + u[3 * n + 2] * u[3 * n + 2]);
+    const dCut = dMax2 * (1 - 1e-9);
+    for (let n = 0; n < nn; n++) if (u[3 * n] * u[3 * n] + u[3 * n + 1] * u[3 * n + 1] + u[3 * n + 2] * u[3 * n + 2] >= dCut) look(n);
+  }
+  return { iD, dMax };
+}
+
+/**
+ * The cells the core looks for nodes near those of `from` in (TetModel.after): at least r across, and no more than
+ * about 2M of them over the box of `from` and r more each way.
+ */
+function nearCell(X: Float64Array, from: Uint32Array, r: number): number {
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (const n of from)
+    for (let a = 0; a < 3; a++) {
+      lo[a] = Math.min(lo[a], X[3 * n + a]);
+      hi[a] = Math.max(hi[a], X[3 * n + a]);
+    }
+  return Math.max(r, Math.cbrt(((hi[0] - lo[0] + 2 * r) * (hi[1] - lo[1] + 2 * r) * (hi[2] - lo[2] + 2 * r)) / 2e6));
+}
+
+/** The nodes on the boundary faces (8 numbers a face, its six nodes first) at `least` stress or more, the highest first (then by number). */
+function hotCandidates(F: Uint32Array, nf: number, vm: Float32Array, least: number, nn: number): number[] {
+  const surface = new Uint8Array(nn);
+  for (let k = 0; k < nf; k++) for (let q = 0; q < 6; q++) surface[F[8 * k + q]] = 1;
+  const cand: number[] = [];
+  for (let n = 0; n < nn; n++) if (surface[n] && vm[n] >= least) cand.push(n);
+  return cand.sort((a, b) => vm[b] - vm[a] || a - b);
+}
+
+/** The grid's points into pts from o on, x fastest. */
+function gridPoints(pts: Float64Array, o: number, grid: { origin: V3; step: V3; n: [number, number, number] }) {
+  const [ox, oy, oz] = grid.origin;
+  const [sx, sy, sz] = grid.step;
+  for (let k = 0; k < grid.n[2]; k++)
+    for (let j = 0; j < grid.n[1]; j++)
+      for (let i = 0; i < grid.n[0]; i++) {
+        pts[o++] = ox + i * sx;
+        pts[o++] = oy + j * sy;
+        pts[o++] = oz + k * sz;
+      }
+}
+
+/** The part's surface fields from the samples at its nv vertices (10 numbers each: found, movement, stress), and their ranges. */
+function surfaceFields(samples: Float64Array, nv: number, allowable: number, k: Hooke) {
+  const disp = new Float32Array(3 * nv);
+  const stress = new Float32Array(nv);
+  const strain = new Float32Array(nv);
+  const safety = new Float32Array(nv);
+  let d1 = 0,
+    s0 = Infinity,
+    s1 = -Infinity,
+    e0 = Infinity,
+    e1 = -Infinity,
+    f0 = Infinity,
+    f1 = -Infinity;
+  for (let v = 0; v < nv; v++) {
+    const o = 10 * v;
+    for (let d = 0; d < 3; d++) disp[3 * v + d] = samples[o + 1 + d];
+    stress[v] = vonMises(samples, o + 4);
+    strain[v] = strainOf(samples, o + 4, k);
+    safety[v] = stress[v] > 0 ? Math.min(allowable / stress[v], 1e6) : 1e6;
+    d1 = Math.max(d1, Math.hypot(disp[3 * v], disp[3 * v + 1], disp[3 * v + 2]));
+    s0 = Math.min(s0, stress[v]);
+    s1 = Math.max(s1, stress[v]);
+    e0 = Math.min(e0, strain[v]);
+    e1 = Math.max(e1, strain[v]);
+    f0 = Math.min(f0, safety[v]);
+    f1 = Math.max(f1, safety[v]);
+  }
+  const ranges: StructuralResult["ranges"] = { stress: [s0, s1], disp: [0, d1], strain: [e0, e1], safety: [f0, f1] };
+  return { disp, stress, strain, safety, ranges };
+}
+
+/**
+ * The fields inside from nGrid samples from at on (10 numbers each, as surfaceFields): each from the element it is
+ * in, or from the nearest within a couple of elements, which carries them a little way past the surface so a cut face
+ * blends cleanly up to it; none where none was found.
+ */
+function insideFields(samples: Float64Array, at: number, nGrid: number, allowable: number, k: Hooke) {
+  const disp = new Float32Array(3 * nGrid);
+  const stress = new Float32Array(nGrid);
+  const strain = new Float32Array(nGrid);
+  const util = new Float32Array(nGrid);
+  for (let q = 0; q < nGrid; q++) {
+    const o = at + 10 * q;
+    if (!samples[o]) continue;
+    for (let c = 0; c < 3; c++) disp[3 * q + c] = samples[o + 1 + c];
+    const v = vonMises(samples, o + 4);
+    stress[q] = v;
+    strain[q] = strainOf(samples, o + 4, k);
+    util[q] = allowable > 0 ? v / allowable : 0;
+  }
+  return { disp, stress, strain, util };
+}
+
+/** The sums over the nodes of a vector's x, y and z (3 numbers a node), only where `only` is 1 (null: everywhere), less `less`'s there. */
+function sum3(v: Float64Array, only: Uint8Array | null, less?: Float64Array): V3 {
+  const s: V3 = [0, 0, 0];
+  for (let i = 0; i < v.length; i++) if (!only || only[i]) s[i % 3] += less ? v[i] - less[i] : v[i];
+  return s;
+}
+
+/** How many of the unknowns are not held. */
+function countFree(held: Uint8Array): number {
+  let n = 0;
+  for (let i = 0; i < held.length; i++) if (!held[i]) n++;
+  return n;
 }
 
 /** A regular grid over the part's box for the fields inside: about INTERIOR_SAMPLES samples, none closer than a third of the lattice's spacing. */
@@ -684,128 +737,6 @@ function tetVolume(X: Float64Array, a: number, b: number, c: number, d: number):
     wy = X[3 * d + 1] - X[3 * a + 1],
     wz = X[3 * d + 2] - X[3 * a + 2];
   return Math.abs(ux * (vy * wz - vz * wy) - uy * (vx * wz - vz * wx) + uz * (vx * wy - vy * wx)) / 6;
-}
-
-/**
- * The most any element turns (radians): half the curl of the movement, from its corners' movements (the linear part
- * of the element's field, enough to tell whether it turns more than a degree).
- */
-function maxTurn(X: Float64Array, E: Uint32Array, u: Float64Array): number {
-  let most = 0;
-  // the largest square of the curl so far: an element short of it by more than a few parts in 10⁹ turns less than
-  // the most so far, so needs no hypot
-  let most2 = 0;
-  const ne = E.length / 10;
-  // (in plain numbers rather than small arrays, a pass over every element)
-  for (let e = 0; e < ne; e++) {
-    const p0 = 3 * E[10 * e],
-      p1 = 3 * E[10 * e + 1],
-      p2 = 3 * E[10 * e + 2],
-      p3 = 3 * E[10 * e + 3];
-    const a0 = X[p1] - X[p0],
-      a1 = X[p1 + 1] - X[p0 + 1],
-      a2 = X[p1 + 2] - X[p0 + 2];
-    const b0 = X[p2] - X[p0],
-      b1 = X[p2 + 1] - X[p0 + 1],
-      b2 = X[p2 + 2] - X[p0 + 2];
-    const c0 = X[p3] - X[p0],
-      c1 = X[p3 + 1] - X[p0 + 1],
-      c2 = X[p3 + 2] - X[p0 + 2];
-    const det = a0 * (b1 * c2 - b2 * c1) - b0 * (a1 * c2 - a2 * c1) + c0 * (a1 * b2 - a2 * b1);
-    if (!(Math.abs(det) > 0)) continue;
-    // the gradients of the barycentric coordinates 1..3 (rows of J⁻¹), and of 0
-    const g10 = (b1 * c2 - b2 * c1) / det,
-      g11 = (b2 * c0 - b0 * c2) / det,
-      g12 = (b0 * c1 - b1 * c0) / det;
-    const g20 = (c1 * a2 - c2 * a1) / det,
-      g21 = (c2 * a0 - c0 * a2) / det,
-      g22 = (c0 * a1 - c1 * a0) / det;
-    const g30 = (a1 * b2 - a2 * b1) / det,
-      g31 = (a2 * b0 - a0 * b2) / det,
-      g32 = (a0 * b1 - a1 * b0) / det;
-    const g00 = -(g10 + g20 + g30),
-      g01 = -(g11 + g21 + g31),
-      g02 = -(g12 + g22 + g32);
-    // ∂u_i/∂x_j where the turn needs them (i ≠ j)
-    const du01 = 0 + u[p0] * g01 + u[p1] * g11 + u[p2] * g21 + u[p3] * g31;
-    const du02 = 0 + u[p0] * g02 + u[p1] * g12 + u[p2] * g22 + u[p3] * g32;
-    const du10 = 0 + u[p0 + 1] * g00 + u[p1 + 1] * g10 + u[p2 + 1] * g20 + u[p3 + 1] * g30;
-    const du12 = 0 + u[p0 + 1] * g02 + u[p1 + 1] * g12 + u[p2 + 1] * g22 + u[p3 + 1] * g32;
-    const du20 = 0 + u[p0 + 2] * g00 + u[p1 + 2] * g10 + u[p2 + 2] * g20 + u[p3 + 2] * g30;
-    const du21 = 0 + u[p0 + 2] * g01 + u[p1 + 2] * g11 + u[p2 + 2] * g21 + u[p3 + 2] * g31;
-    const cx = du21 - du12,
-      cy = du02 - du20,
-      cz = du10 - du01;
-    const curl2 = cx * cx + cy * cy + cz * cz;
-    if (!(curl2 >= most2 * (1 - 1e-9))) continue;
-    most2 = Math.max(most2, curl2);
-    const w = 0.5 * Math.hypot(cx, cy, cz);
-    if (w > most) most = w;
-  }
-  return most;
-}
-
-/** Per node: 1 within `r` of any of the given nodes. */
-function near(X: Float64Array, nn: number, from: number[], r: number): Uint8Array {
-  const out = new Uint8Array(nn);
-  const seen = new Uint8Array(nn);
-  const list: number[] = [];
-  for (const n of from)
-    if (!seen[n]) {
-      seen[n] = 1;
-      list.push(n);
-    }
-  if (!list.length) return out;
-  const lo = [Infinity, Infinity, Infinity];
-  const hi = [-Infinity, -Infinity, -Infinity];
-  for (const n of list)
-    for (let a = 0; a < 3; a++) {
-      lo[a] = Math.min(lo[a], X[3 * n + a]);
-      hi[a] = Math.max(hi[a], X[3 * n + a]);
-    }
-  // the given nodes binned in cells at least r across (at most about 2M of them) over their box and a cell more each
-  // way, so a node within r of one of them is in the cell of its own or one next to it
-  const cell = Math.max(r, Math.cbrt(((hi[0] - lo[0] + 2 * r) * (hi[1] - lo[1] + 2 * r) * (hi[2] - lo[2] + 2 * r)) / 2e6));
-  const o = lo.map((v) => v - cell);
-  const [dx, dy, dz] = lo.map((v, a) => Math.floor((hi[a] - v) / cell) + 3);
-  const first = new Int32Array(dx * dy * dz + 1);
-  const cellOf = (n: number) => Math.floor((X[3 * n] - o[0]) / cell) + dx * (Math.floor((X[3 * n + 1] - o[1]) / cell) + dy * Math.floor((X[3 * n + 2] - o[2]) / cell));
-  for (const n of list) first[cellOf(n) + 1]++;
-  for (let c = 0; c < dx * dy * dz; c++) first[c + 1] += first[c];
-  const fill = first.slice(0, -1);
-  const item = new Int32Array(list.length);
-  for (const n of list) item[fill[cellOf(n)]++] = n;
-  // the cells with a given node in them or next to them: a node in any other has none of them within r
-  const close = new Uint8Array(dx * dy * dz);
-  for (const n of list) {
-    const c = cellOf(n);
-    const [i, j, k] = [c % dx, Math.floor(c / dx) % dy, Math.floor(c / (dx * dy))];
-    for (let c2 = Math.max(k - 1, 0); c2 <= Math.min(k + 1, dz - 1); c2++)
-      for (let b = Math.max(j - 1, 0); b <= Math.min(j + 1, dy - 1); b++) for (let a = Math.max(i - 1, 0); a <= Math.min(i + 1, dx - 1); a++) close[a + dx * (b + dy * c2)] = 1;
-  }
-  const r2 = r * r;
-  for (let n = 0; n < nn; n++) {
-    const x = X[3 * n],
-      y = X[3 * n + 1],
-      z = X[3 * n + 2];
-    const i = Math.floor((x - o[0]) / cell),
-      j = Math.floor((y - o[1]) / cell),
-      k = Math.floor((z - o[2]) / cell);
-    if (i < 0 || j < 0 || k < 0 || i >= dx || j >= dy || k >= dz || !close[i + dx * (j + dy * k)]) continue;
-    search: for (let c = Math.max(k - 1, 0); c <= Math.min(k + 1, dz - 1); c++)
-      for (let b = Math.max(j - 1, 0); b <= Math.min(j + 1, dy - 1); b++)
-        for (let a = Math.max(i - 1, 0); a <= Math.min(i + 1, dx - 1); a++) {
-          const q = a + dx * (b + dy * c);
-          for (let t = first[q]; t < first[q + 1]; t++) {
-            const m = item[t];
-            if ((X[3 * m] - x) ** 2 + (X[3 * m + 1] - y) ** 2 + (X[3 * m + 2] - z) ** 2 <= r2) {
-              out[n] = 1;
-              break search;
-            }
-          }
-        }
-  }
-  return out;
 }
 
 const dist = (a: V3, b: V3) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
