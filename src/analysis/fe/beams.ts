@@ -23,6 +23,8 @@ export interface BeamMember {
   u: V3;
   v: V3;
   section: BeamSection;
+  /** where its material runs along the line, mm from a (it may stop short of a joint, against another member's face) */
+  span?: [number, number];
 }
 
 export interface BeamMemberResult {
@@ -78,6 +80,9 @@ interface Mem {
   a: V3;
   b: V3;
   L: number;
+  /** where its material runs along its line from a (0 to L unless it stops short of a joint or runs past one) */
+  s0: number;
+  s1: number;
   d: V3;
   u: V3;
   v: V3;
@@ -108,6 +113,11 @@ interface Elem {
   m: number;
   n0: number;
   n1: number;
+  /** its ends, and from its nodes to them (a rigid link where a member stops short of the joint it is joined at) */
+  p0: V3;
+  p1: V3;
+  o0: V3 | null;
+  o1: V3 | null;
   L: number;
   /** local axes: x along it, y and z the section's principal axes */
   ex: V3;
@@ -263,14 +273,46 @@ function toWorld(kl: Float64Array, e: Elem): Float64Array {
           out[12 * (3 * bi + i) + 3 * bj + j] = s;
         }
     }
+  return e.o0 || e.o1 ? linked(out, e) : out;
+}
+
+/** −[o]×, so that θ × o = M θ: an end's move from its node's move and turn across the link o */
+const crossM = (o: V3) => [0, o[2], -o[1], -o[2], 0, o[0], o[1], -o[0], 0];
+
+/** Tᵀ K T, with T the rigid links from the element's nodes to its ends: u_end = u + θ × o, θ_end = θ. */
+function linked(k: Float64Array, e: Elem): Float64Array {
+  const kt = Float64Array.from(k);
+  const ends: [number, number[]][] = [];
+  if (e.o0) ends.push([0, crossM(e.o0)]);
+  if (e.o1) ends.push([6, crossM(e.o1)]);
+  // K T: the columns of each end's turns take its moves' columns through M
+  for (const [b, M] of ends)
+    for (let i = 0; i < 12; i++)
+      for (let j = 0; j < 3; j++) kt[12 * i + b + 3 + j] += k[12 * i + b] * M[j] + k[12 * i + b + 1] * M[3 + j] + k[12 * i + b + 2] * M[6 + j];
+  // Tᵀ (K T): and the rows the same
+  const out = Float64Array.from(kt);
+  for (const [b, M] of ends)
+    for (let j = 0; j < 12; j++)
+      for (let i = 0; i < 3; i++) out[12 * (b + 3 + i) + j] += M[i] * kt[12 * b + j] + M[3 + i] * kt[12 * (b + 1) + j] + M[6 + i] * kt[12 * (b + 2) + j];
   return out;
 }
 
 /** World displacements of an element's ends (12) into its own axes. */
 function toLocal(e: Elem, dw: ArrayLike<number>, out: Float64Array) {
   const R = [e.ex, e.ey, e.ez];
+  const w = e.o0 || e.o1 ? Float64Array.from(dw) : dw;
+  for (const [b, o] of [
+    [0, e.o0],
+    [6, e.o1],
+  ] as [number, V3 | null][])
+    if (o) {
+      // the end moves with its node and the node's turn across the link
+      const t: V3 = [dw[b + 3], dw[b + 4], dw[b + 5]];
+      const c = cross(t, o);
+      for (let k = 0; k < 3; k++) (w as Float64Array)[b + k] += c[k];
+    }
   for (let b = 0; b < 4; b++)
-    for (let p = 0; p < 3; p++) out[3 * b + p] = R[p][0] * dw[3 * b] + R[p][1] * dw[3 * b + 1] + R[p][2] * dw[3 * b + 2];
+    for (let p = 0; p < 3; p++) out[3 * b + p] = R[p][0] * w[3 * b] + R[p][1] * w[3 * b + 1] + R[p][2] * w[3 * b + 2];
 }
 
 // ---------------------------------------------------------------- the skyline solver
@@ -471,6 +513,8 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
       a: bm.a,
       b: bm.b,
       L,
+      s0: bm.span ? Math.min(Math.max(bm.span[0], -L), L) : 0,
+      s1: bm.span ? Math.max(Math.min(bm.span[1], 2 * L), 0) : L,
       d,
       u: bm.u,
       v: bm.v,
@@ -619,29 +663,34 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
       const na = nodeOf.get(find(st[k].pt))!,
         nb = nodeOf.get(find(st[k + 1].pt))!;
       if (na === nb) continue;
-      const pa = nodePos[na],
-        pb = nodePos[nb];
+      // the member bends between where its material is, along its own line: where it stops short of a joint
+      // (against another member's face) or its line misses the joint, a rigid link joins it to the joint
+      const along = (sk: number): V3 => add(m.a, scale(m.d, Math.max(m.s0, Math.min(m.s1, sk))));
+      const pa = along(st[k].s),
+        pb = along(st[k + 1].s);
       const span = len(sub(pb, pa));
       if (span < 1e-6) continue;
+      const link = (o: V3): V3 | null => (len(o) > 1e-6 * (m.L + m.size) ? o : null);
       let n = Math.max(1, Math.round((perMember * (st[k + 1].s - st[k].s)) / m.L));
       if (span > 4 * m.size) n = Math.max(n, 2);
       let prev = na;
+      let p0 = pa;
       for (let j = 1; j <= n; j++) {
         let nx: number;
+        const p1 = j === n ? pb : add(pa, scale(sub(pb, pa), j / n));
         if (j === n) nx = nb;
         else {
           nx = nodePos.length;
-          nodePos.push(add(pa, scale(sub(pb, pa), j / n)));
+          nodePos.push(p1);
           memOfNode.push([]);
         }
-        const p0 = nodePos[prev],
-          p1 = nodePos[nx];
         const ex = norm(sub(p1, p0));
         const ey = norm(sub(yP, scale(ex, dot(yP, ex))));
         const ez = cross(ex, ey);
         m.els.push(els.length);
-        els.push({ m: mi, n0: prev, n1: nx, L: len(sub(p1, p0)), ex, ey, ez });
+        els.push({ m: mi, n0: prev, n1: nx, p0, p1, o0: j === 1 ? link(sub(pa, nodePos[na])) : null, o1: j === n ? link(sub(pb, nodePos[nb])) : null, L: len(sub(p1, p0)), ex, ey, ez });
         prev = nx;
+        p0 = p1;
       }
     }
     if (!m.els.length) warnings.push(`${m.name} is shorter than the joints at its ends, so it was left out of the beams.`);
@@ -788,7 +837,7 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
     const me = m.rho * m.sec.A * e.L;
     massKg += me;
     volume += m.sec.A * e.L;
-    com = add(com, scale(add(nodePos[e.n0], nodePos[e.n1]), me / 2));
+    com = add(com, scale(add(e.p0, e.p1), me / 2));
   }
   if (inp.accel) {
     const a = inp.accel;
@@ -797,9 +846,20 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
     for (const e of els) {
       const m = mems[e.m];
       const me = m.rho * m.sec.A * e.L;
-      for (const n of [e.n0, e.n1]) for (let k = 0; k < 3; k++) F[6 * n + k] += (me / 2) * a[k] * G0;
+      // half its weight at each end, carried to the node there (with the turn it makes across a link)
+      const f = scale(a, (me / 2) * G0);
+      for (const [n, o] of [
+        [e.n0, e.o0],
+        [e.n1, e.o1],
+      ] as [number, V3 | null][]) {
+        for (let k = 0; k < 3; k++) F[6 * n + k] += f[k];
+        if (o) {
+          const t = cross(o, f);
+          for (let k = 0; k < 3; k++) F[6 * n + 3 + k] += t[k];
+        }
+      }
       mt += me;
-      c = add(c, scale(add(nodePos[e.n0], nodePos[e.n1]), me / 2));
+      c = add(c, scale(add(e.p0, e.p1), me / 2));
     }
     for (const ms of inp.masses ?? []) {
       const sel = select(ms.region);
@@ -1119,7 +1179,7 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
             const v = vmAt(m, rr, y, z).vm;
             if (v > stress) {
               stress = v;
-              at = add(xi ? nodePos[e.n1] : nodePos[e.n0], add(scale(e.ey, y + m.cy), scale(e.ez, z + m.cz)));
+              at = add(xi ? e.p1 : e.p0, add(scale(e.ey, y + m.cy), scale(e.ez, z + m.cz)));
             }
           }
         }
@@ -1141,7 +1201,7 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
     let best = { ei: m.els[0], xi: 0, d: Infinity };
     for (const ei of m.els) {
       const e = els[ei];
-      const p0 = nodePos[e.n0];
+      const p0 = e.p0;
       const t = Math.max(0, Math.min(1, dot(sub(p, p0), e.ex) / e.L));
       const q = add(p0, scale(e.ex, t * e.L));
       const dd = len(sub(p, q));
@@ -1192,7 +1252,7 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
         const q: V3 = [P[3 * v], P[3 * v + 1], P[3 * v + 2]];
         const { ei, xi } = locate(m, q);
         const e = els[ei];
-        const c = add(nodePos[e.n0], scale(e.ex, xi * e.L));
+        const c = add(e.p0, scale(e.ex, xi * e.L));
         const off = sub(q, c);
         const ry = dot(off, e.ey),
           rz = dot(off, e.ez);
@@ -1391,7 +1451,7 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
             const q: V3 = [P[3 * v], P[3 * v + 1], P[3 * v + 2]];
             const { ei, xi } = locate(m, q);
             const e = els[ei];
-            const off = sub(q, add(nodePos[e.n0], scale(e.ex, xi * e.L)));
+            const off = sub(q, add(e.p0, scale(e.ex, xi * e.L)));
             dispAt(ei, xi, dot(off, e.ey), dot(off, e.ez), sh, tmp);
             for (let k = 0; k < 3; k++) out[3 * v + k] = mx > 0 ? tmp[k] / mx : 0;
           }
@@ -1407,6 +1467,11 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
   // ---- notes ----
   const secs = [...new Set(mems.map((m) => m.sec.estimated).filter((s): s is string => !!s))];
   notes.push(`${nm} member${nm === 1 ? "" : "s"} as beams through their centre lines (${ne} elements), joined rigidly at ${joints} joint${joints === 1 ? "" : "s"} as welds are`);
+  const linkedEnds = els.reduce((n, e) => n + (e.o0 ? 1 : 0) + (e.o1 ? 1 : 0), 0);
+  if (linkedEnds) {
+    const one = linkedEnds === 1;
+    notes.push(`${linkedEnds} member end${one ? " stops" : "s stop"} short of the joint${one ? " it meets" : "s they meet"} (against another member's face): ${one ? "it bends" : "each bends"} from where its material ends, held to the joint by the stiff member it butts against`);
+  }
   if (mems.some((m) => m.sec.kind === "extrusion")) notes.push("bolted extrusion corners with brackets give a little at the joints, so the real frame bends somewhat more than this");
   if (mems.some((m) => m.sec.kind === "angle")) notes.push("angles are taken at their centroid and principal axes, so loads off their centroid twist them less than in reality");
   notes.push(...secs);

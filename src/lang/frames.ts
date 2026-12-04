@@ -313,6 +313,11 @@ export interface PlannedMember {
 }
 
 const TOL = 0.05;
+
+/** Where a planned piece's material runs along its line, mm from the line's start: where its end cuts cross the centre line. */
+export function memberSpan(m: PlannedMember): [number, number] {
+  return [-m.ends[0].axis, vlen(vsub(m.to, m.from)) + m.ends[1].axis];
+}
 const deg = (r: number) => (r * 180) / Math.PI;
 /** rounded to a millionth of a millimetre, so sizes read as written (10, not 10.000000000000002) */
 const r6 = (x: number) => Math.round(x * 1e6) / 1e6 || 0;

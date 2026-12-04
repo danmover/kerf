@@ -373,6 +373,9 @@ export interface BeamInfo {
   u: V3;
   v: V3;
   section: BeamSection;
+  /** where the piece's material runs along its line, mm from a: its end cuts' crossings of the centre line (a member
+   * stopped against another's face starts there; one that runs through a joint, past it) */
+  span?: [number, number];
 }
 
 /** A sheet-metal part's data: flanges, bends and regions (part coordinates), and its flat pattern as a part of its own. */

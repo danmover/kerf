@@ -232,6 +232,28 @@ describe("beams", () => {
     expect(r.supports[0].reaction[2] + r.supports[1].reaction[2]).toBeCloseTo(-1000, 3);
   });
 
+  it("bends a member stopped against another's face only where its material is", () => {
+    // an arm butted against the side of a post's top, as a frame plan cuts it: its line runs to the post's centre
+    // line, its material from the post's face. Held at the post's foot, pushed down at the arm's end.
+    const [h, L, P] = [200, 300, 100];
+    const arm = member("arm", [0, 0, h], [L, 0, h], [0, 1, 0], S40, "ell");
+    const r = runStructural(
+      base({
+        parts: [member("post", [0, 0, 0], [0, 0, h], [1, 0, 0], S40, "ell"), { ...arm, beam: { ...arm.beam!, span: [20, L] } }],
+        supports: [{ region: { t: "face", part: "post", dir: [0, 0, -1] } }],
+        loads: [{ t: "force", region: { t: "face", part: "arm", dir: [1, 0, 0] }, f: [0, 0, -P] }],
+      }),
+    );
+    // the post stretches and turns its top by P·L·h/EI, carrying the arm round with it (the 20 mm inside the post as
+    // part of the post); the arm bends as a cantilever from the post's face. On its centre line alone the arm would
+    // bend over all 300 mm, 6.7% more here; a solid L of 20 mm bars in tetrahedra (converged) lies 1.4% beyond the
+    // butted beams and 2.4% short of the centre lines.
+    const a = L - 20;
+    const want = (P * h) / (E * S40.A) + ((P * L * h) / (E * S40.Iu)) * L + (P * a ** 3) / (3 * E * S40.Iu) + (P * a) / (S40.kappa * G * S40.A);
+    expect(rel(-dispAt(r, [L, 0, h], 1)[2], want)).toBeLessThan(0.002);
+    expect(r.beams!.notes.join("; ")).toMatch(/1 member end stops short of the joint it meets/);
+  });
+
   it("refuses a frame that is not held enough, or a member joined to nothing", () => {
     expect(() =>
       runStructural(

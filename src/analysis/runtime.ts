@@ -511,7 +511,7 @@ export function structuralInput(
     const headH = fi?.head && ts ? headDims(fi.head as HeadType, ts)?.h : undefined;
     const bolt = fi && fi.head !== "set" ? { headTop: fi.headTop, outward: fi.outward, size: fi.size, headD: fi.headD, ...(headH !== undefined ? { headH } : {}), ...(fi.grade ? { grade: fi.grade } : {}) } : undefined;
     const threads = p.libKind === "nut" || p.libKind === "standoff" ? ("nut" as const) : p.libKind === "insert" ? ("insert" as const) : undefined;
-    const beam = beams && p.beam ? { a: p.beam.a, b: p.beam.b, u: p.beam.u, v: p.beam.v, section: p.beam.section } : undefined;
+    const beam = beams && p.beam ? { a: p.beam.a, b: p.beam.b, u: p.beam.u, v: p.beam.v, section: p.beam.section, ...(p.beam.span ? { span: p.beam.span } : {}) } : undefined;
     const sh = shells ? shellOf(p) : undefined;
     const plies = plied.get(p.name);
     const shell = sh && plies ? { ...sh, plies } : sh;

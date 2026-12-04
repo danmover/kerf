@@ -4,7 +4,7 @@
 import type { BriefItem, BriefProp, DefParam, Expr, Item, Program, Span, Stmt } from "./ast";
 import { parse, parseExpression, type Diagnostic } from "./parser";
 import { FeatRef, FeatureV, Fn, Obj, Pending, ProfileV, Ref, SelV, ShapeV, SketchLineObj, SketchObj, Vec, fmtNum, geoKey, show, typeName, type CallCtx, type GeoQuery, type Value } from "./values";
-import { boxFrameLines, cutRows, endWords, materialWord, memberRecipe, parseSection, planFrame, sectionName, sectionProps, sectionSearch, stockPlan, type CatalogProfile, type FrameLine } from "./frames";
+import { boxFrameLines, cutRows, endWords, materialWord, memberRecipe, memberSpan, parseSection, planFrame, sectionName, sectionProps, sectionSearch, stockPlan, type CatalogProfile, type FrameLine } from "./frames";
 import { CONSTANTS, LibFn, MATH_FNS, MODIFIER_PARAMS, SHAPE_FNS, geoFns, libNamespace, threadConstants } from "./builtins";
 import { MODELLING_FNS, allowableStrain, featMember, isSelValue, selFeatures, selMember, toSel } from "./modelling";
 import { decalsProp } from "./decals";
@@ -3765,7 +3765,7 @@ class Evaluator {
           this.component({ k: "component", name, call, items, span: sp, nameSpan: s.nameSpan });
           for (let i = first; i < this.parts.length; i++) {
             this.parts[i].frame = s.name;
-            this.parts[i].beam = { frame: s.name, a: m.from, b: m.to, u: m.u, v: m.v, section: beamSec };
+            this.parts[i].beam = { frame: s.name, a: m.from, b: m.to, u: m.u, v: m.v, section: beamSec, span: memberSpan(m) };
           }
           mass += ((sec.massPerM ?? 0) * m.length) / 1000;
         } else {
@@ -3801,7 +3801,7 @@ class Evaluator {
               features: [],
               detail: false,
               frame: s.name,
-              beam: { frame: s.name, a: m.from, b: m.to, u: m.u, v: m.v, section: beamSec },
+              beam: { frame: s.name, a: m.from, b: m.to, u: m.u, v: m.v, section: beamSec, span: memberSpan(m) },
               bom: {
                 description: `${sectionName(sec, material)}, cut to ${fmtNum(m.length, 1)} mm${cutText}`,
                 length: Math.round(m.length * 10) / 10,
