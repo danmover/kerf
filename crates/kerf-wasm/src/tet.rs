@@ -15,39 +15,80 @@ fn with_tet<T>(handle: u32, f: impl FnOnce(&mut Model) -> T) -> Option<T> {
     TETS.with(|all| all.borrow_mut().get_mut(handle as usize).and_then(|m| m.as_mut()).map(f))
 }
 
-/// Meshes a part. `head` holds 7 numbers: points, triangles, whether `faces` is given (1) or the faces are found by
+/// Meshes a part. `head` holds 8 numbers: points, triangles, whether `faces` is given (1) or the faces are found by
 /// the angle between neighbouring triangles (0), that angle (degrees), the lattice's spacing h (mm), Young's modulus
-/// (MPa) and Poisson's ratio. `points` is 3 numbers a point, `tris` 3 a triangle, `faces` one a triangle. Returns a
-/// handle, or -1 for no triangles, -2 where the lattice found no inside.
+/// (MPa), Poisson's ratio, and whether `normals` is given (1: the smooth surface's normal at each point) or not (0).
+/// `points` is 3 numbers a point, `tris` 3 a triangle, `faces` one a triangle, `normals` 3 a point. Returns a handle,
+/// or -1 for no triangles, -2 where the lattice found no inside.
 ///
 /// # Safety
-/// Each pointer is to as many numbers as `head` says (`faces` may be null when it says none).
+/// Each pointer is to as many numbers as `head` says (`faces` and `normals` may be null when it says none).
 #[no_mangle]
-pub unsafe extern "C" fn tet_new(head: *const f64, points: *const f64, tris: *const u32, faces: *const u32) -> i32 {
-    let h = std::slice::from_raw_parts(head, 7);
+pub unsafe extern "C" fn tet_new(head: *const f64, points: *const f64, tris: *const u32, faces: *const u32, normals: *const f64) -> i32 {
+    let h = std::slice::from_raw_parts(head, 8);
     let (np, nt, given) = (h[0] as usize, h[1] as usize, h[2] != 0.0);
     let p = std::slice::from_raw_parts(points, 3 * np);
     let t = std::slice::from_raw_parts(tris, 3 * nt);
     let pts: Vec<[f64; 3]> = p.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
     let tri: Vec<[u32; 3]> = t.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
     let f = if given && !faces.is_null() { Some(std::slice::from_raw_parts(faces, nt)) } else { None };
-    match Model::new(&pts, &tri, f, h[3], h[4], h[5], h[6]) {
-        Ok(m) => TETS.with(|all| {
-            let mut all = all.borrow_mut();
-            match all.iter().position(|slot| slot.is_none()) {
-                Some(i) => {
-                    all[i] = Some(m);
-                    i as i32
-                }
-                None => {
-                    all.push(Some(m));
-                    all.len() as i32 - 1
-                }
-            }
-        }),
+    let nr: Option<Vec<[f64; 3]>> = if h[7] != 0.0 && !normals.is_null() { Some(std::slice::from_raw_parts(normals, 3 * np).chunks(3).map(|c| [c[0], c[1], c[2]]).collect()) } else { None };
+    match Model::new(&pts, &tri, f, nr.as_deref(), h[3], h[4], h[5], h[6]) {
+        Ok(m) => keep(m),
         Err(MeshError::NoTriangles) => -1,
         Err(MeshError::Empty) => -2,
     }
+}
+
+/// Keeps a model in the first free slot; its handle.
+fn keep(m: Model) -> i32 {
+    TETS.with(|all| {
+        let mut all = all.borrow_mut();
+        match all.iter().position(|slot| slot.is_none()) {
+            Some(i) => {
+                all[i] = Some(m);
+                i as i32
+            }
+            None => {
+                all.push(Some(m));
+                all.len() as i32 - 1
+            }
+        }
+    })
+}
+
+/// The region of a meshed part within a box meshed alone (Model::sub), as a model of its own. `head` holds 9 numbers:
+/// the box's lowest and highest corners (3 each), the lattice's spacing h (mm), Young's modulus (MPa) and Poisson's
+/// ratio. Returns a handle, or -2 where the box holds none of the part, -3 for no such model.
+///
+/// # Safety
+/// `head` has 9 numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_sub(handle: u32, head: *const f64) -> i32 {
+    let h = std::slice::from_raw_parts(head, 9);
+    let made = with_tet(handle, |m| m.sub([h[0], h[1], h[2]], [h[3], h[4], h[5]], h[6], h[7], h[8]));
+    match made {
+        None => -3,
+        Some(Err(MeshError::NoTriangles)) => -1,
+        Some(Err(MeshError::Empty)) => -2,
+        Some(Ok(m)) => keep(m),
+    }
+}
+
+/// The movement at n points (3 numbers each) from the movements u (3 a node), through the quadratic shapes of the
+/// element each is in (Model::disp_at), into out (NaN for a point far from the mesh). Returns 1 (0: no such model).
+///
+/// # Safety
+/// u is 3 × nodes numbers, points 3 n, out room for 3 n.
+#[no_mangle]
+pub unsafe extern "C" fn tet_disp_at(handle: u32, u: *const f64, points: *const f64, n: usize, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let u = std::slice::from_raw_parts(u, 3 * m.t.nodes());
+        let v = m.disp_at(std::slice::from_raw_parts(points, 3 * n), u);
+        std::slice::from_raw_parts_mut(out, 3 * n).copy_from_slice(&v);
+        1
+    })
+    .unwrap_or(0)
 }
 
 /// What the mesh is, into `out` (16 numbers): nodes, corner nodes, elements, boundary faces, h, the smallest dihedral
@@ -311,6 +352,22 @@ pub unsafe extern "C" fn tet_after(handle: u32, head: *const f64, u: *const f64,
 #[no_mangle]
 pub unsafe extern "C" fn tet_stress_rows(handle: u32, nodes: *const u32, n: usize, out: *mut f64) -> u32 {
     with_tet(handle, |m| m.stress_rows(std::slice::from_raw_parts(nodes, n), std::slice::from_raw_parts_mut(out, 6 * n)) as u32).unwrap_or(0)
+}
+
+/// The whole mesh's error and energy under the movements u with the last tet_after's nodal stresses (Model::
+/// energy_error), into out (2 numbers). Returns 1 (0: no such model, or no tet_after yet).
+///
+/// # Safety
+/// u is 3 × nodes numbers, out room for 2.
+#[no_mangle]
+pub unsafe extern "C" fn tet_energy_error(handle: u32, u: *const f64, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let u = std::slice::from_raw_parts(u, 3 * m.t.nodes());
+        let Some((e, a)) = m.energy_error(u) else { return 0 };
+        std::slice::from_raw_parts_mut(out, 2).copy_from_slice(&[e, a]);
+        1
+    })
+    .unwrap_or(0)
 }
 
 #[no_mangle]

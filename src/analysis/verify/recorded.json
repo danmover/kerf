@@ -1,54 +1,54 @@
 {
-  "at": "2026-12-02",
+  "at": "2026-12-04",
   "cases": {
     "nafems-le1": {
       "values": [
-        93.02968975699709
+        92.31683655647664
       ],
       "size": "177,184 elements",
-      "seconds": 6.5
+      "seconds": 4.4
     },
     "nafems-le10": {
       "values": [
-        -5.397207840425108
+        -5.367682863521088
       ],
       "size": "160,575 elements",
-      "seconds": 4.9
+      "seconds": 3
     },
     "hole-kt": {
       "values": [
-        3.299149090008259
+        3.271397021107593
       ],
       "size": "166,424 elements",
-      "seconds": 5.4
+      "seconds": 3.6
     },
     "cantilever": {
       "values": [
-        0.1906327725714742
+        0.19063277257147443
       ],
       "size": "150,801 elements",
-      "seconds": 4
+      "seconds": 2.6
     },
     "euler-column": {
       "values": [
         10.799484231643413
       ],
       "size": "27,709 elements",
-      "seconds": 2.1
+      "seconds": 1.5
     },
     "plate-buckling": {
       "values": [
         10.18801515915235
       ],
       "size": "4,946 elements",
-      "seconds": 2.9
+      "seconds": 2.3
     },
     "scordelis-lo": {
       "values": [
         0.3094911575317383
       ],
       "size": "5,304 elements",
-      "seconds": 2.7
+      "seconds": 2.9
     },
     "nafems-fv32": {
       "values": [
@@ -60,14 +60,14 @@
         391.16961073828986
       ],
       "size": "22,293 elements",
-      "seconds": 7.7
+      "seconds": 7
     },
     "heat-bar": {
       "values": [
         29.940119760565786
       ],
       "size": "28,224 elements",
-      "seconds": 0.7
+      "seconds": 0.5
     },
     "heat-fin": {
       "values": [
@@ -75,14 +75,14 @@
         26.74334716796875
       ],
       "size": "28,224 elements",
-      "seconds": 0.7
+      "seconds": 0.5
     },
     "heat-radiation": {
       "values": [
         253.18134261213578
       ],
       "size": "29,791 elements",
-      "seconds": 1.6
+      "seconds": 1.2
     },
     "pendulum": {
       "values": [
@@ -90,7 +90,7 @@
         0.004309881139321791
       ],
       "size": "60,000 steps",
-      "seconds": 0.7
+      "seconds": 0.6
     }
   }
 }

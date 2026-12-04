@@ -5,15 +5,18 @@
 //! and stress at any points (the part's own surface vertices, probes).
 
 use super::after::{self, NodeFields};
+use super::error;
+use super::smooth;
 use super::fx::FxMap;
 
 use super::features::{snap, SnapReport};
 use super::solve::{Multigrid, Pcg};
-use super::stuff::{dihedrals, stuff, NONE};
+use super::stuff::{dihedrals, stuff, stuff_in, NONE};
 use super::surface::Surface;
 use super::tet10::{shapes, Tet10};
 use super::par;
 use crate::pool::Out;
+use std::sync::Arc;
 
 pub struct Model {
     pub t: Tet10,
@@ -36,6 +39,12 @@ pub struct Model {
     find: Option<Locator>,
     /// the nodal stresses of the last after() (stress_rows reads them)
     last: Vec<[f64; 6]>,
+    /// the part's surface, its triangles' faces and their numbers in the input, and the smooth surface's normals at
+    /// the triangles' corners, kept for submodels (sub)
+    surf: Arc<Surface>,
+    sface: Arc<Vec<u32>>,
+    orig: Arc<Vec<u32>>,
+    normals: Arc<Vec<[[f64; 3]; 3]>>,
 }
 
 /// Why a part could not be meshed.
@@ -138,17 +147,22 @@ pub fn faces_by_angle(s: &Surface, angle: f64) -> Vec<u32> {
 }
 
 impl Model {
-    /// Meshes a part: its points (xyz), triangles, each triangle's face (or none: found by `angle`), the lattice's
-    /// spacing h, and the material's modulus (MPa) and Poisson's ratio.
-    pub fn new(points: &[[f64; 3]], tris: &[[u32; 3]], faces: Option<&[u32]>, angle: f64, h: f64, e: f64, nu: f64) -> Result<Model, MeshError> {
+    /// Meshes a part: its points (xyz), triangles, each triangle's face (or none: found by `angle`), the smooth
+    /// surface's normal at each point (or none: from the triangles, smooth.rs), the lattice's spacing h, and the
+    /// material's modulus (MPa) and Poisson's ratio.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(points: &[[f64; 3]], tris: &[[u32; 3]], faces: Option<&[u32]>, normals: Option<&[[f64; 3]]>, angle: f64, h: f64, e: f64, nu: f64) -> Result<Model, MeshError> {
         let (p, t, orig) = weld(points, tris);
         if t.is_empty() {
             return Err(MeshError::NoTriangles);
         }
         let mut s = Surface::new(p, t);
+        // (turned inside out: each triangle's corners the other way round)
+        let mut turn = [0, 1, 2];
         if s.volume() < 0.0 {
             let t: Vec<[u32; 3]> = s.t.iter().map(|q| [q[0], q[2], q[1]]).collect();
             s = Surface::new(s.p.clone(), t);
+            turn = [0, 2, 1];
         }
         let mut uses: FxMap<(u32, u32), u32> = FxMap::default();
         for t in &s.t {
@@ -161,11 +175,29 @@ impl Model {
             Some(f) => orig.iter().map(|&k| f[k as usize]).collect(),
             None => faces_by_angle(&s, angle),
         };
-        let mut m = stuff(&s, h);
+        let given: Option<Vec<[[f64; 3]; 3]>> = normals.map(|nr| orig.iter().map(|&k| turn.map(|c| nr[tris[k as usize][c] as usize])).collect());
+        let cn = smooth::corner_normals(&s, &sface, given.as_deref());
+        Model::build(Arc::new(s), Arc::new(sface), Arc::new(orig), Arc::new(cn), open_edges, h, e, nu, None)
+    }
+
+    /// The region of this part within the box lo..hi meshed alone with spacing h (a submodel), for a finer look at a
+    /// peak: where the box cuts the part, the mesh's boundary faces have no face of the part and no input triangle
+    /// (NONE), for the caller to hold at the movements of a coarser solve.
+    pub fn sub(&self, lo: [f64; 3], hi: [f64; 3], h: f64, e: f64, nu: f64) -> Result<Model, MeshError> {
+        Model::build(self.surf.clone(), self.sface.clone(), self.orig.clone(), self.normals.clone(), self.open_edges, h, e, nu, Some((lo, hi)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(s: Arc<Surface>, sface: Arc<Vec<u32>>, orig: Arc<Vec<u32>>, normals: Arc<Vec<[[f64; 3]; 3]>>, open_edges: usize, h: f64, e: f64, nu: f64, region: Option<([f64; 3], [f64; 3])>) -> Result<Model, MeshError> {
+        let mut m = match region {
+            Some((lo, hi)) => stuff_in(&s, h, lo, hi),
+            None => stuff(&s, h),
+        };
         if m.tets.is_empty() {
             return Err(MeshError::Empty);
         }
         let (fset, report) = snap(&mut m, &s, &sface, 5.0);
+        smooth::round_off(&mut m, &s, &sface, &fset, &normals, 5.0);
         let n = m.tets.len();
         // the smallest angle between faces of any element (a least is the same in any order, so on the threads)
         let smallest = {
@@ -185,11 +217,29 @@ impl Model {
             least.into_iter().fold(180.0, f64::min)
         };
         let t = Tet10::new(&m, vec![e; n], vec![nu; n]);
+        // in a submodel, the faces where the box cuts the part: a little way out of such a face is still in the part
+        let cut: Vec<bool> = match region {
+            None => vec![false; t.faces.len()],
+            Some(_) => t
+                .faces
+                .iter()
+                .map(|f| {
+                    let (a, b, c) = (t.x[f[0] as usize], t.x[f[1] as usize], t.x[f[2] as usize]);
+                    let nrm = cross3([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+                    let l = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
+                    l > 0.0 && s.inside([0, 1, 2].map(|d| (a[d] + b[d] + c[d]) / 3.0 + 0.25 * h * nrm[d] / l))
+                })
+                .collect(),
+        };
         // a boundary face's face: the one face all its corners are on, else what most of them lie on
         let face: Vec<u32> = t
             .faces
             .iter()
-            .map(|f| {
+            .zip(&cut)
+            .map(|(f, &cut)| {
+                if cut {
+                    return NONE;
+                }
                 let common: Vec<u32> = fset[f[0] as usize].iter().filter(|&&x| x != NONE && fset[f[1] as usize].contains(&x) && fset[f[2] as usize].contains(&x)).cloned().collect();
                 if common.len() == 1 {
                     return common[0];
@@ -210,7 +260,11 @@ impl Model {
             .faces
             .iter()
             .zip(&face)
-            .map(|(f, &fc)| {
+            .zip(&cut)
+            .map(|((f, &fc), &cut)| {
+                if cut {
+                    return NONE;
+                }
                 let c = [0, 1, 2].map(|a| (t.x[f[0] as usize][a] + t.x[f[1] as usize][a] + t.x[f[2] as usize][a]) / 3.0);
                 let hit = if fc != NONE { s.closest(c, &|k| sface[k as usize] == fc) } else { None };
                 hit.or_else(|| s.closest(c, &|_| true)).map_or(NONE, |h| orig[h.0 as usize])
@@ -218,7 +272,8 @@ impl Model {
             .collect();
         let volume = t.vol.iter().sum();
         let nn = t.nodes();
-        Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume: s.volume(), volume, held: vec![false; 3 * nn], mg: None, run: None, find: None, last: Vec::new() })
+        let surface_volume = s.volume();
+        Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume, volume, held: vec![false; 3 * nn], mg: None, run: None, find: None, last: Vec::new(), surf: s, sface, orig, normals })
     }
 
     /// Holds the unknowns marked (3 a node) and readies the preconditioner for them: Chebyshev smoothing of degree two
@@ -307,6 +362,30 @@ impl Model {
             out[6 * i..6 * i + 6].copy_from_slice(&self.last[n as usize]);
         }
         true
+    }
+
+    /// The whole mesh's error and energy (error::energy_error) under the movements u with the last after()'s nodal
+    /// stresses; None before one.
+    pub fn energy_error(&self, u: &[f64]) -> Option<(f64, f64)> {
+        if self.last.len() != self.t.nodes() {
+            return None;
+        }
+        Some(error::energy_error(&self.t, u, &self.last))
+    }
+
+    /// The movement at each point (3 numbers each) from the movements u, through the quadratic shapes of the element
+    /// the point is in (or is least outside of nearby); NaN for a point far from the mesh.
+    pub fn disp_at(&mut self, pts: &[f64], u: &[f64]) -> Vec<f64> {
+        let mut out = vec![f64::NAN; pts.len()];
+        for (i, p) in pts.chunks_exact(3).enumerate() {
+            if let Some((k, l)) = self.locate([p[0], p[1], p[2]]) {
+                let (n, q) = (shapes(l), &self.t.el[k]);
+                for d in 0..3 {
+                    out[3 * i + d] = (0..10).map(|j| n[j] * u[3 * q[j] as usize + d]).sum();
+                }
+            }
+        }
+        out
     }
 
     /// sample() at many points (3 numbers each), on the threads, into out (10 numbers a point: 1 where found, else 0
@@ -516,4 +595,8 @@ impl Locator {
         }
         l
     }
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }

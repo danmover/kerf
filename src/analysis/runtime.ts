@@ -31,7 +31,7 @@ import { threadSpec } from "../library/standards";
 import { fdmPrint, printWords } from "../mfg/infill";
 import { printUp } from "../mfg/printOrientation";
 import type { Finish } from "./fe/fatigue";
-import { boltText, contactVerdicts, modeText, printingText, staticSafety, stiffnessVerdict, strengthVerdict, touchingText } from "./summary";
+import { bandText, boltText, contactVerdicts, deflectionTooClose, modeText, printingText, staticSafety, stiffnessVerdict, strengthVerdict, touchingText } from "./summary";
 import { fatigueText, fatigueVerdict } from "./fatigueSummary";
 import { accuracyText, bucklingText, bucklingVerdict, heatOnlySpec, temperatureText, temperatureVerdict } from "./thermalSummary";
 import { dynamicItems } from "./dynamics";
@@ -837,7 +837,13 @@ function structuralItems(spec: StructuralSpec, run: StructuralRun | undefined, m
       status,
       margin: spec.maxDeflection - r.maxDisp.value,
       title: `Stiffness: ${spec.label}`,
-      detail: `Largest deflection ${fmtNum(r.maxDisp.value, 3)} mm at ${fmtP(r.maxDisp.at)}, limit ${fmtNum(spec.maxDeflection, 3)} mm.${status === "warn" ? " The result is in doubt; the strength check says why." : ""}`,
+      detail:
+        `Largest deflection ${fmtNum(r.maxDisp.value, 3)} mm${bandText(r.maxDisp.band)} at ${fmtP(r.maxDisp.at)}, limit ${fmtNum(spec.maxDeflection, 3)} mm.` +
+        (status !== "warn"
+          ? ""
+          : deflectionTooClose(spec, r)
+            ? ` Too close to call: it may be off by up to${bandText(r.maxDisp.band)}, which does not clear the limit. A finer resolution narrows the band.`
+            : " The result is in doubt; the strength check says why."),
     });
   }
   for (const c of contactVerdicts(spec, r)) out.push({ ...base, id: id(`contact${c.i}`), status: c.status, margin: c.margin, title: c.title, detail: c.detail, ...(c.fix ? { fix: c.fix } : {}) });

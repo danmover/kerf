@@ -1,7 +1,7 @@
 // Plain-text summaries of analysis results for the design assistant.
 
 import { fmtNum } from "../lang/values";
-import type { SafetyAt, StructuralResult } from "./fe/structural";
+import type { Band, SafetyAt, StructuralResult } from "./fe/structural";
 import { failureWords, type PlyFailure } from "./fe/laminate";
 import type { DrivetrainResult } from "./drivetrain";
 import { dropText, dropVerdict, lifeWords, shakingText, shakingVerdict, vibrationText, vibrationVerdict } from "./dynamics";
@@ -43,6 +43,21 @@ export function airLoadText(a: AirLoadResult, magnitude: number): string {
   return `air from "${a.analysis}" (${at}) totalling ${fmtNum(magnitude, magnitude < 10 ? 2 : 1)} N: ${parts.join("; ")}${left}`;
 }
 const sf = (v: number) => (!Number.isFinite(v) || v >= 100 ? "over 100" : fmtNum(v, 2));
+
+/** A band as words after its value: " ± 1.3%" (nothing for none, or for one that does not settle). */
+export function bandText(b: Band | undefined): string {
+  if (!b || !Number.isFinite(b.rel)) return "";
+  const p = 100 * b.rel;
+  return ` ± ${fmtNum(p, p < 10 ? 1 : 0)}%`;
+}
+
+/** Whether a result's peak stress carries a band that settled (to explain the ± once). */
+const bandOn = (r: StructuralResult) => [r.maxStress.band, r.maxStress.away?.band].some((b) => b && Number.isFinite(b.rel));
+
+/** The note on a peak that grows at each finer look round it, with its values in turn, and what follows from it. */
+function singularNote(what: string, at: number[], b: Band, end = "Round that corner with a fillet to get one, or judge the part by the stress a short way off."): string {
+  return ` The ${what} at ${p3(at)} sits at a sharp inside corner or edge: it grew each time the elements round it were made smaller (${b.rounds.map((v) => fmtNum(v, v < 10 ? 2 : 1)).join(", ")} MPa), so it has no true value there. ${end}`;
+}
 /** A direction in words: +Z, −X, or its components when it is at an angle. */
 export const dirWords = (d: number[]) => {
   const k = [0, 1, 2].find((i) => Math.abs(d[i]) > 0.999);
@@ -99,8 +114,10 @@ export function doubts(r: StructuralResult): { assumed: string[]; unreliable: bo
 
 /**
  * Strength verdict from the lowest safety factor. A low value right at a support or load is only a
- * warning when the part passes a short way off. Doubtful results never pass, and an unconverged
- * solve fails nothing either.
+ * warning when the part passes a short way off. Where the lowest carries a band (how far it may be
+ * from the converged answer), it passes or fails only when the band clears the line, and a peak at a
+ * sharp inside corner, which has no true value, neither passes nor fails. Doubtful results never
+ * pass, and an unconverged solve fails nothing either.
  */
 export function strengthVerdict(spec: StructuralSpec, r: StructuralResult): { status: Verdict; note: string } {
   const st = staticSafety(r);
@@ -111,6 +128,30 @@ export function strengthVerdict(spec: StructuralSpec, r: StructuralResult): { st
   if (status !== "pass" && away && away.value >= spec.safety) {
     status = "warn";
     note += ` The lowest value sits right at a support or load, where the idealised fixing exaggerates stress; a short way off the lowest safety factor is ${sf(away.value)} at ${p3(away.at)}, against the ${modeText(r, spec.cycles, away)}. Check how that area is really held.`;
+  }
+  // the band on the value that decides (the lowest, or where that sits at a support or load, the one a short way off)
+  const dec = st.nearBoundary ? away : st;
+  const b = dec?.band;
+  if (dec && b?.singular) {
+    // its stress only grows as the elements get smaller: the study's own value is the least it can be, and the finest
+    // look's stands for a corner rounded about as much as its elements are big (a fraction of a millimetre on most parts)
+    const finest = dec.value * (b.rounds[0] / b.rounds[b.rounds.length - 1]);
+    if (status === "pass" && finest < spec.safety) status = "warn";
+    const holds = `Even with elements ${2 ** (b.rounds.length - 1)} times smaller round it the safety factor is ${sf(finest)}, which clears the target, so it holds unless the corner is left razor sharp.`;
+    const breaks = "It fails already, and smaller elements only raise the stress: round that corner with a fillet.";
+    note += singularNote("lowest safety factor's peak stress", dec.at, b, status === "pass" ? holds : status === "fail" ? breaks : undefined);
+  } else if (dec && b && Number.isFinite(b.rel)) {
+    // a stress off by a share b makes the safety factor between v / (1 + b) and v / (1 − b)
+    const lo = dec.value / (1 + b.rel);
+    const hi = b.rel < 1 ? dec.value / (1 - b.rel) : Infinity;
+    const words = `the safety factor is ${sf(dec.value)}${bandText(b)} (from a finer look round its peak)`;
+    if (status === "pass" && !st.nearBoundary && lo < spec.safety) {
+      status = "warn";
+      note += ` Too close to call: ${words}, which does not clear the target of ${fmtNum(spec.safety, 2)}.`;
+    } else if (status === "fail" && !st.nearBoundary && hi >= 1) {
+      status = "warn";
+      note += ` Too close to call: ${words}, which does not clear 1, where it would break.`;
+    }
   }
   const d = doubts(r);
   if (d.unreliable) {
@@ -123,12 +164,20 @@ export function strengthVerdict(spec: StructuralSpec, r: StructuralResult): { st
   return { status, note };
 }
 
-/** Deflection against max_deflection:, null when there is no limit. Same doubts as for strength. */
+/** Whether the largest deflection is within its band of max_deflection:, so it can neither pass nor fail. */
+export function deflectionTooClose(spec: StructuralSpec, r: StructuralResult): boolean {
+  const b = r.maxDisp.band;
+  if (spec.maxDeflection === undefined || !b || !Number.isFinite(b.rel)) return false;
+  const v = r.maxDisp.value;
+  return v <= spec.maxDeflection ? v * (1 + b.rel) > spec.maxDeflection : v * (1 - b.rel) <= spec.maxDeflection;
+}
+
+/** Deflection against max_deflection:, null when there is no limit. Same doubts as for strength, and within its band of the limit it warns. */
 export function stiffnessVerdict(spec: StructuralSpec, r: StructuralResult): Verdict | null {
   if (spec.maxDeflection === undefined) return null;
   const ok = r.maxDisp.value <= spec.maxDeflection;
   const d = doubts(r);
-  return d.unreliable || (ok && d.assumed.length) ? "warn" : ok ? "pass" : "fail";
+  return d.unreliable || (ok && d.assumed.length) || deflectionTooClose(spec, r) ? "warn" : ok ? "pass" : "fail";
 }
 
 /**
@@ -425,13 +474,16 @@ export function structuralSummary(spec: StructuralSpec, run: RunLike | undefined
   }
   const st = staticSafety(r);
   lines.push(
-    `Lowest ${r.fatigue ? "static " : ""}safety factor ${sf(st.value)} at ${p3(st.at)}, judged against the ${modeText(r, spec.cycles, st)}${r.fatigue ? ` at the loads' peak (${fmtNum(r.fatigue.peak, 2)}× them)` : ""}; target ${fmtNum(spec.safety, 2)}.${strengthVerdict(spec, r).note}`,
+    `Lowest ${r.fatigue ? "static " : ""}safety factor ${sf(st.value)}${bandText(st.band)} at ${p3(st.at)}, judged against the ${modeText(r, spec.cycles, st)}${r.fatigue ? ` at the loads' peak (${fmtNum(r.fatigue.peak, 2)}× them)` : ""}; target ${fmtNum(spec.safety, 2)}.${strengthVerdict(spec, r).note}`,
   );
   lines.push(
-    `Peak von Mises stress ${fmtNum(r.maxStress.value, 2)} MPa near ${p3(r.maxStress.at)}.` +
-      (r.maxStress.nearBoundary && r.maxStress.away ? ` It sits right at a support or load; a short way off the peak is ${fmtNum(r.maxStress.away.value, 2)} MPa.` : ""),
+    `Peak von Mises stress ${fmtNum(r.maxStress.value, 2)} MPa${bandText(r.maxStress.band)} near ${p3(r.maxStress.at)}.` +
+      (r.maxStress.nearBoundary && r.maxStress.away ? ` It sits right at a support or load; a short way off the peak is ${fmtNum(r.maxStress.away.value, 2)} MPa${bandText(r.maxStress.away.band)}.` : "") +
+      (bandOn(r) ? " (Each ± is how far the value may be from the converged answer: the peak was solved again with finer elements round it until it settled.)" : ""),
   );
-  lines.push(`Largest deflection ${fmtNum(r.maxDisp.value, 4)} mm at ${p3(r.maxDisp.at)}${spec.maxDeflection !== undefined ? ` (limit ${fmtNum(spec.maxDeflection, 3)} mm: ${r.maxDisp.value <= spec.maxDeflection ? "passes" : "FAILS"})` : ""}.`);
+  const lim = spec.maxDeflection;
+  const judged = lim === undefined ? "" : deflectionTooClose(spec, r) ? "too close to call within its band" : r.maxDisp.value <= lim ? "passes" : "FAILS";
+  lines.push(`Largest deflection ${fmtNum(r.maxDisp.value, 4)} mm${bandText(r.maxDisp.band)} at ${p3(r.maxDisp.at)}${lim !== undefined ? ` (limit ${fmtNum(lim, 3)} mm: ${judged})` : ""}.`);
   const lt = largeText(r);
   if (lt) lines.push(`Large deflection: ${lt}`);
   const members = beamMembersText(r);

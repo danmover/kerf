@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { runStructural, type StructuralInput } from "../src/analysis/fe/structural";
 import type { TriMesh, V3 } from "../src/analysis/fe/voxel";
 import { mechMaterial } from "../src/analysis/materials";
-import { structuralSummary, structuralVerdict, strengthVerdict, stiffnessVerdict, analysisLine } from "../src/analysis/summary";
+import { structuralSummary, structuralVerdict, strengthVerdict, stiffnessVerdict, analysisLine, bandText } from "../src/analysis/summary";
 import type { StructuralSpec } from "../src/analysis/spec";
 
 function box(lo: V3, hi: V3): TriMesh {
@@ -96,5 +96,45 @@ describe("verdicts that should not pass", () => {
     expect(strengthVerdict(free, atWall).note).toMatch(/a short way off the lowest safety factor is 3/);
     const weakOff = { ...atWall, minSafety: { ...atWall.minSafety, away: { ...low, value: 1.2 } } };
     expect(strengthVerdict(free, weakOff).status).toBe("fail");
+  });
+});
+
+describe("verdicts on a value with a band", () => {
+  const r = runStructural({ ...input, maxDeflection: undefined });
+  const free = { ...spec, maxDeflection: undefined };
+  const lowest = (value: number, band: { rel: number; rounds: number[]; singular?: boolean }) => ({ ...r, minSafety: { ...r.minSafety, value, nearBoundary: false, away: null, band } });
+
+  it("passes or fails only when the band clears the line", () => {
+    expect(bandText({ rel: 0.013, rounds: [1, 2] })).toBe(" ± 1.3%");
+    expect(bandText({ rel: Infinity, rounds: [1, 2], singular: true })).toBe("");
+    expect(strengthVerdict(free, lowest(2.1, { rel: 0.01, rounds: [100, 101] })).status).toBe("pass");
+    const close = strengthVerdict(free, lowest(2.1, { rel: 0.08, rounds: [100, 108] }));
+    expect(close.status).toBe("warn");
+    expect(close.note).toMatch(/Too close to call: the safety factor is 2\.1 ± 8% .*does not clear the target of 2/);
+    expect(strengthVerdict(free, lowest(0.95, { rel: 0.01, rounds: [100, 101] })).status).toBe("fail");
+    expect(strengthVerdict(free, lowest(0.97, { rel: 0.05, rounds: [100, 105] })).status).toBe("warn");
+  });
+
+  it("judges a peak at a sharp inside corner by its finest look", () => {
+    const grows = (sf: number, rounds: number[]) => strengthVerdict(free, lowest(sf, { rel: Infinity, rounds, singular: true }));
+    // it grew from 60 to 96 MPa: at 4 in the study, 2.5 at the finest, which still clears 2
+    const holds = grows(4, [60, 67, 96]);
+    expect(holds.status).toBe("pass");
+    expect(holds.note).toMatch(/sharp inside corner or edge: it grew each time .* \(60, 67, 96 MPa\).*Even with elements 4 times smaller round it the safety factor is 2\.5/);
+    expect(grows(2.5, [60, 67, 96]).status).toBe("warn");
+    expect(grows(1.5, [60, 67, 96]).status).toBe("warn");
+    // the least it can be already breaks it
+    expect(grows(0.9, [60, 67, 96]).note).toMatch(/It fails already/);
+    expect(grows(0.9, [60, 67, 96]).status).toBe("fail");
+  });
+
+  it("judges a deflection by its band", () => {
+    const moved = (value: number, rel: number) => ({ ...r, maxDisp: { ...r.maxDisp, value, band: { rel, rounds: [value] } } });
+    const lim = { ...spec, maxDeflection: 1 };
+    expect(stiffnessVerdict(lim, moved(0.95, 0.01))).toBe("pass");
+    expect(stiffnessVerdict(lim, moved(0.99, 0.02))).toBe("warn");
+    expect(stiffnessVerdict(lim, moved(1.05, 0.01))).toBe("fail");
+    expect(stiffnessVerdict(lim, moved(1.01, 0.02))).toBe("warn");
+    expect(structuralSummary(lim, { status: "done", result: moved(0.99, 0.02), resolution: "draft" })).toMatch(/Largest deflection 0\.99 mm ± 2% at .*limit 1 mm: too close to call within its band/);
   });
 });

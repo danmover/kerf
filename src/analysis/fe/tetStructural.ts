@@ -9,7 +9,7 @@ import { principalPeak, vonMises } from "./element";
 import { allowableStress } from "../materials";
 import { describeRegion, UNRELIABLE_RESIDUAL, type RegionSpec } from "../spec";
 import type { FeCore, TetModel } from "./core";
-import { FeaError, shareTorque, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
+import { FeaError, shareTorque, turnOf, type Band, type Located, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
 import type { ResultVolume } from "./volume";
 import type { V3 } from "./voxel";
 
@@ -98,7 +98,8 @@ export function runTet(inp: StructuralInput, core: FeCore, progress: Progress): 
   const h = inp.h !== undefined ? inp.h * LATTICE_PER_SIZE : Math.cbrt((12 * vol) / Math.min(inp.target * TETS_PER_TARGET, MAX_TETS));
   if ((12 * vol) / h ** 3 > MAX_TETS) return null;
   progress("Meshing the part in tetrahedra", 0.02);
-  const m = core.tet(Float64Array.from(P), Uint32Array.from(I), null, FACE_ANGLE, h, mat.E, mat.nu);
+  // the smooth surface's normals at the triangles' corners, where the part brings them (the kernel's, from its faces)
+  const m = core.tet(Float64Array.from(P), Uint32Array.from(I), null, FACE_ANGLE, h, mat.E, mat.nu, part.normals ? Float64Array.from(part.normals) : null);
   if (!m) return null;
   try {
     return solveOn(m, inp, t0, h, lo, hi, diag, progress);
@@ -119,95 +120,21 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const nf = info.faces;
   const pos = (n: number): V3 => [X[3 * n], X[3 * n + 1], X[3 * n + 2]];
   const tMesh = now();
-  // each boundary face's area and outward normal (from its corners)
-  const fArea = new Float64Array(nf);
-  const fNorm = new Float64Array(3 * nf);
-  const fMid = new Float64Array(3 * nf);
-  for (let k = 0; k < nf; k++) {
-    const [a, b, c] = [F[8 * k], F[8 * k + 1], F[8 * k + 2]];
-    const ux = X[3 * b] - X[3 * a],
-      uy = X[3 * b + 1] - X[3 * a + 1],
-      uz = X[3 * b + 2] - X[3 * a + 2];
-    const vx = X[3 * c] - X[3 * a],
-      vy = X[3 * c + 1] - X[3 * a + 1],
-      vz = X[3 * c + 2] - X[3 * a + 2];
-    const cx = uy * vz - uz * vy,
-      cy = uz * vx - ux * vz,
-      cz = ux * vy - uy * vx;
-    const l = Math.hypot(cx, cy, cz);
-    fArea[k] = l / 2;
-    fNorm[3 * k] = l > 0 ? cx / l : 0;
-    fNorm[3 * k + 1] = l > 0 ? cy / l : 0;
-    fNorm[3 * k + 2] = l > 0 ? cz / l : 0;
-    for (let d = 0; d < 3; d++) fMid[3 * k + d] = (X[3 * a + d] + X[3 * b + d] + X[3 * c + d]) / 3;
-  }
+  const { fArea, fNorm, fMid } = faceGeometry(X, F, nf);
   const P = part.mesh.positions;
   const pad = 0.25 * h + 1e-6 * diag;
 
   // ---------- regions ----------
-  const select = (r: RegionSpec): Sel => {
-    let dir: V3 = [0, 0, 1];
-    let maxProj = 0;
-    let faceTol = 0;
-    let minDot = -2;
-    if (r.t === "face" || r.t === "extreme") {
-      if (r.t === "face" && r.part !== part.name && r.part !== part.group) throw new FeaError(`face(${r.part}, …): "${r.part}" is not one of the analysed parts (${part.name}).`);
-      dir = norm(r.dir);
-      maxProj = -Infinity;
-      for (let v = 0; v < P.length; v += 3) maxProj = Math.max(maxProj, P[v] * dir[0] + P[v + 1] * dir[1] + P[v + 2] * dir[2]);
-      const flat = Math.max(Math.abs(dir[0]), Math.abs(dir[1]), Math.abs(dir[2])) > 0.999;
-      faceTol = r.t === "face" || flat ? 0.5 * h : 1.5 * h;
-      minDot = r.t === "face" ? 0.5 : 0.2;
-    }
-    let tris: Set<number> | null = null;
-    if (r.t === "tris") {
-      if (r.part !== part.name && r.part !== part.group) throw new FeaError(`${describeRegion(r)}: "${r.part}" is not one of the analysed parts (${part.name}).`);
-      tris = new Set(r.tris);
-    }
-    const within = r.t === "sphere" || r.t === "box" || r.t === "cyl" || r.t === "tris" ? r.within : undefined;
-    const zone = r.t === "sphere" || r.t === "box" || r.t === "cyl" ? r : undefined;
-    const inZones = (p: V3) => (!within || inZone(within, p, pad)) && (!zone || inZone(zone, p, pad));
-    const sel: Sel = { faces: [], held: new Map(), nodes: [], w: [], av: [], area: 0 };
-    const at = new Map<number, number>();
-    for (let k = 0; k < nf; k++) {
-      const p: V3 = [fMid[3 * k], fMid[3 * k + 1], fMid[3 * k + 2]];
-      const n: V3 = [fNorm[3 * k], fNorm[3 * k + 1], fNorm[3 * k + 2]];
-      // facing its way: a face or side by its normal and how far out it is, named faces by their triangles
-      if ((r.t === "face" || r.t === "extreme") && !(dot(n, dir) > minDot && dot(p, dir) >= maxProj - faceTol)) continue;
-      if (r.t === "tris" && !tris!.has(F[8 * k + 7])) continue;
-      for (let q = 0; q < 6; q++) {
-        const node = F[8 * k + q];
-        if (!inZones(pos(node))) continue;
-        const was = sel.held.get(node);
-        if (was) for (let d = 0; d < 3; d++) was[d] += fArea[k] * n[d];
-        else sel.held.set(node, [fArea[k] * n[0], fArea[k] * n[1], fArea[k] * n[2]]);
-      }
-      if (!inZones(p)) continue;
-      sel.faces.push(k);
-      // a uniform traction on a six-node triangle: nothing at its corners, a third at each middle
-      const share = fArea[k] / 3;
-      for (let q = 3; q < 6; q++) {
-        const node = F[8 * k + q];
-        let s = at.get(node);
-        if (s === undefined) {
-          s = sel.nodes.length;
-          at.set(node, s);
-          sel.nodes.push(node);
-          sel.w.push(0);
-          sel.av.push(0, 0, 0);
-        }
-        sel.w[s] += share;
-        for (let d = 0; d < 3; d++) sel.av[3 * s + d] += share * n[d];
-      }
-      sel.area += fArea[k];
-    }
-    return sel;
-  };
+  const region: RegionCtx = { part, P, h, pad, X, F, nf, fArea, fNorm, fMid };
+  const select = (r: RegionSpec): Sel => selectRegion(region, r);
 
   // ---------- supports ----------
   const held = new Uint8Array(3 * nn);
   const uSet = new Float64Array(3 * nn);
   let moved = false;
+  // what a finer look round a peak needs of the supports and loads (settle): each's region and how it holds or pushes
+  const subSupports: SubSupport[] = [];
+  const subLoads: SubLoad[] = [];
   const supportSel = inp.supports.map((s, i) => {
     const sel = select(s.region);
     if (!sel.held.size) throw new FeaError(`Support ${i + 1} (${describeRegion(s.region)}) does not touch the part's surface. Move the zone onto the part.`);
@@ -232,6 +159,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
       extra.moved = mv;
       moved = true;
     }
+    subSupports.push({ region: s.region, comps, value: extra.moved ?? [0, 0, 0] });
     let c: V3 = [0, 0, 0];
     for (const n of sel.held.keys()) {
       for (const k of comps) held[3 * n + k] = 1;
@@ -268,6 +196,8 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     });
     for (const k of sel.faces) for (let q = 0; q < 6; q++) loadNodes.push(F[8 * k + q]);
     c = [c[0] / tot, c[1] / tot, c[2] / tot];
+    if (ld.t === "force") subLoads.push({ region: ld.region, traction: [ld.f[0] / tot, ld.f[1] / tot, ld.f[2] / tot] });
+    else if (ld.t === "pressure") subLoads.push({ region: ld.region, p: ld.p });
     if (ld.t === "force") {
       sel.nodes.forEach((n, s) => {
         const k = sel.w[s] / tot;
@@ -284,12 +214,17 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
       });
     } else if (ld.t === "bearing") {
       const b = bearing(ld, i, sel, pos, f);
+      subLoads.push({ region: ld.region, field: b.field });
       loadInfo.push({ kind: "bearing", region: describeRegion(ld.region), at: c, vector: [...ld.f] as V3, magnitude: Math.hypot(...ld.f), area: b.area || sel.area, nodes: sel.nodes.length, axis: b.axis, pressure: b.pressure });
       return;
     } else {
       const ax = norm(ld.axis);
-      const pushes = shareTorque(sel.nodes.map(pos), sel.w, [ld.torque * ax[0], ld.torque * ax[1], ld.torque * ax[2]]);
+      const T: V3 = [ld.torque * ax[0], ld.torque * ax[1], ld.torque * ax[2]];
+      const pushes = shareTorque(sel.nodes.map(pos), sel.w, T);
       if (!pushes) throw new FeaError(`Load ${i + 1}: the torque zone sits on its own axis, so it has no lever arm. Put the zone on a surface away from the axis (for example a bore or a flange).`);
+      // a look takes it as the force on each unit of area that the same turn gives: om × (p − c)
+      const { c: tc, om } = turnOf(sel.nodes.map(pos), sel.w, T)!;
+      subLoads.push({ region: ld.region, field: (p) => [om[1] * (p[2] - tc[2]) - om[2] * (p[1] - tc[1]), om[2] * (p[0] - tc[0]) - om[0] * (p[2] - tc[2]), om[0] * (p[1] - tc[1]) - om[1] * (p[0] - tc[0])] });
       sel.nodes.forEach((n, s) => {
         for (let d = 0; d < 3; d++) {
           f[3 * n + d] += pushes[s][d];
@@ -304,24 +239,14 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   // grams (as structural.ts gives it): mm³ to cm³, times g/cm³
   const mass = (info.volume / 1000) * mat.density;
   let gravity: StructuralResult["gravity"] = null;
+  let body: V3 | null = null;
   const E = inp.accel && Math.hypot(...inp.accel) > 0 ? m.elements() : null;
   if (inp.accel && E) {
     const a = inp.accel;
     const rho = mat.density * 1e-6; // kg/mm³
     const g: V3 = [rho * a[0] * G0, rho * a[1] * G0, rho * a[2] * G0];
-    let cm: V3 = [0, 0, 0];
-    let mt = 0;
-    for (let e = 0; e < info.elements; e++) {
-      const q = E.subarray(10 * e, 10 * e + 10);
-      const v = tetVolume(X, q[0], q[1], q[2], q[3]);
-      for (let k = 0; k < 10; k++) {
-        const share = k < 4 ? -v / 20 : v / 5;
-        for (let d = 0; d < 3; d++) f[3 * q[k] + d] += g[d] * share;
-      }
-      for (let k = 0; k < 4; k++) for (let d = 0; d < 3; d++) cm[d] += (rho * v * X[3 * q[k] + d]) / 4;
-      mt += rho * v;
-    }
-    cm = [cm[0] / mt, cm[1] / mt, cm[2] / mt];
+    body = g;
+    const { cm, mt } = bodyForce(X, E, info.elements, g, rho, f);
     gravity = { vector: [mt * a[0] * G0, mt * a[1] * G0, mt * a[2] * G0], at: cm };
   }
   const applied = sum3(f, null);
@@ -391,10 +316,38 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   ranges.stress[1] = Math.max(ranges.stress[1], vm[iS]);
   ranges.disp[1] = Math.max(ranges.disp[1], dMax);
   const parts: PartField[] = [{ id: part.id, name: part.name, positions: Float32Array.from(PF), normals: part.normals ?? null, indices: part.mesh.indices, disp, stress, strain, safety }];
-  const probes = inp.probes?.map((_, k) => {
+  const probes: StructuralResult["probes"] = inp.probes?.map((_, k) => {
     const o = 10 * (nv + k);
     return samples[o] ? { stress: Array.from(samples.subarray(o + 4, o + 10)), disp: [samples[o + 1], samples[o + 2], samples[o + 3]] as V3 } : null;
   });
+  // ---------- the bands: the deciding peak and the probes looked at again with finer elements round them ----------
+  progress("Checking the peak's accuracy", 0.95);
+  const tBands = now();
+  const bcAt = new Float64Array(3 * from.length);
+  from.forEach((n, i) => bcAt.set(pos(n), 3 * i));
+  const look: Look = { m, u, h, diag, bcAt, part, P, E: mat.E, nu: mat.nu, allow: allow.value, hooke, tol, supports: subSupports, loads: subLoads, body };
+  // the peak that decides: the lowest safety factor, or where that sits at a support or load, the lowest a short way off
+  const spot = nearBC[iF] ? iFA : iF;
+  const peak = spot >= 0 && inp.band !== false ? settle(look, pos(spot), [vm[spot]], false) : null;
+  probes?.forEach((pr, k) => {
+    if (!pr || inp.band === false) return;
+    const s = settle(look, probeAt[k], pr.stress, true);
+    if (s) probes[k] = { stress: s.last, disp: pr.disp, band: s.band };
+  });
+  // the refined peak and its band where it is the one reported (one material: the highest stress is the lowest safety);
+  // at a sharp inside corner, where it has no true value, the study's own value stays, at the corner the looks found
+  const refined = (n: number) => (!peak || n !== spot ? null : { value: peak.band.singular ? vm[n] : peak.last[0], at: peak.at, band: peak.band });
+  const stressAt = (n: number): Located => refined(n) ?? { value: vm[n], at: pos(n) };
+  const safetyOf = (n: number) => {
+    const r = refined(n);
+    return r ? { ...safetyAt(n), value: Math.min(allow.value / r.value, 1e6), at: r.at, band: r.band } : safetyAt(n);
+  };
+  if (peak && !peak.band.singular) ranges.stress[1] = Math.max(ranges.stress[1], peak.last[0]);
+  // the movements' band: the share by which the solve's strain energy is off (Zienkiewicz and Zhu's estimate over the
+  // whole mesh), which is about the share by which its movements are
+  const energy = inp.band !== false ? m.energyError(u) : null;
+  const dispBand: Band | undefined = energy && energy.energy > 0 ? { rel: Math.max(DISP_FLOOR, DISP_SAFETY * (energy.error / energy.energy)), rounds: [dMax] } : undefined;
+  const msBands = now() - tBands;
   // the fields inside, for a section through the result: each sample from the element it is in, or from the nearest
   // within a couple of elements, which carries them a little way past the surface so the cut face blends cleanly up to it
   const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...insideFields(samples, 10 * (nv + probeAt.length), nGrid, allow.value, hooke) };
@@ -426,14 +379,14 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
       residual: stats.residual,
       converged: stats.converged,
       history: stats.history,
-      ms: { mesh: tMesh - t0, setup: tSetup - tMesh, solve: tSolve - tSetup, post: tEnd - tSolve, total: tEnd - t0 },
+      ms: { mesh: tMesh - t0, setup: tSetup - tMesh, solve: tSolve - tSetup, post: tEnd - tSolve, total: tEnd - t0, ...(inp.band !== false ? { bands: msBands } : {}) },
       core: true,
       ...(m.threads > 1 ? { threads: m.threads } : {}),
     },
-    maxDisp: { value: dMax, at: pos(iD) },
-    maxStress: { value: vm[iS], at: pos(iS), nearBoundary: !!nearBC[iS], away: iA >= 0 ? { value: vm[iA], at: pos(iA) } : null },
+    maxDisp: { value: dMax, at: pos(iD), ...(dispBand ? { band: dispBand } : {}) },
+    maxStress: { ...stressAt(iS), nearBoundary: !!nearBC[iS], away: iA >= 0 ? stressAt(iA) : null },
     maxStrain: { value: strainPeak, at: pos(iE) },
-    minSafety: { ...safetyAt(iF), nearBoundary: safetyNearBC, away: safetyNearBC && iFA >= 0 ? safetyAt(iFA) : null },
+    minSafety: { ...safetyOf(iF), nearBoundary: safetyNearBC, away: safetyNearBC && iFA >= 0 ? safetyOf(iFA) : null },
     layer: null,
     hotSpots: spots.map((n) => ({ at: pos(n), stress: vm[n], safety: sfN[n] })),
     applied,
@@ -457,6 +410,388 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
 // The loops over every node, every surface vertex and every sample after the solve, each in a function of its own: a
 // browser moves a long loop to its fast code while it runs only within a small function (in one as long as solveOn
 // that takes much of the loop), and the numbers come out the same either way.
+
+/** Each boundary face's area, outward normal and middle (from its corners; faces() gives 8 numbers a face). */
+function faceGeometry(X: Float64Array, F: Uint32Array, nf: number) {
+  const fArea = new Float64Array(nf);
+  const fNorm = new Float64Array(3 * nf);
+  const fMid = new Float64Array(3 * nf);
+  for (let k = 0; k < nf; k++) {
+    const [a, b, c] = [F[8 * k], F[8 * k + 1], F[8 * k + 2]];
+    const ux = X[3 * b] - X[3 * a],
+      uy = X[3 * b + 1] - X[3 * a + 1],
+      uz = X[3 * b + 2] - X[3 * a + 2];
+    const vx = X[3 * c] - X[3 * a],
+      vy = X[3 * c + 1] - X[3 * a + 1],
+      vz = X[3 * c + 2] - X[3 * a + 2];
+    const cx = uy * vz - uz * vy,
+      cy = uz * vx - ux * vz,
+      cz = ux * vy - uy * vx;
+    const l = Math.hypot(cx, cy, cz);
+    fArea[k] = l / 2;
+    fNorm[3 * k] = l > 0 ? cx / l : 0;
+    fNorm[3 * k + 1] = l > 0 ? cy / l : 0;
+    fNorm[3 * k + 2] = l > 0 ? cz / l : 0;
+    for (let d = 0; d < 3; d++) fMid[3 * k + d] = (X[3 * a + d] + X[3 * b + d] + X[3 * c + d]) / 3;
+  }
+  return { fArea, fNorm, fMid };
+}
+
+/** What a region is picked from: the part, its surface's points, the lattice's spacing, a pad for zones, and a mesh's nodes and boundary faces. */
+interface RegionCtx {
+  part: StructuralInput["parts"][number];
+  P: ArrayLike<number>;
+  h: number;
+  pad: number;
+  X: Float64Array;
+  F: Uint32Array;
+  nf: number;
+  fArea: Float64Array;
+  fNorm: Float64Array;
+  fMid: Float64Array;
+}
+
+/** A boundary face where a submodel's box cuts the part (TetModel.sub): it has no input triangle. */
+const CUT = 4294967295;
+
+/** The boundary faces and nodes a region picks out, with each node's share of the area (for a uniform traction). */
+function selectRegion(ctx: RegionCtx, r: RegionSpec): Sel {
+  const { part, P, h, pad, X, F, nf, fArea, fNorm, fMid } = ctx;
+  const pos = (n: number): V3 => [X[3 * n], X[3 * n + 1], X[3 * n + 2]];
+  let dir: V3 = [0, 0, 1];
+  let maxProj = 0;
+  let faceTol = 0;
+  let minDot = -2;
+  if (r.t === "face" || r.t === "extreme") {
+    if (r.t === "face" && r.part !== part.name && r.part !== part.group) throw new FeaError(`face(${r.part}, …): "${r.part}" is not one of the analysed parts (${part.name}).`);
+    dir = norm(r.dir);
+    maxProj = -Infinity;
+    for (let v = 0; v < P.length; v += 3) maxProj = Math.max(maxProj, P[v] * dir[0] + P[v + 1] * dir[1] + P[v + 2] * dir[2]);
+    const flat = Math.max(Math.abs(dir[0]), Math.abs(dir[1]), Math.abs(dir[2])) > 0.999;
+    faceTol = r.t === "face" || flat ? 0.5 * h : 1.5 * h;
+    minDot = r.t === "face" ? 0.5 : 0.2;
+  }
+  let tris: Set<number> | null = null;
+  if (r.t === "tris") {
+    if (r.part !== part.name && r.part !== part.group) throw new FeaError(`${describeRegion(r)}: "${r.part}" is not one of the analysed parts (${part.name}).`);
+    tris = new Set(r.tris);
+  }
+  const within = r.t === "sphere" || r.t === "box" || r.t === "cyl" || r.t === "tris" ? r.within : undefined;
+  const zone = r.t === "sphere" || r.t === "box" || r.t === "cyl" ? r : undefined;
+  const inZones = (p: V3) => (!within || inZone(within, p, pad)) && (!zone || inZone(zone, p, pad));
+  const sel: Sel = { faces: [], held: new Map(), nodes: [], w: [], av: [], area: 0 };
+  const at = new Map<number, number>();
+  for (let k = 0; k < nf; k++) {
+    if (F[8 * k + 7] === CUT) continue;
+    const p: V3 = [fMid[3 * k], fMid[3 * k + 1], fMid[3 * k + 2]];
+    const n: V3 = [fNorm[3 * k], fNorm[3 * k + 1], fNorm[3 * k + 2]];
+    // facing its way: a face or side by its normal and how far out it is, named faces by their triangles
+    if ((r.t === "face" || r.t === "extreme") && !(dot(n, dir) > minDot && dot(p, dir) >= maxProj - faceTol)) continue;
+    if (r.t === "tris" && !tris!.has(F[8 * k + 7])) continue;
+    for (let q = 0; q < 6; q++) {
+      const node = F[8 * k + q];
+      if (!inZones(pos(node))) continue;
+      const was = sel.held.get(node);
+      if (was) for (let d = 0; d < 3; d++) was[d] += fArea[k] * n[d];
+      else sel.held.set(node, [fArea[k] * n[0], fArea[k] * n[1], fArea[k] * n[2]]);
+    }
+    if (!inZones(p)) continue;
+    sel.faces.push(k);
+    // a uniform traction on a six-node triangle: nothing at its corners, a third at each middle
+    const share = fArea[k] / 3;
+    for (let q = 3; q < 6; q++) {
+      const node = F[8 * k + q];
+      let s = at.get(node);
+      if (s === undefined) {
+        s = sel.nodes.length;
+        at.set(node, s);
+        sel.nodes.push(node);
+        sel.w.push(0);
+        sel.av.push(0, 0, 0);
+      }
+      sel.w[s] += share;
+      for (let d = 0; d < 3; d++) sel.av[3 * s + d] += share * n[d];
+    }
+    sel.area += fArea[k];
+  }
+  return sel;
+}
+
+// ---------- the bands ----------
+// How far the deciding peak (and each probe) may be from the converged answer: the region round it is meshed alone
+// with elements half the size (TetModel.sub), its cut faces held where the study's solve moves them, its supports and
+// loads as in the study, and solved; then again round the new peak with elements a quarter the size, held where the
+// first look moves them, and (where the peak still changes by 2% or more) an eighth. The value from the finest look is
+// the one reported, and its band is Roache's grid convergence index from the last three values; a peak that grows at
+// every look is at a sharp inside corner or edge (a singularity of the idealised shape), where it has no true value.
+
+/** a look's box reaches this many of the study's lattice spacings each way (halved at each look) */
+const LOOK_REACH = 3;
+/** looks at most, and how much the peak may still change between the last two (a share of it) to stop there */
+const LOOKS = 3;
+const SETTLED = 0.02;
+/**
+ * the least band given: what the looks cannot see, chiefly the coarser solve's movements on their cut faces (round a
+ * hole in a plate three elements thick, about 0.6% at the draft size and nil at the standard)
+ */
+const BAND_FLOOR = 0.01;
+/**
+ * the movements' band: the energy error's share times this, and at least DISP_FLOOR. The share is a few in 10⁵ where
+ * the supports and loads are on faces and nothing is sharp (the largest movement then lands within 0.03% of where finer
+ * meshes take it); about 1% at a sharp inside corner (within 0.3%); and a few per cent where a support is a line, as
+ * NAFEMS LE10's, where the movements grow about 0.5% at each finer mesh without end. The floor covers what the share
+ * cannot see: where the largest movement falls, and a bearing load's spreading over a mesh's nodes (0.1% between sizes).
+ */
+const DISP_SAFETY = 2;
+const DISP_FLOOR = 0.002;
+/** elements a look may have (a box of 12 lattice spacings each way is about 21,000 when all of it is in the part) */
+const LOOK_MAX = 120_000;
+
+/** A support as a look takes it: its region, the movements it holds (0..2) and what it holds them at. */
+interface SubSupport {
+  region: RegionSpec;
+  comps: number[];
+  value: V3;
+}
+/**
+ * A load as a look takes it: its region and the force on each unit of area, the same everywhere (traction) or at each
+ * point p of the surface whose area there faces a (field: a bearing's or a torque's, spread as the study spread it), or
+ * the pressure (p).
+ */
+interface SubLoad {
+  region: RegionSpec;
+  traction?: V3;
+  field?: (p: V3, a: V3) => V3;
+  p?: number;
+}
+/** What the looks need of the study. */
+interface Look {
+  m: TetModel;
+  u: Float64Array;
+  h: number;
+  /** the part's size (corner to corner), for the zones' margin */
+  diag: number;
+  /** the positions of the study's nodes on its supports and loads (3 numbers each) */
+  bcAt: Float64Array;
+  part: StructuralInput["parts"][number];
+  P: ArrayLike<number>;
+  E: number;
+  nu: number;
+  allow: number;
+  hooke: Hooke;
+  tol: number;
+  supports: SubSupport[];
+  loads: SubLoad[];
+  /** the body force on each unit of volume (gravity or an acceleration), or none */
+  body: V3 | null;
+}
+
+/** The body force g on each unit of volume of the elements into f (−V/20 at each corner, V/5 at each middle), with the mass's middle and the mass (density rho). */
+function bodyForce(X: Float64Array, E: Uint32Array, ne: number, g: V3, rho: number, f: Float64Array) {
+  const cm: V3 = [0, 0, 0];
+  let mt = 0;
+  for (let e = 0; e < ne; e++) {
+    const q = E.subarray(10 * e, 10 * e + 10);
+    const v = tetVolume(X, q[0], q[1], q[2], q[3]);
+    for (let k = 0; k < 10; k++) {
+      const share = k < 4 ? -v / 20 : v / 5;
+      for (let d = 0; d < 3; d++) f[3 * q[k] + d] += g[d] * share;
+    }
+    for (let k = 0; k < 4; k++) for (let d = 0; d < 3; d++) cm[d] += (rho * v * X[3 * q[k] + d]) / 4;
+    mt += rho * v;
+  }
+  return { cm: [cm[0] / mt, cm[1] / mt, cm[2] / mt] as V3, mt };
+}
+
+/**
+ * The finest look's value at `at` (a peak: its von Mises stress, the highest round it; a probe: its six stresses),
+ * where it is, and its band (on the von Mises stress); null where no look could be made (the region's mesh or solve
+ * failed). first: the value from the study's own mesh.
+ */
+function settle(L: Look, at: V3, first: number[], probe: boolean): { last: number[]; at: V3; band: Band } | null {
+  const vals = [first];
+  const of = (v: number[]) => (probe ? vonMises(v, 0) : v[0]);
+  let c = at;
+  let parent = L.m,
+    pu = L.u;
+  const own: TetModel[] = [];
+  // the study's supports and loads near enough to matter: a peak is not looked for within 2h of them, as in the study
+  const near = probe ? null : new NearSet(L.bcAt, c, (LOOK_REACH + 2) * L.h, 2 * L.h);
+  try {
+    for (let k = 1; k <= LOOKS; k++) {
+      const r = lookAt(L, parent, pu, c, (LOOK_REACH * L.h) / 2 ** (k - 1), L.h / 2 ** k, probe ? at : null, near);
+      if (!r) break;
+      own.push(r.model);
+      vals.push(r.value);
+      if (!probe) c = r.at;
+      [parent, pu] = [r.model, r.u];
+      const n = vals.length;
+      const rounds = vals.map(of);
+      if (n >= 3 && (Math.abs(rounds[n - 1] - rounds[n - 2]) < SETTLED * Math.abs(rounds[n - 1]) || (!probe && singular(rounds)))) break;
+    }
+  } finally {
+    for (const mm of own) mm.drop();
+  }
+  if (vals.length < 2) return null;
+  const last = vals[vals.length - 1];
+  const rounds = vals.map(of);
+  const stresses = probe ? { stresses: vals } : {};
+  if (!probe && singular(rounds)) return { last, at: c, band: { rel: Infinity, rounds, singular: true } };
+  return { last, at: c, band: { rel: bandOf(rounds), rounds, ...stresses } };
+}
+
+/** A peak that grows at each of the last two looks, by no less than over √2 of the one before, and by 3% or more of it over them all: a singularity. */
+function singular(v: number[]): boolean {
+  const n = v.length;
+  if (n < 3) return false;
+  const [a, b, c] = [v[n - 3], v[n - 2], v[n - 1]];
+  return b > a && c > b && c - b >= Math.SQRT1_2 * (b - a) && c - v[0] >= 0.03 * c;
+}
+
+/**
+ * The band of the last of a value's rounds, each from elements half the size of the one before, as a share of it:
+ * Roache's grid convergence index from the last three, 1.25 × the last change over 2^p − 1 with the order p they show
+ * (at most 3, and at most 2 where they swing, the sizes of the changes giving the order as Celik and others take it);
+ * where the last change is no less than the one before over √2 (an order of a half or less), 3 × the last change;
+ * from two, the change (a factor of safety of 3 for an order of 2). At least BAND_FLOOR.
+ */
+export function bandOf(v: number[]): number {
+  const n = v.length;
+  if (n < 2) return Infinity;
+  const s = Math.abs(v[n - 1]) || 1e-300;
+  if (n < 3) return Math.max(BAND_FLOOR, Math.abs(v[1] - v[0]) / s);
+  const [d10, d21] = [v[n - 2] - v[n - 3], v[n - 1] - v[n - 2]];
+  const [a10, a21] = [Math.abs(d10), Math.abs(d21)];
+  let rel: number;
+  if (a21 >= Math.SQRT1_2 * a10) rel = 3 * a21;
+  else rel = (1.25 * a21) / (2 ** Math.min(d10 * d21 < 0 ? 2 : 3, Math.log2(a10 / a21)) - 1);
+  return Math.max(BAND_FLOOR, rel / s);
+}
+
+/** Points (3 numbers each) within reach of c along every axis, by cells r across, to ask whether a point is within r of any. */
+class NearSet {
+  private cells = new Map<string, number[]>();
+  constructor(
+    pts: Float64Array,
+    c: V3,
+    reach: number,
+    private r: number,
+  ) {
+    for (let i = 0; i < pts.length; i += 3) {
+      if (Math.abs(pts[i] - c[0]) > reach || Math.abs(pts[i + 1] - c[1]) > reach || Math.abs(pts[i + 2] - c[2]) > reach) continue;
+      const k = this.key(pts[i], pts[i + 1], pts[i + 2]);
+      const list = this.cells.get(k);
+      if (list) list.push(pts[i], pts[i + 1], pts[i + 2]);
+      else this.cells.set(k, [pts[i], pts[i + 1], pts[i + 2]]);
+    }
+  }
+  private key(x: number, y: number, z: number, dx = 0, dy = 0, dz = 0): string {
+    return `${Math.floor(x / this.r) + dx},${Math.floor(y / this.r) + dy},${Math.floor(z / this.r) + dz}`;
+  }
+  has(x: number, y: number, z: number): boolean {
+    if (!this.cells.size) return false;
+    for (let dx = -1; dx <= 1; dx++)
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dz = -1; dz <= 1; dz++) {
+          const list = this.cells.get(this.key(x, y, z, dx, dy, dz));
+          if (!list) continue;
+          for (let i = 0; i < list.length; i += 3) if (Math.hypot(list[i] - x, list[i + 1] - y, list[i + 2] - z) <= this.r) return true;
+        }
+    return false;
+  }
+}
+
+/**
+ * One look: the part within reach R of c meshed alone with lattice spacing hs and solved, its cut faces held where
+ * the parent's movements pu put them; its value at the probe (its six stresses) or, with none, its peak (the highest
+ * von Mises stress no further from c than R/2 along any axis and not near a support or load, as the study judges near).
+ */
+function lookAt(L: Look, parent: TetModel, pu: Float64Array, c: V3, R: number, hs: number, probe: V3 | null, near: NearSet | null): { model: TetModel; u: Float64Array; value: number[]; at: V3 } | null {
+  const sm = parent.sub([c[0] - R, c[1] - R, c[2] - R], [c[0] + R, c[1] + R, c[2] + R], hs, L.E, L.nu);
+  if (!sm) return null;
+  let kept = false;
+  try {
+    const info = sm.info;
+    if (info.elements > LOOK_MAX) return null;
+    const X = sm.nodes();
+    const F = sm.faces();
+    const nn = info.nodes;
+    const nf = info.faces;
+    const { fArea, fNorm, fMid } = faceGeometry(X, F, nf);
+    // the regions as a mesh of this spacing everywhere would take them (a zone's margin shrinks with the elements)
+    const ctx: RegionCtx = { part: L.part, P: L.P, h: hs, pad: 0.25 * hs + 1e-6 * L.diag, X, F, nf, fArea, fNorm, fMid };
+    // the movements to start from: the parent's everywhere, and held at them on the cut faces
+    const x0 = parent.dispAt(pu, X);
+    const held = new Uint8Array(3 * nn);
+    for (let k = 0; k < nf; k++) {
+      if (F[8 * k + 7] !== CUT) continue;
+      for (let q = 0; q < 6; q++) {
+        const n = F[8 * k + q];
+        if (!Number.isFinite(x0[3 * n]) || !Number.isFinite(x0[3 * n + 1]) || !Number.isFinite(x0[3 * n + 2])) return null;
+        held[3 * n] = held[3 * n + 1] = held[3 * n + 2] = 1;
+      }
+    }
+    for (let i = 0; i < x0.length; i++) if (!Number.isFinite(x0[i])) x0[i] = 0;
+    const bc: number[] = [];
+    for (const s of L.supports) {
+      const sel = selectRegion(ctx, s.region);
+      for (const n of sel.held.keys()) {
+        bc.push(n);
+        for (const k of s.comps) {
+          held[3 * n + k] = 1;
+          x0[3 * n + k] = s.value[k];
+        }
+      }
+    }
+    const f = new Float64Array(3 * nn);
+    for (const ld of L.loads) {
+      const sel = selectRegion(ctx, ld.region);
+      if (!sel.nodes.length) continue;
+      for (const k of sel.faces) for (let q = 0; q < 6; q++) bc.push(F[8 * k + q]);
+      sel.nodes.forEach((n, s) => {
+        const t = ld.field?.([X[3 * n], X[3 * n + 1], X[3 * n + 2]], [sel.av[3 * s], sel.av[3 * s + 1], sel.av[3 * s + 2]]);
+        for (let d = 0; d < 3; d++) f[3 * n + d] += t ? t[d] * sel.w[s] : ld.traction ? ld.traction[d] * sel.w[s] : -ld.p! * sel.av[3 * s + d];
+      });
+    }
+    if (L.body) bodyForce(X, sm.elements(), info.elements, L.body, 1, f);
+    sm.hold(held);
+    const b = new Float64Array(3 * nn);
+    for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : f[i];
+    const { u, stats } = sm.solve(b, x0, { tol: L.tol, maxIter: 1000 });
+    if (!(stats.residual <= UNRELIABLE_RESIDUAL)) return null;
+    const from = Uint32Array.from(bc);
+    const r = 2 * L.h;
+    const after = sm.after(u, from, r, from.length ? nearCell(X, from, r) : r, L.allow, L.hooke, probe ? Float64Array.from(probe) : new Float64Array(0));
+    let value: number[];
+    let where: V3;
+    if (probe) {
+      if (!after.samples[0]) return null;
+      value = Array.from(after.samples.subarray(4, 10));
+      where = probe;
+    } else {
+      const n = innerPeak(X, after.vm, after.near, near, c, R / 2);
+      if (n < 0) return null;
+      value = [after.vm[n]];
+      where = [X[3 * n], X[3 * n + 1], X[3 * n + 2]];
+    }
+    kept = true;
+    return { model: sm, u, value, at: where };
+  } finally {
+    if (!kept) sm.drop();
+  }
+}
+
+/** The node of the highest stress within r of c along every axis and not near a support or load (its own, or the study's), the first of the highest; or -1. */
+function innerPeak(X: Float64Array, vm: Float32Array, near: Uint8Array, bc: NearSet | null, c: V3, r: number): number {
+  let best = -1;
+  for (let n = 0; n < vm.length; n++) {
+    if (near[n] || Math.abs(X[3 * n] - c[0]) > r || Math.abs(X[3 * n + 1] - c[1]) > r || Math.abs(X[3 * n + 2] - c[2]) > r) continue;
+    if (best >= 0 && vm[n] <= vm[best]) continue;
+    if (bc?.has(X[3 * n], X[3 * n + 1], X[3 * n + 2])) continue;
+    best = n;
+  }
+  return best;
+}
 
 /** A material's stiffness for the strains from the stresses: Young's modulus, Poisson's ratio and the shear modulus. */
 type Hooke = { E: number; nu: number; G: number };
@@ -630,7 +965,13 @@ function interiorGrid(lo: V3, hi: V3, h: number): { origin: V3; step: V3; n: [nu
 }
 
 /** A bearing load on a bore or shaft (a cylinder zone): the radial share spread with a cosine over the half it presses on, the axial share evenly (as structural.ts spreads it). */
-function bearing(ld: Extract<StructuralInput["loads"][number], { t: "bearing" }>, i: number, sel: Sel, pos: (n: number) => V3, f: Float64Array): { area: number; axis: V3; pressure: number } {
+function bearing(
+  ld: Extract<StructuralInput["loads"][number], { t: "bearing" }>,
+  i: number,
+  sel: Sel,
+  pos: (n: number) => V3,
+  f: Float64Array,
+): { area: number; axis: V3; pressure: number; field: (p: V3, a: V3) => V3 } {
   if (ld.region.t !== "cyl") throw new FeaError(`Load ${i + 1}: a bearing load needs a cylinder zone round the bore or shaft, like bearing(zone(at: c, d: 22, axis: Y, length: 7), 300N, dir: -Z).`);
   const z = ld.region;
   const ax = norm(z.axis);
@@ -661,15 +1002,17 @@ function bearing(ld: Extract<StructuralInput["loads"][number], { t: "bearing" }>
   const side = lean > 0 ? 1 : -1;
   let peak = 0;
   let loadedArea = 0;
+  let fd: V3 = [0, 0, 0];
+  let miss: V3 = [0, 0, 0];
+  let wsum = 0;
   if (frL > 1e-12) {
-    const fd: V3 = [fr[0] / frL, fr[1] / frL, fr[2] / frL];
+    fd = [fr[0] / frL, fr[1] / frL, fr[2] / frL];
     const cosOf = rows.map((r) => Math.max(0, -side * dot(r.rho, fd)));
     let sum = 0;
     rows.forEach((r, j) => (sum += sel.w[r.q] * cosOf[j] * cosOf[j]));
     if (!(sum > 0)) throw new FeaError(`Load ${i + 1}: the bearing zone has no surface facing the load. Check the zone's axis and the load's direction.`);
     peak = frL / sum;
     const got: V3 = [0, 0, 0];
-    let wsum = 0;
     rows.forEach((r, j) => {
       const c = cosOf[j];
       if (!c) return;
@@ -682,7 +1025,7 @@ function bearing(ld: Extract<StructuralInput["loads"][number], { t: "bearing" }>
       wsum += sel.w[r.q] * c;
       loadedArea += sel.w[r.q];
     });
-    const miss: V3 = [fr[0] - got[0], fr[1] - got[1], fr[2] - got[2]];
+    miss = [fr[0] - got[0], fr[1] - got[1], fr[2] - got[2]];
     rows.forEach((r, j) => {
       const c = cosOf[j];
       if (!c) return;
@@ -694,7 +1037,21 @@ function bearing(ld: Extract<StructuralInput["loads"][number], { t: "bearing" }>
       for (let d = 0; d < 3; d++) f[3 * n + d] += (fa * ax[d] * sel.w[q]) / tot;
     });
   const len = Math.max(sMax - sMin, 1e-9);
-  return { area: loadedArea, axis: ax, pressure: peak > 0 ? (4 * frL) / (Math.PI * z.d * len) : 0 };
+  // the force on a unit of area at p, its area facing a, as spread above: the cosine's share on the half it presses on
+  // (none on faces across the axis), and the axial share evenly
+  const field = (p: V3, a: V3): V3 => {
+    const t: V3 = Math.abs(fa) > 1e-12 ? [(fa * ax[0]) / tot, (fa * ax[1]) / tot, (fa * ax[2]) / tot] : [0, 0, 0];
+    const v: V3 = [p[0] - z.at[0], p[1] - z.at[1], p[2] - z.at[2]];
+    const sa = dot(v, ax);
+    const rv: V3 = [v[0] - sa * ax[0], v[1] - sa * ax[1], v[2] - sa * ax[2]];
+    const rl = Math.hypot(...rv);
+    if (!(peak > 0) || rl < 1e-9 || Math.abs(dot(a, ax)) / (Math.hypot(...a) || 1) > 0.9) return t;
+    const rho: V3 = [rv[0] / rl, rv[1] / rl, rv[2] / rl];
+    const c = Math.max(0, -side * dot(rho, fd));
+    for (let d = 0; d < 3; d++) t[d] += c * (-side * rho[d] * peak + (wsum > 0 ? miss[d] / wsum : 0));
+    return t;
+  };
+  return { area: loadedArea, axis: ax, pressure: peak > 0 ? (4 * frL) / (Math.PI * z.d * len) : 0, field };
 }
 
 /** Whether a point is in a zone, with a margin. */

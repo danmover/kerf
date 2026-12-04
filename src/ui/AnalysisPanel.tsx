@@ -9,7 +9,7 @@ import { useAnalysis, showResults, runFine, runAccuracyCheck, runTopology, stopT
 import { topologyText } from "../analysis/topologySummary";
 import { fileStem, outlineDxf, shapeStl } from "../analysis/topologyExport";
 import { download } from "../persist/files";
-import { airLoadText, dirWords, largeText, modeText, staticSafety, strengthVerdict, structuralVerdict } from "../analysis/summary";
+import { airLoadText, bandText, dirWords, largeText, modeText, staticSafety, strengthVerdict, structuralVerdict } from "../analysis/summary";
 import { count, designWords, fatigueText, fatigueVerdict, lifeText } from "../analysis/fatigueSummary";
 import { cycleWords, cyclesAt, MEAN_STRESS, type SnCurve } from "../analysis/fe/fatigue";
 import { describeRegion, type AnalysisSpec, type DrivetrainSpec, type StructuralSpec, type StudySpec, type UciSpec } from "../analysis/spec";
@@ -19,7 +19,7 @@ import { MEASURE_UNIT } from "../analysis/studyLang";
 import { uciItems, uciVerdict } from "../analysis/summary";
 import { uciResult, UCI_ROAD } from "../core/uciChecks";
 import type { CheckItem } from "../core/checks";
-import type { StructuralResult, ThermalResult } from "../analysis/fe/structural";
+import type { Band, StructuralResult, ThermalResult } from "../analysis/fe/structural";
 import type { ShellPliesResult } from "../analysis/fe/shells";
 import { failureWords, type PlyFailure } from "../analysis/fe/laminate";
 import type { DrivetrainResult } from "../analysis/drivetrain";
@@ -1429,6 +1429,18 @@ function RunError({ spec, run }: { spec: StructuralSpec; run: StructuralRun }) {
   );
 }
 
+/** A value's band on a tile's hover: how it was found, round by round. */
+function bandTitle(b: Band | undefined, unit: string): string | undefined {
+  if (!b || b.rounds.length < 2) return b && Number.isFinite(b.rel) ? `May be off by up to${bandText(b)}, from the error the solve's elements leave` : undefined;
+  const steps = b.rounds.map((v) => `${fmtNum(v, v < 10 ? 2 : 1)} ${unit}`).join(", then ");
+  return b.singular
+    ? `A sharp inside corner or edge: the stress grew each time the elements round it were made smaller (${steps}), so it has no true value there. Round the corner with a fillet to get one.`
+    : `Checked with smaller elements round the peak: ${steps}. It may be off by up to${bandText(b)} either way.`;
+}
+
+/** The note under a tile for a peak at a sharp inside corner. */
+const SINGULAR = " · sharp inside corner, grows with finer elements";
+
 function ResultCards({ spec, r }: { spec: StructuralSpec; r: StructuralResult }) {
   const field = useAnalysis((s) => s.field);
   const shown = useAnalysis((s) => s.shown);
@@ -1446,32 +1458,40 @@ function ResultCards({ spec, r }: { spec: StructuralSpec; r: StructuralResult })
   const exag = autoDeform(r);
   return (
     <div className="an-grid">
-      <button className={`an-stat ${st} ${on("safety") ? "active" : ""}`} onClick={() => pick("safety")}>
+      <button className={`an-stat ${st} ${on("safety") ? "active" : ""}`} onClick={() => pick("safety")} title={bandTitle((away ?? stat).band, "MPa")}>
         <div className="k">{r.fatigue ? "Static safety" : "Safety factor"}</div>
         <div className="v">
           {sfText(sf)}
-          <small>target {fmtNum(spec.safety, 1)}</small>
+          <small>
+            {bandText(stat.band).trim()}
+            {bandText(stat.band) ? " · " : ""}target {fmtNum(spec.safety, 1)}
+          </small>
         </div>
         <div className="s">
           against {modeText(r, spec.cycles, stat)}
           {r.fatigue && Math.abs(r.fatigue.peak - 1) > 1e-6 ? ` at ${fmtNum(r.fatigue.peak, 2)}× the loads` : ""}
-          {away && ` · ${sfText(away.value)} a short way from the support or load`}
+          {away && ` · ${sfText(away.value)}${bandText(away.band)} a short way from the support or load`}
+          {(away ?? stat).band?.singular ? SINGULAR : ""}
         </div>
         <div className="bar" style={{ background: `rgb(${sfBar})` }} />
       </button>
-      <button className={`an-stat ${on("stress") ? "active" : ""}`} onClick={() => pick("stress")}>
+      <button className={`an-stat ${on("stress") ? "active" : ""}`} onClick={() => pick("stress")} title={bandTitle(r.maxStress.nearBoundary && r.maxStress.away ? r.maxStress.away.band : r.maxStress.band, "MPa")}>
         <div className="k">Peak stress</div>
         <div className="v">
           {fmtNum(r.maxStress.value, r.maxStress.value < 10 ? 2 : 1)}
-          <small>MPa</small>
+          <small>MPa{bandText(r.maxStress.band)}</small>
         </div>
-        <div className="s">von Mises near {v3(r.maxStress.at)}{r.maxStress.nearBoundary && r.maxStress.away ? ` · ${fmtNum(r.maxStress.away.value, 1)} MPa just off the support or load` : ""}</div>
+        <div className="s">
+          von Mises near {v3(r.maxStress.at)}
+          {r.maxStress.nearBoundary && r.maxStress.away ? ` · ${fmtNum(r.maxStress.away.value, 1)} MPa${bandText(r.maxStress.away.band)} just off the support or load` : ""}
+          {(r.maxStress.nearBoundary && r.maxStress.away ? r.maxStress.away : r.maxStress).band?.singular ? SINGULAR : ""}
+        </div>
       </button>
-      <button className={`an-stat ${dispStatus} ${on("disp") ? "active" : ""}`} onClick={() => pick("disp")}>
+      <button className={`an-stat ${dispStatus} ${on("disp") ? "active" : ""}`} onClick={() => pick("disp")} title={bandTitle(r.maxDisp.band, "mm")}>
         <div className="k">Deflection</div>
         <div className="v">
           {fmtNum(r.maxDisp.value, r.maxDisp.value < 0.1 ? 4 : 3)}
-          <small>mm</small>
+          <small>mm{bandText(r.maxDisp.band)}</small>
         </div>
         <div className="s">
           {spec.maxDeflection !== undefined ? `limit ${fmtNum(spec.maxDeflection, 3)} mm · ` : ""}at {v3(r.maxDisp.at)}

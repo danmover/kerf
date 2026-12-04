@@ -3,9 +3,11 @@
 
 pub mod after;
 pub mod amg;
+pub mod error;
 pub mod features;
 pub mod fx;
 pub mod par;
+pub mod smooth;
 pub mod solve;
 pub mod study;
 pub mod stuff;

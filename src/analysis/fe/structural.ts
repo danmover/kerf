@@ -125,6 +125,11 @@ export interface StructuralInput {
    * there, from the grid's nodes round each point, weighted by how near they are, over those that carry material.
    */
   probes?: V3[];
+  /**
+   * false: no band on the results (a single part on tetrahedra otherwise looks again round its deciding peak and the
+   * probes with finer elements, Band), as an accuracy check's own runs at other element sizes
+   */
+  band?: boolean;
   /** fatigue over the part's life: the loads as written scaled by a history, against each material's S-N curve */
   fatigue?: FatigueInput;
   /** topology optimisation: find the stiffest shape that keeps a share of the material, then analyse that shape */
@@ -459,6 +464,24 @@ export interface PartField {
 export interface Located {
   value: number;
   at: V3;
+  /** how far it may be from the converged answer (the tetrahedral solve's deciding peak; see Band) */
+  band?: Band;
+}
+
+/**
+ * How far a result may be from the converged answer, from a quick local refinement round it (step 5.4 of Kerf v2): the
+ * region round it solved again with elements half, a quarter (and where it has not settled, an eighth) the size, its
+ * cut edges moving as the coarser solve says, and the band from how the value settles (Roache's grid convergence index).
+ */
+export interface Band {
+  /** the share it may be off either way (0.02: ±2%); Infinity where it does not settle */
+  rel: number;
+  /** the value at each round: the study's own mesh, then each finer one round it (the last is the one reported) */
+  rounds: number[];
+  /** it rises each time the elements are made smaller, as at a sharp inside corner or edge: it has no true value */
+  singular?: boolean;
+  /** at a probe: the six stresses at each round (rounds holds their von Mises stresses) */
+  stresses?: number[][];
 }
 
 
@@ -485,7 +508,8 @@ export interface StructuralResult {
     residual: number;
     converged: boolean;
     history: number[];
-    ms: { mesh: number; setup: number; solve: number; post: number; total: number };
+    /** bands: of post, the time the bands took (the finer looks round the peak and probes, and the error estimate) */
+    ms: { mesh: number; setup: number; solve: number; post: number; total: number; bands?: number };
     /** solved by the finite element core in Rust (WebAssembly), not the TypeScript */
     core?: boolean;
     /** how many threads the core solved on, when more than one */
@@ -528,8 +552,11 @@ export interface StructuralResult {
   }[];
   gravity: { vector: V3; at: V3 } | null;
   parts: PartField[];
-  /** at each of the input's probes: the stress (MPa; xx, yy, zz, xy, yz, zx) and the movement (mm); null off the parts */
-  probes?: ({ stress: number[]; disp: V3 } | null)[];
+  /**
+   * at each of the input's probes: the stress (MPa; xx, yy, zz, xy, yz, zx) and the movement (mm), null off the parts;
+   * band: how far the stress may be off (its rounds: the von Mises stress in each), where it was refined round the probe
+   */
+  probes?: ({ stress: number[]; disp: V3; band?: Band } | null)[];
   /** the fields inside the parts, for a section through them */
   interior?: ResultVolume;
   ranges: { stress: [number, number]; disp: [number, number]; strain: [number, number]; safety: [number, number]; temp?: [number, number]; life?: [number, number]; current?: [number, number] };
@@ -669,6 +696,20 @@ const fmtP = (p: V3) => `(${p.map((v) => fmt(v, 1)).join(", ")})`;
  * also tip a zone that is not symmetric about it. null when the points have no lever arm about T (all on its line).
  */
 export function shareTorque(ps: V3[], w: number[], T: V3): V3[] | null {
+  const t = turnOf(ps, w, T);
+  if (!t) return null;
+  const { c, om } = t;
+  return ps.map((p, s): V3 => {
+    const r: V3 = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+    return [w[s] * (om[1] * r[2] - om[2] * r[1]), w[s] * (om[2] * r[0] - om[0] * r[2]), w[s] * (om[0] * r[1] - om[1] * r[0])];
+  });
+}
+
+/**
+ * The turn that spreads a torque T over points ps (each standing for an area w) as shareTorque does: the force on a
+ * unit of area at a point p is om × (p − c), c the points' middle; null where they cannot be twisted about T.
+ */
+export function turnOf(ps: V3[], w: number[], T: V3): { c: V3; om: V3 } | null {
   const tot = w.reduce((s, v) => s + v, 0);
   if (!(tot > 0)) return null;
   const c: V3 = [0, 0, 0];
@@ -695,7 +736,7 @@ export function shareTorque(ps: V3[], w: number[], T: V3): V3[] | null {
     }
     for (let d = 0; d < 3; d++) om[d] += (tk / values[k]) * v[d];
   }
-  return rs.map((r, s): V3 => [w[s] * (om[1] * r[2] - om[2] * r[1]), w[s] * (om[2] * r[0] - om[0] * r[2]), w[s] * (om[0] * r[1] - om[1] * r[0])]);
+  return { c, om };
 }
 
 /**

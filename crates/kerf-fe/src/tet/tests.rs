@@ -936,7 +936,7 @@ fn model_cantilever() {
         tris.push([b, b + 1, b + 2]);
     }
     let (e, nu) = (210000.0, 0.3);
-    let mut m = Model::new(&pts, &tris, None, 30.0, 2.5, e, nu).unwrap();
+    let mut m = Model::new(&pts, &tris, None, None, 30.0, 2.5, e, nu).unwrap();
     assert_eq!(m.open_edges, 0);
     assert_eq!(m.report.corners, 8);
     assert!((m.volume - 10000.0).abs() < 1e-6, "volume {}", m.volume);

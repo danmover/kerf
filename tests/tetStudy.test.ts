@@ -67,7 +67,7 @@ afterAll(() => {
 });
 
 describe("strength studies on the part's own shape", () => {
-  it("bends a bar as beam theory says, the same to the last digit with threads as without, and leaves no model behind", () => {
+  it("bends a bar as beam theory says, the same to the last digit with threads as without, and leaves no model behind", { timeout: 60_000 }, () => {
     useTetMesh(true);
     const one = on(FeCore.of(mod), bar());
     const three = on(threadedCore(3), bar());

@@ -3,7 +3,8 @@
 // two parts on the voxels at 150,000 and 350,000 elements. Each runs twice: the first time includes the compiling a
 // browser does on a first study. Off unless FE_TIMES is set, to a file the times are written to (or 1):
 //   FE_TIMES=fe-times.txt npx vitest run tests/feTimes.test.ts
-// FE_WARM=1 runs the two small studies the app's analysis worker runs after the app starts (fe/warmUp.ts) first.
+// FE_WARM=1 runs the two small studies the app's analysis worker runs after the app starts (fe/warmUp.ts) first;
+// FE_BAND=0 leaves out the bands (the finer looks round the peak and the error estimate), to time them by difference.
 
 import { writeFileSync } from "node:fs";
 import { availableParallelism, cpus } from "node:os";
@@ -48,7 +49,7 @@ function gridBox(lo: V3, hi: V3, div: V3): TriMesh {
   return { positions: new Float64Array(pos), indices: new Uint32Array(idx) };
 }
 
-const common = { materials: [{ ...mechMaterial("Steel"), E: 210000, nu: 0.3 }], printed: false, buildDir: [0, 0, 1] as V3, safety: 2 };
+const common = { materials: [{ ...mechMaterial("Steel"), E: 210000, nu: 0.3 }], printed: false, buildDir: [0, 0, 1] as V3, safety: 2, ...(process.env.FE_BAND === "0" ? { band: false } : {}) };
 
 /** A steel bar 100 × 10 × 10 held at one end, 100 N down on the other: one part, so on the tetrahedra. */
 const bar = (target: number): StructuralInput => ({
@@ -106,7 +107,7 @@ it.skipIf(!OUT)("times strength studies as the app runs them", { timeout: 1_800_
         const s = (performance.now() - t0) / 1000;
         const ms = r.solve.ms;
         lines.push(
-          `${name}, run ${run}: ${s.toFixed(2)} s (mesh ${ms.mesh.toFixed(0)}, setup ${ms.setup.toFixed(0)}, solve ${ms.solve.toFixed(0)}, after ${ms.post.toFixed(0)} ms); ` +
+          `${name}, run ${run}: ${s.toFixed(2)} s (mesh ${ms.mesh.toFixed(0)}, setup ${ms.setup.toFixed(0)}, solve ${ms.solve.toFixed(0)}, after ${ms.post.toFixed(0)}${ms.bands !== undefined ? ` of which bands ${ms.bands.toFixed(0)}` : ""} ms); ` +
             `${r.mesh.elements.toLocaleString("en")} ${r.mesh.tets ? "tetrahedra" : "voxels"}, ${r.mesh.dofs.toLocaleString("en")} unknowns, ${r.solve.iterations} iterations; ` +
             `largest movement ${r.maxDisp.value.toPrecision(5)} mm`,
         );

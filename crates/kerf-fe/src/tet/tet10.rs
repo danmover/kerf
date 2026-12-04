@@ -610,23 +610,15 @@ fn fit_patch(at: [f64; 3], patch: &[u32], mid: &[[f64; 10]], terms: &mut Vec<Ter
     if patch.len() < 6 {
         return None;
     }
-    // the farthest middle's distance: the squares find the farthest few, and of those the largest hypot is the
-    // largest of all (a square is within a few parts in 10¹⁶ of its hypot's square), a hypot being slow
+    // the farthest middle's distance, the root of the largest square: a root is the same to the last bit in every
+    // build, where a hypot comes from each build's own maths library and may differ in its last bit
     let mut far: f64 = 0.0;
     for &k in patch {
         let m = &mid[k as usize];
         let (x, y, z) = (m[0] - at[0], m[1] - at[1], m[2] - at[2]);
         far = far.max(x * x + y * y + z * z);
     }
-    let cut = far * (1.0 - 1e-9);
-    let mut scale: f64 = 0.0;
-    for &k in patch {
-        let m = &mid[k as usize];
-        let (x, y, z) = (m[0] - at[0], m[1] - at[1], m[2] - at[2]);
-        if x * x + y * y + z * z >= cut {
-            scale = scale.max(x.hypot(y).hypot(z));
-        }
-    }
+    let scale = far.sqrt();
     if !(scale > 0.0) {
         return None;
     }

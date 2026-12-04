@@ -23,7 +23,7 @@ interface Exports {
   fe_drop(h: number): void;
   fe_threads(n: number): number;
   fe_stress(head: number, at: number): number;
-  tet_new(head: number, points: number, tris: number, faces: number): number;
+  tet_new(head: number, points: number, tris: number, faces: number, normals: number): number;
   tet_info(h: number, out: number): number;
   tet_nodes(h: number, out: number): number;
   tet_faces(h: number, out: number): number;
@@ -38,6 +38,9 @@ interface Exports {
   tet_turn(h: number, u: number): number;
   tet_after(h: number, head: number, u: number, from: number, points: number, vm: number, sf: number, size: number, near: number, samples: number, picks: number): number;
   tet_stress_rows(h: number, nodes: number, n: number, out: number): number;
+  tet_energy_error(h: number, u: number, out: number): number;
+  tet_sub(h: number, head: number): number;
+  tet_disp_at(h: number, u: number, points: number, n: number, out: number): number;
   tet_drop(h: number): void;
 }
 
@@ -288,12 +291,13 @@ export class FeCore {
    * triangle's face of the solid (or null: faces found where neighbouring triangles meet at more than `angle`
    * degrees), the lattice's spacing h (mm) and the material. Null where the part has no inside at that spacing.
    */
-  tet(points: Float64Array, tris: Uint32Array, faces: Uint32Array | null, angle: number, h: number, E: number, nu: number): TetModel | null {
-    const head = Float64Array.of(points.length / 3, tris.length / 3, faces ? 1 : 0, angle, h, E, nu);
-    const ins: (Numbers | null)[] = [head, points, tris, faces];
+  tet(points: Float64Array, tris: Uint32Array, faces: Uint32Array | null, angle: number, h: number, E: number, nu: number, normals: Float64Array | null = null): TetModel | null {
+    const nr = normals && normals.length === points.length ? normals : null;
+    const head = Float64Array.of(points.length / 3, tris.length / 3, faces ? 1 : 0, angle, h, E, nu, nr ? 1 : 0);
+    const ins: (Numbers | null)[] = [head, points, tris, faces, nr];
     const at = ins.map((a) => this.put(a));
     try {
-      const handle = this.x.tet_new(at[0], at[1], at[2], at[3]);
+      const handle = this.x.tet_new(at[0], at[1], at[2], at[3], at[4]);
       return handle < 0 ? null : new TetModel(this, handle);
     } finally {
       ins.forEach((a, k) => this.free(at[k], a));
@@ -725,6 +729,53 @@ export class TetModel {
       return this.f64(6 * list.length, (o) => this.core.x.tet_stress_rows(this.handle, pn, list.length, o));
     } finally {
       this.core.free(pn, list);
+    }
+  }
+
+  /**
+   * The whole mesh's error and its energy under the movements u, with the last after()'s nodal stresses (Zienkiewicz
+   * and Zhu's: the recovered stresses less the elements' own, through the material's compliance): their ratio is about
+   * the share by which the solve's strain energy, and so its movements, are off.
+   */
+  energyError(u: Float64Array): { error: number; energy: number } {
+    this.live();
+    const pu = this.core.put(u);
+    try {
+      const o = this.f64(2, (at) => this.core.x.tet_energy_error(this.handle, pu, at));
+      return { error: o[0], energy: o[1] };
+    } finally {
+      this.core.free(pu, u);
+    }
+  }
+
+  /**
+   * The region of this part within the box lo..hi meshed alone with lattice spacing h (a submodel), or null where the
+   * box holds none of it. Where the box cuts the part, its boundary faces have no face of the part and no input
+   * triangle (4294967295 in faces()), for holding at the movements of this model's solve.
+   */
+  sub(lo: [number, number, number], hi: [number, number, number], h: number, E: number, nu: number): TetModel | null {
+    this.live();
+    const head = Float64Array.of(...lo, ...hi, h, E, nu);
+    const ph = this.core.put(head);
+    try {
+      const handle = this.core.x.tet_sub(this.handle, ph);
+      return handle < 0 ? null : new TetModel(this.core, handle);
+    } finally {
+      this.core.free(ph, head);
+    }
+  }
+
+  /** The movement at each point (3 numbers each) from the movements u, through the element it is in (NaN far off). */
+  dispAt(u: Float64Array, points: Float64Array): Float64Array {
+    this.live();
+    const n = points.length / 3;
+    if (!n) return new Float64Array(0);
+    const [pu, pp] = [this.core.put(u), this.core.put(points)];
+    try {
+      return this.f64(3 * n, (o) => this.core.x.tet_disp_at(this.handle, pu, pp, n, o));
+    } finally {
+      this.core.free(pu, u);
+      this.core.free(pp, points);
     }
   }
 

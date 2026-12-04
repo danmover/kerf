@@ -252,11 +252,18 @@ fn prism(t: [Pt; 3], b: [Pt; 3], diag: [bool; 3]) -> Option<[[Pt; 4]; 3]> {
 
 /// Tetrahedra filling the surface, on a lattice of spacing h.
 pub fn stuff(s: &Surface, h: f64) -> TetMesh {
+    stuff_in(s, h, s.lo, s.hi)
+}
+
+/// As stuff, with the lattice only over the box lo..hi (and a cell round it): where the part goes on past the box, the
+/// mesh ends there in the lattice's own faces, so a region of the part can be meshed alone (a submodel).
+pub fn stuff_in(s: &Surface, h: f64, lo: [f64; 3], hi: [f64; 3]) -> TetMesh {
     let mut o = [0.0; 3];
     let mut n = [0usize; 3];
     for a in 0..3 {
-        o[a] = s.lo[a] - h * (1.0 - JITTER[a]);
-        n[a] = ((s.hi[a] - o[a]) / h).ceil() as usize + 1;
+        let (l, u) = (lo[a].max(s.lo[a]), hi[a].min(s.hi[a]));
+        o[a] = l - h * (1.0 - JITTER[a]);
+        n[a] = ((u - o[a]) / h).ceil().max(1.0) as usize + 1;
     }
     let nc = (n[0] + 1) * (n[1] + 1) * (n[2] + 1);
     let l = Lattice { o, h, n, nc };
