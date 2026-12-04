@@ -11,7 +11,7 @@ import { runStructural, useTetMesh, type StructuralInput, type StructuralResult 
 import type { TriMesh } from "../src/analysis/fe/voxel";
 import { mechMaterial } from "../src/analysis/materials";
 import { RESOLUTION_TARGET } from "../src/analysis/spec";
-import { alongPath, type V2 } from "../src/analysis/verify/shapes";
+import { alongPath, quarterEllipse, stripPlate, type V2 } from "../src/analysis/verify/shapes";
 import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
 
 const mod = new WebAssembly.Module(readFileSync(new URL("../src/geom/kerf_geom.wasm", import.meta.url)));
@@ -191,6 +191,30 @@ describe("bands on strength studies on the part's own shape", () => {
     // the first look agrees with the study, as it does only with the pin's load on the part of the bore in it
     expect(Math.abs(b.rounds[1] / b.rounds[0] - 1)).toBeLessThan(0.05);
     expect(tetModelsLive()).toBe(0);
+  });
+
+  it("flags a support that holds along a line, where the movement has no true value, and not those on faces", { timeout: 120_000 }, () => {
+    // NAFEMS LE10: an elliptic plate 600 thick under pressure, its outer face held across it and, along its middle
+    // only, up and down
+    const s = stripPlate(quarterEllipse(2000, 1000, 64), quarterEllipse(3250, 2750, 64), -300, 300);
+    const face = (f: string, within?: { t: "box"; at: [number, number, number]; size: [number, number, number] }) => ({ t: "tris" as const, part: "p", tris: s.faces[f], name: f, ...(within ? { within } : {}) });
+    const middle = { t: "box" as const, at: [0, 0, 0] as [number, number, number], size: [1e7, 1e7, 0] as [number, number, number] };
+    const r = on(
+      threadedCore(3),
+      study(RESOLUTION_TARGET.draft, {
+        parts: part(s.mesh),
+        supports: [
+          { region: face("start"), dir: [0, 1, 0] },
+          { region: face("end"), dir: [1, 0, 0] },
+          { region: face("outer"), dir: [1, 0, 0] },
+          { region: face("outer"), dir: [0, 1, 0] },
+          { region: face("outer", middle), dir: [0, 0, 1] },
+        ],
+        loads: [{ t: "pressure", region: face("top"), p: 1 }],
+      }),
+    );
+    expect(r.supports.map((x) => x.narrow)).toEqual([undefined, undefined, undefined, undefined, "line"]);
+    expect(r.maxDisp.band!.rel).toBeGreaterThan(0.02);
   });
 
   // The largest movement each finer mesh gives, taken on to where it converges (from the draft, standard and fine

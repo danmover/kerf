@@ -275,6 +275,13 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     for (const n of sel.held.keys()) for (let d = 0; d < 3; d++) if (held[3 * n + d]) R[d] += Ku[3 * n + d] - f[3 * n + d];
     supportInfo[si].reaction = R;
   });
+  // what each support itself takes, along the directions it holds (a node two supports hold is counted in both)
+  const own = supportSel.map((sel, si) => {
+    const R: V3 = [0, 0, 0];
+    for (const n of sel.held.keys()) for (const d of subSupports[si].comps) R[d] += Ku[3 * n + d] - f[3 * n + d];
+    return Math.hypot(...R);
+  });
+  markNarrow(supportSel, own, supportInfo, X, F, nf, fArea, h);
   const appliedMag = Math.hypot(...applied) || 1;
   const equilibrium = Math.hypot(applied[0] + reaction[0], applied[1] + reaction[1], applied[2] + reaction[2]) / appliedMag;
   // ---------- stresses, and onto the part's surface, the probes and the inside ----------
@@ -1052,6 +1059,34 @@ function bearing(
     return t;
   };
   return { area: loadedArea, axis: ax, pressure: peak > 0 ? (4 * frL) / (Math.PI * z.d * len) : 0, field };
+}
+
+/**
+ * Marks the supports that hold along a line or at a point and take a share of the load (own: the size of what each
+ * takes along the directions it holds): no face of the mesh is held
+ * whole in them (a band under an element wide), as where a zone of no thickness holds a plate along its middle. The
+ * movement next to one has no true value: it grows at each finer mesh without end.
+ */
+function markNarrow(sels: Sel[], own: number[], info: StructuralResult["supports"], X: Float64Array, F: Uint32Array, nf: number, fArea: Float64Array, h: number) {
+  const total = own.reduce((t, v) => t + v, 0);
+  sels.forEach((sel, si) => {
+    if (!(own[si] > 0.01 * total)) return;
+    let whole = 0;
+    for (let k = 0; k < nf && whole < h * h; k++) {
+      let all = true;
+      for (let q = 0; q < 6 && all; q++) all = sel.held.has(F[8 * k + q]);
+      if (all) whole += fArea[k];
+    }
+    if (whole >= h * h) return;
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (const n of sel.held.keys())
+      for (let d = 0; d < 3; d++) {
+        lo[d] = Math.min(lo[d], X[3 * n + d]);
+        hi[d] = Math.max(hi[d], X[3 * n + d]);
+      }
+    info[si].narrow = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) <= 2 * h ? "point" : "line";
+  });
 }
 
 /** Whether a point is in a zone, with a margin. */

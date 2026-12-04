@@ -484,6 +484,9 @@ export function structuralSummary(spec: StructuralSpec, run: RunLike | undefined
   const lim = spec.maxDeflection;
   const judged = lim === undefined ? "" : deflectionTooClose(spec, r) ? "too close to call within its band" : r.maxDisp.value <= lim ? "passes" : "FAILS";
   lines.push(`Largest deflection ${fmtNum(r.maxDisp.value, 4)} mm${bandText(r.maxDisp.band)} at ${p3(r.maxDisp.at)}${lim !== undefined ? ` (limit ${fmtNum(lim, 3)} mm: ${judged})` : ""}.`);
+  const narrow = r.supports.flatMap((s, i) => (s.narrow ? [`support ${i + 1} (${s.region}) holds the part ${s.narrow === "point" ? "at a point" : "along a line"}`] : []));
+  if (narrow.length)
+    lines.push(`Held narrowly: ${narrow.join("; ")}. Next to such a hold the movement has no true value (it grows at each finer mesh without end), which widens the deflection's band; hold a face instead to get one.`);
   const lt = largeText(r);
   if (lt) lines.push(`Large deflection: ${lt}`);
   const members = beamMembersText(r);

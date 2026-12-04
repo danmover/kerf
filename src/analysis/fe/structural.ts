@@ -549,6 +549,8 @@ export interface StructuralResult {
     pin?: { tight: boolean; slide: boolean; share: number; pressure: number; d: number; length: number; axis: V3; rounds: number };
     /** the set displacement, mm */
     moved?: V3;
+    /** it holds along a line or at a point (no face held whole) and takes a share of the load: the movement next to it has no true value */
+    narrow?: "line" | "point";
   }[];
   gravity: { vector: V3; at: V3 } | null;
   parts: PartField[];

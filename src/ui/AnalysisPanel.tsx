@@ -1456,6 +1456,7 @@ function ResultCards({ spec, r }: { spec: StructuralSpec; r: StructuralResult })
   const dispStatus: Status | "" = spec.maxDeflection === undefined ? "" : r.maxDisp.value <= spec.maxDeflection ? "pass" : "fail";
   const sfBar = safetyColor(safetyT(sf, spec.safety)).map((c) => Math.round(c * 255)).join(",");
   const exag = autoDeform(r);
+  const narrow = r.supports.find((s) => s.narrow)?.narrow;
   return (
     <div className="an-grid">
       <button className={`an-stat ${st} ${on("safety") ? "active" : ""}`} onClick={() => pick("safety")} title={bandTitle((away ?? stat).band, "MPa")}>
@@ -1496,6 +1497,7 @@ function ResultCards({ spec, r }: { spec: StructuralSpec; r: StructuralResult })
         <div className="s">
           {spec.maxDeflection !== undefined ? `limit ${fmtNum(spec.maxDeflection, 3)} mm · ` : ""}at {v3(r.maxDisp.at)}
           {exag > 1.5 ? ` · drawn ×${fmtNum(exag, exag < 10 ? 1 : 0)}` : ""}
+          {narrow ? ` · held ${narrow === "point" ? "at a point" : "along a line"}, where movement has no true value` : ""}
         </div>
       </button>
       <button className={`an-stat ${on("strain") ? "active" : ""}`} onClick={() => pick("strain")}>
