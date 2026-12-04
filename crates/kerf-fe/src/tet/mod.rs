@@ -17,6 +17,8 @@ pub mod tet10;
 pub mod walls;
 
 #[cfg(test)]
+mod contact_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod walls_tests;

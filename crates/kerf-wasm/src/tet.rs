@@ -808,3 +808,141 @@ pub unsafe extern "C" fn tet_join_buried(handle: u32, out: *mut u8) -> u32 {
 pub extern "C" fn tet_join_levels(handle: u32) -> u32 {
     with_join(handle, |j, _| j.levels().len() as u32).unwrap_or(0)
 }
+
+/// Makes the pairs of parts given touch in contact rather than glued (Joined::contacts): `pairs` holds 4 numbers a
+/// pair, the two parts (by their places in the handles given), their friction (Infinity: never sliding) and whether
+/// they may lift off (1) or not (0); gaps within `adjust` mm are taken as nothing. tet_join_hold after. Returns how many
+/// contact nodes.
+///
+/// # Safety
+/// `pairs` has 4 × n numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_contacts(handle: u32, pairs: *const f64, n: u32, adjust: f64) -> u32 {
+    let p = std::slice::from_raw_parts(pairs, 4 * n as usize);
+    let list: Vec<(u32, u32, f64, bool)> = p.chunks(4).map(|q| (q[0] as u32, q[1] as u32, q[2], q[3] != 0.0)).collect();
+    with_join(handle, |j, parts| j.contacts(parts, &list, adjust) as u32).unwrap_or(0)
+}
+
+/// The contact nodes into `out`, 7 numbers each: the node (over all the parts' nodes), the part it presses on, its
+/// normal (3, out of its own part), its share of the area (mm²) and its gap at the start (mm). Returns 1.
+///
+/// # Safety
+/// `out` has room for 7 numbers a contact node.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_contact_info(handle: u32, out: *mut f64) -> u32 {
+    with_join(handle, |j, _| {
+        let o = std::slice::from_raw_parts_mut(out, 7 * j.contact.len());
+        for (i, c) in j.contact.iter().enumerate() {
+            o[7 * i..7 * i + 7].copy_from_slice(&[c.node as f64, c.part as f64, c.n[0], c.n[1], c.n[2], c.d, c.g0]);
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// What the contact does at each node (Joined::contact_read) from the movements u (as tet_join_state gives them) and
+/// the loads b (as tet_join_start took them), 8 numbers a node into `out`. Returns 1.
+///
+/// # Safety
+/// u and b are 3 × all the parts' nodes numbers each; out has room for 8 a contact node.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_contact_read(handle: u32, u: *const f64, b: *const f64, out: *mut f64) -> u32 {
+    with_join(handle, |j, parts| {
+        let n = 3 * j.nodes();
+        let r = j.contact_read(parts, std::slice::from_raw_parts(u, n), std::slice::from_raw_parts(b, n));
+        std::slice::from_raw_parts_mut(out, r.len()).copy_from_slice(&r);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// One round of the contact nodes' states from what a solve read (Joined::contact_update: `gap` mm, `pull` N/mm²,
+/// `stiff` N/mm²): into `out` (2 numbers) how many changed (tet_join_hold again before solving when any did) and how far
+/// the friction moved. Returns 1.
+///
+/// # Safety
+/// `read` has 8 numbers a contact node (tet_join_contact_read); out has room for 2.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_contact_update(handle: u32, read: *const f64, gap: f64, pull: f64, stiff: f64, out: *mut f64) -> u32 {
+    with_join(handle, |j, _| {
+        let r = std::slice::from_raw_parts(read, 8 * j.contact.len()).to_vec();
+        let (changed, moved) = j.contact_update(&r, gap, pull, stiff);
+        std::slice::from_raw_parts_mut(out, 2).copy_from_slice(&[changed as f64, moved]);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The contact nodes' states (0 stuck, 1 sliding, 2 apart) into `states`, and their friction forces (3 a node) into
+/// `friction` unless null. Returns 1.
+///
+/// # Safety
+/// `states` has room for a byte a contact node, `friction` (when not null) for 3 numbers a node.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_contact_states(handle: u32, states: *mut u8, friction: *mut f64) -> u32 {
+    with_join(handle, |j, _| {
+        let s = j.contact_states();
+        std::slice::from_raw_parts_mut(states, s.len()).copy_from_slice(s);
+        if !friction.is_null() {
+            let f = j.contact_friction();
+            std::slice::from_raw_parts_mut(friction, f.len()).copy_from_slice(f);
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Sets the contact nodes' states (0 stuck, 1 sliding, 2 apart) and friction forces (3 a node); tet_join_hold after.
+/// Returns 1.
+///
+/// # Safety
+/// `states` has a byte a contact node, `friction` 3 numbers a node.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_contact_set(handle: u32, states: *const u8, friction: *const f64) -> u32 {
+    with_join(handle, |j, _| {
+        let n = j.contact.len();
+        let s = std::slice::from_raw_parts(states, n).to_vec();
+        let f = std::slice::from_raw_parts(friction, 3 * n).to_vec();
+        j.set_contact(&s, &f);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Holds the parts that nothing holds but contacts that do not hold them all ways (Joined::contact_hold_loose):
+/// `held` as tet_join_hold takes it; into `out` the three contact nodes stuck for each group so held. Returns how many
+/// groups (tet_join_hold after, when any).
+///
+/// # Safety
+/// `held` is 3 × all the parts' nodes bytes; out has room for 3 numbers a part.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_contact_loose(handle: u32, held: *const u8, out: *mut f64) -> u32 {
+    with_join(handle, |j, parts| {
+        let h: Vec<bool> = std::slice::from_raw_parts(held, 3 * j.nodes()).iter().map(|&b| b != 0).collect();
+        let got = j.contact_hold_loose(parts, &h);
+        let o = std::slice::from_raw_parts_mut(out, 3 * got.len());
+        for (i, g) in got.iter().enumerate() {
+            o[3 * i..3 * i + 3].copy_from_slice(&g.map(|c| c as f64));
+        }
+        got.len() as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Holds the contact nodes given (by their places among the contact nodes, n of them) stuck for good
+/// (Joined::contact_fix); tet_join_hold after. Returns 1.
+///
+/// # Safety
+/// `list` has n numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_contact_fix(handle: u32, list: *const u32, n: u32) -> u32 {
+    with_join(handle, |j, _| {
+        let l = std::slice::from_raw_parts(list, n as usize);
+        if l.iter().any(|&c| c as usize >= j.contact.len()) {
+            return 0;
+        }
+        j.contact_fix(l);
+        1
+    })
+    .unwrap_or(0)
+}

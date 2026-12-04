@@ -827,7 +827,8 @@ function mixedStudy(inp: StructuralInput, progress: Progress, fell: string[]): S
   let why = "";
   while (cur.parts.some(thin)) {
     const alone = cur.parts.every(thin);
-    const cannot = alone ? null : tetCannot({ ...cur, elements: undefined, elementsAuto: undefined, parts: cur.parts.filter((p) => !thin(p)) });
+    // (parts that touch as contacts are solved in tetrahedra with solid parts only)
+    const cannot = alone ? null : cur.touching ? "touching parts" : tetCannot({ ...cur, elements: undefined, elementsAuto: undefined, parts: cur.parts.filter((p) => !thin(p)) });
     const core = (alone || tetMesh) && !cannot ? feCoreNow() : null;
     if (!core) {
       why = cannot ? `${cannot} needs the parts solved alike` : !alone && !tetMesh ? "solid parts are solved in tetrahedra only in the analysis workers" : "the finite element core is not running here";

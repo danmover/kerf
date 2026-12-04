@@ -4,13 +4,14 @@
 // a load on a face covers all of it), the core solves, and the results are sampled back onto the part's surface. An
 // assembly's parts are each meshed so and solved as one, glued where they touch (runJoined, step 5.5). The voxel solve
 // (structural.ts) still takes what this does not cover yet: printed parts, heat, natural frequencies, buckling,
-// contacts, bolts, pins, springs, fatigue, large deflection; tetCannot says which.
+// tightened bolts, pins, springs, fatigue, large deflection; tetCannot says which. Parts that touch as contacts
+// (touching:) are solved here too, exactly on the meshes where they touch (settleTouch).
 
 import { principalPeak, vonMises } from "./element";
 import { allowableStress } from "../materials";
-import { describeRegion, UNRELIABLE_RESIDUAL, type RegionSpec } from "../spec";
-import type { FeCore, JoinedTets, TetModel } from "./core";
-import { FeaError, shareTorque, turnOf, type Band, type Located, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
+import { describeRegion, UNRELIABLE_RESIDUAL, type RegionSpec, type TouchingSpec, type TouchResult } from "../spec";
+import type { ContactNodes, FeCore, JoinedTets, TetModel } from "./core";
+import { FeaError, LARGE_TURN, shareTorque, turnOf, type Band, type Located, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
 import type { ResultVolume } from "./volume";
 import type { V3 } from "./voxel";
 
@@ -45,7 +46,9 @@ export function tetCannot(inp: StructuralInput): string | null {
   if (inp.drop) return "a drop";
   if (inp.fatigue) return "fatigue";
   if (inp.topology) return "topology optimisation";
-  if (inp.touching || inp.preload?.length) return "touching parts or bolts";
+  if (inp.preload?.length) return "tightened bolts";
+  // (parts that touch, as contacts: in an assembly, joined)
+  if (inp.touching && inp.parts.length < 2) return "touching parts";
   if (inp.large) return "large deflection";
   if (inp.masses?.length) return "carried masses";
   for (const s of inp.supports) if (s.spring || s.pin || s.contact) return "springs, pins or seats";
@@ -776,27 +779,47 @@ function* solveJoined(
     rests = got.rests;
     restBy = got.by ?? "walls";
   }
+  // touching parts: contacts that press, part and slide where they touch, instead of glued (settleTouch); parts that
+  // nothing holds but contacts that would let them go are held where they touch, as the voxels hold them
+  const touch = inp.touching && !mix ? touchSet(inp.touching, pieces, j, 1e-6 * diag) : null;
+  const touchOn = touch !== null && touch.nodes.n > 0;
+  if (touchOn) touch.loose.push(...j.contactLoose(held));
   j.hold(held);
-  const glue = j.held();
+  let glue = j.held();
   const tSetup = now();
   const b = new Float64Array(3 * nn);
   for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : f[i];
   const tol = inp.tol ?? 1e-6;
-  const { u, stats } = j.solve(b, moved ? uSet : null, {
-    tol,
-    maxIter: 1000,
-    onIter: (it, rel) => progress("Solving", 0.15 + 0.75 * Math.min(1, Math.log(rel) / Math.log(tol)), { iter: it, residual: rel }),
-    // (with walls or members: a solve still short of a reliable answer and on course to need more than its 1,000 steps
-    // is let go after 150, and the study solved all as solids, rather than minutes later)
-    giveUp: mix ? (it, rel) => it >= GIVE_UP && rel > UNRELIABLE_RESIDUAL && (rel >= 1 || (it * Math.log(tol)) / Math.log(rel) > 1000) : undefined,
-  });
+  const solveFrom: TouchSolve = (x0, t, label, at, span) =>
+    j.solve(b, x0, {
+      tol: t,
+      maxIter: 1000,
+      onIter: (it, rel) => progress(label, at + span * Math.min(1, Math.log(rel) / Math.log(t)), { iter: it, residual: rel }),
+      // (with walls or members: a solve still short of a reliable answer and on course to need more than its 1,000
+      // steps is let go after 150, and the study solved all as solids, rather than minutes later)
+      giveUp: mix ? (it, rel) => it >= GIVE_UP && rel > UNRELIABLE_RESIDUAL && (rel >= 1 || (it * Math.log(t)) / Math.log(rel) > 1000) : undefined,
+    });
+  let { u, stats } = touchOn ? solveFrom(moved ? uSet : null, Math.max(tol, TOUCH_ROUGH), "Solving where the parts touch (round 1)", 0.15, 0.75 / TOUCH_ROUNDS) : solveFrom(moved ? uSet : null, tol, "Solving", 0.15, 0.75);
+  let touchRounds = 1;
+  let touchSettled = true;
+  if (touchOn && stats.residual <= UNRELIABLE_RESIDUAL) {
+    let loadMag = 0;
+    for (let n = 0; n < nn; n++) loadMag += Math.hypot(f[3 * n], f[3 * n + 1], f[3 * n + 2]);
+    const r = settleTouch(j, touch, held, b, u, stats, tol, solveFrom, progress, loadMag);
+    ({ u, stats } = r);
+    touchRounds = r.rounds;
+    touchSettled = r.settled;
+    glue = j.held();
+  }
   const tSolve = now();
   if (!(stats.residual <= UNRELIABLE_RESIDUAL)) return none(`the solve did not converge (${stats.residual.toExponential(1)})`);
   // mixed: the walls' movement from the solids', while the walls are joined
   const us = pieces.map((p) => u.subarray(3 * p.node0, 3 * (p.node0 + p.m.info.nodes)));
   // (with walls, how far the parts turn is the mixed study's to weigh, with the walls' turns)
+  // (touching: the voxels cannot solve large deflection with touching faces either; past 10° the answer says so)
+  const turned = touchOn ? Math.max(0, ...pieces.map((p, i) => p.m.turn(us[i]))) : 0;
   if (mix) yield { t: "solved", j, u, turn: Math.max(0, ...pieces.map((p, i) => p.m.turn(us[i]))) };
-  else if (inp.large !== false && pieces.some((p, i) => p.m.turn(us[i]) > TURN_LOOK)) return none("a part turns more than a degree (the voxels check large deflection)");
+  else if (!touchOn && inp.large !== false && pieces.some((p, i) => p.m.turn(us[i]) > TURN_LOOK)) return none("a part turns more than a degree (the voxels check large deflection)");
   // ---------- reactions ----------
   // what holds each held unknown, less the loads on it, those on the nodes that follow it handed to it
   const Ku = j.apply(u);
@@ -942,10 +965,17 @@ function* solveJoined(
     for (let i = 0; i < rests.length; i += 3) if (Math.hypot(rests[i] - p[0], rests[i + 1] - p[1], rests[i + 2] - p[2]) <= (LOOK_REACH + 2) * hp) return true;
     return false;
   };
+  // (touching: a look glues the parts it takes in, so round where they touch as contacts it is not the study's)
+  const nearTouch = (p: V3, hp: number) => {
+    if (!touchOn) return false;
+    const r = (LOOK_REACH + 2) * hp;
+    for (let i = 0; i < touch.nodes.n; i++) if (dist(pos(touch.nodes.node[i]), p) <= r) return true;
+    return false;
+  };
   const atRest = spot >= 0 && nearRest(pos(spot), pieceOf(spot).h);
-  const peak = spot >= 0 && inp.band !== false && !atRest ? settleJoined(look, pos(spot), [vm[spot]], false, pieceOf(spot).h) : null;
+  const peak = spot >= 0 && inp.band !== false && !atRest && !nearTouch(pos(spot), pieceOf(spot).h) ? settleJoined(look, pos(spot), [vm[spot]], false, pieceOf(spot).h) : null;
   probes?.forEach((pr, k) => {
-    if (!pr || inp.band === false || nearRest(probeAt[k], pieces[probeOwner[k]].h)) return;
+    if (!pr || inp.band === false || nearRest(probeAt[k], pieces[probeOwner[k]].h) || nearTouch(probeAt[k], pieces[probeOwner[k]].h)) return;
     const s = settleJoined(look, probeAt[k], pr.stress, true, pieces[probeOwner[k]].h);
     if (s) probes[k] = { stress: s.last, disp: pr.disp, band: s.band };
   });
@@ -983,6 +1013,11 @@ function* solveJoined(
     );
   const missed = pieces.reduce((s, p) => s + p.m.info.missedCorners, 0);
   if (missed > 0) warnings.push(`${missed} of the parts' corners could not be kept sharp in the mesh without flattening an element; stresses right at them are rough.`);
+  if (touch) warnings.push(...touch.warnings);
+  if (touchOn && !touchSettled) warnings.push(`Where the parts touch (what presses, parts and slides) had not quite settled after ${TOUCH_ROUNDS} rounds; the stress next to the contacts may be a little off.`);
+  if (turned > LARGE_TURN) warnings.push(`Parts turn up to ${Math.round((turned * 180) / Math.PI)}° under the loads, where a small-deflection answer is only rough; with touching faces Kerf cannot solve it for large deflection yet.`);
+  // what each contact carries (as the voxels' contact layer says it)
+  const touching = touch ? touchResults(j, touch, u, b, held, pos, touchRounds, touchSettled) : undefined;
   const tEnd = now();
   progress("Done", 1);
   const safetyNearBC = !!nearBC[iF];
@@ -1035,12 +1070,327 @@ function* solveJoined(
     parts,
     ranges,
     warnings,
-    glued: j.pairs.map((pr) => ({ parts: [pieces[pr.to].part.name, pieces[pr.from].part.name] as [string, string], area: pr.area })),
+    // (the pairs that touch as contacts are not glued)
+    glued: j.pairs.filter((pr) => !touch?.touches(pr.to, pr.from)).map((pr) => ({ parts: [pieces[pr.to].part.name, pieces[pr.from].part.name] as [string, string], area: pr.area })),
+    ...(touching ? { touching } : {}),
     materials: inp.materials.map((mm) => {
       const a = allowableStress(mm, inp.cycles);
       return { name: mm.name, E: mm.E, yield: mm.yield, allowable: a.value, basis: a.basis, layerFactor: mm.layerFactor, assumed: !!mm.assumed };
     }),
   };
+}
+
+// ---------- touching parts ----------
+// The pairs touching: names (and with "all" every other pair that touches, but fasteners and nuts) touch as contacts
+// on the parts' own meshes (crates/kerf-fe tet::joined, contacts): each node of the part that follows the other where
+// they touch is tied to the other's face only while they press (stuck: every way; sliding: across the faces, its
+// friction a load along them; apart: not at all), with the gap they are drawn with. The solve is repeated, each node
+// switched by what the last one gave (Coulomb's friction as semi-smooth Newton methods take it), until that settles,
+// as the voxels' contact layer is (touching.ts), then once more to the accuracy asked; what each pair carries is read
+// from the nodes' forces, exactly what passes between the parts.
+
+/** most solves to settle where touching parts press, part and slide (as the voxels take) */
+const TOUCH_ROUNDS = 16;
+/**
+ * the accuracy of each round's solve (the last one's: the study's): the nodes switch the same at a thousandth as at
+ * a ten-millionth, in a fifth fewer steps
+ */
+const TOUCH_ROUGH = 1e-3;
+/** friction that moved less than this share of the most on any node in a round has settled */
+const TOUCH_MOVED = 0.01;
+
+/** One solve of the study from x0 (null: from nothing), to accuracy tol, reporting under label from at over span. */
+type TouchSolve = (x0: Float64Array | null, tol: number, label: string, at: number, span: number) => ReturnType<JoinedTets["solve"]>;
+
+/** A contact as touching: asks for it: its parts by name, friction, whether they may part, and how it was found. */
+interface TouchPairT {
+  a: string;
+  b: string;
+  mu: number | "rough";
+  lift: boolean;
+  auto: boolean;
+}
+
+/**
+ * A study's contacts: the pairs, the core's contact nodes and each one's pair, the stiffness that weighs a node's
+ * slip against its force (the softest material's), the groups held where they touch (three contact nodes each, as
+ * contactLoose gives them), what to say, and whether two parts (by their places) touch as a contact.
+ */
+interface TouchSet {
+  pairs: TouchPairT[];
+  nodes: ContactNodes;
+  pair: Int32Array;
+  stiff: number;
+  loose: number[][];
+  /** the pairs held stuck all over, and why (TouchResult.held) */
+  held: Map<number, "apart" | "slides">;
+  warnings: string[];
+  touches: (p: number, q: number) => boolean;
+}
+
+/** The study's contacts made in the joined model (contacts, before it is held): touchLayer's pairs, over the parts' meshes. */
+function touchSet(spec: TouchingSpec, pieces: Piece[], j: JoinedTets, adjust: number): TouchSet {
+  const warnings: string[] = [];
+  const np = pieces.length;
+  const byName = new Map<string, number[]>();
+  pieces.forEach((p, i) => {
+    const l = byName.get(p.part.name);
+    if (l) l.push(i);
+    else byName.set(p.part.name, [i]);
+  });
+  const key = (p: number, q: number) => (p < q ? p * np + q : q * np + p);
+  /** pair of parts → contact, or −1 for a pair kept glued */
+  const pairOf = new Map<number, number>();
+  const pairs: TouchPairT[] = [];
+  for (const t of spec.pairs) {
+    const ia = byName.get(t.a) ?? [];
+    const ib = byName.get(t.b) ?? [];
+    if (!ia.length || !ib.length) {
+      warnings.push(`touching: ${ia.length ? t.b : t.a} has no geometry in this analysis, so touch(${t.a}, ${t.b}) does nothing.`);
+      continue;
+    }
+    let k = -1;
+    if (t.mu !== "glued") {
+      k = pairs.length;
+      pairs.push({ a: t.a, b: t.b, mu: t.mu, lift: t.lift, auto: !!t.auto });
+    }
+    for (const p of ia) for (const q of ib) if (p !== q && !pairOf.has(key(p, q))) pairOf.set(key(p, q), k);
+  }
+  // touching: "all" takes every other pair that touches, but leaves fasteners and nuts glued
+  if (spec.all)
+    for (const pr of j.pairs) {
+      const [p, q] = pr.to < pr.from ? [pr.to, pr.from] : [pr.from, pr.to];
+      if (p === q || pairOf.has(key(p, q))) continue;
+      if (pieces[p].part.joining || pieces[q].part.joining) {
+        pairOf.set(key(p, q), -1);
+        continue;
+      }
+      pairOf.set(key(p, q), pairs.length);
+      pairs.push({ a: pieces[p].part.name, b: pieces[q].part.name, mu: spec.all.mu, lift: spec.all.lift, auto: true });
+    }
+  const list: { a: number; b: number; mu: number; lift: boolean }[] = [];
+  for (const [kk, k] of pairOf) {
+    if (k < 0) continue;
+    const pr = pairs[k];
+    list.push({ a: Math.floor(kk / np), b: kk % np, mu: pr.mu === "rough" ? Infinity : pr.mu, lift: pr.lift });
+  }
+  const nodes: ContactNodes = list.length ? j.contacts(list, adjust) : { n: 0, node: new Int32Array(0), part: new Int32Array(0), normal: new Float64Array(0), d: new Float64Array(0), g0: new Float64Array(0) };
+  const pair = new Int32Array(nodes.n);
+  const has = new Uint8Array(pairs.length);
+  const contactKeys = new Set<number>();
+  let stiff = Infinity;
+  for (let i = 0; i < nodes.n; i++) {
+    const p = pieceAt(pieces, nodes.node[i]);
+    const q = nodes.part[i];
+    const kk = key(p, q);
+    pair[i] = pairOf.get(kk) ?? -1;
+    if (pair[i] >= 0) has[pair[i]] = 1;
+    contactKeys.add(kk);
+    stiff = Math.min(stiff, pieces[p].mat.E, pieces[q].mat.E);
+  }
+  pairs.forEach((pr, k) => {
+    if (!has[k] && !pr.auto) warnings.push(`touching: ${pr.a} and ${pr.b} do not touch at this element size, so there is no contact between them to press, part or slide.`);
+  });
+  return { pairs, nodes, pair, stiff: Number.isFinite(stiff) ? stiff : 1, loose: [], held: new Map(), warnings, touches: (p, q) => contactKeys.has(key(p, q)) };
+}
+
+/** Whether a support holds contact node i (of T) across the faces (what it reads there is mostly the support's). */
+const heldAcross = (held: Uint8Array, T: TouchSet, i: number) => {
+  const v = T.nodes.node[i];
+  for (let d = 0; d < 3; d++) if (held[3 * v + d] === 1 && Math.abs(T.nodes.normal[3 * i + d]) > 0.5) return true;
+  return false;
+};
+
+/** The largest movement of any node (3 numbers a node). */
+function largestMove3(u: Float64Array): number {
+  let m = 0;
+  for (let i = 0; i < u.length; i += 3) m = Math.max(m, Math.hypot(u[i], u[i + 1], u[i + 2]));
+  return m;
+}
+
+/**
+ * Where the parts touch, settled (the first solve made, roughly, with the contacts as drawn): each round reads what
+ * every contact node does, switches it (contactUpdate: a gap closed past a thousandth of the widest (or a ten-thousandth of
+ * the most movement, about what the rounds' solves are good to) presses it, a pull
+ * past a hundredth of the most any node carries parts it), holds again whatever group the contacts now let go,
+ * and solves again from where the last solve left off, till nothing switches and the friction has settled (or only a
+ * few nodes at a contact's edge still creep, with the movement settled), then once more to the accuracy asked.
+ */
+function settleTouch(j: JoinedTets, T: TouchSet, held: Uint8Array, b: Float64Array, u0: Float64Array, stats0: ReturnType<JoinedTets["solve"]>["stats"], tol: number, solve: TouchSolve, progress: Progress, loadMag: number) {
+  let u = u0;
+  let stats = stats0;
+  let iterations = stats.iterations;
+  const rough = Math.max(tol, TOUCH_ROUGH);
+  const n = T.nodes.n;
+  let settled = false;
+  let rounds = 1;
+  let uLast = largestMove3(u);
+  for (; rounds < TOUCH_ROUNDS; rounds++) {
+    const read = j.contactRead(u, b, n);
+    const um = largestMove3(u);
+    // the most any node carries (across the faces or along them, a node a support holds aside), and the widest gap
+    let smax = 0,
+      gmax = 0;
+    const states = j.contactStates(n);
+    for (let i = 0; i < n; i++) {
+      if (!(T.nodes.d[i] > 0) || heldAcross(held, T, i)) continue;
+      const o = 8 * i;
+      if (states[i] === 2) gmax = Math.max(gmax, read[o + 4]);
+      else smax = Math.max(smax, Math.abs(read[o]) / T.nodes.d[i], Math.hypot(read[o + 1], read[o + 2], read[o + 3]) / T.nodes.d[i]);
+    }
+    // faces part only under a pull worth the name, a hundredth of the most the contact carries, and close past a
+    // thousandth of the widest gap (as the voxels take them): where two parts bend alike the faces carry next to
+    // nothing either way, and flicking those nodes open and shut changes nothing but the count of rounds
+    const step = j.contactUpdate(read, 1e-3 * gmax + 1e-12, 1e-2 * smax, T.stiff);
+    const loose = j.contactLoose(held);
+    // a group held where it touches whose holding nodes carry more than contacts would (it comes right off, or slides
+    // away): its pairs held stuck all over from now on, as the voxels hold such a pair (the answer says it is not what
+    // would happen); one they do not (a part free to slide, but nothing pushes it along) stays held at the three
+    const fixed = holdPairs(j, T, read, n, loadMag);
+    T.loose.push(...loose);
+    // a few nodes still switching at a contact's edge while the most movement holds to a thousandth is settled
+    // enough (as the voxels take it): where two parts bend alike (plates stacked) the faces press and part by next to
+    // nothing, and how far they part creeps on by a row of nodes a round
+    const creeping = rounds > 2 && step.changed <= Math.max(2, 0.05 * n) && Math.abs(um - uLast) <= 1e-3 * um && step.moved < TOUCH_MOVED && !loose.length && !fixed;
+    uLast = um;
+    if (!step.changed && step.moved < TOUCH_MOVED && !loose.length && !fixed) {
+      settled = true;
+      break;
+    }
+    if (step.changed || loose.length || fixed) j.hold(held);
+    // the last few switches go into the final solve
+    if (creeping) {
+      settled = true;
+      break;
+    }
+    progress(`Solving where the parts touch (round ${rounds + 1})`, 0.15 + (0.75 * rounds) / TOUCH_ROUNDS);
+    ({ u, stats } = solve(u, rough, `Solving where the parts touch (round ${rounds + 1})`, 0.15 + (0.75 * rounds) / TOUCH_ROUNDS, 0.75 / TOUCH_ROUNDS));
+    iterations += stats.iterations;
+    if (!(stats.residual <= UNRELIABLE_RESIDUAL)) return { u, stats: { ...stats, iterations }, rounds: rounds + 1, settled: false };
+  }
+  ({ u, stats } = solve(u, tol, "Solving", 0.9, 0.05));
+  return { u, stats: { ...stats, iterations: iterations + stats.iterations }, rounds, settled };
+}
+
+/**
+ * Of the groups held where they touch (contactLoose), those whose three holding nodes carry more than contacts would
+ * (past a thousandth of the loads: pulled off, or pushed along past their friction): their pairs held stuck all over
+ * (contactFix), each said to be apart (most of it, or more apart than slid) or to slide. How many pairs so held.
+ */
+function holdPairs(j: JoinedTets, T: TouchSet, read: Float64Array, n: number, loadMag: number): number {
+  const fix = new Set<number>();
+  for (const g of T.loose) {
+    let extra = 0;
+    for (const i of g) {
+      const k = T.pair[i];
+      if (k < 0 || T.held.has(k)) continue;
+      const pr = T.pairs[k];
+      const o = 8 * i;
+      const ln = read[o];
+      const lt = Math.hypot(read[o + 1], read[o + 2], read[o + 3]);
+      const mu = pr.mu === "rough" ? Infinity : pr.mu;
+      extra += Math.max(0, lt - mu * Math.max(0, ln)) + (pr.lift ? Math.max(0, -ln) : 0);
+    }
+    if (extra > 1e-3 * loadMag) for (const i of g) if (T.pair[i] >= 0 && !T.held.has(T.pair[i])) fix.add(T.pair[i]);
+  }
+  if (!fix.size) return 0;
+  const states = j.contactStates(n);
+  const list: number[] = [];
+  const open = new Map<number, number>(),
+    all = new Map<number, number>(),
+    gap = new Map<number, number>(),
+    slip = new Map<number, number>();
+  for (let i = 0; i < n; i++) {
+    const k = T.pair[i];
+    if (!fix.has(k)) continue;
+    list.push(i);
+    const d = T.nodes.d[i];
+    all.set(k, (all.get(k) ?? 0) + d);
+    if (states[i] === 2) {
+      open.set(k, (open.get(k) ?? 0) + d);
+      gap.set(k, Math.max(gap.get(k) ?? 0, read[8 * i + 4]));
+    } else if (states[i] === 1) slip.set(k, Math.max(slip.get(k) ?? 0, Math.hypot(read[8 * i + 5], read[8 * i + 6], read[8 * i + 7])));
+  }
+  for (const k of fix) T.held.set(k, (open.get(k) ?? 0) > 0.5 * (all.get(k) ?? 0) || (gap.get(k) ?? 0) >= (slip.get(k) ?? 0) ? "apart" : "slides");
+  j.contactFix(list);
+  return fix.size;
+}
+
+/**
+ * What each contact carries, from the final solve (as touchResults gives it for the voxels): the area of the faces
+ * the contact nodes stand for and the shares of it pressed, apart and sliding, the force pressing the faces together
+ * and passing along them, the highest pressure and where, the widest gap and the longest slide. A group held where it
+ * touches (it comes right apart, or slides away) is said to be held only where the nodes holding it carry more than
+ * contacts would (a frictionless part pressed straight down is held from sliding, but nothing pushes it along).
+ */
+function touchResults(j: JoinedTets, T: TouchSet, u: Float64Array, b: Float64Array, held: Uint8Array, pos: (n: number) => V3, rounds: number, settled: boolean): TouchResult[] | undefined {
+  if (!T.pairs.length) return undefined;
+  const n = T.nodes.n;
+  const read = n ? j.contactRead(u, b, n) : new Float64Array(0);
+  const states = n ? j.contactStates(n) : new Uint8Array(0);
+  const res = T.pairs.map((pr) => ({ pr, area: 0, pressed: 0, open: 0, sliding: 0, force: 0, tang: [0, 0, 0] as V3, peak: 0, peakAt: [0, 0, 0] as V3, gap: 0, slip: 0, cells: 0 }));
+  for (let i = 0; i < n; i++) {
+    const k = T.pair[i];
+    if (k < 0) continue;
+    const r = res[k];
+    const d = T.nodes.d[i];
+    const o = 8 * i;
+    r.cells++;
+    r.area += d;
+    // (a node a support holds across the faces: what it reads is mostly the support's)
+    if (heldAcross(held, T, i)) {
+      if (states[i] === 2) r.open += d;
+      else r.pressed += d;
+      if (states[i] === 1) r.sliding += d;
+      continue;
+    }
+    r.force += read[o];
+    for (let c = 0; c < 3; c++) r.tang[c] += read[o + 1 + c];
+    if (states[i] === 2) {
+      r.open += d;
+      r.gap = Math.max(r.gap, read[o + 4]);
+      continue;
+    }
+    const p = d > 0 ? read[o] / d : 0;
+    if (p > 0) {
+      r.pressed += d;
+      if (p > r.peak) {
+        r.peak = p;
+        r.peakAt = pos(T.nodes.node[i]);
+      }
+    }
+    if (states[i] === 1) {
+      r.sliding += d;
+      r.slip = Math.max(r.slip, Math.hypot(read[o + 5], read[o + 6], read[o + 7]));
+    }
+  }
+  const all = res.map((r, k): TouchResult => {
+    const kept = T.held.get(k);
+    const share = (v: number) => (r.area > 0 ? v / r.area : 0);
+    return {
+      a: r.pr.a,
+      b: r.pr.b,
+      mu: r.pr.mu,
+      lift: r.pr.lift,
+      auto: r.pr.auto,
+      area: r.area,
+      pressed: share(r.pressed),
+      open: share(r.open),
+      sliding: share(r.sliding),
+      force: Math.max(0, r.force),
+      shear: Math.hypot(...r.tang),
+      peak: { value: r.peak, at: r.peakAt },
+      gap: Math.max(0, r.gap),
+      slip: r.slip,
+      cells: r.cells,
+      rounds,
+      settled,
+      ...(kept ? { held: kept } : {}),
+    };
+  });
+  // a pair found for "all" that has no contact nodes (drawn overlapping only) is not a contact
+  const said = all.filter((t) => t.cells > 0 || !t.auto);
+  return said.length ? said : undefined;
 }
 
 /** Which of the parts (by where their nodes start) node n is in. */

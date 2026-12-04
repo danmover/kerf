@@ -56,6 +56,14 @@ interface Exports {
   tet_join_drop(h: number): void;
   tet_join_buried?(h: number, out: number): number;
   tet_join_levels?(h: number): number;
+  tet_join_contacts?(h: number, pairs: number, n: number, adjust: number): number;
+  tet_join_contact_info?(h: number, out: number): number;
+  tet_join_contact_read?(h: number, u: number, b: number, out: number): number;
+  tet_join_contact_update?(h: number, read: number, gap: number, pull: number, stiff: number, out: number): number;
+  tet_join_contact_states?(h: number, states: number, friction: number): number;
+  tet_join_contact_set?(h: number, states: number, friction: number): number;
+  tet_join_contact_loose?(h: number, held: number, out: number): number;
+  tet_join_contact_fix?(h: number, list: number, n: number): number;
   tet_join_walls?(h: number, shell: number, pos: number, spots: number, nspots: number, held: number, vals: number, f: number, ne: number, eidx: number, evals: number): number;
   tet_join_wall_info?(h: number, out: number): number;
   tet_join_wall_rests?(h: number, out: number): number;
@@ -925,6 +933,18 @@ export function joinedLive(): number {
  * Parts solved as one, glued where they touch (FeCore.join). Unknowns are 3 a node over all the parts' nodes in turn
  * (part k's from 3 × first[k]); a part's own movements are its slice of them, for its own model's after() and the rest.
  */
+/** A joined model's contact nodes (JoinedTets.contacts). */
+export interface ContactNodes {
+  n: number;
+  /** each one's node over all the parts' nodes, and the part it presses on */
+  node: Int32Array;
+  part: Int32Array;
+  /** its normal, 3 a node (out of its own part), its share of the area (mm²), and its gap at the start (mm) */
+  normal: Float64Array;
+  d: Float64Array;
+  g0: Float64Array;
+}
+
 export class JoinedTets {
   private dropped = false;
   /** each part's first node over all of them (parts + 1 numbers) */
@@ -994,6 +1014,134 @@ export class JoinedTets {
       return new Uint8Array(x.memory.buffer, at, n).slice();
     } finally {
       x.kerf_free(at, Math.max(8, n));
+    }
+  }
+
+  /** Whether the core can make parts touch as contacts (contacts). */
+  get canTouch(): boolean {
+    return !!this.core.x.tet_join_contacts && !!this.core.x.tet_join_contact_loose && !!this.core.x.tet_join_contact_fix;
+  }
+
+  /**
+   * Makes the pairs of parts given (by their places among this model's parts) touch as contacts that press, part and
+   * slide, rather than glued where they touch (mu: Infinity never slides; lift: whether they may come apart); gaps
+   * within `adjust` mm are taken as nothing. hold after. The contact nodes: each one's node (over all the parts'
+   * nodes), the part it presses on, its normal (3 a node, out of its own part), its share of the area (mm²), and its
+   * gap at the start (mm).
+   */
+  contacts(pairs: { a: number; b: number; mu: number; lift: boolean }[], adjust: number): ContactNodes {
+    this.live();
+    const x = this.core.x;
+    if (!x.tet_join_contacts || !x.tet_join_contact_info) throw new Error("the finite element core cannot make parts touch as contacts");
+    const rec = Float64Array.from(pairs.flatMap((p) => [p.a, p.b, p.mu, p.lift ? 1 : 0]));
+    const pp = this.core.put(rec);
+    let n = 0;
+    try {
+      n = x.tet_join_contacts(this.handle, pp, pairs.length, adjust);
+    } finally {
+      this.core.free(pp, rec);
+    }
+    const info = n ? this.f64(7 * n, (at) => x.tet_join_contact_info!(this.handle, at)) : new Float64Array(0);
+    const out: ContactNodes = { n, node: new Int32Array(n), part: new Int32Array(n), normal: new Float64Array(3 * n), d: new Float64Array(n), g0: new Float64Array(n) };
+    for (let i = 0; i < n; i++) {
+      out.node[i] = info[7 * i];
+      out.part[i] = info[7 * i + 1];
+      out.normal.set(info.subarray(7 * i + 2, 7 * i + 5), 3 * i);
+      out.d[i] = info[7 * i + 5];
+      out.g0[i] = info[7 * i + 6];
+    }
+    return out;
+  }
+
+  /**
+   * What the contact does at each node, from the movements u (as solve gives them) and the loads b (as solve took
+   * them), 8 numbers a node: the force pressing it (N; less than nothing: pulling), the force along the face on it (3),
+   * its gap (mm), and how far it has slid on the other (3, mm).
+   */
+  contactRead(u: Float64Array, b: Float64Array, n: number): Float64Array {
+    this.live();
+    const pu = this.core.put(u);
+    const pb = this.core.put(b);
+    try {
+      return this.f64(8 * n, (at) => this.core.x.tet_join_contact_read!(this.handle, pu, pb, at));
+    } finally {
+      this.core.free(pu, u);
+      this.core.free(pb, b);
+    }
+  }
+
+  /**
+   * One round of the contact nodes' states from what a solve read (contactRead): gap (mm) and pull (N/mm²) the
+   * tolerances past which a node closes or lets go, stiff (N/mm²) the stiffness that weighs slip against force. How
+   * many changed (hold again before solving when any did) and how far the friction moved.
+   */
+  contactUpdate(read: Float64Array, gap: number, pull: number, stiff: number): { changed: number; moved: number } {
+    this.live();
+    const pr = this.core.put(read);
+    try {
+      const o = this.f64(2, (at) => this.core.x.tet_join_contact_update!(this.handle, pr, gap, pull, stiff, at));
+      return { changed: o[0], moved: o[1] };
+    } finally {
+      this.core.free(pr, read);
+    }
+  }
+
+  /** The contact nodes' states (0 stuck, 1 sliding, 2 apart). */
+  contactStates(n: number): Uint8Array {
+    this.live();
+    const x = this.core.x;
+    const at = x.kerf_alloc(Math.max(8, n));
+    try {
+      if (!x.tet_join_contact_states!(this.handle, at, 0)) throw new Error("the finite element core no longer holds this joined model");
+      return new Uint8Array(x.memory.buffer, at, n).slice();
+    } finally {
+      x.kerf_free(at, Math.max(8, n));
+    }
+  }
+
+  /** The contact nodes' friction forces (3 a node, N; nothing but on sliding ones). */
+  contactFriction(n: number): Float64Array {
+    this.live();
+    const x = this.core.x;
+    const st = x.kerf_alloc(Math.max(8, n));
+    try {
+      return this.f64(3 * n, (at) => x.tet_join_contact_states!(this.handle, st, at));
+    } finally {
+      x.kerf_free(st, Math.max(8, n));
+    }
+  }
+
+  /**
+   * Holds the parts nothing holds but contacts that do not hold them all ways (pulled off, or sliding with nothing to
+   * stop them): per group so held, the three contact nodes stuck for good. hold after, when any.
+   */
+  contactLoose(held: Uint8Array): number[][] {
+    this.live();
+    const x = this.core.x;
+    const ph = this.core.put(held);
+    const room = 3 * Math.max(1, this.parts.length);
+    const at = x.kerf_alloc(8 * room);
+    try {
+      const n = x.tet_join_contact_loose!(this.handle, ph, at);
+      const o = new Float64Array(x.memory.buffer, at, 3 * n);
+      return Array.from({ length: n }, (_, i) => [o[3 * i], o[3 * i + 1], o[3 * i + 2]]);
+    } finally {
+      x.kerf_free(at, 8 * room);
+      this.core.free(ph, held);
+    }
+  }
+
+  /** Holds the contact nodes given (by their places among them) stuck for good, as contactLoose does its three. hold after. */
+  contactFix(list: number[]) {
+    this.live();
+    const x = this.core.x;
+    if (!list.length) return;
+    const l = Uint32Array.from(list);
+    const pl = this.core.put(l);
+    try {
+      if (!x.tet_join_contact_fix!(this.handle, pl, l.length)) throw new Error("the finite element core no longer holds this joined model");
+    } finally {
+      this.core.free(pl, l);
     }
   }
 
