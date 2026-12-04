@@ -406,28 +406,65 @@ impl Tet10 {
         let mut fits = vec![Fit { scale: 0.0, c: [[f64::NAN; 6]; 10] }; nc];
         {
             let (oo, fo) = (Out(out.as_mut_ptr()), Out(fits.as_mut_ptr()));
-            par::ranges(nc, 32, &|a, b| {
+            let p = par::pieces_for(nc);
+            par::each_piece(p, &|t| {
+                // per piece: the corner nodes met round the one in hand (each marked with it), a bit per element for the
+                // patch, and the fit's terms
                 let mut near: Vec<u32> = Vec::new();
+                let mut seen = vec![u32::MAX; nc];
                 let mut patch: Vec<u32> = Vec::new();
+                let mut bits = vec![0u64; ne.div_ceil(64)];
+                let mut terms: Vec<Term> = Vec::new();
+                par::blocks(nc * t / p, nc * (t + 1) / p, 32, &mut |a, b| {
                 for v in a..b {
                     near.clear();
                     for &k in round(v) {
-                        near.extend(self.el[k as usize][..4].iter().copied());
+                        for &w in &self.el[k as usize][..4] {
+                            if seen[w as usize] != v as u32 {
+                                seen[w as usize] = v as u32;
+                                near.push(w);
+                            }
+                        }
                     }
-                    near.sort_unstable();
-                    near.dedup();
-                    patch.clear();
+                    // the patch: the elements round those corners, each once and in order (as sorting them would give),
+                    // from their bits over the span the rounds take (each round in order); sorted where that is wide
+                    let (mut lo, mut hi) = (usize::MAX, 0);
+                    let mut raw = 0;
                     for &w in &near {
-                        patch.extend_from_slice(round(w as usize));
+                        let r = round(w as usize);
+                        if let (Some(&f), Some(&l)) = (r.first(), r.last()) {
+                            lo = lo.min(f as usize);
+                            hi = hi.max(l as usize);
+                        }
+                        raw += r.len();
                     }
-                    patch.sort_unstable();
-                    patch.dedup();
-                    let fit = fit_patch(self.x[v], &patch, &mid);
+                    patch.clear();
+                    if raw > 0 && hi / 64 - lo / 64 < 16 * raw {
+                        for &w in &near {
+                            for &k in round(w as usize) {
+                                bits[k as usize / 64] |= 1 << (k % 64);
+                            }
+                        }
+                        for (i, word) in bits[lo / 64..=hi / 64].iter_mut().enumerate() {
+                            let mut x = std::mem::take(word);
+                            while x != 0 {
+                                patch.push(((lo / 64 + i) * 64) as u32 + x.trailing_zeros());
+                                x &= x - 1;
+                            }
+                        }
+                    } else {
+                        for &w in &near {
+                            patch.extend_from_slice(round(w as usize));
+                        }
+                        patch.sort_unstable();
+                        patch.dedup();
+                    }
+                    let fit = fit_patch(self.x[v], &patch, &mid, &mut terms);
                     let value = match &fit {
                         Some(f) => f.c[0],
                         None => self.mean_at(v as u32, round(v), u),
                     };
-                    // SAFETY: each corner node v is written by the one range holding it
+                    // SAFETY: each corner node v is written by the one piece holding it
                     unsafe {
                         *oo.at().add(v) = value;
                         if let Some(f) = fit {
@@ -435,6 +472,7 @@ impl Tet10 {
                         }
                     }
                 }
+                });
             });
         }
         // the middle nodes: their edge's ends (any element with it says which they are)
@@ -564,7 +602,7 @@ fn basis(x: [f64; 3]) -> [f64; 10] {
 
 /// The least-squares fit round a corner node at `at` to the stresses at the middles of the patch's elements, each
 /// weighted by its volume (`mid`: per element its middle, its stress there and its volume).
-fn fit_patch(at: [f64; 3], patch: &[u32], mid: &[[f64; 10]]) -> Option<Fit> {
+fn fit_patch(at: [f64; 3], patch: &[u32], mid: &[[f64; 10]], terms: &mut Vec<Term>) -> Option<Fit> {
     if patch.len() < 6 {
         return None;
     }
@@ -588,12 +626,20 @@ fn fit_patch(at: [f64; 3], patch: &[u32], mid: &[[f64; 10]]) -> Option<Fit> {
     if !(scale > 0.0) {
         return None;
     }
+    // each middle's terms: its basis about the node, those times its volume, its stress
+    terms.clear();
+    for &k in patch {
+        let m = &mid[k as usize];
+        let b = basis([(m[0] - at[0]) / scale, (m[1] - at[1]) / scale, (m[2] - at[2]) / scale]);
+        let w = m[9];
+        terms.push(Term { b, wb: b.map(|v| w * v), s: [m[3], m[4], m[5], m[6], m[7], m[8]] });
+    }
     // quadratic where the patch holds well over its ten coefficients, else linear
     for nb in [10usize, 4] {
         if patch.len() < if nb == 10 { 14 } else { 6 } {
             continue;
         }
-        let (mut a, mut r) = if nb == 10 { moments::<10>(at, scale, patch, mid) } else { moments::<4>(at, scale, patch, mid) };
+        let (mut a, mut r) = if nb == 10 { moments::<10>(terms) } else { moments::<4>(terms) };
         if let Some(c) = cholesky_solve(&mut a, &mut r, nb) {
             let mut f = Fit { scale, c: [[0.0; 6]; 10] };
             f.c[..nb].copy_from_slice(&c[..nb]);
@@ -603,27 +649,51 @@ fn fit_patch(at: [f64; 3], patch: &[u32], mid: &[[f64; 10]]) -> Option<Fit> {
     None
 }
 
+/// A patch middle's terms in a fit: its basis about the node, those times its element's volume, and its stress.
+struct Term {
+    b: [f64; 10],
+    wb: [f64; 10],
+    s: [f64; 6],
+}
+
 /// A fit's normal equations over the first NB terms of the basis (the lower triangle) and its right-hand sides, each
-/// middle weighted by its element's volume: NB fixed, so the sums unroll.
+/// middle weighted by its element's volume: a row at a time over the whole patch, so the row's sums stay in registers.
+/// Each sum still takes the middles in the patch's order, so it is what summing middle by middle gives.
 #[inline(never)]
-fn moments<const NB: usize>(at: [f64; 3], scale: f64, patch: &[u32], mid: &[[f64; 10]]) -> ([[f64; 10]; 10], [[f64; 6]; 10]) {
+fn moments<const NB: usize>(terms: &[Term]) -> ([[f64; 10]; 10], [[f64; 6]; 10]) {
     let mut a = [[0.0; 10]; 10];
     let mut r = [[0.0; 6]; 10];
-    for &k in patch {
-        let m = &mid[k as usize];
-        let b = basis([(m[0] - at[0]) / scale, (m[1] - at[1]) / scale, (m[2] - at[2]) / scale]);
-        let w = m[9];
-        for i in 0..NB {
-            let wb = w * b[i];
-            for j in 0..=i {
-                a[i][j] += wb * b[j];
-            }
-            for c in 0..6 {
-                r[i][c] += wb * m[3 + c];
-            }
-        }
+    moment_row::<0>(terms, &mut a, &mut r);
+    moment_row::<1>(terms, &mut a, &mut r);
+    moment_row::<2>(terms, &mut a, &mut r);
+    moment_row::<3>(terms, &mut a, &mut r);
+    if NB == 10 {
+        moment_row::<4>(terms, &mut a, &mut r);
+        moment_row::<5>(terms, &mut a, &mut r);
+        moment_row::<6>(terms, &mut a, &mut r);
+        moment_row::<7>(terms, &mut a, &mut r);
+        moment_row::<8>(terms, &mut a, &mut r);
+        moment_row::<9>(terms, &mut a, &mut r);
     }
     (a, r)
+}
+
+/// Row I of the normal equations (its entries up to the diagonal) and of the right-hand sides.
+#[inline(always)]
+fn moment_row<const I: usize>(terms: &[Term], a: &mut [[f64; 10]; 10], r: &mut [[f64; 6]; 10]) {
+    let mut ai = [0.0; 10];
+    let mut ri = [0.0; 6];
+    for t in terms {
+        let wb = t.wb[I];
+        for j in 0..=I {
+            ai[j] += wb * t.b[j];
+        }
+        for c in 0..6 {
+            ri[c] += wb * t.s[c];
+        }
+    }
+    a[I][..=I].copy_from_slice(&ai[..=I]);
+    r[I] = ri;
 }
 
 /// Solves the symmetric system held in a's lower triangle (n × n) for the six right-hand sides in r, by Cholesky:

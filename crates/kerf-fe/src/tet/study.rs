@@ -360,35 +360,58 @@ impl Locator {
             (a, b)
         };
         let cells = n[0] * n[1] * n[2];
-        let mut count = vec![0u32; cells + 1];
-        for q in &t.el {
+        let each_cell = |q: &[u32; 10], f: &mut dyn FnMut(usize)| {
             let (a, b) = range(q);
             for z in a[2]..=b[2] {
                 for y in a[1]..=b[1] {
                     for x in a[0]..=b[0] {
-                        count[x + n[0] * (y + n[1] * z) + 1] += 1;
+                        f(x + n[0] * (y + n[1] * z));
                     }
                 }
             }
-        }
+        };
+        // on the threads where a count per cell for each costs little room: each piece of elements counts its own in
+        // each cell, the places then go cell by cell and piece by piece, so a cell's elements come in order as on one
+        let ne = t.el.len();
+        let p = par::pieces_for(ne);
+        let p = if p > 1 && p * cells <= 8 * ne { p } else { 1 };
+        let mut at = vec![0u32; p * cells];
+        let ao = Out(at.as_mut_ptr());
+        par::each_piece(p, &|i| {
+            // SAFETY: piece i's own row of `at`
+            let a = unsafe { std::slice::from_raw_parts_mut(ao.at().add(i * cells), cells) };
+            par::blocks(ne * i / p, ne * (i + 1) / p, 4096, &mut |k0, k1| {
+                for q in &t.el[k0..k1] {
+                    each_cell(q, &mut |c| a[c] += 1);
+                }
+            });
+        });
+        let mut first = vec![0u32; cells + 1];
+        let mut sum = 0u32;
         for c in 0..cells {
-            count[c + 1] += count[c];
-        }
-        let mut fill = count.clone();
-        let mut list = vec![0u32; count[cells] as usize];
-        for (k, q) in t.el.iter().enumerate() {
-            let (a, b) = range(q);
-            for z in a[2]..=b[2] {
-                for y in a[1]..=b[1] {
-                    for x in a[0]..=b[0] {
-                        let c = x + n[0] * (y + n[1] * z);
-                        list[fill[c] as usize] = k as u32;
-                        fill[c] += 1;
-                    }
-                }
+            first[c] = sum;
+            for i in 0..p {
+                let k = at[i * cells + c];
+                at[i * cells + c] = sum;
+                sum += k;
             }
         }
-        Locator { lo, cell, n, first: count, list }
+        first[cells] = sum;
+        let mut list = vec![0u32; sum as usize];
+        let lo_ = Out(list.as_mut_ptr());
+        par::each_piece(p, &|i| {
+            // SAFETY: piece i's own row of `at`, and the places it hands out are its own
+            let a = unsafe { std::slice::from_raw_parts_mut(ao.at().add(i * cells), cells) };
+            par::blocks(ne * i / p, ne * (i + 1) / p, 4096, &mut |k0, k1| {
+                for (k, q) in t.el[k0..k1].iter().enumerate() {
+                    each_cell(q, &mut |c| {
+                        unsafe { *lo_.at().add(a[c] as usize) = (k0 + k) as u32 };
+                        a[c] += 1;
+                    });
+                }
+            });
+        });
+        Locator { lo, cell, n, first, list }
     }
 
     /// The barycentric coordinates of p in element k.
