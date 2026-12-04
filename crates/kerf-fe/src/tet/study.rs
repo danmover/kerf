@@ -534,6 +534,11 @@ impl Locator {
         l.iter().all(|&v| v >= -1e-9).then_some((k, l))
     }
 
+    /// The element p is in, or (outside every element nearby) the nearest, with p's coordinates clamped into it.
+    pub(crate) fn nearest(&self, t: &Tet10, p: [f64; 3]) -> Option<(usize, [f64; 4])> {
+        self.locate(t, p)
+    }
+
     /// The barycentric coordinates of p in element k.
     #[inline]
     fn coords(t: &Tet10, k: usize, p: [f64; 3]) -> [f64; 4] {

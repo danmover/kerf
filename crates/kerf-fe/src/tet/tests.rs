@@ -989,7 +989,7 @@ fn model_cantilever() {
 }
 
 /// A box meshed as a part, its triangles with every face's corners its own (as a solid's tessellation comes).
-fn box_model(lo: [f64; 3], hi: [f64; 3], h: f64, e: f64, nu: f64) -> super::study::Model {
+pub(super) fn box_model(lo: [f64; 3], hi: [f64; 3], h: f64, e: f64, nu: f64) -> super::study::Model {
     let s = cuboid(lo, hi);
     let mut pts = Vec::new();
     let mut tris = Vec::new();
@@ -1019,7 +1019,7 @@ fn joined_solve(parts: &[&super::study::Model], held: Vec<bool>, b: &[f64], tol:
 }
 
 /// Each boundary face of part k (its six nodes, numbered over all the parts) whose corners all satisfy `on`, with its area.
-fn faces_where(m: &super::study::Model, o: u32, on: &dyn Fn([f64; 3]) -> bool) -> Vec<([u32; 6], f64)> {
+pub(super) fn faces_where(m: &super::study::Model, o: u32, on: &dyn Fn([f64; 3]) -> bool) -> Vec<([u32; 6], f64)> {
     let mut out = Vec::new();
     for f in &m.t.faces {
         if f[..3].iter().all(|&v| on(m.t.x[v as usize])) {

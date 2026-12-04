@@ -384,10 +384,12 @@ pub extern "C" fn tet_drop(handle: u32) {
 use kerf_fe::tet::joined::Joined;
 use kerf_fe::tet::tet10::Tet10;
 
-/// Parts solved as one: the handles of their models (kept in TETS, which must outlive this), and the joined model.
+/// Parts solved as one: the handles of their models (kept in TETS, which must outlive this), the joined model, and
+/// the shell handle whose walls it holds (tet_join_walls).
 struct JoinSlot {
     parts: Vec<u32>,
     j: Joined,
+    shell: Option<u32>,
 }
 
 thread_local! {
@@ -428,7 +430,7 @@ pub unsafe extern "C" fn tet_join(handles: *const u32, n: u32) -> i32 {
     let Some(j) = made else { return -1 };
     JOINS.with(|js| {
         let mut js = js.borrow_mut();
-        let slot = Some(JoinSlot { parts: hs, j });
+        let slot = Some(JoinSlot { parts: hs, j, shell: None });
         match js.iter().position(|s| s.is_none()) {
             Some(i) => {
                 js[i] = slot;
@@ -588,11 +590,171 @@ pub unsafe extern "C" fn tet_join_state(handle: u32, out: *mut f64, u: *mut f64)
 
 #[no_mangle]
 pub extern "C" fn tet_join_drop(handle: u32) {
+    tet_join_unwalls(handle);
     JOINS.with(|js| {
         if let Some(slot) = js.borrow_mut().get_mut(handle as usize) {
             *slot = None;
         }
     });
+}
+
+// ---------- thin walls and frame members joined to the parts (kerf_fe::tet::walls) ----------
+
+use kerf_fe::shell::model::Entry;
+use kerf_fe::tet::walls::{Footing, Spot};
+
+/// Joins the walls under `shell` (shell_new or shell_new_bars, not held) to the parts of the joined model, before
+/// tet_join_hold: the walls' model moves into the joined model (the shell handle holds nothing till tet_join_unwalls
+/// gives it back). `pos` is the walls' nodes (3 a node). `spots` lists `nspots` records of where a wall node may rest
+/// on the parts: a wall's node [0, node, its fibre's ends a (3) and b (3), 1 where its share of the wall's edge
+/// follows else 0, that share's ends (6)], a member's end [1, node, n, its footprint's points (3n), their weights
+/// (n)]. The walls' own supports: `held` (a byte a freedom, 6 a node) at `vals`; their loads `f`; and `ne` entries
+/// as shell_hold takes them. Returns 0 when joined, 1 + a wall freedom nothing holds (6·node + freedom; the walls go
+/// back to their handle), or -1 for no such model.
+///
+/// # Safety
+/// `pos` is 3 × the walls' nodes numbers, `held` and `vals` and `f` 6 ×; `spots` as said; `eidx` 4 × ne, `evals` ne.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tet_join_walls(handle: u32, shell: u32, pos: *const f64, spots: *const f64, nspots: u32, held: *const u8, vals: *const f64, f: *const f64, ne: u32, eidx: *const u32, evals: *const f64) -> i32 {
+    let ok = JOINS.with(|js| js.borrow().get(handle as usize).is_some_and(|s| s.as_ref().is_some_and(|s| s.shell.is_none())));
+    if !ok {
+        return -1;
+    }
+    let Some(model) = crate::shell::take(shell) else { return -1 };
+    let nw = model.nodes;
+    let p = std::slice::from_raw_parts(pos, 3 * nw);
+    // the records, one after another
+    let mut list = Vec::with_capacity(nspots as usize);
+    let mut at = 0usize;
+    let mut rd = |k: usize| -> &[f64] {
+        let x = std::slice::from_raw_parts(spots.add(at), k);
+        at += k;
+        x
+    };
+    let v3 = |x: &[f64], o: usize| [x[o], x[o + 1], x[o + 2]];
+    for _ in 0..nspots {
+        let head = rd(2);
+        let (kind, node) = (head[0], head[1] as u32);
+        if kind == 0.0 {
+            let r = rd(13);
+            let ends = (r[6] != 0.0).then(|| [v3(r, 7), v3(r, 10)]);
+            list.push(Spot { node, foot: Footing::Wall { a: v3(r, 0), b: v3(r, 3), ends } });
+        } else {
+            let n = rd(1)[0] as usize;
+            let pts: Vec<[f64; 3]> = rd(3 * n).chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
+            let w = rd(n).to_vec();
+            list.push(Spot { node, foot: Footing::Member { pts, w } });
+        }
+    }
+    let h: Vec<bool> = std::slice::from_raw_parts(held, 6 * nw).iter().map(|&b| b != 0).collect();
+    let vals = std::slice::from_raw_parts(vals, 6 * nw);
+    let f = std::slice::from_raw_parts(f, 6 * nw);
+    let ne = ne as usize;
+    let entries: Vec<Entry> = if ne > 0 {
+        let ix = std::slice::from_raw_parts(eidx, 4 * ne);
+        let v = std::slice::from_raw_parts(evals, ne);
+        (0..ne).map(|k| Entry { a: ix[4 * k], r: ix[4 * k + 1] as u8, b: ix[4 * k + 2], c: ix[4 * k + 3] as u8, k: v[k] }).collect()
+    } else {
+        Vec::new()
+    };
+    let got = JOINS.with(|js| {
+        let mut js = js.borrow_mut();
+        let slot = js.get_mut(handle as usize).and_then(|s| s.as_mut()).expect("checked");
+        TETS.with(|ts| {
+            let ts = ts.borrow();
+            let parts: Option<Vec<&Tet10>> = slot.parts.iter().map(|&q| ts.get(q as usize).and_then(|m| m.as_ref()).map(|m| &m.t)).collect();
+            let Some(parts) = parts else { return Err((model, usize::MAX)) };
+            let r = slot.j.attach(&parts, model, p, &list, &h, vals, f, &entries);
+            if r.is_ok() {
+                slot.shell = Some(shell);
+            }
+            r
+        })
+    });
+    match got {
+        Ok(()) => 0,
+        Err((model, dof)) => {
+            crate::shell::put(shell, model);
+            if dof == usize::MAX {
+                -1
+            } else {
+                1 + dof as i32
+            }
+        }
+    }
+}
+
+/// The walls joined, into `out` (3 numbers): the wall nodes that rest on the parts, the walls' freedoms that follow
+/// them, and the shell handle the walls came from. Returns 1 (0: no such model, or no walls).
+///
+/// # Safety
+/// `out` has room for 3 numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_wall_info(handle: u32, out: *mut f64) -> u32 {
+    JOINS.with(|js| {
+        let js = js.borrow();
+        let Some(slot) = js.get(handle as usize).and_then(|s| s.as_ref()) else { return 0 };
+        let (Some(w), Some(sh)) = (slot.j.walls(), slot.shell) else { return 0 };
+        std::slice::from_raw_parts_mut(out, 3).copy_from_slice(&[w.rests.len() as f64, w.rows.len() as f64, sh as f64]);
+        1
+    })
+}
+
+/// The wall nodes that rest on the parts, 4 numbers each into `out`: the node, the part (by its place in the handles
+/// given), how far the point it follows is from where it rests (mm), and 1 where it rests inside the part (not on its
+/// face). Returns 1.
+///
+/// # Safety
+/// `out` has room for 4 numbers a node resting (tet_join_wall_info).
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_wall_rests(handle: u32, out: *mut f64) -> u32 {
+    JOINS.with(|js| {
+        let js = js.borrow();
+        let Some(w) = js.get(handle as usize).and_then(|s| s.as_ref()).and_then(|s| s.j.walls()) else { return 0 };
+        let o = std::slice::from_raw_parts_mut(out, 4 * w.rests.len());
+        for (i, r) in w.rests.iter().enumerate() {
+            o[4 * i..4 * i + 4].copy_from_slice(&[r.node as f64, r.part as f64, r.gap, r.inside as u32 as f64]);
+        }
+        1
+    })
+}
+
+/// The walls' movement (6 a wall node) for the parts' movement `u` (3 a node over all the parts' nodes, as
+/// tet_join_state gives it) into `out`. Returns 1.
+///
+/// # Safety
+/// `u` is 3 × all the parts' nodes numbers; `out` has room for 6 × the walls' nodes.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_wall_moves(handle: u32, u: *const f64, out: *mut f64) -> u32 {
+    JOINS.with(|js| {
+        let js = js.borrow();
+        let Some(slot) = js.get(handle as usize).and_then(|s| s.as_ref()) else { return 0 };
+        let Some(w) = slot.j.walls() else { return 0 };
+        let m = w.moves(std::slice::from_raw_parts(u, 3 * slot.j.nodes()));
+        std::slice::from_raw_parts_mut(out, m.len()).copy_from_slice(&m);
+        1
+    })
+}
+
+/// Gives the walls' model back to the shell handle it came from (held as joined: their supports and what followed
+/// the parts held, factored), the parts then solving alone (tet_join_hold again). Returns that handle, or -1 where
+/// the model has no walls.
+#[no_mangle]
+pub extern "C" fn tet_join_unwalls(handle: u32) -> i32 {
+    let back = JOINS.with(|js| {
+        let mut js = js.borrow_mut();
+        let slot = js.get_mut(handle as usize).and_then(|s| s.as_mut())?;
+        let sh = slot.shell.take()?;
+        slot.j.detach().map(|m| (sh, m))
+    });
+    match back {
+        Some((sh, m)) => {
+            crate::shell::put(sh, m);
+            sh as i32
+        }
+        None => -1,
+    }
 }
 
 /// A byte a boundary face over all the parts' faces in turn into `out`: 1 where it lies on another part (inside the

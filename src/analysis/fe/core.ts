@@ -55,7 +55,13 @@ interface Exports {
   tet_join_drop(h: number): void;
   tet_join_buried?(h: number, out: number): number;
   tet_join_levels?(h: number): number;
+  tet_join_walls?(h: number, shell: number, pos: number, spots: number, nspots: number, held: number, vals: number, f: number, ne: number, eidx: number, evals: number): number;
+  tet_join_wall_info?(h: number, out: number): number;
+  tet_join_wall_rests?(h: number, out: number): number;
+  tet_join_wall_moves?(h: number, u: number, out: number): number;
+  tet_join_unwalls?(h: number): number;
   shell_new(head: number, pos: number, tris: number, dirs: number, secs: number, links: number): number;
+  shell_new_bars?(head: number, pos: number, tris: number, dirs: number, secs: number, links: number, bars: number, kb: number): number;
   shell_info(h: number, out: number): number;
   shell_diag(h: number, out: number): number;
   shell_hold(h: number, fixed: number, n: number, idx: number, val: number): number;
@@ -358,13 +364,16 @@ export class FeCore {
    * row-major about that face, where the middle of the wall lies from it along the normal, and G·t), and pairs of
    * nodes the study joins. Null where the core does not have shells.
    */
-  shells(pos: Float64Array, tris: Uint32Array, dirs: Float64Array | null, secs: Float64Array, links: Uint32Array): ShellCore | null {
+  shells(pos: Float64Array, tris: Uint32Array, dirs: Float64Array | null, secs: Float64Array, links: Uint32Array, bars?: ShellBars): ShellCore | null {
     if (!this.x.shell_new) return null;
-    const head = Float64Array.of(pos.length / 3, tris.length / 3, dirs ? 1 : 0, links.length / 2);
+    const nb = bars ? bars.nodes.length / 2 : 0;
+    if (nb && !this.x.shell_new_bars) return null;
+    const head = nb ? Float64Array.of(pos.length / 3, tris.length / 3, dirs ? 1 : 0, links.length / 2, nb) : Float64Array.of(pos.length / 3, tris.length / 3, dirs ? 1 : 0, links.length / 2);
     const ins: (Numbers | null)[] = [head, pos, tris, dirs, secs, links.length ? links : null];
+    if (nb && bars) ins.push(bars.nodes, bars.k);
     const at = ins.map((a) => this.put(a));
     try {
-      const handle = this.x.shell_new(at[0], at[1], at[2], at[3], at[4], at[5]);
+      const handle = nb ? this.x.shell_new_bars!(at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]) : this.x.shell_new(at[0], at[1], at[2], at[3], at[4], at[5]);
       return handle < 0 ? null : new ShellCore(this, handle, pos.length / 3, tris.length / 3);
     } finally {
       ins.forEach((a, k) => this.free(at[k], a));
@@ -1024,17 +1033,111 @@ export class JoinedTets {
     }
   }
 
+  /** Whether the core can join thin walls and frame members to the parts (attachWalls). */
+  get canWall(): boolean {
+    return !!this.core.x.tet_join_walls;
+  }
+
+  /**
+   * Joins thin walls and frame members (`walls`, made by FeCore.shells and not held) to the parts, before hold: where
+   * a wall node rests on a part (`spots`), it follows the part as a rigid body there (crates/kerf-fe tet::walls), and
+   * the rest of the walls are solved with each step of the parts' solve. The walls' own supports `held` (6 a node) at
+   * `vals`, their loads `f`, and entries as ShellCore.hold takes them. Returns −1 when joined (the ShellCore is lent
+   * to this model till detachWalls), or a wall freedom nothing holds (6·node + freedom; the walls stay as they were).
+   */
+  attachWalls(walls: ShellCore, pos: Float64Array, spots: WallSpot[], held: Uint8Array, vals: Float64Array, f: Float64Array, idx: Uint32Array, val: Float64Array): number {
+    this.live();
+    const x = this.core.x;
+    if (!x.tet_join_walls) throw new Error("the finite element core cannot join walls to parts");
+    const rec: number[] = [];
+    for (const s of spots) {
+      if ("pts" in s) {
+        rec.push(1, s.node, s.pts.length);
+        for (const p of s.pts) rec.push(p[0], p[1], p[2]);
+        rec.push(...s.w);
+      } else rec.push(0, s.node, ...s.a, ...s.b, s.ends ? 1 : 0, ...(s.ends ? [...s.ends[0], ...s.ends[1]] : [0, 0, 0, 0, 0, 0]));
+    }
+    const sp = Float64Array.from(rec);
+    const ins: (Numbers | null)[] = [pos, sp.length ? sp : null, held, vals, f, idx.length ? idx : null, val.length ? val : null];
+    const at = ins.map((a) => this.core.put(a));
+    try {
+      const r = x.tet_join_walls(this.handle, walls.handle, at[0], at[1], spots.length, at[2], at[3], at[4], val.length, at[5], at[6]);
+      if (r < 0) throw new Error("the finite element core no longer holds this joined model or these walls");
+      if (r > 0) return r - 1;
+      walls.lend(this);
+      this.lent = walls;
+      return -1;
+    } finally {
+      ins.forEach((a, k) => this.core.free(at[k], a));
+    }
+  }
+
+  /** The walls joined (attachWalls), or null. */
+  lent: ShellCore | null = null;
+
+  /** The wall nodes that rest on the parts: the node, the part (its place in parts), how far the point it follows is from where it rests (mm), and whether it rests inside the part rather than on its face. */
+  wallRests(): { node: number; part: number; gap: number; inside: boolean }[] {
+    this.live();
+    const x = this.core.x;
+    if (!this.lent || !x.tet_join_wall_info || !x.tet_join_wall_rests) return [];
+    const info = this.f64(3, (at) => x.tet_join_wall_info!(this.handle, at));
+    const n = info[0];
+    const r = n ? this.f64(4 * n, (at) => x.tet_join_wall_rests!(this.handle, at)) : new Float64Array(0);
+    return Array.from({ length: n }, (_, i) => ({ node: r[4 * i], part: r[4 * i + 1], gap: r[4 * i + 2], inside: r[4 * i + 3] === 1 }));
+  }
+
+  /** The walls' movement (6 a wall node) for the parts' movement u (as solve gives it). */
+  wallMoves(u: Float64Array): Float64Array {
+    this.live();
+    const w = this.lent;
+    if (!w || !this.core.x.tet_join_wall_moves) throw new Error("no walls are joined to this model");
+    const pu = this.core.put(u);
+    try {
+      return this.f64(6 * w.nodes, (at) => this.core.x.tet_join_wall_moves!(this.handle, pu, at));
+    } finally {
+      this.core.free(pu, u);
+    }
+  }
+
+  /** Gives the walls back to their ShellCore (held as they were joined: their supports and the freedoms that followed the parts). */
+  detachWalls() {
+    const w = this.lent;
+    if (!w) return;
+    this.lent = null;
+    try {
+      this.core.x.tet_join_unwalls?.(this.handle);
+    } finally {
+      w.lend(null);
+    }
+  }
+
   drop() {
     if (this.dropped) return;
     this.dropped = true;
     joinsLive--;
     try {
+      // (the walls go back to their ShellCore first)
+      this.detachWalls();
       this.core.x.tet_join_drop(this.handle);
     } catch {
       // (a core that stopped on an error holds nothing worth giving back)
     }
   }
 }
+
+/** Frame members as FeCore.shells takes them with the walls: each member's two nodes, and its stiffness in world axes (144 numbers a member, row-major, its first node's six freedoms then its second's). */
+export interface ShellBars {
+  nodes: Uint32Array;
+  k: Float64Array;
+}
+
+/**
+ * Where a wall node may rest on a joined model's parts (JoinedTets.attachWalls): a wall's node, with its fibre through
+ * the wall from one face (a) to the other (b) and, on the wall's outline, its share of the wall's edge (from one end
+ * to the other); or a member's end, with its section's footprint (points and their weights).
+ */
+export type WallSpot = { node: number; a: P3; b: P3; ends?: [P3, P3] } | { node: number; pts: P3[]; w: number[] };
+type P3 = [number, number, number];
 
 /** Numbers a triangle's section takes in FeCore.shells. */
 export const SHELL_SECTION = 29;
@@ -1050,6 +1153,8 @@ export const shellModelsLive = () => shellsLive;
  */
 export class ShellCore {
   private dropped = false;
+  /** the joined model this is lent to (its equations are there till it gives them back) */
+  private lentTo: JoinedTets | null = null;
   /** the scale held freedoms and joins take: the triangles' mean stiffness along their moves */
   readonly scale: number;
   /** the factor's supernodes, its numbers, and the multiplications its making takes */
@@ -1069,6 +1174,12 @@ export class ShellCore {
 
   private live() {
     if (this.dropped) throw new Error("this shell model was given back");
+    if (this.lentTo) throw new Error("this shell model is joined to parts (JoinedTets.attachWalls) till they give it back");
+  }
+
+  /** (for JoinedTets) */
+  lend(to: JoinedTets | null) {
+    this.lentTo = to;
   }
 
   private f64(n: number, f: (at: number) => number): Float64Array {
@@ -1173,6 +1284,8 @@ export class ShellCore {
 
   drop() {
     if (this.dropped) return;
+    // (lent: the joined model gives it back first)
+    this.lentTo?.detachWalls();
     this.dropped = true;
     shellsLive--;
     this.core.x.shell_drop(this.handle);

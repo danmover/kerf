@@ -14,6 +14,9 @@ pub mod study;
 pub mod stuff;
 pub mod surface;
 pub mod tet10;
+pub mod walls;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod walls_tests;

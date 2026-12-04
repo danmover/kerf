@@ -2,6 +2,8 @@
 //! its equations held where the study holds them and factored once (sparse.rs), then solved for each load. What the
 //! study does with the answer (stresses, plies, buckling) stays with the study: this gives it each triangle's
 //! strains, the forces the walls carry at the nodes, and the walls' stiffness against buckling under given forces.
+//! Frame members join them as two-node members (bars) whose stiffness the study gives, so walls and frames are one
+//! model (and one model to join to solid parts, tet::walls).
 
 use super::element::{Section, Shell, V3};
 use super::sparse::{factor, node_links, Factor, Structure};
@@ -21,12 +23,18 @@ pub struct ShellModel {
     pub nodes: usize,
     pub tris: Vec<[u32; 3]>,
     pub els: Vec<Shell>,
+    /// two-node members (frame members as beams): their nodes, and their stiffness in world axes (144 numbers a bar,
+    /// row-major, the first node's six freedoms then the second's)
+    pub bars: Vec<[u32; 2]>,
+    kb: Vec<f64>,
     st: Structure,
     /// each freedom's stiffness from the triangles alone (before any holds)
     pub diag: Vec<f64>,
     /// the mean of the triangles' own stiffness along their moves: the scale held freedoms and joins take
     pub scale: f64,
     fixed: Vec<bool>,
+    /// the entries hold() added (springs, oblique holds, joins), for the forces they carry (internal_all)
+    entries: Vec<Entry>,
     fac: Option<Factor>,
     kg: Vec<f64>,
 }
@@ -39,6 +47,14 @@ impl ShellModel {
     /// are given about), each triangle's corners' surface normals `dirs` (None: each triangle's own), each triangle's
     /// section, and pairs of nodes the study joins (`links`, for the structure only: their stiffness comes as entries).
     pub fn new(pos: &[f64], tris: &[[u32; 3]], dirs: Option<&[[V3; 3]]>, secs: &[Section], links: &[(u32, u32)]) -> ShellModel {
+        ShellModel::with_bars(pos, tris, dirs, secs, links, &[], &[])
+    }
+
+    /// As new, with two-node members too: `bars` their nodes and `kb` their stiffness in world axes (144 numbers a
+    /// bar, row-major: the first node's six freedoms, then the second's).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_bars(pos: &[f64], tris: &[[u32; 3]], dirs: Option<&[[V3; 3]]>, secs: &[Section], links: &[(u32, u32)], bars: &[[u32; 2]], kb: &[f64]) -> ShellModel {
+        assert_eq!(kb.len(), 144 * bars.len());
         let nodes = pos.len() / 3;
         let ne = tris.len();
         let p = |v: u32| [pos[3 * v as usize], pos[3 * v as usize + 1], pos[3 * v as usize + 2]];
@@ -59,7 +75,9 @@ impl ShellModel {
             });
         }
         let els: Vec<Shell> = slots.into_iter().map(|s| s.expect("every triangle made")).collect();
-        let (ptr, idx) = node_links(nodes, tris, links);
+        let mut joins = links.to_vec();
+        joins.extend(bars.iter().map(|b| (b[0], b[1])));
+        let (ptr, idx) = node_links(nodes, tris, &joins);
         let st = Structure::new(nodes, 6, pos, &ptr, &idx);
         let mut diag = vec![0.0; 6 * nodes];
         let (mut sum, mut cnt) = (0.0, 0usize);
@@ -76,8 +94,28 @@ impl ShellModel {
                 }
             }
         }
-        let scale = if cnt > 0 { sum / cnt as f64 } else { 1.0 };
-        ShellModel { nodes, tris: tris.to_vec(), els, st, diag, scale, fixed: vec![false; 6 * nodes], fac: None, kg: Vec::new() }
+        // the members' own, and their scale where there are no triangles
+        let (mut bsum, mut bcnt) = (0.0, 0usize);
+        for (e, b) in bars.iter().enumerate() {
+            let k = &kb[144 * e..144 * (e + 1)];
+            for a in 0..2 {
+                for f in 0..6 {
+                    let i = 6 * a + f;
+                    diag[6 * b[a] as usize + f] += k[13 * i];
+                    if f < 3 {
+                        bsum += k[13 * i];
+                        bcnt += 1;
+                    }
+                }
+            }
+        }
+        let scale = if cnt > 0 { sum / cnt as f64 } else if bcnt > 0 { bsum / bcnt as f64 } else { 1.0 };
+        ShellModel { nodes, tris: tris.to_vec(), els, bars: bars.to_vec(), kb: kb.to_vec(), st, diag, scale, fixed: vec![false; 6 * nodes], entries: Vec::new(), fac: None, kg: Vec::new() }
+    }
+
+    /// Each member's stiffness, 144 numbers a bar.
+    pub fn bar_k(&self, e: usize) -> &[f64] {
+        &self.kb[144 * e..144 * (e + 1)]
     }
 
     /// supernodes and numbers in the factor
@@ -109,6 +147,19 @@ impl ShellModel {
             }
             self.st.add_element(&mut val, t, &kc);
         }
+        let mut kc = vec![0.0; 144];
+        for (e, b) in self.bars.iter().enumerate() {
+            kc.copy_from_slice(&self.kb[144 * e..144 * (e + 1)]);
+            for i in 0..12 {
+                if fixed[6 * b[i / 6] as usize + i % 6] {
+                    for j in 0..12 {
+                        kc[12 * i + j] = 0.0;
+                        kc[12 * j + i] = 0.0;
+                    }
+                }
+            }
+            self.st.add_element(&mut val, b, &kc);
+        }
         for g in 0..6 * self.nodes {
             if fixed[g] {
                 let n = (g / 6) as u32;
@@ -121,6 +172,7 @@ impl ShellModel {
             }
             self.st.add_entry(&mut val, en.a, en.r as usize, en.b, en.c as usize, en.k);
         }
+        self.entries = entries.to_vec();
         self.fac = None;
         self.fac = Some(factor(&self.st, &val)?);
         Ok(())
@@ -143,6 +195,35 @@ impl ShellModel {
                         out[gi] -= k[18 * i + j] * vals[gj];
                     }
                 }
+            }
+        }
+        for (e, b) in self.bars.iter().enumerate() {
+            let k = &self.kb[144 * e..144 * (e + 1)];
+            for j in 0..12 {
+                let gj = 6 * b[j / 6] as usize + j % 6;
+                if !self.fixed[gj] || vals[gj] == 0.0 {
+                    continue;
+                }
+                for i in 0..12 {
+                    let gi = 6 * b[i / 6] as usize + i % 6;
+                    if !self.fixed[gi] {
+                        out[gi] -= k[12 * i + j] * vals[gj];
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// held_load with the entries hold() was given too (the joins and springs between a held freedom and a free one).
+    pub fn held_load_all(&self, vals: &[f64]) -> Vec<f64> {
+        let mut out = self.held_load(vals);
+        for en in &self.entries {
+            let (ga, gb) = (6 * en.a as usize + en.r as usize, 6 * en.b as usize + en.c as usize);
+            if self.fixed[ga] && !self.fixed[gb] {
+                out[gb] -= en.k * vals[ga];
+            } else if self.fixed[gb] && !self.fixed[ga] {
+                out[ga] -= en.k * vals[gb];
             }
         }
         out
@@ -173,6 +254,33 @@ impl ShellModel {
                     s += k[18 * i + j] * w[j];
                 }
                 f[6 * t[i / 6] as usize + i % 6] += s;
+            }
+        }
+        let mut w = [0.0; 12];
+        for (e, b) in self.bars.iter().enumerate() {
+            for i in 0..12 {
+                w[i] = u[6 * b[i / 6] as usize + i % 6];
+            }
+            let k = &self.kb[144 * e..144 * (e + 1)];
+            for i in 0..12 {
+                let mut s = 0.0;
+                for j in 0..12 {
+                    s += k[12 * i + j] * w[j];
+                }
+                f[6 * b[i / 6] as usize + i % 6] += s;
+            }
+        }
+        f
+    }
+
+    /// internal with the entries hold() was given too: the whole of K·u, every freedom held or not.
+    pub fn internal_all(&self, u: &[f64]) -> Vec<f64> {
+        let mut f = self.internal(u);
+        for en in &self.entries {
+            let (ga, gb) = (6 * en.a as usize + en.r as usize, 6 * en.b as usize + en.c as usize);
+            f[ga] += en.k * u[gb];
+            if ga != gb {
+                f[gb] += en.k * u[ga];
             }
         }
         f

@@ -28,7 +28,29 @@ const SEC: usize = 29;
 /// Each pointer is to as many numbers as `head` says (`dirs` and `links` may be null when there are none).
 #[no_mangle]
 pub unsafe extern "C" fn shell_new(head: *const f64, pos: *const f64, tris: *const u32, dirs: *const f64, secs: *const f64, links: *const u32) -> i32 {
-    let h = std::slice::from_raw_parts(head, 4);
+    keep(make(std::slice::from_raw_parts(head, 4), pos, tris, dirs, secs, links, &[], &[]))
+}
+
+/// shell_new with frame members: `head` holds a fifth number, how many members `bars` lists (their two nodes each),
+/// and `kb` holds each member's stiffness in world axes (144 numbers a member, row-major, its first node's six
+/// freedoms then its second's).
+///
+/// # Safety
+/// As shell_new; `bars` 2 numbers a member and `kb` 144 (both may be null when there are none).
+#[no_mangle]
+pub unsafe extern "C" fn shell_new_bars(head: *const f64, pos: *const f64, tris: *const u32, dirs: *const f64, secs: *const f64, links: *const u32, bars: *const u32, kb: *const f64) -> i32 {
+    let h = std::slice::from_raw_parts(head, 5);
+    let nb = h[4] as usize;
+    let (b, k): (Vec<[u32; 2]>, &[f64]) = if nb > 0 && !bars.is_null() && !kb.is_null() {
+        (std::slice::from_raw_parts(bars, 2 * nb).chunks(2).map(|c| [c[0], c[1]]).collect(), std::slice::from_raw_parts(kb, 144 * nb))
+    } else {
+        (Vec::new(), &[])
+    };
+    keep(make(&h[..4], pos, tris, dirs, secs, links, &b, k))
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn make(h: &[f64], pos: *const f64, tris: *const u32, dirs: *const f64, secs: *const f64, links: *const u32, bars: &[[u32; 2]], kb: &[f64]) -> ShellModel {
     let (nn, nt, given, nl) = (h[0] as usize, h[1] as usize, h[2] != 0.0, h[3] as usize);
     let p = std::slice::from_raw_parts(pos, 3 * nn);
     let t: Vec<[u32; 3]> = std::slice::from_raw_parts(tris, 3 * nt).chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
@@ -45,7 +67,24 @@ pub unsafe extern "C" fn shell_new(head: *const f64, pos: *const f64, tris: *con
         })
         .collect();
     let l: Vec<(u32, u32)> = if nl > 0 && !links.is_null() { std::slice::from_raw_parts(links, 2 * nl).chunks(2).map(|c| (c[0], c[1])).collect() } else { Vec::new() };
-    keep(ShellModel::new(p, &t, d.as_deref(), &s, &l))
+    ShellModel::with_bars(p, &t, d.as_deref(), &s, &l, bars, kb)
+}
+
+/// The model under a handle taken out (the handle holds nothing till it is put back), for a joined model to keep.
+pub(crate) fn take(handle: u32) -> Option<ShellModel> {
+    SHELLS.with(|all| all.borrow_mut().get_mut(handle as usize).and_then(|m| m.take()))
+}
+
+/// A model put back under its handle.
+pub(crate) fn put(handle: u32, m: ShellModel) {
+    SHELLS.with(|all| {
+        let mut all = all.borrow_mut();
+        let i = handle as usize;
+        if all.len() <= i {
+            all.resize_with(i + 1, || None);
+        }
+        all[i] = Some(m);
+    })
 }
 
 fn keep(m: ShellModel) -> i32 {

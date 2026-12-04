@@ -17,6 +17,7 @@ use super::par;
 use super::solve::{linear_stiffness, Pcg};
 use super::study::Locator;
 use super::tet10::{shapes, Tet10};
+use super::walls::Walls;
 use crate::pool::Out;
 
 type V = [f64; 3];
@@ -94,7 +95,7 @@ impl Ties {
         self.dof.is_empty()
     }
 
-    fn row(&self, i: usize) -> (&[u32], &[f64]) {
+    pub(crate) fn row(&self, i: usize) -> (&[u32], &[f64]) {
         let (a, b) = (self.first[i] as usize, self.first[i + 1] as usize);
         (&self.to[a..b], &self.w[a..b])
     }
@@ -801,13 +802,14 @@ fn face_neighbours(t: &Tet10) -> Vec<[u32; 3]> {
         .collect()
 }
 
-/// The parts' operator: y = Tᵀ·K·T·x over all their unknowns (each part's K on its own), the tied entries of y left
-/// at nothing.
+/// The parts' operator: y = Tᵀ·K·T·x over all their unknowns (each part's K on its own, and the walls' joined to
+/// them), the tied entries of y left at nothing.
 struct Op<'a> {
     parts: &'a [&'a Tet10],
     first: &'a [usize],
     ties: &'a Ties,
     full: &'a RefCell<Vec<f64>>,
+    walls: Option<&'a Walls>,
 }
 
 impl Op<'_> {
@@ -819,6 +821,9 @@ impl Op<'_> {
         for (k, t) in self.parts.iter().enumerate() {
             let (a, b) = (3 * self.first[k], 3 * self.first[k + 1]);
             t.apply(&u[a..b], &mut y[a..b]);
+        }
+        if let Some(w) = self.walls {
+            w.add(&u, y);
         }
         self.ties.gather(y);
     }
@@ -881,13 +886,19 @@ struct JoinedMg {
 
 impl JoinedMg {
     #[allow(clippy::too_many_arguments)]
-    fn new(parts: &[&Tet10], first: &[usize], cfirst: &[usize], op: &dyn Fn(&[f64], &mut [f64]), ties: &Ties, cties: Ties, supports: &[bool], held: &[bool], degree: usize) -> JoinedMg {
+    fn new(parts: &[&Tet10], first: &[usize], cfirst: &[usize], op: &dyn Fn(&[f64], &mut [f64]), ties: &Ties, cties: Ties, supports: &[bool], held: &[bool], degree: usize, extra: Option<&[f64]>) -> JoinedMg {
         let n2 = held.len();
-        // the diagonal: each part's, a tied unknown's added to each it follows by the square of its weight (the
-        // product's own diagonal less the cross terms between tied nodes, enough for the smoothing's scale)
+        // the diagonal: each part's (and the walls' joined to them), a tied unknown's added to each it follows by the
+        // square of its weight (the product's own diagonal less the cross terms between tied nodes, enough for the
+        // smoothing's scale)
         let mut d = vec![0.0; n2];
         for (k, t) in parts.iter().enumerate() {
             d[3 * first[k]..3 * first[k + 1]].copy_from_slice(&t.diagonal());
+        }
+        if let Some(x) = extra {
+            for (a, b) in d.iter_mut().zip(x) {
+                *a += b;
+            }
         }
         for i in 0..ties.len() {
             let s = ties.dof[i] as usize;
@@ -1199,6 +1210,8 @@ pub struct Joined {
     mg: Option<JoinedMg>,
     run: Option<Pcg>,
     full: RefCell<Vec<f64>>,
+    /// thin walls and frame members joined to the parts (tet::walls)
+    walls: Option<Walls>,
 }
 
 impl Joined {
@@ -1214,7 +1227,30 @@ impl Joined {
         let (touches, inside, pairs, buried) = touches(parts, h);
         let n = 3 * first[np];
         let (supports, held) = (vec![false; n], vec![false; n]);
-        Joined { first, cfirst, touches, inside, pairs, buried, h: h.to_vec(), supports, held, ties: Ties::default(), mg: None, run: None, full: RefCell::new(Vec::new()) }
+        Joined { first, cfirst, touches, inside, pairs, buried, h: h.to_vec(), supports, held, ties: Ties::default(), mg: None, run: None, full: RefCell::new(Vec::new()), walls: None }
+    }
+
+    /// Joins thin walls and frame members to the parts (Walls::new, which takes the walls' model and the rest of these
+    /// arguments); hold() comes after. Err(the model back, and a wall freedom nothing holds).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach(&mut self, parts: &[&Tet10], model: crate::shell::model::ShellModel, pos: &[f64], spots: &[super::walls::Spot], held: &[bool], vals: &[f64], f: &[f64], entries: &[crate::shell::model::Entry]) -> Result<(), (crate::shell::model::ShellModel, usize)> {
+        let w = Walls::new(parts, &self.first, &self.h, model, pos, spots, held, vals, f, entries)?;
+        self.walls = Some(w);
+        self.mg = None;
+        self.run = None;
+        Ok(())
+    }
+
+    /// The walls joined to the parts.
+    pub fn walls(&self) -> Option<&Walls> {
+        self.walls.as_ref()
+    }
+
+    /// The walls' model given back (the parts then solve alone: hold() again).
+    pub fn detach(&mut self) -> Option<crate::shell::model::ShellModel> {
+        self.mg = None;
+        self.run = None;
+        self.walls.take().map(|w| w.model)
     }
 
     /// All the parts' nodes.
@@ -1306,9 +1342,10 @@ impl Joined {
         for &d in &self.ties.dof {
             held[d as usize] = true;
         }
-        let op = Op { parts, first: &self.first, ties: &self.ties, full: &self.full };
+        let op = Op { parts, first: &self.first, ties: &self.ties, full: &self.full, walls: self.walls.as_ref() };
         let f = |x: &[f64], y: &mut [f64]| op.apply(x, y);
-        self.mg = Some(JoinedMg::new(parts, &self.first, &self.cfirst, &f, &self.ties, cties, &supports, &held, 2));
+        let extra = self.walls.as_ref().map(|w| w.diagonal(n));
+        self.mg = Some(JoinedMg::new(parts, &self.first, &self.cfirst, &f, &self.ties, cties, &supports, &held, 2, extra.as_deref()));
         self.supports = supports;
         self.held = held;
         self.run = None;
@@ -1317,6 +1354,9 @@ impl Joined {
     /// The loads b (3 a node) with those on tied nodes handed to the nodes they follow.
     pub fn fold(&self, b: &[f64]) -> Vec<f64> {
         let mut f = b.to_vec();
+        if let Some(w) = &self.walls {
+            w.load(&mut f);
+        }
         self.ties.gather(&mut f);
         f
     }
@@ -1324,7 +1364,7 @@ impl Joined {
     /// y = Tᵀ·K·T·x: the parts' stiffness, glued (not masked: a held unknown's entry is the force that holds it, the
     /// tied ones' nothing).
     pub fn apply(&self, parts: &[&Tet10], x: &[f64], y: &mut [f64]) {
-        Op { parts, first: &self.first, ties: &self.ties, full: &self.full }.apply(x, y);
+        Op { parts, first: &self.first, ties: &self.ties, full: &self.full, walls: self.walls.as_ref() }.apply(x, y);
     }
 
     /// Starts the solve of K·u = b on the free unknowns from x0 (the held ones' set values and a first guess at the
@@ -1332,7 +1372,7 @@ impl Joined {
     pub fn start(&mut self, parts: &[&Tet10], b: &[f64], x0: &[f64], tol: f64, max: usize) {
         let b = self.fold(b);
         let (first, cfirst, held) = (&self.first, &self.cfirst, &self.held);
-        let op = Op { parts, first, ties: &self.ties, full: &self.full };
+        let op = Op { parts, first, ties: &self.ties, full: &self.full, walls: self.walls.as_ref() };
         let f = |x: &[f64], y: &mut [f64]| op.apply(x, y);
         let mg = self.mg.as_mut().expect("hold() before start()");
         let mut apply = |u: &[f64], y: &mut [f64]| f(u, y);
@@ -1343,7 +1383,7 @@ impl Joined {
     /// Up to n iterations; false once the solve is done.
     pub fn step(&mut self, parts: &[&Tet10], n: usize) -> bool {
         let (first, cfirst, held) = (&self.first, &self.cfirst, &self.held);
-        let op = Op { parts, first, ties: &self.ties, full: &self.full };
+        let op = Op { parts, first, ties: &self.ties, full: &self.full, walls: self.walls.as_ref() };
         let f = |x: &[f64], y: &mut [f64]| op.apply(x, y);
         let (Some(mg), Some(run)) = (self.mg.as_mut(), self.run.as_mut()) else { return false };
         let mut apply = |u: &[f64], y: &mut [f64]| f(u, y);
