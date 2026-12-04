@@ -1037,7 +1037,11 @@ function* solveJoined(
       const { zone } = pairPress(touch, read, states, held, pairIndex(touch, t.a, t.b), pos);
       if (!zoneWithin(zone, at, 0.8 * LOOK_REACH * hp)) continue;
       const s = settleJoined(look, at, [t.peak.value], false, hp, { a: t.a, b: t.b, force: t.force, zone });
-      if (s) t.peak = { value: s.band.singular ? t.peak.value : s.last[0], at: s.band.singular ? at : s.at, band: s.band };
+      if (!s) continue;
+      t.peak = { value: s.band.singular ? t.peak.value : s.last[0], at: s.band.singular ? at : s.at, band: s.band };
+      // and the patch it presses over, from the same looks
+      const areas = s.vals.map((v) => v[1]);
+      if (!s.band.singular && areas.every((a) => a > 0)) t.patch = { area: areas[areas.length - 1], band: { rel: bandOf(areas), rounds: areas } };
     }
     msPress = now() - tPress;
   }
@@ -1492,6 +1496,47 @@ function pairPress(T: TouchSet, read: Float64Array, states: Uint8Array, held: Ui
   return { force: Math.max(0, force), zone, way: l > 0 ? [w[0] / l, w[1] / l, w[2] / l] : null };
 }
 
+/** the pressures, as shares of the peak, whose pressed areas patchArea extrapolates from */
+const PATCH_LEVELS = [0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4];
+
+/**
+ * The area pair k's faces press over, mm², with its edge where the pressure rises from nothing: where smooth faces
+ * press, the pressure rises as the square root of the distance in from the patch's edge, so the area pressed harder
+ * than t falls short of the whole by a part that grows as t² (exactly so for a ball's round patch, very nearly for a
+ * roller's strip); fitted over the areas pressed harder than a tenth to two fifths of peak and taken to t = 0. (Counted
+ * node by node, the nodes just past the edge still press a little, as the faces there press as a whole: the area they
+ * stand for reads the patch about a node's spacing too wide.) Never more than every pressed node's area.
+ */
+function patchArea(T: TouchSet, read: Float64Array, states: Uint8Array, held: Uint8Array, k: number, peak: number): number {
+  const p: number[] = [];
+  const d: number[] = [];
+  let all = 0;
+  for (let i = 0; i < T.nodes.n; i++) {
+    if (T.pair[i] !== k || heldAcross(held, T, i) || states[i] === 2 || !(T.nodes.d[i] > 0) || !(read[8 * i] > 0)) continue;
+    p.push(read[8 * i] / T.nodes.d[i]);
+    d.push(T.nodes.d[i]);
+    all += T.nodes.d[i];
+  }
+  // least squares of the area pressed harder than t against t²
+  const xs = PATCH_LEVELS.map((s) => (s * peak) ** 2);
+  const ys = PATCH_LEVELS.map((s) => {
+    let a = 0;
+    for (let i = 0; i < p.length; i++) if (p[i] > s * peak) a += d[i];
+    return a;
+  });
+  const n = xs.length;
+  const mx = xs.reduce((a, x) => a + x, 0) / n,
+    my = ys.reduce((a, y) => a + y, 0) / n;
+  let sxy = 0,
+    sxx = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (xs[i] - mx) * (ys[i] - my);
+    sxx += (xs[i] - mx) ** 2;
+  }
+  const a0 = sxx > 0 ? my - (sxy / sxx) * mx : all;
+  return Math.min(all, Math.max(ys[0], a0));
+}
+
 /** Whether every place in zone (3 numbers a place; some) is within r of c. */
 function zoneWithin(zone: number[], c: V3, r: number): boolean {
   if (!zone.length) return false;
@@ -1722,7 +1767,7 @@ interface LookPart {
  * pressed, up to PRESS_MORE looks more; its rounds from the first look on (the study's elements are coarser than where
  * the faces press: what they read says nothing of the pressure there).
  */
-function settleJoined(L: JLook, at: V3, first: number[], probe: boolean, h: number, press: Press | null = null): { last: number[]; at: V3; band: Band } | null {
+function settleJoined(L: JLook, at: V3, first: number[], probe: boolean, h: number, press: Press | null = null): { last: number[]; at: V3; band: Band; vals: number[][] } | null {
   const vals = press ? [] : [first];
   const of = (v: number[]) => (probe ? vonMises(v, 0) : v[0]);
   let c = at;
@@ -1750,8 +1795,8 @@ function settleJoined(L: JLook, at: V3, first: number[], probe: boolean, h: numb
   const last = vals[vals.length - 1];
   const rounds = vals.map(of);
   const stresses = probe ? { stresses: vals } : {};
-  if (!probe && singular(rounds)) return { last, at: c, band: { rel: Infinity, rounds, singular: true } };
-  return { last, at: c, band: { rel: bandOf(rounds), rounds, ...stresses } };
+  if (!probe && singular(rounds)) return { last, at: c, band: { rel: Infinity, rounds, singular: true }, vals };
+  return { last, at: c, band: { rel: bandOf(rounds), rounds, ...stresses }, vals };
 }
 
 /**
@@ -1931,7 +1976,7 @@ function lookJoined(L: JLook, parents: LookPart[], c: V3, R: number, scale: numb
       if (!peak) return null;
       press.zone = pp.zone;
       kept = true;
-      return { parts: looked, value: [peak.value], at: peak.at };
+      return { parts: looked, value: [peak.value, patchArea(T, read, states, held, pk, peak.value)], at: peak.at };
     }
     for (let q = 0; q < subs.length; q++) {
       const s = subs[q];

@@ -181,6 +181,12 @@ function hertzPeak(F: number, R: number, E: number, nu: number): number {
   return ((6 * F * Es * Es) / (Math.PI ** 3 * R * R)) ** (1 / 3);
 }
 
+/** and the radius of the round patch it presses over */
+function hertzRadius(F: number, R: number, E: number, nu: number): number {
+  const Es = E / (2 * (1 - nu * nu));
+  return ((3 * F * R) / (4 * Es)) ** (1 / 3);
+}
+
 function heat(over: Partial<ThermalInput>): ThermalInput {
   return { heat: [], fixed: [], cooling: 0, coolingText: "none", films: [], ambient: 20, ...over };
 }
@@ -293,8 +299,11 @@ export const CASES: VerifyCase[] = [
     title: "Hertz contact: a ball on a flat",
     solver: "contact",
     source: "Johnson, Contact Mechanics (1985), eq. 4.23",
-    setup: "A steel ball 20 mm across pressed on a steel block with 100 N, without friction (a quarter of each, held by symmetry). Read: the peak contact pressure.",
-    quantities: [{ name: "peak pressure", unit: "MPa", reference: hertzPeak(100, 10, 210000, 0.3) }],
+    setup: "A steel ball 20 mm across pressed on a steel block with 100 N, without friction (a quarter of each, held by symmetry). Read: the peak contact pressure and the radius of the patch they press over.",
+    quantities: [
+      { name: "peak pressure", unit: "MPa", reference: hertzPeak(100, 10, 210000, 0.3) },
+      { name: "contact radius", unit: "mm", reference: hertzRadius(100, 10, 210000, 0.3) },
+    ],
     plan: 0.05,
     target: 0.03,
     run: () => {
@@ -316,8 +325,9 @@ export const CASES: VerifyCase[] = [
       });
       const t = r.touching?.[0];
       // (the peak from looks round it as fine as the contact needs: the study's elements are wider than where it presses)
-      if (!t?.peak.band || t.peak.band.singular) throw new Error("the ball's contact pressure did not settle in finer looks");
-      return { values: [t.peak.value], size: size(r) };
+      if (!t?.peak.band || t.peak.band.singular || !t.patch) throw new Error("the ball's contact pressure did not settle in finer looks");
+      // (a quarter of the round patch)
+      return { values: [t.peak.value, Math.sqrt((4 * t.patch.area) / Math.PI)], size: size(r) };
     },
   },
   {

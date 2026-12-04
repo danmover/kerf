@@ -256,7 +256,9 @@ export function touchingText(spec: StructuralSpec, r: StructuralResult): { statu
       fixes.push(`stop ${t.b} sliding on ${t.a} with something that keys it (a lip, a pin, a pocket, screws), or press them together harder`);
       continue;
     }
-    const parts = [`pressed together over ${pc(t.pressed)} of the ${fmtNum(t.area, 0)} mm² they share (peak ${fmtNum(t.peak.value, 2)} MPa${bandText(t.peak.band)} near ${p3(t.peak.at)})`];
+    // (a pair pressed only round its peak: the patch it presses over, from the finer looks round it)
+    const over = t.patch ? `a patch of ${+t.patch.area.toPrecision(3)} mm²${bandText(t.patch.band)}` : `${pc(t.pressed)} of the ${fmtNum(t.area, 0)} mm² they share`;
+    const parts = [`pressed together over ${over} (peak ${fmtNum(t.peak.value, 2)} MPa${bandText(t.peak.band)} near ${p3(t.peak.at)})`];
     if (t.open > 0.005) parts.push(`apart over ${pc(t.open)} (a gap of up to ${fmtNum(t.gap * 1000, 1)} µm)`);
     if (t.sliding > 0.005) parts.push(`sliding over ${pc(t.sliding)} (up to ${fmtNum(t.slip * 1000, 1)} µm)`);
     lines.push(`${t.a} and ${t.b} (${how}): ${parts.join(", ")}; ${fmtNum(t.force, 1)} N presses them together and ${fmtNum(t.shear, 1)} N passes along the faces.${t.settled ? "" : " Where they press, part and slide had not quite settled."}`);

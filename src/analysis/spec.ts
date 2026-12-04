@@ -415,6 +415,11 @@ export interface TouchResult {
    * with the same force (each round's peak, the last the one given)
    */
   peak: { value: number; at: V3; band?: { rel: number; rounds: number[]; singular?: boolean } };
+  /**
+   * for a pair pressed only round its peak, the area its faces press over, mm², from the same finer looks (its edge
+   * where the pressure rises from nothing; band: as the peak's, each round's area)
+   */
+  patch?: { area: number; band: { rel: number; rounds: number[] } };
   /** widest gap where they came apart and longest slide, mm */
   gap: number;
   slip: number;
