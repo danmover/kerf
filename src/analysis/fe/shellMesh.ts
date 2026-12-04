@@ -711,11 +711,12 @@ export function sizeField(m: SurfaceMesh, h: number, hMin: number, grade = 0.35)
 
 /**
  * An even triangle mesh over the surface, its edges near the size field's sizes. Creases and outlines (edges
- * between patches, or with one triangle) stay: they are split and shortened along themselves only, and their
- * corners never move. Every triangle keeps the patch it came from.
+ * between patches, or with one triangle) stay: they are split (onto the display's) and shortened along themselves
+ * only, and their corners never move. Every triangle keeps the patch it came from.
  */
 export function remesh(src: SurfaceMesh, size: SizeField, iterations = 6): SurfaceMesh {
   const bvh = new TriBVH(src.P, src.T);
+  const feat = featurePieces(src);
   const P: number[] = Array.from(src.P);
   const T: number[] = Array.from(src.T);
   const patch: number[] = Array.from(src.patch);
@@ -811,8 +812,16 @@ export function remesh(src: SurfaceMesh, size: SizeField, iterations = 6): Surfa
     for (const e of list) {
       if (e.tris.some((t) => dirty[t])) continue;
       const m = nVerts();
-      P.push((P[3 * e.a] + P[3 * e.b]) / 2, (P[3 * e.a + 1] + P[3 * e.b + 1]) / 2, (P[3 * e.a + 2] + P[3 * e.b + 2]) / 2);
-      hv.push(size.at(pt(P, m)));
+      let q: V3 = [(P[3 * e.a] + P[3 * e.b]) / 2, (P[3 * e.a + 1] + P[3 * e.b + 1]) / 2, (P[3 * e.a + 2] + P[3 * e.b + 2]) / 2];
+      // on a crease or outline: onto the display's (where one of its corners was taken out, the piece laid across it
+      // stands off it, and so would every corner split onto that piece after)
+      const near = feat && isFeature(e.tris) ? feat.nearest(q) : null;
+      if (near && near.d < 0.25 * e.l) {
+        const a = pt(src.P, feat!.segs[near.i]);
+        q = add(a, scale(sub(pt(src.P, feat!.segs[near.i + 1]), a), near.f));
+      }
+      P.push(q[0], q[1], q[2]);
+      hv.push(size.at(q));
       for (const t of e.tris) {
         let k = 0;
         while (!((T[3 * t + k] === e.a && T[3 * t + ((k + 1) % 3)] === e.b) || (T[3 * t + k] === e.b && T[3 * t + ((k + 1) % 3)] === e.a))) k++;
@@ -876,8 +885,11 @@ export function remesh(src: SurfaceMesh, size: SizeField, iterations = 6): Surfa
         const bc = sub(pt(P, c), pt(P, b));
         const lbc = len(bc);
         if (!(lbc > 0)) return false;
+        // (a off the line b–c by no more than 0.16 of the shorter of its two pieces: on a round outline 0.08 of the
+        // line, as against the line, a short piece turning off a long straight run was taken out where a sheet's bend
+        // starts, and the run laid from the bend's next corner lifted the sheet's whole edge)
         const off = len(cross(sub(pt(P, a), pt(P, b)), bc)) / lbc;
-        if (off > 0.08 * lbc) return false;
+        if (off > 0.16 * Math.min(elen(a, b), elen(a, c))) return false;
       } else if (feat) return false;
       // keeps the surface a surface: a and b share only the corners across their edge
       stamp += 3;
@@ -1059,27 +1071,34 @@ export function remesh(src: SurfaceMesh, size: SizeField, iterations = 6): Surfa
       next[v] = hit ? hit.q : q;
       if (hit) hv[v] = size.at(hit.q);
     }
-    // move, then put back any vertex whose triangles turned over
+    // move, then put back any vertex whose triangles turned over, until none has: putting one back can turn over a
+    // triangle its neighbour's move had left the right way up (a single pass left a few folded over, three in a plate
+    // with a hole at the fine size)
     const old = P.slice();
+    const moved = new Uint8Array(nv);
     for (let v = 0; v < nv; v++) {
       const q = next[v];
       if (!q) continue;
       P[3 * v] = q[0];
       P[3 * v + 1] = q[1];
       P[3 * v + 2] = q[2];
+      moved[v] = 1;
     }
-    for (let v = 0; v < nv; v++) {
-      if (!next[v]) continue;
-      for (const t of VT[v]) {
-        const vs = [T[3 * t], T[3 * t + 1], T[3 * t + 2]];
-        const before = cross(sub(pt(old, vs[1]), pt(old, vs[0])), sub(pt(old, vs[2]), pt(old, vs[0])));
-        const after = tnorm(vs[0], vs[1], vs[2]);
-        if (dot(before, after) < 0.2 * len(before) * len(after) || len(after) < 1e-3 * len(before)) {
-          P[3 * v] = old[3 * v];
-          P[3 * v + 1] = old[3 * v + 1];
-          P[3 * v + 2] = old[3 * v + 2];
-          break;
-        }
+    const turned = (t: number) => {
+      const vs = [T[3 * t], T[3 * t + 1], T[3 * t + 2]];
+      const before = cross(sub(pt(old, vs[1]), pt(old, vs[0])), sub(pt(old, vs[2]), pt(old, vs[0])));
+      const after = tnorm(vs[0], vs[1], vs[2]);
+      return dot(before, after) < 0.2 * len(before) * len(after) || len(after) < 1e-3 * len(before);
+    };
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (let v = 0; v < nv; v++) {
+        if (!moved[v] || !VT[v].some(turned)) continue;
+        P[3 * v] = old[3 * v];
+        P[3 * v + 1] = old[3 * v + 1];
+        P[3 * v + 2] = old[3 * v + 2];
+        moved[v] = 0;
+        changed = true;
       }
     }
   };
@@ -1155,18 +1174,10 @@ export function ontoSmooth(src: SurfaceMesh, m: SurfaceMesh, cornerN: ArrayLike<
   }
 
   // the display's creases and outlines, and their tangents where they run on smoothly (none at corners and ends)
+  const feat = featurePieces(src);
+  if (!feat) return;
+  const { segs, nb } = feat;
   const ns = src.P.length / 3;
-  const nb: number[][] = Array.from({ length: ns }, () => []);
-  const segs: number[] = [];
-  for (const [k, l] of edgeMap(src.T, ns))
-    if (l.length !== 2 || src.patch[l[0]] !== src.patch[l[1]]) {
-      const a = Math.floor(k / ns),
-        b = k % ns;
-      nb[a].push(b);
-      nb[b].push(a);
-      segs.push(a, b);
-    }
-  if (!segs.length) return;
   const tan = new Float64Array(3 * ns);
   for (let v = 0; v < ns; v++) {
     if (nb[v].length !== 2) continue;
@@ -1177,44 +1188,11 @@ export function ontoSmooth(src: SurfaceMesh, m: SurfaceMesh, cornerN: ArrayLike<
     if (!(d1 > 0 && d2 > 0) || dot(u, w) < Math.cos(30 * DEG) * d1 * d2) continue;
     tan.set(norm(add(scale(u, d2 / d1), scale(w, d1 / d2))), 3 * v);
   }
-  // the pieces by the cells their boxes cross, a cell as long as the longest piece
-  let cell = 0;
-  for (let i = 0; i < segs.length; i += 2) cell = Math.max(cell, len(sub(pt(src.P, segs[i]), pt(src.P, segs[i + 1]))));
-  if (!(cell > 0)) return;
-  const grid = new Map<string, number[]>();
-  const cellOf = (x: number) => Math.floor(x / cell);
-  for (let i = 0; i < segs.length; i += 2) {
-    const a = pt(src.P, segs[i]),
-      b = pt(src.P, segs[i + 1]);
-    const lo = [0, 1, 2].map((c) => cellOf(Math.min(a[c], b[c]) - 1e-6 * cell)),
-      hi = [0, 1, 2].map((c) => cellOf(Math.max(a[c], b[c]) + 1e-6 * cell));
-    for (let x = lo[0]; x <= hi[0]; x++)
-      for (let y = lo[1]; y <= hi[1]; y++)
-        for (let z = lo[2]; z <= hi[2]; z++) {
-          const key = `${x},${y},${z}`;
-          const list = grid.get(key);
-          if (list) list.push(i);
-          else grid.set(key, [i]);
-        }
-  }
   for (let v = 0; v < nv; v++) {
     if (onFeature[v] !== 2) continue;
-    const p = pt(m.P, v);
-    let best = -1,
-      bd = Infinity,
-      bs = 0;
-    for (let x = -1; x <= 1; x++)
-      for (let y = -1; y <= 1; y++)
-        for (let z = -1; z <= 1; z++)
-          for (const i of grid.get(`${cellOf(p[0]) + x},${cellOf(p[1]) + y},${cellOf(p[2]) + z}`) ?? []) {
-            const a = pt(src.P, segs[i]),
-              ab = sub(pt(src.P, segs[i + 1]), a);
-            const l2 = dot(ab, ab);
-            const f = l2 > 0 ? Math.max(0, Math.min(1, dot(sub(p, a), ab) / l2)) : 0;
-            const d = len(sub(p, add(a, scale(ab, f))));
-            if (d < bd) [bd, best, bs] = [d, i, f];
-          }
-    if (best < 0) continue;
+    const near = feat.nearest(pt(m.P, v));
+    if (!near) continue;
+    const { i: best, d: bd, f: bs } = near;
     const [ia, ib] = [segs[best], segs[best + 1]];
     const a = pt(src.P, ia),
       b = pt(src.P, ib);
@@ -1237,11 +1215,73 @@ export function ontoSmooth(src: SurfaceMesh, m: SurfaceMesh, cornerN: ArrayLike<
     let d = scale(sub(da, db), 0.5);
     const ld = len(d);
     d = scale(d, Math.min(1, Math.min(la, lb) / ld));
-    // the Phong point with shape factor ½ for that lean: the arc's offset from the piece, to second order
-    const k = bs * (1 - bs) * L * Math.sqrt(Math.max(0, 1 - dot(d, d)));
+    // onto the circle through both ends that leans so at each: its offset from the piece across from where the corner
+    // lies along it (a fit to second order, as Phong's, left a round hole's added corners a little inside it, so finer
+    // triangles there made a dent at each of its own corners)
+    const sa = Math.min(1, len(d)),
+      u = (bs - 0.5) * L,
+      w2 = (L * L) / 4 - u * u;
+    const k = w2 / (Math.sqrt(Math.max(0, w2 + u * u * (1 - sa * sa))) + (L / 2) * Math.sqrt(1 - sa * sa));
     const q = add(a, scale(sub(b, a), bs));
     m.P[3 * v] = q[0] + k * d[0];
     m.P[3 * v + 1] = q[1] + k * d[1];
     m.P[3 * v + 2] = q[2] + k * d[2];
   }
+}
+
+/**
+ * The display's creases and outlines (edges between patches, or with one triangle) as pieces (vertex pairs), each
+ * vertex's neighbours along them, and the nearest point on them to a point: the piece (its first vertex's place in
+ * `segs`), how far along it (0 to 1) and how far off.
+ */
+function featurePieces(src: SurfaceMesh): { segs: number[]; nb: number[][]; nearest: (p: V3) => { i: number; f: number; d: number } | null } | null {
+  const ns = src.P.length / 3;
+  const nb: number[][] = Array.from({ length: ns }, () => []);
+  const segs: number[] = [];
+  for (const [k, l] of edgeMap(src.T, ns))
+    if (l.length !== 2 || src.patch[l[0]] !== src.patch[l[1]]) {
+      const a = Math.floor(k / ns),
+        b = k % ns;
+      nb[a].push(b);
+      nb[b].push(a);
+      segs.push(a, b);
+    }
+  // the pieces by the cells their boxes cross, a cell as long as the longest piece
+  let cell = 0;
+  for (let i = 0; i < segs.length; i += 2) cell = Math.max(cell, len(sub(pt(src.P, segs[i]), pt(src.P, segs[i + 1]))));
+  if (!(cell > 0)) return null;
+  const grid = new Map<string, number[]>();
+  const cellOf = (x: number) => Math.floor(x / cell);
+  for (let i = 0; i < segs.length; i += 2) {
+    const a = pt(src.P, segs[i]),
+      b = pt(src.P, segs[i + 1]);
+    const lo = [0, 1, 2].map((c) => cellOf(Math.min(a[c], b[c]) - 1e-6 * cell)),
+      hi = [0, 1, 2].map((c) => cellOf(Math.max(a[c], b[c]) + 1e-6 * cell));
+    for (let x = lo[0]; x <= hi[0]; x++)
+      for (let y = lo[1]; y <= hi[1]; y++)
+        for (let z = lo[2]; z <= hi[2]; z++) {
+          const key = `${x},${y},${z}`;
+          const list = grid.get(key);
+          if (list) list.push(i);
+          else grid.set(key, [i]);
+        }
+  }
+  const nearest = (p: V3) => {
+    let best = -1,
+      bd = Infinity,
+      bs = 0;
+    for (let x = -1; x <= 1; x++)
+      for (let y = -1; y <= 1; y++)
+        for (let z = -1; z <= 1; z++)
+          for (const i of grid.get(`${cellOf(p[0]) + x},${cellOf(p[1]) + y},${cellOf(p[2]) + z}`) ?? []) {
+            const a = pt(src.P, segs[i]),
+              ab = sub(pt(src.P, segs[i + 1]), a);
+            const l2 = dot(ab, ab);
+            const f = l2 > 0 ? Math.max(0, Math.min(1, dot(sub(p, a), ab) / l2)) : 0;
+            const d = len(sub(p, add(a, scale(ab, f))));
+            if (d < bd) [bd, best, bs] = [d, i, f];
+          }
+    return best < 0 ? null : { i: best, f: bs, d: bd };
+  };
+  return { segs, nb, nearest };
 }

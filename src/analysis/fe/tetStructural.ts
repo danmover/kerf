@@ -1585,7 +1585,7 @@ function settle(L: Look, at: V3, first: number[], probe: boolean): { last: numbe
 }
 
 /** A peak that grows at each of the last two looks, by no less than over √2 of the one before, and by 3% or more of it over them all: a singularity. */
-function singular(v: number[]): boolean {
+export function singular(v: number[]): boolean {
   const n = v.length;
   if (n < 3) return false;
   const [a, b, c] = [v[n - 3], v[n - 2], v[n - 1]];
@@ -1613,7 +1613,7 @@ export function bandOf(v: number[]): number {
 }
 
 /** Points (3 numbers each) within reach of c along every axis, by cells r across, to ask whether a point is within r of any. */
-class NearSet {
+export class NearSet {
   private cells = new Map<string, number[]>();
   constructor(
     pts: Float64Array,

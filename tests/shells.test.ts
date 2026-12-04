@@ -243,10 +243,29 @@ describe("the shells' surface", () => {
     ontoSmooth(m, out, cn);
     const ps = points(out);
     expect(Math.max(...ps.map(off))).toBeLessThan(0.05 * sag);
-    // the rims among them
+    // the rims among them, exactly: on the circle through each piece's ends that leans as the rim does there
     const rims = ps.filter((q) => q[2] < 1e-9 || q[2] > 100 - 1e-9);
     expect(rims.length).toBeGreaterThan(2 * N);
-    expect(Math.max(...rims.map(off))).toBeLessThan(0.05 * sag);
+    expect(Math.max(...rims.map(off))).toBeLessThan(1e-9 * R);
+  });
+
+  it("lays a plate's round hole's corners on the hole, finer towards it, and turns no triangle over", () => {
+    // rings from the hole out to five times its radius, 64 pieces round
+    const [R, N, K] = [10, 64, 12];
+    const rows = Array.from({ length: K + 1 }, (_, j) => Array.from({ length: N + 1 }, (_, i) => [R * 5 ** (j / K) * Math.cos((-2 * Math.PI * i) / N), R * 5 ** (j / K) * Math.sin((-2 * Math.PI * i) / N), 0] as V3));
+    const { m, cn } = strips(rows, () => [0, 0, 1]);
+    for (const [h, hMin] of [[3, 0.6], [6, 0.8]]) {
+      const out = remesh(m, sizeField(m, h, hMin));
+      ontoSmooth(m, out, cn);
+      const ps = points(out);
+      const rim = ps.filter((q) => Math.hypot(q[0], q[1]) < R + 0.3);
+      expect(rim.length).toBeGreaterThan(12);
+      expect(Math.max(...rim.map((q) => Math.abs(Math.hypot(q[0], q[1]) - R)))).toBeLessThan(1e-9 * R);
+      for (let t = 0; t < out.T.length / 3; t++) {
+        const [a, b, c] = [0, 1, 2].map((k) => ps[out.T[3 * t + k]]);
+        expect((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).toBeGreaterThan(0);
+      }
+    }
   });
 
   it("keeps a bent sheet's flat faces flat up to the bend, however big their triangles", () => {
@@ -274,6 +293,29 @@ describe("the shells' surface", () => {
     const bend = ps.filter((q) => q[0] > 60 + 1e-6 && q[2] < Rb - 1e-6 && Math.abs(q[1]) < W / 2 - 1e-6);
     expect(bend.length).toBeGreaterThan(20);
     expect(Math.max(...bend.map((q) => Math.abs(Math.hypot(q[0] - 60, q[2] - Rb) - Rb)))).toBeLessThan(0.1 * sag);
+  });
+
+  it("keeps a sheet's straight edges on its outline where a coarse bend starts", () => {
+    // flat for 60 mm in one piece, then a quarter turn of radius 3 in three facets (as the kernel shows a sheet's bend)
+    // and 20 mm up: the remesh once took the bend's first corner out and laid the edge from the next one, lifting the
+    // sheet's edges along the whole flat (up to 1.4 mm here; 0.4 mm on a sheet() bracket, its stress there 25% high)
+    const [Rb, W] = [3, 40];
+    const prof: V3[] = [[0, 0, 0], [60, 0, 0]];
+    for (let j = 1; j <= 3; j++) {
+      const a = -Math.PI / 2 + (j * Math.PI) / 6;
+      prof.push([60 + Rb * Math.cos(a), 0, Rb + Rb * Math.sin(a)]);
+    }
+    prof.push([60 + Rb, 0, 23]);
+    const rows = prof.map((p) => [-W / 2, W / 2].map((y) => [p[0], y, p[2]] as V3));
+    const normal = (p: V3): V3 => (p[0] <= 60 + 1e-9 ? [0, 0, -1] : p[2] >= Rb - 1e-9 ? [1, 0, 0] : [(p[0] - 60) / Rb, 0, (p[2] - Rb) / Rb]);
+    const { m, cn } = strips(rows, normal);
+    for (const h of [2, 3, 4]) {
+      const out = remeshed(m, h);
+      ontoSmooth(m, out, cn);
+      const flat = points(out).filter((q) => q[0] < 60 - 1e-6);
+      expect(flat.filter((q) => Math.abs(Math.abs(q[1]) - W / 2) < 1e-9).length).toBeGreaterThan(10);
+      expect(Math.max(...flat.map((q) => Math.abs(q[2])))).toBeLessThan(1e-9);
+    }
   });
 });
 
@@ -567,6 +609,53 @@ analysis "Push" {
     // the bend carries the whole moment
     const sigma = (6 * 10 * 58) / (40 * 1.5 ** 2);
     expect(rel(w.stress, sigma)).toBeLessThan(0.15);
+  });
+
+  it("bands a sheet bracket's peak tightly at the draft size, its edges where the sheet's are", () => {
+    const { input } = prepare(`design "b"
+part bracket {
+  material: "Aluminum 5052"
+  body sheet(rect(60, 40), t: 1.5, flanges: [flange("left", 15)])
+}
+analysis "Push" {
+  parts: [bracket]
+  fix: face(bracket, -X)
+  load: force(face(bracket, +X), (0, 0, -10))
+  resolution: "draft"
+}
+`);
+    const away = runStructural(input).maxStress.away!;
+    // (with its edges lifted 0.4 mm where the bend starts, the study read 46 MPa there and its looks fell to 39: ±42%)
+    const sigma = (6 * 10 * 58) / (40 * 1.5 ** 2);
+    expect(away.band!.rel).toBeLessThan(0.05);
+    expect(away.band!.rounds[0]).toBeLessThan(1.1 * sigma);
+    expect(rel(away.value, sigma)).toBeLessThan(0.1);
+  });
+
+  it("finds a plate's peak at a round hole with a band that holds the true value", () => {
+    const { input } = prepare(`design "h"
+part plate {
+  material: "Steel"
+  body box(200, 100, 2)
+  cut hole(d: 20, through: true, at: (0, 0, 2))
+}
+analysis "Pull" {
+  parts: [plate]
+  fix: face(plate, -X)
+  load: force(face(plate, +X), (10000N, 0, 0))
+  elements: "shells"
+}
+`);
+    const s = runStructural(input).maxStress;
+    // at the hole's edge, 157.2 MPa (meshes down to 0.5 mm; Howland: 3.14 times the 50 MPa pulling the plate)
+    expect(s.nearBoundary).toBe(false);
+    expect(Math.hypot(s.at[0], s.at[1])).toBeCloseTo(10, 0);
+    const b = s.band!;
+    expect(b.singular).toBeFalsy();
+    expect(b.rel).toBeLessThan(0.03);
+    expect(Math.abs(s.value - 157.2)).toBeLessThan(b.rel * s.value);
+    // the study's own: the edge as stretched along it, not averaged with the triangles behind it (128 MPa)
+    expect(b.rounds[0]).toBeGreaterThan(0.9 * 157.2);
   });
 
   it("solves a layup with solid parts in one model, the layup as its laminate, and a thin plate as a wall", () => {

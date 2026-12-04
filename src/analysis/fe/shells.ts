@@ -18,7 +18,8 @@ import { BlockSystem, factorBlocks, nodeLinks, type BlockMatrix } from "./sparse
 import { planeQ, shellFrame, shellLocalK, shellLocalKg, shellStrains, toLocal18, toWorld18, type ShellFrame, type ShellLocal } from "./shellElement";
 import { findPatches, ontoSmooth, remesh, sizeField, subSurface, TriBVH, wallSide, weld, type SurfaceMesh } from "./shellMesh";
 import { failureStrength, fibreField, laminate, newPlyCheck, plyCheck, PLY_FAILURES, qBar, type FibreField, type FibreRule, type Laminate, type PlyFailure, type PlyMaterial } from "./laminate";
-import { FeaError, type BucklingResult, type PartField, type Progress, type SafetyAt, type StructuralInput, type StructuralResult } from "./structural";
+import { FeaError, type Band, type BucklingResult, type PartField, type Progress, type SafetyAt, type StructuralInput, type StructuralResult } from "./structural";
+import { bandOf, NearSet, singular } from "./tetStructural";
 import type { V3 } from "./voxel";
 
 const G0 = 9.80665;
@@ -231,6 +232,97 @@ interface PartSurf {
   h: number;
 }
 
+/** A region's nodes on the walls, each with its share of it (area, or along an outline its length times the wall). */
+interface Sel {
+  nodes: number[];
+  w: number[];
+  area: number;
+  /** a face region (held flat when it is an outline) */
+  face: boolean;
+  rim: boolean;
+  dir?: V3;
+  /** triangles under the region and which way the face it is on faces (for pressure) */
+  els: { e: number; n: V3 }[];
+  /** an edge region's outline direction at each of its nodes, along the outline it covers */
+  tau?: Map<number, V3>;
+  /** where on the wall a node's share of a load acts, from the node: the far face's point, an edge's middle */
+  lever?: Map<number, V3>;
+}
+
+/** A composite wall's plies and where their fibres run. */
+interface PartPlies {
+  /** the part's plies in order (the stack, then each zone's), each with its zone and nominal depth to its middle */
+  list: { angle: number; m: PlyMaterial; t: number; zone?: string; depth: number }[];
+  field: FibreField;
+  /** the stack's own thickness, mm */
+  t: number;
+  squeezedA: number;
+  /** how far the plies were stretched or squeezed to fit a measured wall: the mean of |factor − 1| */
+  fitted: number;
+}
+
+/**
+ * How the study spread a load (or a mass's weight) over its region: its shares added up, and for a moment the
+ * region's middle and the turn about it that its points take (each point's force: its share × al × its place from c).
+ * A finer look spreads the same load over its own part of the region by these, so each unit of area carries what it
+ * carried in the study.
+ */
+interface LoadPlan {
+  tw: number;
+  /** a bearing's: its shares, each times how squarely its place faces the push, added up */
+  ws?: number;
+  c?: V3;
+  al?: V3;
+}
+
+/** A wall model a finer look is cut from: the study's own, or a look's. */
+interface WallModel {
+  surfs: PartSurf[];
+  els: ShellEl[];
+  /** each triangle's corner normals (9 a triangle) */
+  dirs: Float64Array;
+  /** the movements (6 a node) */
+  U: Float64Array;
+  nn: number;
+  nodeP: ArrayLike<number>;
+  /** its cut edges (where it was cut from the model it looks into), as node pairs a·nn + b with a < b */
+  cut: Set<number>;
+  /** each node joined to another wall's */
+  tied: Uint8Array;
+  /** each face region's triangles, or that it took the outline */
+  selected: Map<RegionSpec, Set<number> | "rim">;
+  /** per node: the von Mises stress on either face (2 a node), and a composite wall's worst ply's use of its strength */
+  vm: Float64Array;
+  use: Float64Array;
+}
+
+/**
+ * One wall's part of a look: its mesh, each triangle's element in the model looked into (−1: none), the movements its
+ * cut edges' nodes are held at (6 a node, NaN where free), the corner normals of the triangles there (9 a triangle,
+ * NaN where the look works them out), each node's own in the model looked into (−1: a new one), and its cut edges
+ * (node pairs).
+ */
+interface WallPiece {
+  wall: number;
+  mesh: SurfaceMesh;
+  from: Int32Array;
+  held: Float64Array;
+  dir: Float64Array;
+  parent: Int32Array;
+  cut: number[];
+}
+
+/** A finer look into a wall model: the model, its walls' pieces, the look's element size, and what the study spread its loads and springs by. */
+interface WallLook {
+  M: WallModel;
+  pieces: WallPiece[];
+  h: number;
+  plans: LoadPlan[];
+  masses: LoadPlan[];
+  springs: number[];
+  partPlies: Map<number, PartPlies>;
+}
+
 export function runShells(inp: StructuralInput, progress: Progress = () => undefined): StructuralResult {
   const kept: { core: ShellCore | null } = { core: null };
   try {
@@ -242,6 +334,8 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
 
 /** Where a wall's surface normal turns by more than this between two triangles, each side keeps its own. */
 const FOLD_COS = Math.cos((35 * Math.PI) / 180);
+/** Where a wall's outline turns by more than this at a corner, the corner keeps the averaged stress (no one way along). */
+const EDGE_COS = Math.cos((45 * Math.PI) / 180);
 
 /** A study's walls solved with its solid parts (mixed.ts): which of the parts are walls (the rest are solids). */
 export interface WallMix {
@@ -320,14 +414,24 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
  * and load nothing here, and the rest is as alone.
  */
 export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { core: ShellCore | null }, mix: WallMix | null): Generator<WallAsk, StructuralResult, WallAnswer> {
+  return (yield* wallSteps(inp, progress, kept, mix, null)) as StructuralResult;
+}
+
+/**
+ * shellSteps, or with `look` a finer look into a wall model (the bands): its walls' pieces solved alone, held on their
+ * cut edges, loaded and held as the study's regions reach them; it gives back its model and stresses (WallModel).
+ */
+function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: ShellCore | null }, mix: WallMix | null, look: WallLook | null): Generator<WallAsk, StructuralResult | WallModel, WallAnswer> {
   const t0 = now();
   const warnings: string[] = [];
   const notes: string[] = [];
   progress("Shells: finding the walls", 0.03);
 
   // ---- each part's wall: the face to model and the thickness behind it ----
-  const surfs: PartSurf[] = [];
+  // (a look: the study's walls, each with the look's mesh)
+  const surfs: PartSurf[] = look ? look.pieces.map((pc) => ({ ...look.M.surfs[pc.wall], mesh: pc.mesh, meshBvh: new TriBVH(pc.mesh.P, pc.mesh.T) })) : [];
   for (let pi = 0; pi < inp.parts.length; pi++) {
+    if (look) break;
     if (mix && !mix.mine[pi]) continue;
     const p = inp.parts[pi];
     const sp = p.shell;
@@ -425,7 +529,7 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
   const nodesWanted = Math.max(300, Math.min(6000, Math.round(inp.target / 12)));
   const hAll = inp.h ?? Math.sqrt((2 * areaAll) / (Math.sqrt(3) * nodesWanted));
   progress("Shells: laying the triangles", 0.08);
-  for (const s of surfs) {
+  for (const s of look ? [] : surfs) {
     const tMin = Math.min(...s.sideT);
     s.h = inp.h ?? Math.min(hAll, s.size / 8);
     const hMin = Math.max(0.6 * tMin, s.h / 12);
@@ -440,13 +544,17 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
   const nodeP: number[] = [];
   const nodePart: number[] = [];
   const els: ShellEl[] = [];
+  /** a look's: each element's in the model it looks into */
+  const elFrom: number[] = [];
   const mats = inp.parts.map((p) => inp.materials[p.material]);
-  for (const s of surfs) {
+  surfs.forEach((s, si) => {
     s.node0 = nodeP.length / 3;
     s.el0 = els.length;
     for (let i = 0; i < s.mesh.P.length; i++) nodeP.push(s.mesh.P[i]);
     for (let v = 0; v < s.mesh.P.length / 3; v++) nodePart.push(s.pi);
-    const sideBvh = new TriBVH(s.side.P, s.side.T);
+    // (a look: each triangle keeps the wall of the element it was cut from)
+    const piece = look?.pieces[si];
+    const sideBvh = piece ? null : new TriBVH(s.side.P, s.side.T);
     s.elOfTri = new Int32Array(s.mesh.T.length / 3).fill(-1);
     for (let t = 0; t < s.mesh.T.length / 3; t++) {
       const n: [number, number, number] = [s.node0 + s.mesh.T[3 * t], s.node0 + s.mesh.T[3 * t + 1], s.node0 + s.mesh.T[3 * t + 2]];
@@ -455,8 +563,17 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       const pc: V3 = [nodeP[3 * n[2]], nodeP[3 * n[2] + 1], nodeP[3 * n[2] + 2]];
       const fr = shellFrame(pa, pb, pc);
       if (!(fr.area > 1e-12 * s.size * s.size)) continue;
+      if (piece) {
+        const pe = piece.from[t];
+        if (pe < 0) continue;
+        const E = look!.M.els[pe];
+        s.elOfTri[t] = els.length;
+        elFrom.push(pe);
+        els.push({ n, part: s.pi, t: E.t, fr, loc: NO_LOCAL, Kw: NO_LOCAL.K, nrm: [fr.R[6], fr.R[7], fr.R[8]], room: E.room, ...(E.lam ? { lam: turnPlies(E.lam, E.fr.R, fr.R) } : {}) });
+        continue;
+      }
       const g = scale(add(add(pa, pb), pc), 1 / 3);
-      const hit = sideBvh.nearest(g);
+      const hit = sideBvh!.nearest(g);
       const tEl = hit ? s.sideT[hit.tri] : s.sideT[0];
       const room = hit ? s.sideRoom[hit.tri] : s.sideRoom[0];
       s.elOfTri[t] = els.length;
@@ -464,14 +581,14 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       els.push({ n, part: s.pi, t: tEl, fr, loc: NO_LOCAL, Kw: NO_LOCAL.K, nrm: [fr.R[6], fr.R[7], fr.R[8]], room });
     }
     s.elN = els.length - s.el0;
-    if (!s.elN) throw new FeaError(`${inp.parts[s.pi].name} has no surface left to model as a shell.`);
-  }
+    if (!s.elN && !look) throw new FeaError(`${inp.parts[s.pi].name} has no surface left to model as a shell.`);
+  });
   const nn = nodeP.length / 3;
   const ne = els.length;
   const posOf = (n: number): V3 => [nodeP[3 * n], nodeP[3 * n + 1], nodeP[3 * n + 2]];
   let scaleLen = 0;
   for (let n = 0; n < nn; n++) scaleLen = Math.max(scaleLen, len(posOf(n)));
-  const hMean = Math.sqrt((4 * areaAll) / (Math.sqrt(3) * Math.max(1, ne)));
+  const hMean = look ? look.h : Math.sqrt((4 * areaAll) / (Math.sqrt(3) * Math.max(1, ne)));
   const hNominal = Math.max(...surfs.map((x) => x.h));
 
   // per node: the area it stands for, its normal, the wall behind it, and the outline it lies on
@@ -504,6 +621,16 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       const k = a < b ? a * nn + b : b * nn + a;
       edgeCount.set(k, (edgeCount.get(k) ?? 0) + 1);
     }
+  // (a look's cut edges are not the wall's outline: the wall goes on past them)
+  const cutEdges = new Set<number>();
+  look?.pieces.forEach((pc, si) => {
+    for (let i = 0; i < pc.cut.length; i += 2) {
+      const a = surfs[si].node0 + pc.cut[i],
+        b = surfs[si].node0 + pc.cut[i + 1];
+      cutEdges.add(a < b ? a * nn + b : b * nn + a);
+    }
+  });
+  for (const k of cutEdges) if (edgeCount.has(k)) edgeCount.set(k, 2);
   const rimLen = new Float64Array(nn);
   /** the outline's direction at each outline node */
   const rimDir = new Float64Array(3 * nn);
@@ -541,6 +668,8 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
           if (!d2) continue;
           const hit = B.meshBvh.nearest(d2.q);
           if (!hit) continue;
+          // (a look: only where the other wall's piece reaches)
+          if (look && len(sub(hit.q, d2.q)) > reach + look.h) continue;
           const corner = hit.w[0] >= hit.w[1] && hit.w[0] >= hit.w[2] ? 0 : hit.w[1] >= hit.w[2] ? 1 : 2;
           ties.push({ a: v, b: B.node0 + B.mesh.T[3 * hit.tri + corner] });
         }
@@ -553,21 +682,6 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     partsByName.set(p.name, [...(partsByName.get(p.name) ?? []), i]);
     if (p.group && p.group !== p.name) partsByName.set(p.group, [...(partsByName.get(p.group) ?? []), i]);
   });
-  interface Sel {
-    nodes: number[];
-    w: number[];
-    area: number;
-    /** a face region (held flat when it is an outline) */
-    face: boolean;
-    rim: boolean;
-    dir?: V3;
-    /** triangles under the region and which way the face it is on faces (for pressure) */
-    els: { e: number; n: V3 }[];
-    /** an edge region's outline direction at each of its nodes, along the outline it covers */
-    tau?: Map<number, V3>;
-    /** where on the wall a node's share of a load acts, from the node: the far face's point, an edge's middle */
-    lever?: Map<number, V3>;
-  }
   const inZone = (z: Extract<RegionSpec, { t: "sphere" | "box" | "cyl" }>, p: V3, pad: number): boolean => {
     switch (z.t) {
       case "sphere":
@@ -583,6 +697,8 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       }
     }
   };
+  /** each face region's triangles, or that it took the outline, as select took them (for the looks) */
+  const selected = new Map<RegionSpec, Set<number> | "rim">();
   const select = (r: RegionSpec): Sel => {
     const sel: Sel = { nodes: [], w: [], area: 0, face: r.t === "face" || r.t === "extreme", rim: false, els: [] };
     const w = new Map<number, number>();
@@ -602,30 +718,39 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       }
       const pset = new Set(pis);
       const tol = 0.3 * hMean + 1e-4 * scaleLen;
+      // (a look: the triangles cut from those the model looked into took, so the region covers what it covered there;
+      // or that model's outline, if it took the outline)
+      const was = look?.M.selected.get(r);
       // the wall's faces that face dir at the far side, on either face of the wall
       for (let ei = 0; ei < ne; ei++) {
         const e = els[ei];
         if (!pset.has(e.part)) continue;
         const s = dot(e.nrm, dir);
         if (Math.abs(s) <= 0.5) continue;
-        const pts = e.n.map((v) => (s > 0 ? posOf(v) : sub(posOf(v), scale(e.nrm, e.t))));
-        if (!pts.every((q) => dot(q, dir) >= maxProj - tol)) continue;
+        if (look) {
+          if (!(was instanceof Set) || !was.has(elFrom[ei])) continue;
+        } else {
+          const pts = e.n.map((v) => (s > 0 ? posOf(v) : sub(posOf(v), scale(e.nrm, e.t))));
+          if (!pts.every((q) => dot(q, dir) >= maxProj - tol)) continue;
+        }
         for (const v of e.n) w.set(v, (w.get(v) ?? 0) + e.fr.area / 3);
         if (s < 0) for (const v of e.n) (sel.lever ??= new Map()).set(v, sub(backOf(v), posOf(v)));
         sel.area += e.fr.area;
         sel.els.push({ e: ei, n: s > 0 ? e.nrm : scale(e.nrm, -1) });
       }
+      if (sel.els.length) selected.set(r, new Set(sel.els.map((x) => x.e)));
       // else the wall's edge there (the end of a tube, a flange's edge): its outline
-      if (!w.size) {
+      if (!w.size && (!look || was === "rim")) {
         sel.rim = true;
         for (let v = 0; v < nn; v++) {
           if (!pset.has(nodePart[v]) || !(rimLen[v] > 0)) continue;
           if (Math.max(dot(posOf(v), dir), dot(backOf(v), dir)) < maxProj - tol) continue;
-          w.set(v, rimLen[v] * nT[v]);
+          w.set(v, 0);
           (sel.lever ??= new Map()).set(v, scale(sub(backOf(v), posOf(v)), 0.5));
-          sel.area += rimLen[v] * nT[v];
         }
-        // the outline's direction within the region (at a corner, not the other outline leaving it)
+        // each node's share: half the outline within the region on either side of it (a corner where the region's
+        // edge meets another outline takes only its own side's, not the other outline's), times the wall; and the
+        // outline's direction within the region
         sel.tau = new Map();
         for (const [k, c] of edgeCount) {
           if (c !== 1) continue;
@@ -634,13 +759,20 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
           if (!w.has(a) || !w.has(b)) continue;
           const d = sub(posOf(b), posOf(a));
           for (const v of [a, b]) {
+            w.set(v, w.get(v)! + len(d) / 2);
             const o = sel.tau.get(v);
             sel.tau.set(v, o ? add(o, dot(o, d) < 0 ? scale(d, -1) : d) : d);
           }
         }
+        for (const [v, l] of w) {
+          const x = (l > 0 ? l : rimLen[v]) * nT[v];
+          w.set(v, x);
+          sel.area += x;
+        }
+        selected.set(r, "rim");
       }
     } else if (r.t === "tris") {
-      if (mix) return sel;
+      if (mix || look) return sel;
       throw new FeaError(`${describeRegion(r)}: faces named by their triangles are for solids, not thin walls.`);
     } else {
       for (let v = 0; v < nn; v++) {
@@ -655,8 +787,8 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       for (let ei = 0; ei < ne; ei++) if (els[ei].n.every((v) => w.has(v))) sel.els.push({ e: ei, n: els[ei].nrm });
     }
     if (!w.size) {
-      // (mixed: it may reach the solids instead)
-      if (mix) return sel;
+      // (mixed: it may reach the solids instead; a look: it is elsewhere on the walls)
+      if (mix || look) return sel;
       throw new FeaError(`${describeRegion(r)} reaches none of the shells' surface, so it holds or loads nothing. Use face(part, dir) on a face or an edge of the wall, or a zone around the place.`);
     }
     for (const [v, x] of w) {
@@ -667,18 +799,9 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
   };
 
   // ---- composite walls: where each ply's fibres run, the zones' extra plies, then every wall's stiffness ----
-  interface PartPlies {
-    /** the part's plies in order (the stack, then each zone's), each with its zone and nominal depth to its middle */
-    list: { angle: number; m: PlyMaterial; t: number; zone?: string; depth: number }[];
-    field: FibreField;
-    /** the stack's own thickness, mm */
-    t: number;
-    squeezedA: number;
-    /** how far the plies were stretched or squeezed to fit a measured wall: the mean of |factor − 1| */
-    fitted: number;
-  }
-  const partPlies = new Map<number, PartPlies>();
-  for (const s of surfs) {
+  // (a look's triangles keep the plies of those they were cut from)
+  const partPlies = look ? look.partPlies : new Map<number, PartPlies>();
+  for (const s of look ? [] : surfs) {
     const sp = inp.parts[s.pi].shell?.plies;
     if (!sp) continue;
     // 0° on each triangle
@@ -772,6 +895,14 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       dirs.set(d, 9 * ei + 3 * a);
     }
   });
+  // (a look: on its cut edges, where only some of a node's triangles are in it, the normals of the model it looks into)
+  look?.pieces.forEach((pc, si) => {
+    const s = surfs[si];
+    for (let t = 0; t < s.elOfTri.length; t++) {
+      const ei = s.elOfTri[t];
+      if (ei >= 0) for (let a = 0; a < 3; a++) if (!Number.isNaN(pc.dir[9 * t + 3 * a])) dirs.set(pc.dir.subarray(9 * t + 3 * a, 9 * t + 3 * a + 3), 9 * ei + 3 * a);
+    }
+  });
   /** from corner a of triangle ei to the middle of the wall behind it */
   const toMiddle = (ei: number, a: number): V3 => {
     const h = -els[ei].t / 2;
@@ -834,9 +965,10 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     sel.nodes.forEach((n, i) => (c = add(c, scale(posOf(n), sel.w[i] / tw))));
     return c;
   };
-  const spread = (sel: Sel, f: V3, weights = sel.w) => {
-    const tw = weights.reduce((a, b) => a + b, 0);
-    if (!(tw > 0)) return;
+  /** f over the region's nodes by their shares (of tw: a look's, of the study's whole region), and the shares' sum */
+  const spread = (sel: Sel, f: V3, weights = sel.w, of?: number) => {
+    const tw = of ?? weights.reduce((a, b) => a + b, 0);
+    if (!(tw > 0)) return tw;
     sel.nodes.forEach((n, i) => {
       const fn = scale(f, weights[i] / tw);
       for (let k = 0; k < 3; k++) F[6 * n + k] += fn[k];
@@ -847,9 +979,21 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
         for (let k = 0; k < 3; k++) F[6 * n + 3 + k] += m[k];
       }
     });
+    return tw;
   };
-  /** a moment M on the region as forces round its centre: no net force, and exactly M */
-  const spreadMoment = (sel: Sel, M: V3) => {
+  /**
+   * a moment M on the region as forces round its centre: no net force, and exactly M; with the turn its points take
+   * (each point's force: its share × al × its place from c). A look gives the study's c and al, for its own points.
+   */
+  const spreadMoment = (sel: Sel, M: V3, given?: LoadPlan): { c?: V3; al?: V3 } => {
+    if (given) {
+      if (given.c && given.al)
+        sel.nodes.forEach((n, i) => {
+          const f = scale(cross(given.al!, sub(posOf(n), given.c!)), sel.w[i]);
+          for (let k = 0; k < 3; k++) F[6 * n + k] += f[k];
+        });
+      return {};
+    }
     const c = centroid(sel);
     const S = new Float64Array(9);
     let J = 0;
@@ -861,7 +1005,7 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     if (!(J > 0)) {
       // a single point: a turn at it
       for (const n of sel.nodes) for (let k = 0; k < 3; k++) F[6 * n + 3 + k] += M[k] / sel.nodes.length;
-      return;
+      return {};
     }
     // (J·I − S) α = M in its own axes; what the points cannot carry as forces (a turn about the line they lie on) goes on as turns
     const A = new Float64Array(9);
@@ -881,7 +1025,13 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     });
     const rest = sub(M, got);
     if (len(rest) > 1e-6 * (len(M) + 1e-30)) for (const n of sel.nodes) for (let k = 0; k < 3; k++) F[6 * n + 3 + k] += rest[k] / sel.nodes.length;
+    return { c, al };
   };
+  /** how each load (and each mass's weight) was spread: the study's own, for its looks (a look's: the study's) */
+  const plans: LoadPlan[] = [];
+  const massPlans: LoadPlan[] = [];
+  /** the regions loaded (the loads', then the masses'), for the peaks a short way off them */
+  const loadSels: Sel[] = [];
   // mixed: each load's region on the walls first, for the share of the load that lands on them (by area)
   const loadSel = mix ? inp.loads.map((ld) => (ld.t === "air" ? null : select(ld.region))) : null;
   let shares: number[] | null = null;
@@ -897,6 +1047,7 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       throw new FeaError(`air("${ld.analysis}") loads solid parts; it does not go on thin walls analysed as shells yet. Analyse the parts as solids for the air's loads.`);
     }
     const sel = loadSel ? loadSel[li]! : select(ld.region);
+    loadSels.push(sel);
     // (mixed: a load that reaches no wall is listed with nothing, so the list keeps to the solids', one to one)
     if (mix && !sel.nodes.length) {
       loadsOut.push({ kind: ld.t, region: describeRegion(ld.region), at: [0, 0, 0], vector: [0, 0, 0], magnitude: 0, area: 0, nodes: 0 });
@@ -905,10 +1056,13 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     /** this side's share of the load (all of it alone) */
     const k = shares ? shares[li] : 1;
     const c = centroid(sel);
+    const was = look?.plans[li];
+    const plan: LoadPlan = { tw: 0 };
+    plans[li] = plan;
     if (ld.t === "force") {
       const fv = k === 1 ? ld.f : scale(ld.f, k);
-      spread(sel, fv);
-      if (ld.from) spreadMoment(sel, cross(sub(ld.from, c), fv));
+      plan.tw = spread(sel, fv, sel.w, was?.tw);
+      if (ld.from) Object.assign(plan, spreadMoment(sel, cross(sub(ld.from, c), fv), was));
       loadsOut.push({ kind: "force", region: describeRegion(ld.region), at: ld.from ?? c, vector: fv, magnitude: len(fv), area: sel.area, nodes: sel.nodes.length });
     } else if (ld.t === "bearing") {
       // pressed onto the half of the bore it pushes toward, with a cosine; along the axis, evenly
@@ -924,10 +1078,10 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
           const rad = norm(sub(v, scale(axis, dot(v, axis))));
           return sel.w[i] * Math.max(0, dot(rad, fh));
         });
-        if (ws.some((x) => x > 0)) spread(sel, fPerp, ws);
-        else spread(sel, fPerp);
-        spread(sel, fAx);
-      } else spread(sel, fb);
+        if (was ? was.ws !== undefined : ws.some((x) => x > 0)) plan.ws = spread(sel, fPerp, ws, was?.ws);
+        else spread(sel, fPerp, sel.w, was?.tw);
+        plan.tw = spread(sel, fAx, sel.w, was?.tw);
+      } else plan.tw = spread(sel, fb, sel.w, was?.tw);
       loadsOut.push({ kind: "bearing", region: describeRegion(ld.region), at: c, vector: fb, magnitude: len(fb), area: sel.area, nodes: sel.nodes.length });
     } else if (ld.t === "pressure") {
       let total: V3 = [0, 0, 0];
@@ -946,7 +1100,7 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     } else if (ld.t === "torque") {
       const ax = norm(ld.axis);
       const tq = ld.torque * k;
-      spreadMoment(sel, scale(ax, tq));
+      Object.assign(plan, spreadMoment(sel, scale(ax, tq), was));
       loadsOut.push({ kind: "torque", region: describeRegion(ld.region), at: ld.at ?? c, vector: [0, 0, 0], magnitude: tq, area: sel.area, nodes: sel.nodes.length, axis: ax });
     }
   }
@@ -982,8 +1136,9 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     });
     for (const ms of inp.masses ?? []) {
       const sel = select(ms.region);
+      loadSels.push(sel);
       const kg = ms.grams / 1000;
-      spread(sel, scale(a, kg * G0));
+      massPlans.push({ tw: spread(sel, scale(a, kg * G0), sel.w, look?.masses[massPlans.length]?.tw) });
       mt += kg;
       c = add(c, scale(centroid(sel), kg));
     }
@@ -1005,12 +1160,15 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     const p = norm(cross(d, a));
     return [p, cross(d, p)];
   };
+  /** each spring support's shares added up (a look: the study's) */
+  const springTw: number[] = [];
   inp.supports.forEach((s, si) => {
     const sel = select(s.region);
     supportSel.push(sel);
     const dir = s.dir ? norm(s.dir) : undefined;
     if (s.spring) {
-      const tw = sel.w.reduce((a, b) => a + b, 0);
+      const tw = look ? look.springs[si] : sel.w.reduce((a, b) => a + b, 0);
+      springTw[si] = tw;
       sel.nodes.forEach((n, i) => {
         if (s.spring!.perArea !== undefined) springs.push({ n, k: s.spring!.perArea * sel.w[i], dir: dir ?? normalOf(n), sup: si });
         else springs.push({ n, k: ((s.spring!.rate ?? 0) * sel.w[i]) / tw, ...(dir ? { dir } : {}), sup: si });
@@ -1091,10 +1249,28 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       }
     }
   for (const s of springs) if (supOfNode[s.n] < 0) supOfNode[s.n] = s.sup;
+  // a look: its cut edges held where the model it looks into moves them, and so is a node joined to another wall
+  // there whose join the look cannot make (the other wall's piece stops short of it)
+  if (look) {
+    const tiedNow = new Uint8Array(nn);
+    for (const t of ties) tiedNow[t.a] = tiedNow[t.b] = 1;
+    look.pieces.forEach((pc, si) => {
+      const n0 = surfs[si].node0;
+      for (let v = 0; v < pc.parent.length; v++) {
+        const p = pc.parent[v];
+        const cut = !Number.isNaN(pc.held[6 * v]);
+        if (!cut && !(p >= 0 && look.M.tied[p] && !tiedNow[n0 + v])) continue;
+        for (let k = 0; k < 6; k++) {
+          isFixed[6 * (n0 + v) + k] = 1;
+          fixedVal[6 * (n0 + v) + k] = cut ? pc.held[6 * v + k] : look.M.U[6 * p + k];
+        }
+      }
+    });
+  }
 
   // every part must reach a support, through its own wall or the parts it is joined to (mixed: or the solids, which
   // the mixed study checks)
-  if (!mix) {
+  if (!mix && !look) {
     const adj: number[][] = Array.from({ length: nn }, () => []);
     for (const e of els)
       for (let j = 0; j < 3; j++) {
@@ -1127,11 +1303,6 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
   if (sc) {
     diagK = sc.diag();
     dScale = sc.scale;
-    // (mixed: the walls joined to the solids take what their held freedoms put on the rest themselves)
-    if (!mix) {
-      const load = sc.heldLoad(fixedVal);
-      for (let g = 0; g < 6 * nn; g++) if (!isFixed[g]) rhs[g] += load[g];
-    }
   } else {
     const extra: [number, number][] = ties.map((t) => [t.a, t.b]);
     const { ptr, idx } = nodeLinks(
@@ -1284,6 +1455,10 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     let freeDof = -1;
     if (sc) {
       freeDof = sc.hold(isFixed, Uint32Array.from(entIdx), Float64Array.from(entVal));
+      // what the held freedoms' movements put on the rest (the core knows which are held once it holds them; mixed:
+      // the walls joined to the solids take it themselves)
+      const load = sc.heldLoad(fixedVal);
+      for (let g = 0; g < 6 * nn; g++) if (!isFixed[g]) rhs[g] += load[g];
       solve = (x) => sc.solve(x);
     } else {
       const fac = factorBlocks(K!);
@@ -1477,7 +1652,7 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       for (const fi of elsOf[u]) {
         if (stamp[fi] === id) continue;
         const f = els[fi];
-        if (!f.lam || dot(f.nrm, e.nrm) < FOLD_COS) continue;
+        if (!f.lam !== !e.lam || dot(f.nrm, e.nrm) < FOLD_COS) continue;
         stamp[fi] = id;
         patchEls.push(fi);
       }
@@ -1644,6 +1819,62 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       nE[12 * v + k] /= nW[v];
     }
   }
+  // a free edge's own stretch: where a wall's outline runs on smoothly and nothing holds, loads, joins or springs it,
+  // the stress at its corners is a pull along it alone (the edge's face is free, and so is the wall's), E times the
+  // stretch of the outline there on either face, which its corners' movements give straight: the mean of the two
+  // pieces' stretches, each at its middle, weighted to the corner. The corners' averages read low wherever the stress
+  // climbs to the edge, as round a hole (by 18% at a hole's edge in a plate at the standard size, where the stretch is
+  // 6.5% low), and give a pull across the edge that is not there. Laminates keep the averages (a ply's stiffness
+  // along the edge is its own).
+  {
+    const rimNb: number[][] = Array.from({ length: nn }, () => []);
+    for (const [k, c] of edgeCount) {
+      if (c !== 1) continue;
+      const a = Math.floor(k / nn),
+        b = k % nn;
+      rimNb[a].push(b);
+      rimNb[b].push(a);
+    }
+    const busy = new Uint8Array(nn);
+    for (let g = 0; g < 6 * nn; g++) if (isFixed[g]) busy[Math.floor(g / 6)] = 1;
+    for (let n = 0; n < nn; n++) if (held[n]) busy[n] = 1;
+    for (const t of ties) busy[t.a] = busy[t.b] = 1;
+    for (const sel of loadSels) if (!sel.face || sel.rim) for (const n of sel.nodes) busy[n] = 1;
+    for (const s of springs) busy[s.n] = 1;
+    if (tieForces) for (let n = 0; n < nn; n++) for (let k = 0; k < 6; k++) if (tieForces[6 * n + k] !== 0) busy[n] = 1;
+    /** a node's place and movement on face 0 (where it lies) or 1 (behind it) */
+    const placeOf = (n: number, face: number) => (face ? backOf(n) : posOf(n));
+    const moveOf = (n: number, face: number): V3 => {
+      const u: V3 = [U[6 * n], U[6 * n + 1], U[6 * n + 2]];
+      return face ? add(u, cross([U[6 * n + 3], U[6 * n + 4], U[6 * n + 5]], scale(normalOf(n), -nT[n]))) : u;
+    };
+    for (let v = 0; v < nn; v++) {
+      if (busy[v] || rimNb[v].length !== 2 || elsOf[v].some((ei) => els[ei].lam)) continue;
+      const [a, b] = rimNb[v];
+      const e1 = norm(sub(posOf(a), posOf(v))),
+        e2 = norm(sub(posOf(b), posOf(v)));
+      // (turning by more than 45° there: a corner, where the averages stay)
+      if (dot(e1, e2) > -EDGE_COS) continue;
+      const mat = mats[els[elsOf[v][0]].part];
+      const t = norm(sub(e1, e2));
+      const T = [t[0] * t[0], t[1] * t[1], t[2] * t[2], t[0] * t[1], t[1] * t[2], t[2] * t[0]];
+      for (let face = 0; face < 2; face++) {
+        const stretch = (w: number): [number, number] => {
+          const d = sub(placeOf(w, face), placeOf(v, face));
+          const L = len(d);
+          return [dot(sub(moveOf(w, face), moveOf(v, face)), d) / (L * L), L];
+        };
+        const [s1, L1] = stretch(a),
+          [s2, L2] = stretch(b);
+        const eps = (L2 * s1 + L1 * s2) / (L1 + L2);
+        const o = 12 * v + 6 * face;
+        for (let k = 0; k < 6; k++) {
+          nS[o + k] = mat.E * eps * T[k];
+          nE[o + k] = eps * ((1 + mat.nu) * T[k] - (k < 3 ? mat.nu : 0));
+        }
+      }
+    }
+  }
   // per node: its worst ply's utilisation (and which ply, and how it fails) and its worst stress along the fibres
   const nodeU = new Float64Array(nn),
     nodeF = new Float64Array(nn);
@@ -1672,6 +1903,99 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       vmN[2 * v + face] = vonMises(nS, 12 * v + 6 * face);
       epN[2 * v + face] = largestStrain(12 * v + 6 * face);
     }
+  const tied = new Uint8Array(nn);
+  for (const t of ties) tied[t.a] = tied[t.b] = 1;
+  /** the model as a finer look takes it */
+  const model: WallModel = { surfs, els, dirs, U, nn, nodeP, cut: cutEdges, tied, selected, vm: vmN, use: nodeU };
+  // (a look gives back its model and stresses)
+  if (look) return model;
+  /**
+   * Zienkiewicz and Zhu's estimate of the strain energy the solve misses, with the strain energy: each triangle's
+   * strains (stretch and bend, at its face) against those recovered at its corners (the mean, by area, of the
+   * triangles round each corner that face its way), through the wall's stiffness over its area: by its sides' middles,
+   * exact for the straight-line differences
+   */
+  const energyError = () => {
+    // each triangle's corners' strains as tensors in world axes: stretch, then bend (12 numbers a corner)
+    const W = new Float64Array(36 * ne);
+    const e6 = new Float64Array(6);
+    els.forEach((_, ei) => {
+      const R = axesOf(ei);
+      for (let a = 0; a < 3; a++) {
+        strainsAt(ei, a, e6);
+        tensor(R, [e6[0], e6[1], e6[2]], W, 36 * ei + 12 * a, 1, 2);
+        tensor(R, [e6[3], e6[4], e6[5]], W, 36 * ei + 12 * a + 6, 1, 2);
+      }
+    });
+    /** tensor T (6 numbers at o: xx yy zz xy yz zx) in the plane of axes R: its x, y and (engineering) shear */
+    const inPlane = (R: ArrayLike<number>, T: ArrayLike<number>, o: number, out: Float64Array, q: number) => {
+      const mv = (x: ArrayLike<number>, i: number) => [
+        T[o] * x[i] + T[o + 3] * x[i + 1] + T[o + 5] * x[i + 2],
+        T[o + 3] * x[i] + T[o + 1] * x[i + 1] + T[o + 4] * x[i + 2],
+        T[o + 5] * x[i] + T[o + 4] * x[i + 1] + T[o + 2] * x[i + 2],
+      ];
+      const m1 = mv(R, 0),
+        m2 = mv(R, 3);
+      out[q] = R[0] * m1[0] + R[1] * m1[1] + R[2] * m1[2];
+      out[q + 1] = R[3] * m2[0] + R[4] * m2[1] + R[5] * m2[2];
+      out[q + 2] = 2 * (R[0] * m2[0] + R[1] * m2[1] + R[2] * m2[2]);
+    };
+    const rec = new Float64Array(12);
+    const own = new Float64Array(18),
+      diff = new Float64Array(18),
+      x = new Float64Array(6);
+    const C = new Float64Array(27);
+    /** x'·[A B; B D]·x (A, B and D the wall's, 3 × 3 each in C) */
+    const quad = () => {
+      let q = 0;
+      for (let i = 0; i < 3; i++)
+        for (let j = 0; j < 3; j++) q += x[i] * (C[3 * i + j] * x[j] + 2 * C[9 + 3 * i + j] * x[3 + j]) + x[3 + i] * C[18 + 3 * i + j] * x[3 + j];
+      return q;
+    };
+    let error = 0,
+      energy = 0;
+    els.forEach((e, ei) => {
+      const R = axesOf(ei);
+      if (e.lam) {
+        C.set(e.lam.L.A, 0);
+        C.set(e.lam.L.B, 9);
+        C.set(e.lam.L.D, 18);
+      } else {
+        const Q = planeQ(mats[e.part].E, mats[e.part].nu);
+        for (let k = 0; k < 9; k++) {
+          C[k] = Q[k] * e.t;
+          C[9 + k] = (-Q[k] * e.t * e.t) / 2;
+          C[18 + k] = (Q[k] * e.t * e.t * e.t) / 3;
+        }
+      }
+      for (let a = 0; a < 3; a++) {
+        const v = e.n[a];
+        rec.fill(0);
+        let wt = 0;
+        for (const fi of elsOf[v]) {
+          const f = els[fi];
+          if (dot(f.nrm, e.nrm) < FOLD_COS) continue;
+          const b = f.n.indexOf(v);
+          for (let k = 0; k < 12; k++) rec[k] += f.fr.area * W[36 * fi + 12 * b + k];
+          wt += f.fr.area;
+        }
+        for (let k = 0; k < 12; k++) rec[k] /= wt;
+        strainsAt(ei, a, e6);
+        own.set(e6, 6 * a);
+        inPlane(R, rec, 0, diff, 6 * a);
+        inPlane(R, rec, 6, diff, 6 * a + 3);
+        for (let k = 0; k < 6; k++) diff[6 * a + k] -= own[6 * a + k];
+      }
+      for (let j = 0; j < 3; j++) {
+        const j2 = (j + 1) % 3;
+        for (let k = 0; k < 6; k++) x[k] = (diff[6 * j + k] + diff[6 * j2 + k]) / 2;
+        error += (e.fr.area / 3) * quad();
+        for (let k = 0; k < 6; k++) x[k] = (own[6 * j + k] + own[6 * j2 + k]) / 2;
+        energy += (e.fr.area / 3) * quad();
+      }
+    });
+    return { error, energy };
+  };
   // per part: peaks on either face
   const partOut: ShellPartResult[] = surfs.map((s) => {
     let stress = 0,
@@ -1871,6 +2195,81 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
   }
   ranges.disp[1] = Math.max(ranges.disp[1], maxDisp.value);
   ranges.stress[1] = Math.max(ranges.stress[1], maxStress.value);
+
+  // ---- the peaks a short way off the supports and loads, and how far the deciding one and the movements may be off ----
+  const tBands = now();
+  // each node within two triangles of a support or a load, where the idealised holding and loading distort the stress
+  const bcAt: number[] = [];
+  for (const sel of [...supportSel, ...loadSels]) for (const n of sel.nodes) bcAt.push(nodeP[3 * n], nodeP[3 * n + 1], nodeP[3 * n + 2]);
+  const nearBC = new Uint8Array(nn);
+  if (bcAt.length) {
+    const ns = new NearSet(Float64Array.from(bcAt), [0, 0, 0], Infinity, 2 * hMean);
+    for (let v = 0; v < nn; v++) nearBC[v] = ns.has(nodeP[3 * v], nodeP[3 * v + 1], nodeP[3 * v + 2]) ? 1 : 0;
+  }
+  const vmAt = (v: number) => Math.max(vmN[2 * v], vmN[2 * v + 1]);
+  const faceAt = (v: number) => (vmN[2 * v] >= vmN[2 * v + 1] ? posOf(v) : backOf(v));
+  const allowOf = (v: number) => allow[inp.parts[nodePart[v]].material];
+  const sfAt = (v: number) => {
+    if (partPlies.has(nodePart[v])) return nodeU[v] > 0 ? Math.min(1 / nodeU[v], 1e6) : 1e6;
+    const x = vmAt(v);
+    return x > 0 ? Math.min(allowOf(v).value / x, 1e6) : 1e6;
+  };
+  /** node v's safety factor as a result gives it: its material's, or its laminate's worst ply's */
+  const safetyAtNode = (v: number): SafetyAt => {
+    const pi = nodePart[v],
+      mi = inp.parts[pi].material;
+    const pp = partPlies.get(pi);
+    if (!pp) return { value: sfAt(v), at: faceAt(v), mode: allow[mi].basis, allowable: allow[mi].value, material: inp.materials[mi].name };
+    const k = nodePly[v],
+      q = pp.list[k];
+    const failure = PLY_FAILURES[plyMode[plyOff[v] + k]];
+    return { value: sfAt(v), at: sub(posOf(v), scale(normalOf(v), Math.min(q.depth, nT[v]))), mode: "ply", allowable: failureStrength(q.m, failure), material: q.m.label, ply: { index: k + 1, angle: q.angle, failure } };
+  };
+  // the highest stress and lowest safety, anywhere and a short way off (the first of each, as the parts' peaks)
+  let iS = -1,
+    iA = -1,
+    iF = -1,
+    iFA = -1;
+  for (let v = 0; v < nn; v++) {
+    const x = vmAt(v),
+      f = sfAt(v);
+    if (iS < 0 || x > vmAt(iS)) iS = v;
+    if (iF < 0 || f < sfAt(iF)) iF = v;
+    if (nearBC[v]) continue;
+    if (iA < 0 || x > vmAt(iA)) iA = v;
+    if (iFA < 0 || f < sfAt(iFA)) iFA = v;
+  }
+  // the deciding peak (the lowest safety, or where that sits at a support or load, the lowest a short way off) looked
+  // at again with finer triangles round it; alone (with solids, the walls rest on them), and not in an accuracy check's
+  // own runs
+  const bands = !mix && inp.band !== false;
+  const spot = iF >= 0 && nearBC[iF] ? iFA : iF;
+  let peak: { last: number; at: V3; band: Band } | null = null;
+  if (bands && spot >= 0) {
+    const pliedSpot = partPlies.has(nodePart[spot]);
+    const of = pliedSpot ? (m: WallModel, v: number) => m.use[v] : (m: WallModel, v: number) => Math.max(m.vm[2 * v], m.vm[2 * v + 1]);
+    const near = bcAt.length ? new NearSet(Float64Array.from(bcAt), posOf(spot), (WALL_REACH + 2) * hMean, 2 * hMean) : null;
+    peak = settleWalls(inp, model, { plans, masses: massPlans, springs: springTw, partPlies }, hMean, nodePart[spot], posOf(spot), of(model, spot), of, near);
+  }
+  /** a node's stress or safety, the finest look's where it is the deciding peak (at a sharp corner, the study's own) */
+  const stressOf = (v: number, base: { value: number; at: V3 }) => {
+    if (!peak || v !== spot || partPlies.has(nodePart[v])) return base;
+    return { value: peak.band.singular ? base.value : peak.last, at: peak.at, band: peak.band };
+  };
+  const safetyOf = (v: number, base: SafetyAt): SafetyAt => {
+    if (!peak || v !== spot) return base;
+    const value = peak.band.singular ? base.value : partPlies.has(nodePart[v]) ? (peak.last > 0 ? Math.min(1 / peak.last, 1e6) : 1e6) : Math.min(allowOf(v).value / peak.last, 1e6);
+    return { ...base, value, at: peak.at, band: peak.band };
+  };
+  if (peak && !peak.band.singular && !partPlies.has(nodePart[spot])) ranges.stress[1] = Math.max(ranges.stress[1], peak.last);
+  // the movements' band: the share by which the solve's strain energy is off (Zienkiewicz and Zhu's estimate)
+  let dispBand: Band | undefined;
+  if (bands) {
+    const { error, energy } = energyError();
+    if (energy > 0) dispBand = { rel: Math.max(WALL_DISP_FLOOR, (WALL_DISP_SAFETY * error) / energy), rounds: [maxDisp.value] };
+  }
+  const msBands = now() - tBands;
+
   // hot spots: the highest stresses, at least a few elements apart
   const hotSpots: StructuralResult["hotSpots"] = [];
   {
@@ -2058,11 +2457,16 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     label: inp.label,
     // the size asked for (the largest triangles): curved and narrow places are finer; an accuracy check refines from it
     mesh: { h: hNominal, cell: [hMean, hMean, hMean], grid: [ne, 0, 0], elements: ne, nodes: nn, dofs: 6 * nn, levels: 0, partial: 0 },
-    solve: { iterations: 1, residual, converged: residual < 1e-6, history: [residual], ms: { mesh: tMesh - t0, setup: tSetup - tMesh, solve: tSolve - tSetup, post: tPost - tSolve, total: tEnd - t0 } },
-    maxDisp,
-    maxStress: { ...maxStress, nearBoundary: false, away: null },
+    solve: { iterations: 1, residual, converged: residual < 1e-6, history: [residual], ms: { mesh: tMesh - t0, setup: tSetup - tMesh, solve: tSolve - tSetup, post: tPost - tSolve, total: tEnd - t0, ...(bands ? { bands: msBands } : {}) } },
+    maxDisp: { ...maxDisp, ...(dispBand ? { band: dispBand } : {}) },
+    maxStress: { ...(iS >= 0 ? stressOf(iS, maxStress) : maxStress), nearBoundary: iS >= 0 && !!nearBC[iS], away: iA >= 0 ? stressOf(iA, { value: vmAt(iA), at: faceAt(iA) }) : null },
     maxStrain,
-    minSafety: { ...minSafety, value: Number.isFinite(minSafety.value) ? minSafety.value : 1e6, nearBoundary: false, away: null },
+    minSafety: {
+      ...(iF >= 0 ? safetyOf(iF, minSafety) : minSafety),
+      ...(Number.isFinite(minSafety.value) ? {} : { value: 1e6 }),
+      nearBoundary: iF >= 0 && !!nearBC[iF],
+      away: iF >= 0 && nearBC[iF] && iFA >= 0 ? safetyOf(iFA, safetyAtNode(iFA)) : null,
+    },
     layer: null,
     hotSpots,
     applied,
@@ -2081,6 +2485,256 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     ...(glued.length ? { glued } : {}),
     shells: { parts: partOut, elements: ne, nodes: nn, ties: ties.length, ...(shellBuckling ? { buckling: shellBuckling } : {}), notes },
   };
+}
+
+// ---------- the bands ----------
+// As for solids (tetStructural.ts): the deciding peak looked at again with finer triangles round it, solved alone with
+// its cut edges held where the coarser solve moves them, three times at most, each round the new peak with triangles
+// half the size; reported is the finest look's value, its band Roache's grid convergence index from the last three.
+// A look is cut from the model before it, not meshed afresh: the triangles round the peak split in four, those beside
+// them in two, so the cut edges are the coarser model's own and held exactly where it moves their corners.
+// A wall's study is further off than a solid's (flat triangles with straight sides: a round hole is a polygon in it,
+// and the wall round it a little too stiff), and its held edges carry that into the looks, which settle short of the
+// true value by a share of how far the study itself was off there: round a hole in a plate (157.2 MPa, from meshes
+// down to 0.5 mm), by 1.6% at the draft size and 1.2% at the standard with looks reaching six triangles, 3.4% and
+// 1.8% with three.
+
+/** a look reaches this many of the study's triangles (its mean side) from the peak, halved at each look */
+const WALL_REACH = 6;
+const WALL_LOOKS = 3;
+const WALL_SETTLED = 0.01;
+/** the band at least this share of how far the finest look moved off the study's own value (what its held edges carry in) */
+const WALL_CARRIED = 0.35;
+/** the movements' band: the energy error's share times this, and at least WALL_DISP_FLOOR (as for solids) */
+const WALL_DISP_SAFETY = 2;
+const WALL_DISP_FLOOR = 0.002;
+
+/** A triangle's plies (in its axes `from`, 9 numbers: the first axis first) as a triangle cut from it takes them, in its axes `to`. */
+function turnPlies(lam: ElPlies, from: ArrayLike<number>, to: ArrayLike<number>): ElPlies {
+  // the first triangle's first axis in the second's axes
+  const th = Math.atan2(from[0] * to[3] + from[1] * to[4] + from[2] * to[5], from[0] * to[0] + from[1] * to[1] + from[2] * to[2]);
+  const a = lam.a.map((x) => x + th);
+  const L = laminate(lam.m.map((m, k) => ({ m, t: lam.L.z[k] - lam.L.z[k + 1], a: a[k] })));
+  return { L, m: lam.m, a, idx: lam.idx, qTop: qBar(lam.m[0], a[0]), qBot: qBar(lam.m[lam.m.length - 1], a[a.length - 1]) };
+}
+
+/**
+ * A look into model M round c: in each wall, the triangles whose middles are within R of c (and any that would then
+ * have two or three sides split) split in four, those beside them in two toward their split side, so corners meet
+ * corners; the new corners onto the wall's true surface where the part gives its normals. Its cut edges (where it
+ * meets the rest of M) are held as M moves them. Null where no triangle is within R.
+ */
+function refineAround(M: WallModel, c: V3, R: number): WallPiece[] | null {
+  const pieces: WallPiece[] = [];
+  M.surfs.forEach((s, wall) => {
+    const { P, T } = s.mesh;
+    const nt = T.length / 3,
+      nv = P.length / 3;
+    const key = (a: number, b: number) => (a < b ? a * nv + b : b * nv + a);
+    const onEdge = new Map<number, number[]>();
+    for (let t = 0; t < nt; t++)
+      for (let j = 0; j < 3; j++) {
+        const k = key(T[3 * t + j], T[3 * t + ((j + 1) % 3)]);
+        const l = onEdge.get(k);
+        if (l) l.push(t);
+        else onEdge.set(k, [t]);
+      }
+    const red = new Uint8Array(nt);
+    let any = false;
+    for (let t = 0; t < nt; t++) {
+      let d2 = 0;
+      for (let k = 0; k < 3; k++) {
+        const g = (P[3 * T[3 * t] + k] + P[3 * T[3 * t + 1] + k] + P[3 * T[3 * t + 2] + k]) / 3 - c[k];
+        d2 += g * g;
+      }
+      if (d2 <= R * R) red[t] = 1;
+      if (red[t]) any = true;
+    }
+    if (!any) return;
+    /** side j of triangle t (from corner j to the next) is split: a triangle split in four lies on it */
+    const splitSide = (t: number, j: number) => onEdge.get(key(T[3 * t + j], T[3 * t + ((j + 1) % 3)]))!.some((o) => o !== t && red[o] === 1);
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (let t = 0; t < nt; t++) {
+        if (red[t]) continue;
+        let n = 0;
+        for (let j = 0; j < 3; j++) if (splitSide(t, j)) n++;
+        if (n >= 2) {
+          red[t] = 1;
+          changed = true;
+        }
+      }
+    }
+    // the look's corners: M's it keeps (each with its number in M), then the middles of the split sides
+    const mine = new Int32Array(nv).fill(-1);
+    const parent: number[] = [];
+    const Pn: number[] = [];
+    const midEnds = new Map<number, [number, number]>();
+    const mids = new Map<number, number>();
+    const nodeOf = (v: number) => {
+      if (mine[v] < 0) {
+        mine[v] = parent.length;
+        parent.push(s.node0 + v);
+        Pn.push(P[3 * v], P[3 * v + 1], P[3 * v + 2]);
+      }
+      return mine[v];
+    };
+    const midOf = (a: number, b: number) => {
+      const k = key(a, b);
+      let m = mids.get(k);
+      if (m === undefined) {
+        m = parent.length;
+        parent.push(-1);
+        Pn.push((P[3 * a] + P[3 * b]) / 2, (P[3 * a + 1] + P[3 * b + 1]) / 2, (P[3 * a + 2] + P[3 * b + 2]) / 2);
+        mids.set(k, m);
+        midEnds.set(m, [a, b]);
+      }
+      return m;
+    };
+    const Tn: number[] = [],
+      patch: number[] = [],
+      from: number[] = [];
+    const tri = (a: number, b: number, d: number, t: number) => {
+      Tn.push(a, b, d);
+      patch.push(s.mesh.patch[t]);
+      from.push(s.elOfTri[t]);
+    };
+    for (let t = 0; t < nt; t++) {
+      const [a, b, d] = [T[3 * t], T[3 * t + 1], T[3 * t + 2]];
+      if (red[t]) {
+        const [A, B, D] = [nodeOf(a), nodeOf(b), nodeOf(d)];
+        const [ab, bd, da] = [midOf(a, b), midOf(b, d), midOf(d, a)];
+        tri(A, ab, da, t);
+        tri(ab, B, bd, t);
+        tri(da, bd, D, t);
+        tri(ab, bd, da, t);
+        continue;
+      }
+      // beside one split in four: in two, from its split side's middle to the corner across
+      for (let j = 0; j < 3; j++) {
+        if (!splitSide(t, j)) continue;
+        const [x, y, z] = [T[3 * t + j], T[3 * t + ((j + 1) % 3)], T[3 * t + ((j + 2) % 3)]];
+        const [X, Y, Z, m] = [nodeOf(x), nodeOf(y), nodeOf(z), midOf(x, y)];
+        tri(X, m, Z, t);
+        tri(m, Y, Z, t);
+        break;
+      }
+    }
+    // the look's outline: where it is M's outline (not M's own cut edges) it is the wall's; elsewhere it is cut from
+    // M, and held there as M moves it (a split side's middle, which only a side of M's own cut edges can be, halfway)
+    const nl = parent.length;
+    const count = new Map<number, number>();
+    for (let i = 0; i < Tn.length; i += 3)
+      for (let j = 0; j < 3; j++) {
+        const [a, b] = [Tn[i + j], Tn[i + ((j + 1) % 3)]];
+        const k = a < b ? a * nl + b : b * nl + a;
+        count.set(k, (count.get(k) ?? 0) + 1);
+      }
+    const held = new Float64Array(6 * nl).fill(NaN);
+    const cut: number[] = [];
+    const ofM = (a: number, b: number) => {
+      const [ga, gb] = [s.node0 + a, s.node0 + b];
+      return ga < gb ? ga * M.nn + gb : gb * M.nn + ga;
+    };
+    for (const [k, n] of count) {
+      if (n !== 1) continue;
+      const a = Math.floor(k / nl),
+        b = k % nl;
+      // the side of M it lies on
+      let side: [number, number];
+      if (parent[a] >= 0 && parent[b] >= 0) side = [parent[a] - s.node0, parent[b] - s.node0];
+      else {
+        const [m, o] = parent[a] < 0 ? [a, b] : [b, a];
+        const ends = midEnds.get(m)!;
+        if (parent[o] < 0 || !ends.includes(parent[o] - s.node0)) continue;
+        side = ends;
+      }
+      if (onEdge.get(key(side[0], side[1]))?.length === 1 && !M.cut.has(ofM(side[0], side[1]))) continue;
+      cut.push(a, b);
+      for (const v of [a, b]) {
+        if (!Number.isNaN(held[6 * v])) continue;
+        const ends = parent[v] >= 0 ? [parent[v]] : midEnds.get(v)!.map((e) => s.node0 + e);
+        for (let i = 0; i < 6; i++) held[6 * v + i] = ends.reduce((x, e) => x + M.U[6 * e + i], 0) / ends.length;
+      }
+    }
+    // the corner normals there: M's (only some of a node's triangles are in the look)
+    const dir = new Float64Array(Tn.length * 3).fill(NaN);
+    for (let i = 0; i < Tn.length; i++) {
+      const v = Tn[i],
+        pe = from[Math.floor(i / 3)];
+      if (Number.isNaN(held[6 * v]) || parent[v] < 0 || pe < 0) continue;
+      const a = M.els[pe].n.indexOf(parent[v]);
+      if (a >= 0) dir.set(M.dirs.subarray(9 * pe + 3 * a, 9 * pe + 3 * a + 3), 3 * i);
+    }
+    const mesh: SurfaceMesh = { P: Float64Array.from(Pn), T: Int32Array.from(Tn), patch: Int32Array.from(patch) };
+    if (s.sideN) {
+      ontoSmooth(s.side, mesh, s.sideN);
+      // (M's corners stay where M has them)
+      for (let v = 0; v < nl; v++) if (parent[v] >= 0) for (let k = 0; k < 3; k++) mesh.P[3 * v + k] = Pn[3 * v + k];
+    }
+    pieces.push({ wall, mesh, from: Int32Array.from(from), held, dir, parent: Int32Array.from(parent), cut });
+  });
+  return pieces.length ? pieces : null;
+}
+
+/**
+ * The finest look's value at the deciding peak (the highest of `of` within R/2 of the last look's peak in the same
+ * part, not near the study's supports and loads), where it is, and its band; null where no look could be made.
+ * first: the study's value there.
+ */
+function settleWalls(inp: StructuralInput, study: WallModel, plan: Omit<WallLook, "M" | "pieces" | "h">, h: number, part: number, spot: V3, first: number, of: (m: WallModel, v: number) => number, near: NearSet | null): { last: number; at: V3; band: Band } | null {
+  const vals = [first];
+  let c = spot,
+    M = study;
+  for (let k = 1; k <= WALL_LOOKS; k++) {
+    const R = (WALL_REACH * h) / 2 ** (k - 1);
+    const pieces = refineAround(M, c, R);
+    if (!pieces) break;
+    const kept: { core: ShellCore | null } = { core: null };
+    let out: WallModel;
+    try {
+      const r = wallSteps(inp, () => undefined, kept, null, { ...plan, M, pieces, h: h / 2 ** k }).next();
+      if (!r.done) break;
+      out = r.value as WallModel;
+    } catch (e) {
+      if (e instanceof FeaError) break;
+      throw e;
+    } finally {
+      kept.core?.drop();
+    }
+    let best = -1,
+      bv = -Infinity;
+    for (const s of out.surfs) {
+      if (s.pi !== part) continue;
+      for (let v = s.node0; v < s.node0 + s.mesh.P.length / 3; v++) {
+        const p: V3 = [out.nodeP[3 * v], out.nodeP[3 * v + 1], out.nodeP[3 * v + 2]];
+        if (len(sub(p, c)) > R / 2 || near?.has(p[0], p[1], p[2])) continue;
+        const x = of(out, v);
+        if (x > bv) [bv, best] = [x, v];
+      }
+    }
+    if (best < 0) break;
+    vals.push(bv);
+    c = [out.nodeP[3 * best], out.nodeP[3 * best + 1], out.nodeP[3 * best + 2]];
+    M = out;
+    const n = vals.length;
+    if (n >= 3 && (Math.abs(vals[n - 1] - vals[n - 2]) < WALL_SETTLED * Math.abs(vals[n - 1]) || wallSingular(vals))) break;
+  }
+  if (vals.length < 2) return null;
+  const last = vals[vals.length - 1];
+  if (wallSingular(vals)) return { last, at: c, band: { rel: Infinity, rounds: vals, singular: true } };
+  // and what the held edges carry in: a share of how far the looks moved off the study's own value
+  const carried = (WALL_CARRIED * Math.abs(last - first)) / (Math.abs(last) || 1e-300);
+  return { last, at: c, band: { rel: Math.max(bandOf(vals), carried), rounds: vals } };
+}
+
+/**
+ * A singularity as for solids, still growing by 1% or more of itself at the last look: a wall's peak at a free edge
+ * may creep up a little at each look (where it sits between the study's corners), which is none.
+ */
+function wallSingular(v: number[]): boolean {
+  const n = v.length;
+  return singular(v) && v[n - 1] - v[n - 2] >= 0.01 * Math.abs(v[n - 1]);
 }
 
 /**
