@@ -810,8 +810,8 @@ function tetStudy(inp: StructuralInput, progress: Progress): StructuralResult | 
 /** What to say of a wall that could not be modelled as one (nothing, where it was picked by its shape, not asked for). */
 const said = (inp: StructuralInput, e: ShellFallback): string[] => (inp.parts.find((p) => p.name === e.part)?.shell?.byShape ? [] : [e.message]);
 
-/** The study with one part solved as a solid, not as a wall. */
-const asSolid = (inp: StructuralInput, name: string): StructuralInput => ({ ...inp, parts: inp.parts.map((p) => (p.name === name ? { ...p, shell: undefined } : p)) });
+/** The study with one part solved as a solid, not as a wall or a frame member. */
+const asSolid = (inp: StructuralInput, name: string): StructuralInput => ({ ...inp, parts: inp.parts.map((p) => (p.name === name ? { ...p, shell: undefined, beam: undefined } : p)) });
 
 /** A wall or a frame member, solved as a shell or a beam with the solid parts (mixed.ts). */
 const thin = (p: FeaPart) => !!p.shell || !!p.beam;

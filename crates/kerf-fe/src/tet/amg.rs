@@ -480,6 +480,69 @@ pub fn top(a: &dyn Fn(&[f64], &mut [f64]), dinv: &[f64], held: Option<&[bool]>, 
     1.05 * tridiagonal_top(&alpha, &beta)
 }
 
+/// As top, for M⁻¹·A where `prec` gives M⁻¹·r (M symmetric positive definite, nothing at held entries): Lanczos' numbers
+/// from as many steps of conjugate gradients preconditioned by M, from the same start.
+pub fn top_by(a: &dyn Fn(&[f64], &mut [f64]), prec: &dyn Fn(&[f64], &mut [f64]), held: Option<&[bool]>, n: usize, steps: usize) -> f64 {
+    let free = |k: usize| held.is_none_or(|h| !h[k]);
+    let mut r: Vec<f64> = (0..n)
+        .map(|k| {
+            let mut h = (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h ^= h >> 31;
+            h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h ^= h >> 29;
+            if !free(k) {
+                0.0
+            } else if h & 1 == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+        })
+        .collect();
+    let mut z = vec![0.0; n];
+    prec(&r, &mut z);
+    let mut p = z.clone();
+    let mut q = vec![0.0; n];
+    let mut rz = par::dot(&r, &z);
+    let (mut alpha, mut beta) = (Vec::new(), Vec::new());
+    for _ in 0..steps.max(1) {
+        if !(rz > 0.0) {
+            break;
+        }
+        a(&p, &mut q);
+        for (k, x) in q.iter_mut().enumerate() {
+            if !free(k) {
+                *x = 0.0;
+            }
+        }
+        let pq = par::dot(&p, &q);
+        if !(pq > 0.0) {
+            break;
+        }
+        let al = rz / pq;
+        for (x, y) in r.iter_mut().zip(&q) {
+            *x -= al * y;
+        }
+        prec(&r, &mut z);
+        let rz1 = par::dot(&r, &z);
+        alpha.push(al);
+        let be = rz1 / rz;
+        beta.push(be);
+        for (x, y) in p.iter_mut().zip(&z) {
+            *x = y + be * *x;
+        }
+        rz = rz1;
+    }
+    let m = alpha.len();
+    if m == 0 {
+        return 1.0;
+    }
+    // CG's α, β as Lanczos' tridiagonal: T(i, i) = 1/α_i + β_(i−1)/α_(i−1), T(i, i+1) = √β_i / α_i
+    let ta: Vec<f64> = (0..m).map(|i| 1.0 / alpha[i] + if i > 0 { beta[i - 1] / alpha[i - 1] } else { 0.0 }).collect();
+    let tb: Vec<f64> = (0..m - 1).map(|i| beta[i].max(0.0).sqrt() / alpha[i]).collect();
+    1.05 * tridiagonal_top(&ta, &tb)
+}
+
 /// The largest eigenvalue of the symmetric tridiagonal matrix with diagonal `a` and off-diagonal `b` (b[i] between i
 /// and i + 1), by bisection on the count of eigenvalues above a point (Sturm).
 fn tridiagonal_top(a: &[f64], b: &[f64]) -> f64 {
@@ -530,6 +593,7 @@ pub struct Work {
     r: Vec<f64>,
     d: Vec<f64>,
     ad: Vec<f64>,
+    q: Vec<f64>,
 }
 
 /// Chebyshev smoothing of A·x = b from x (from nothing when `zero`), `degree` steps; held entries stay put.
@@ -541,7 +605,7 @@ pub fn chebyshev(a: &dyn Fn(&[f64], &mut [f64]), dinv: &[f64], (lo, hi): (f64, f
     w.r.resize(n, 0.0);
     w.d.resize(n, 0.0);
     w.ad.resize(n, 0.0);
-    let Work { r, d, ad } = w;
+    let Work { r, d, ad, .. } = w;
     // a held unknown's residual is nothing, whatever `a` gives there
     let free = |k: usize| held.is_none_or(|h| !h[k]);
     if !zero {
@@ -587,6 +651,51 @@ pub fn chebyshev(a: &dyn Fn(&[f64], &mut [f64]), dinv: &[f64], (lo, hi): (f64, f
                 }
             }
         });
+        rho = next;
+    }
+}
+
+/// Chebyshev smoothing as chebyshev does it, with M⁻¹ (`prec`, nothing at held entries) for D⁻¹.
+#[allow(clippy::too_many_arguments)]
+pub fn chebyshev_by(a: &dyn Fn(&[f64], &mut [f64]), prec: &dyn Fn(&[f64], &mut [f64]), (lo, hi): (f64, f64), degree: usize, b: &[f64], x: &mut [f64], zero: bool, held: Option<&[bool]>, w: &mut Work) {
+    let n = b.len();
+    let theta = 0.5 * (hi + lo);
+    let delta = 0.5 * (hi - lo);
+    w.r.resize(n, 0.0);
+    w.d.resize(n, 0.0);
+    w.ad.resize(n, 0.0);
+    w.q.resize(n, 0.0);
+    let Work { r, d, ad, q } = w;
+    let free = |k: usize| held.is_none_or(|h| !h[k]);
+    if !zero {
+        a(x, r);
+    }
+    for k in 0..n {
+        r[k] = if !free(k) {
+            0.0
+        } else if zero {
+            b[k]
+        } else {
+            b[k] - r[k]
+        };
+    }
+    prec(r, q);
+    for k in 0..n {
+        d[k] = q[k] / theta;
+        x[k] = if zero { d[k] } else { x[k] + d[k] };
+    }
+    let mut rho = delta / theta;
+    for _ in 1..degree {
+        a(d, ad);
+        let next = 1.0 / (2.0 * theta / delta - rho);
+        for k in 0..n {
+            r[k] = if free(k) { r[k] - ad[k] } else { 0.0 };
+        }
+        prec(r, q);
+        for k in 0..n {
+            d[k] = next * rho * d[k] + 2.0 * next / delta * q[k];
+            x[k] += d[k];
+        }
         rho = next;
     }
 }

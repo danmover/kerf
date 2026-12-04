@@ -439,3 +439,45 @@ fn a_member_welded_to_a_stiff_block_bends_as_one_built_in() {
     assert!(moved[1] > moved[0] && moved[1] < 1.1 * built_in);
 }
 
+
+#[test]
+fn a_member_lying_on_a_block_converges_in_a_few_dozen_iterations() {
+    // a 10 mm square bar lying along a 100 × 20 × 10 block's top face, each of its nodes there following the face
+    // over a strip of it 2.5 mm long, and standing out 50 mm past it, pushed down at its end: the strips' turns along
+    // the bar are fitted over 2.5 mm, so through them the bar is far stiffer than any unknown of the block's alone, and
+    // the smoothing takes the bar whole (joined.rs Grip): 104 iterations, by the diagonal alone 719
+    let (e, nu, p) = (210000.0, 0.3, 10.0);
+    let g = e / (2.0 * (1.0 + nu));
+    let (a, i, j) = (100.0, 1e4 / 12.0, 0.141 * 1e4);
+    let mut xs: Vec<f64> = (0..=40).map(|k| 2.5 * k as f64).collect();
+    xs.extend((1..=10).map(|k| 100.0 + 5.0 * k as f64));
+    let pos: Vec<f64> = xs.iter().flat_map(|&x| [x, 0.0, 5.0]).collect();
+    let bars: Vec<[u32; 2]> = (0..xs.len() as u32 - 1).map(|k| [k, k + 1]).collect();
+    let kb: Vec<f64> = bars.iter().flat_map(|b| member_k(e, g, a, i, i, j, xs[b[1] as usize] - xs[b[0] as usize])).collect();
+    let block = box_model([0.0, -10.0, -10.0], [100.0, 10.0, 0.0], 2.5, e, nu);
+    let model = ShellModel::with_bars(&pos, &[], None, &[], &[], &bars, &kb);
+    let nw = model.nodes;
+    // each node over the block: its strip of the bar's underside to the middles of its elements
+    let spots: Vec<Spot> = (0..=40)
+        .map(|k| {
+            let x = xs[k];
+            let mut pts = Vec::new();
+            for s in 0..6 {
+                for t in 0..21 {
+                    pts.push([(x - 1.25 + 0.5 * s as f64).clamp(0.0, 100.0), -5.0 + 0.5 * t as f64, 0.0]);
+                }
+            }
+            Spot { node: k as u32, foot: Footing::Member { w: vec![1.0; pts.len()], pts } }
+        })
+        .collect();
+    let n = block.t.nodes();
+    let held: Vec<bool> = (0..3 * n).map(|q| (block.t.x[q / 3][2] + 10.0).abs() < 1e-9).collect();
+    let mut f = vec![0.0; 6 * nw];
+    f[6 * (nw - 1) + 2] = -p;
+    let (_, w, it) = solve_joined(&[&block], model, &pos, &spots, held, &vec![0.0; 3 * n], &vec![false; 6 * nw], &f);
+    let d = -w[6 * (nw - 1) + 2];
+    let built_in = p * 50.0f64.powi(3) / (3.0 * e * i);
+    println!("bar lying on a block: end moves {d:.6} ({it} iterations), built in at the block's end {built_in:.6} ({:+.2}%)", 100.0 * (d / built_in - 1.0));
+    assert!(it < 150, "{it} iterations");
+    assert!(d > built_in && d < 1.5 * built_in);
+}

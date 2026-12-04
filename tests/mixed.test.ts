@@ -275,6 +275,34 @@ analysis "Pushed" {
     expect(m.supports[0].reaction[0]).toBeCloseTo(-100, 4);
   });
 
+  it("solves a member lying along a solid part's face as a solid, saying so", () => {
+    // a 20 mm square bar lying on a 60 × 40 × 30 block over its last 60 mm, pushed down at its far end: held by the one
+    // face, its turns would follow strips of the face a few mm long (as a beam 1.4% stiffer than all solid, and slower)
+    const m = run(
+      built(`design "ledge"
+frame rail {
+  profile: "bar 20x20"
+  material: "Steel"
+  path: [(-200, 0, 0), (200, 0, 0)]
+}
+part block {
+  material: "Steel"
+  body box(60, 40, 30, at: (170, 0, -40))
+}
+analysis "Pushed" {
+  parts: [rail, block]
+  fix: face(block, -Z)
+  load: force(face(rail, -X), (0, 0, -100N))
+}
+`).input,
+    );
+    expect(m.beams).toBeUndefined();
+    expect(m.warnings.some((w) => /^rail_1 lies along a solid part for \d+ mm, so it was solved with solid elements\.$/.test(w))).toBe(true);
+    // the same in one piece all solid: 0.5446 mm at the bar's end (0.07% apart)
+    expect(Math.abs(m.maxDisp.value / 0.5446 - 1)).toBeLessThan(0.005);
+    expect(m.supports[0].reaction[2]).toBeCloseTo(100, 3);
+  });
+
   it("does not take a block with a tube grown out of it for one thin wall", () => {
     // its tube's faces are most of its surface, so it looks thin by its shape; its walls hold a fifth of its material
     const { first } = onePiece(TUBE_GROWN);

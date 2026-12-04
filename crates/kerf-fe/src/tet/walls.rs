@@ -478,6 +478,8 @@ pub struct Walls {
     /// per wall freedom that follows (6·node + freedom), the solids' unknowns it follows (over all their nodes, 3 a
     /// node) and how much of each
     pub rows: Ties,
+    /// per row, whether a member's end follows it (a fit over its footprint), for the smoothing (joined.rs Grip)
+    pub member: Vec<bool>,
     /// the walls' freedoms held by their own supports or following the solids
     pub fixed: Vec<bool>,
     /// the walls' movement under their own loads and supports, what follows held still
@@ -500,6 +502,7 @@ impl Walls {
         assert_eq!(held.len(), 6 * nw);
         let finder = Finder::new(parts, first, h);
         let mut rows: Vec<(u32, Vec<(u32, f64)>)> = Vec::new();
+        let mut of_member = vec![false; 6 * nw];
         let mut rests = Vec::new();
         for sp in spots {
             let v = sp.node as usize;
@@ -524,6 +527,7 @@ impl Walls {
                 if held[g] {
                     continue;
                 }
+                of_member[g] = matches!(sp.foot, Footing::Member { .. });
                 rows.push((g as u32, row.done()));
             }
         }
@@ -539,6 +543,7 @@ impl Walls {
             }
             t.first.push(t.to.len() as u32);
         }
+        let member = t.dof.iter().map(|&g| of_member[g as usize]).collect();
         if let Err(dof) = model.hold(&fixed, entries) {
             return Err((model, dof));
         }
@@ -563,7 +568,7 @@ impl Walls {
         }
         let k0 = model.internal_all(&w0);
         let c: Vec<f64> = t.dof.iter().map(|&g| f[g as usize] - k0[g as usize]).collect();
-        Ok(Walls { model, rows: t, fixed, w0, c, rests, buf: RefCell::new(Vec::new()) })
+        Ok(Walls { model, rows: t, member, fixed, w0, c, rests, buf: RefCell::new(Vec::new()) })
     }
 
     /// The walls' movement with what follows at y (one number a row), the rest let go, their loads left out.
@@ -622,10 +627,14 @@ impl Walls {
     }
 
     /// The walls' stiffness on each of the solids' unknowns (n of them), for the smoothing's diagonal: each row's own
-    /// stiffness (the walls' diagonal there, a bound on S's) by the square of its weight on the unknown.
-    pub fn diagonal(&self, n: usize) -> Vec<f64> {
+    /// stiffness (the walls' diagonal there, a bound on S's) by the square of its weight on the unknown; the members'
+    /// rows left out when `members` is false (the smoothing takes them whole: joined.rs Grip).
+    pub fn diagonal(&self, n: usize, members: bool) -> Vec<f64> {
         let mut d = vec![0.0; n];
         for i in 0..self.rows.len() {
+            if !members && self.member[i] {
+                continue;
+            }
             let kd = self.model.diag[self.rows.dof[i] as usize];
             let (t, w) = self.rows.row(i);
             for (&j, &wj) in t.iter().zip(w) {
@@ -633,6 +642,31 @@ impl Walls {
             }
         }
         d
+    }
+
+    /// S on the given rows (their places in rows): the forces on them for a unit move of each, the other rows held
+    /// still and the walls' own freedoms let go; k × k by rows.
+    pub fn stiffness(&self, rows: &[usize]) -> Vec<f64> {
+        let k = rows.len();
+        let mut s = vec![0.0; k * k];
+        let mut y = vec![0.0; self.rows.len()];
+        for (b, &rb) in rows.iter().enumerate() {
+            y[rb] = 1.0;
+            let w = self.let_go(&y);
+            y[rb] = 0.0;
+            let f = self.model.internal_all(&w);
+            for (a, &ra) in rows.iter().enumerate() {
+                s[a * k + b] = f[self.rows.dof[ra] as usize];
+            }
+        }
+        for a in 0..k {
+            for b in 0..a {
+                let m = 0.5 * (s[a * k + b] + s[b * k + a]);
+                s[a * k + b] = m;
+                s[b * k + a] = m;
+            }
+        }
+        s
     }
 
     /// The walls' movement (6 a wall node) for the solids' movement u.

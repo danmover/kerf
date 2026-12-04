@@ -16,7 +16,7 @@ import type { BeamSection } from "../../lang/frames";
 import { allowableStress, type MechMaterial } from "../materials";
 import { describeRegion, type RegionSpec } from "../spec";
 import type { ShellCore, WallSpot } from "./core";
-import type { MemberTie, WallAnswer, WallAsk } from "./shells";
+import { ShellFallback, type MemberTie, type WallAnswer, type WallAsk } from "./shells";
 import { feCoreNow } from "./solver";
 import { TriBVH } from "./shellMesh";
 import { FeaError, type BucklingResult, type PartField, type Progress, type SafetyAt, type StructuralInput, type StructuralResult } from "./structural";
@@ -708,15 +708,20 @@ function sidePoints(s: BeamSection, len: number, step: number, most: number): { 
 /**
  * Where each member runs into the solid parts: the stretches along it (mm from a, within its material) where its
  * section rests on a solid's side, pushed into a socket or through a bore, onto a spigot, lying along a face or
- * inside a part; and which of its ends are in one (2 a member: its outline or its bore held all round there). Each
- * point is asked where it rests (WallAsk probe) with its way along the member, so a member that only stops against a
- * face rests there at its end alone. `near` says which stations are worth asking about (near a solid at all).
+ * inside a part; which of its ends are in one (2 a member: its outline or its bore held all round there); and how far
+ * each lies along a solid's side without being held all round there (mm). Each point is asked where it rests
+ * (WallAsk probe) with its way along the member, so a member that only stops against a face rests there at its end
+ * alone. `near` says which stations are worth asking about (near a solid at all).
  */
-function* runsInSolids(mems: Mem[], near: (m: Mem, s: number) => boolean): Generator<WallAsk, { runs: [number, number][][]; inserted: Uint8Array; hOf: number[] }, WallAnswer> {
+function* runsInSolids(
+  mems: Mem[],
+  near: (m: Mem, s: number) => boolean,
+): Generator<WallAsk, { runs: [number, number][][]; inserted: Uint8Array; hOf: number[]; along: number[] }, WallAnswer> {
   const nm = mems.length;
   const runs: [number, number][][] = mems.map(() => []);
   const inserted = new Uint8Array(2 * nm);
   const hOf = mems.map(() => Infinity);
+  const along = mems.map(() => 0);
   const foot = mems.map((m) => footprintOf(m.sec));
   /** each (member, s) asked about: 1 where it rests on a solid's side, 2 where held all round there as well */
   function* rests(list: [number, number][]): Generator<WallAsk, Uint8Array | null, WallAnswer> {
@@ -766,9 +771,9 @@ function* runsInSolids(mems: Mem[], near: (m: Mem, s: number) => boolean): Gener
   });
   const asked: [number, number][] = [];
   const at = samples.map((ss, mi) => ss.map((s) => (near(mems[mi], s) ? asked.push([mi, s]) - 1 : -1)));
-  if (!asked.length) return { runs, inserted, hOf };
+  if (!asked.length) return { runs, inserted, hOf, along };
   const got = yield* rests(asked);
-  if (!got) return { runs, inserted, hOf };
+  if (!got) return { runs, inserted, hOf, along };
   const state = at.map((list) => list.map((i) => (i >= 0 ? got[i] : 0)));
   interface Edge {
     mi: number;
@@ -811,8 +816,9 @@ function* runsInSolids(mems: Mem[], near: (m: Mem, s: number) => boolean): Gener
     // an end held all round (its outline or its bore) at it or a step in: pushed into a part
     if (st[0] === 2 || (st.length > 2 && st[0] && st[1] === 2)) inserted[2 * mi] = 1;
     if (st[last] === 2 || (st.length > 2 && st[last] && st[last - 1] === 2)) inserted[2 * mi + 1] = 1;
+    along[mi] = st.filter((x) => x === 1).length * (last > 0 ? ss[1] - ss[0] : 0);
   });
-  return { runs, inserted, hOf };
+  return { runs, inserted, hOf, along };
 }
 
 // ---------------------------------------------------------------- with walls
@@ -1083,7 +1089,18 @@ export function* beamSteps(inp: StructuralInput, progress: Progress, kept: { cor
       const r = m.size + 1;
       return boxes.some(([lo, hi]) => [0, 1, 2].every((a) => c[a] >= lo[a] - r && c[a] <= hi[a] + r));
     };
-    ({ runs, inserted, hOf } = yield* runsInSolids(mems, near));
+    let along: number[];
+    ({ runs, inserted, hOf, along } = yield* runsInSolids(mems, near));
+    // A member lying along a solid's side, held there by one face (a bar lying on a block or under a plate), is solved
+    // as a solid instead. Its stations follow the face over stretches only a few mm long, so their turns are fitted
+    // over those few mm, and the member holds them as it holds its own: 1.4% stiffer than all solid over 60 mm of a
+    // block, 3% over 20 mm, and slower than all solid (19 s against 11). Held all round (in a socket, through a bore)
+    // its turns are fitted across its section, and it stays a beam.
+    const lying = mems.findIndex((m, mi) => along[mi] >= 0.5 * m.size);
+    if (lying >= 0) {
+      const name = inp.parts[mems[lying].part].name;
+      throw new ShellFallback(`${name} lies along a solid part for ${Math.round(along[lying])} mm`, name);
+    }
   }
   // with walls: where one lies along a member (stations along it as along a solid's side, the walls' triangles apart
   // at its ends)

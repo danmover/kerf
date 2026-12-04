@@ -998,8 +998,15 @@ export class JoinedTets {
     }
   }
 
-  /** Solves on the free unknowns from x0 (the held ones' set values), reporting each iteration: the movements, the tied ones' from those they follow. */
-  solve(b: Float64Array, x0: Float64Array | null, opts: { tol?: number; maxIter?: number; onIter?: (it: number, rel: number) => void } = {}): { u: Float64Array; stats: SolveStats } {
+  /**
+   * Solves on the free unknowns from x0 (the held ones' set values), reporting each iteration: the movements, the tied
+   * ones' from those they follow. Stopped where giveUp says so (the movements then as far as they got).
+   */
+  solve(
+    b: Float64Array,
+    x0: Float64Array | null,
+    opts: { tol?: number; maxIter?: number; onIter?: (it: number, rel: number) => void; giveUp?: (it: number, rel: number) => boolean } = {},
+  ): { u: Float64Array; stats: SolveStats } {
     this.live();
     const x = this.core.x;
     const pb = this.core.put(b);
@@ -1021,6 +1028,7 @@ export class JoinedTets {
           seen = s.it;
           history.push(s.rel);
           opts.onIter?.(s.it, s.rel);
+          if (opts.giveUp?.(s.it, s.rel)) break;
         }
         if (!more) break;
       }

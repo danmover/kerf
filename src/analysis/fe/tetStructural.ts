@@ -30,6 +30,8 @@ const FACE_ANGLE = 30;
 const MAX_TETS = 2_500_000;
 /** past this turn (1°) the small-deflection answer may not do: the voxel solve checks it with a large-deflection step */
 export const TURN_LOOK = Math.PI / 180;
+/** steps of a mixed study's solve before it may be let go as on course to need more than its 1,000 */
+const GIVE_UP = 150;
 const G0 = 9.80665;
 
 /** Why the tetrahedral solve cannot take this study (null: it can). */
@@ -784,6 +786,9 @@ function* solveJoined(
     tol,
     maxIter: 1000,
     onIter: (it, rel) => progress("Solving", 0.15 + 0.75 * Math.min(1, Math.log(rel) / Math.log(tol)), { iter: it, residual: rel }),
+    // (with walls or members: a solve still short of a reliable answer and on course to need more than its 1,000 steps
+    // is let go after 150, and the study solved all as solids, rather than minutes later)
+    giveUp: mix ? (it, rel) => it >= GIVE_UP && rel > UNRELIABLE_RESIDUAL && (rel >= 1 || (it * Math.log(tol)) / Math.log(rel) > 1000) : undefined,
   });
   const tSolve = now();
   if (!(stats.residual <= UNRELIABLE_RESIDUAL)) return none(`the solve did not converge (${stats.residual.toExponential(1)})`);

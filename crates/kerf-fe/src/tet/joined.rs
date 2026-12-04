@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 
-use super::amg::{chebyshev, rigid, top, Amg, Csr, Outside, Work, RATIO};
+use super::amg::{chebyshev, chebyshev_by, rigid, top, top_by, Amg, Csr, Outside, Work, RATIO};
 use super::fx::FxMap;
 use super::par;
 use super::solve::{linear_stiffness, Pcg};
@@ -867,6 +867,7 @@ impl Mids {
 /// The preconditioner for parts tied together: as solve::Multigrid's, over all their unknowns.
 struct JoinedMg {
     dinv: Vec<f64>,
+    grip: Option<Grip>,
     top: f64,
     degree: usize,
     mids: Vec<Mids>,
@@ -890,25 +891,39 @@ impl JoinedMg {
         let n2 = held.len();
         // the diagonal: each part's (and the walls' joined to them), a tied unknown's added to each it follows by the
         // square of its weight (the product's own diagonal less the cross terms between tied nodes, enough for the
-        // smoothing's scale)
-        let mut d = vec![0.0; n2];
-        for (k, t) in parts.iter().enumerate() {
-            d[3 * first[k]..3 * first[k + 1]].copy_from_slice(&t.diagonal());
-        }
-        if let Some(w) = walls {
-            for (a, b) in d.iter_mut().zip(w.diagonal(n2)) {
-                *a += b;
+        // smoothing's scale); frame members' ends left out when the smoothing takes them whole (Grip)
+        let dinv_of = |members: bool| {
+            let mut d = vec![0.0; n2];
+            for (k, t) in parts.iter().enumerate() {
+                d[3 * first[k]..3 * first[k + 1]].copy_from_slice(&t.diagonal());
             }
-        }
-        for i in 0..ties.len() {
-            let s = ties.dof[i] as usize;
-            let (to, w) = ties.row(i);
-            for (&j, &wj) in to.iter().zip(w) {
-                d[j as usize] += wj * wj * d[s];
+            if let Some(w) = walls {
+                for (a, b) in d.iter_mut().zip(w.diagonal(n2, members)) {
+                    *a += b;
+                }
             }
-        }
-        let dinv: Vec<f64> = (0..n2).map(|i| if held[i] || d[i] <= 0.0 { 0.0 } else { 1.0 / d[i] }).collect();
+            for i in 0..ties.len() {
+                let s = ties.dof[i] as usize;
+                let (to, w) = ties.row(i);
+                for (&j, &wj) in to.iter().zip(w) {
+                    d[j as usize] += wj * wj * d[s];
+                }
+            }
+            (0..n2).map(|i| if held[i] || d[i] <= 0.0 { 0.0 } else { 1.0 / d[i] }).collect::<Vec<f64>>()
+        };
+        let dinv = dinv_of(true);
         let tp = top(op, &dinv, Some(held), 12);
+        // far above the parts' own (2 or 3): frame members' ends gripping them, taken whole where few enough
+        let rows = walls.map_or(0, |w| w.member.iter().filter(|&&m| m).count());
+        let (dinv, grip, tp) = match walls.filter(|_| tp > Grip::TOP && rows > 0 && rows <= Grip::MOST) {
+            Some(w) => {
+                let dinv = dinv_of(false);
+                let g = Grip::new(w, ties, held, &dinv);
+                let tp = top_by(op, &|r: &[f64], z: &mut [f64]| g.apply(&dinv, r, z), Some(held), n2, 12);
+                (dinv, Some(g), tp)
+            }
+            None => (dinv, None, tp),
+        };
         let mids: Vec<Mids> = parts.iter().map(|t| Mids::new(t)).collect();
         // the corners' unknowns: each part's model over those no support holds (the tied among them), then the tied
         // taken out through the corners' ties
@@ -1025,13 +1040,25 @@ impl JoinedMg {
         });
         let amg = Amg::held(a1, node, nodes as usize, b, 2, outside);
         let n1 = free1.len();
-        JoinedMg { dinv, top: tp, degree, mids, dof1, free1, cties, amg, work: Work::default(), res: vec![0.0; n2], r1: vec![0.0; n1], x1: vec![0.0; n1], full: vec![0.0; 3 * nc] }
+        JoinedMg { dinv, grip, top: tp, degree, mids, dof1, free1, cties, amg, work: Work::default(), res: vec![0.0; n2], r1: vec![0.0; n1], x1: vec![0.0; n1], full: vec![0.0; 3 * nc] }
+    }
+
+    /// Smoothing from z (from nothing when `zero`): Chebyshev's on D⁻¹·A, or on M⁻¹·A with the members' grip.
+    fn smooth(&mut self, op: &dyn Fn(&[f64], &mut [f64]), held: &[bool], r: &[f64], z: &mut [f64], zero: bool) {
+        let span = (self.top / RATIO, self.top);
+        match &self.grip {
+            Some(g) => {
+                let dinv = &self.dinv;
+                chebyshev_by(op, &|x: &[f64], y: &mut [f64]| g.apply(dinv, x, y), span, self.degree, r, z, zero, Some(held), &mut self.work)
+            }
+            None => chebyshev(op, &self.dinv, span, self.degree, r, z, zero, Some(held), &mut self.work),
+        }
     }
 
     /// z ≈ A⁻¹·r: smoothing, the corners' correction, smoothing.
     #[allow(clippy::too_many_arguments)]
     fn apply(&mut self, first: &[usize], cfirst: &[usize], op: &dyn Fn(&[f64], &mut [f64]), held: &[bool], r: &[f64], z: &mut [f64]) {
-        chebyshev(op, &self.dinv, (self.top / RATIO, self.top), self.degree, r, z, true, Some(held), &mut self.work);
+        self.smooth(op, held, r, z, true);
         op(z, &mut self.res);
         par::chunks(&mut self.res, &|o, c| {
             for (i, v) in c.iter_mut().enumerate() {
@@ -1095,7 +1122,158 @@ impl JoinedMg {
                 }
             });
         }
-        chebyshev(op, &self.dinv, (self.top / RATIO, self.top), self.degree, r, z, false, Some(held), &mut self.work);
+        self.smooth(op, held, r, z, false);
+    }
+}
+
+/// Frame members' ends gripping the parts, for the smoothing. A member's end follows the rigid movement that fits its
+/// footprint best (walls.rs fit_rows), so its stiffness reaches the parts as a dense block of low rank over every
+/// unknown there, and where the footprint is narrow one way its turn that way is fitted over a few mm, and the block is
+/// far stiffer than any of those unknowns alone. A 20 mm bar lying on a block put the top of D⁻¹·A at 215 against the
+/// parts' 2 or 3, and no smoothing by the diagonal (nor any span of Chebyshev's) dealt with both: 1,000 iterations. So
+/// the smoothing takes M = D + Tᵀ·S·T whole (T the members' rows over the free unknowns, S the walls' stiffness on them
+/// with the other rows held, D the diagonal without them), by Woodbury's identity: M⁻¹·r = D⁻¹·(r − Tᵀ·S·y), where
+/// (I + G·S)·y = T·D⁻¹·r and G = T·D⁻¹·Tᵀ; I + G·S is factored once (dense, k × k for k rows). The bar on the block: top
+/// 4, 48 to 100 iterations; members standing on a block or pushed into a socket as before (13 to 21).
+struct Grip {
+    /// per member row, the free unknowns it follows (through the ties) and how much of each
+    t: Ties,
+    s: Vec<f64>,
+    lu: Vec<f64>,
+    piv: Vec<usize>,
+}
+
+impl Grip {
+    /// the top of D⁻¹·A past which the members' ends are taken whole (the parts' own: 2 or 3; members standing on a block
+    /// or pushed into a socket stay below it, and are smoothed as before)
+    const TOP: f64 = 20.0;
+    /// the most rows taken whole (the factor's k³/3 steps: some 0.1 s in the module at this)
+    const MOST: usize = 1200;
+
+    fn new(w: &Walls, ties: &Ties, held: &[bool], dinv: &[f64]) -> Grip {
+        let rows: Vec<usize> = (0..w.rows.len()).filter(|&i| w.member[i]).collect();
+        let k = rows.len();
+        let mut tied = vec![u32::MAX; held.len()];
+        for i in 0..ties.len() {
+            tied[ties.dof[i] as usize] = i as u32;
+        }
+        let mut t = Ties { first: vec![0], ..Default::default() };
+        let mut acc: FxMap<u32, f64> = FxMap::default();
+        for (a, &i) in rows.iter().enumerate() {
+            acc.clear();
+            let (to, wt) = w.rows.row(i);
+            for (&j, &wj) in to.iter().zip(wt) {
+                if tied[j as usize] != u32::MAX {
+                    let (to2, w2) = ties.row(tied[j as usize] as usize);
+                    for (&q, &wq) in to2.iter().zip(w2) {
+                        if !held[q as usize] {
+                            *acc.entry(q).or_insert(0.0) += wj * wq;
+                        }
+                    }
+                } else if !held[j as usize] {
+                    *acc.entry(j).or_insert(0.0) += wj;
+                }
+            }
+            let mut e: Vec<(u32, f64)> = acc.iter().map(|(&q, &x)| (q, x)).collect();
+            e.sort_unstable_by_key(|x| x.0);
+            t.dof.push(a as u32);
+            for (q, x) in e {
+                t.to.push(q);
+                t.w.push(x);
+            }
+            t.first.push(t.to.len() as u32);
+        }
+        let s = w.stiffness(&rows);
+        // G = T·D⁻¹·Tᵀ, by the unknowns: the rows each is in
+        let mut by: Vec<(u32, u32, f64)> = Vec::new();
+        for a in 0..k {
+            let (to, wt) = t.row(a);
+            for (&q, &x) in to.iter().zip(wt) {
+                by.push((q, a as u32, x));
+            }
+        }
+        by.sort_unstable_by_key(|e| (e.0, e.1));
+        let mut g = vec![0.0; k * k];
+        let mut i = 0;
+        while i < by.len() {
+            let mut j = i;
+            while j < by.len() && by[j].0 == by[i].0 {
+                j += 1;
+            }
+            let di = dinv[by[i].0 as usize];
+            for &(_, a, xa) in &by[i..j] {
+                for &(_, b, xb) in &by[i..j] {
+                    g[a as usize * k + b as usize] += xa * xb * di;
+                }
+            }
+            i = j;
+        }
+        // I + G·S, its eigenvalues those of I + G^½·S·G^½ (all at least 1): factored with rows swapped for the
+        // largest pivot
+        let mut lu = vec![0.0; k * k];
+        for a in 0..k {
+            for c in 0..k {
+                let gac = g[a * k + c];
+                if gac != 0.0 {
+                    for b in 0..k {
+                        lu[a * k + b] += gac * s[c * k + b];
+                    }
+                }
+            }
+            lu[a * k + a] += 1.0;
+        }
+        let mut piv: Vec<usize> = (0..k).collect();
+        for c in 0..k {
+            let p = (c..k).fold(c, |p, i| if lu[i * k + c].abs() > lu[p * k + c].abs() { i } else { p });
+            if p != c {
+                for j in 0..k {
+                    lu.swap(c * k + j, p * k + j);
+                }
+                piv.swap(c, p);
+            }
+            let d = lu[c * k + c];
+            for i in c + 1..k {
+                let f = lu[i * k + c] / d;
+                lu[i * k + c] = f;
+                if f != 0.0 {
+                    for j in c + 1..k {
+                        lu[i * k + j] -= f * lu[c * k + j];
+                    }
+                }
+            }
+        }
+        Grip { t, s, lu, piv }
+    }
+
+    /// z = M⁻¹·r (nothing where dinv is: the held unknowns)
+    fn apply(&self, dinv: &[f64], r: &[f64], z: &mut [f64]) {
+        let k = self.piv.len();
+        for ((z, r), d) in z.iter_mut().zip(r).zip(dinv) {
+            *z = d * r;
+        }
+        let tz: Vec<f64> = (0..k)
+            .map(|a| {
+                let (to, wt) = self.t.row(a);
+                to.iter().zip(wt).map(|(&q, &x)| x * z[q as usize]).sum()
+            })
+            .collect();
+        let mut y: Vec<f64> = self.piv.iter().map(|&p| tz[p]).collect();
+        for i in 0..k {
+            let s: f64 = (0..i).map(|j| self.lu[i * k + j] * y[j]).sum();
+            y[i] -= s;
+        }
+        for i in (0..k).rev() {
+            let s: f64 = (i + 1..k).map(|j| self.lu[i * k + j] * y[j]).sum();
+            y[i] = (y[i] - s) / self.lu[i * k + i];
+        }
+        // the members' forces on their rows, S·y, back to the unknowns
+        for a in 0..k {
+            let f: f64 = (0..k).map(|b| self.s[a * k + b] * y[b]).sum();
+            let (to, wt) = self.t.row(a);
+            for (&q, &x) in to.iter().zip(wt) {
+                z[q as usize] -= dinv[q as usize] * x * f;
+            }
+        }
     }
 }
 
