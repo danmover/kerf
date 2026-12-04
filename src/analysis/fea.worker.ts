@@ -7,7 +7,8 @@ import { FeaError, runStructural, useTetMesh } from "./fe/structural";
 import { runConverged } from "./fe/convergence";
 import { coreLoader } from "./fe/coreWorker";
 import { useFeCore } from "./fe/solver";
-import type { FeaRequest, FeaResponse } from "./protocol";
+import { warmUp } from "./fe/warmUp";
+import type { FeaRequest, FeaResponse, FeaWarm } from "./protocol";
 
 const post = (msg: FeaResponse, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
 
@@ -16,8 +17,15 @@ const core = coreLoader();
 // a single solid part's strength study meshes the part's own shape in quadratic tetrahedra (fe/tetStructural.ts);
 // what that cannot do (a printed part, several parts, heat, vibration and so on) stays on the voxels
 useTetMesh(true);
+// two small studies first, when the page starts this worker ahead of the design's first study
+let warming: Promise<void> | undefined;
 
-self.onmessage = async (ev: MessageEvent<FeaRequest>) => {
+self.onmessage = async (ev: MessageEvent<FeaRequest | FeaWarm>) => {
+  if ("warm" in ev.data) {
+    warming ??= warmUp(core);
+    return;
+  }
+  await warming;
   const { id, input } = ev.data;
   let last = 0;
   useFeCore(await core());

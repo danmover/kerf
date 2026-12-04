@@ -36,7 +36,7 @@ import { fatigueText, fatigueVerdict } from "./fatigueSummary";
 import { accuracyText, bucklingText, bucklingVerdict, heatOnlySpec, temperatureText, temperatureVerdict } from "./thermalSummary";
 import { dynamicItems } from "./dynamics";
 import { topologyNext, topologyText } from "./topologySummary";
-import type { FeaRequest, FeaResponse } from "./protocol";
+import type { FeaRequest, FeaResponse, FeaWarm } from "./protocol";
 import { useAirflow } from "./aeroRuntime";
 import { airflowNamed, airKey, isAirLoad, resultId, withAirFields, type AirSource } from "./airLoads";
 
@@ -129,6 +129,16 @@ function patchRun(label: string, patch: Partial<StructuralRun>) {
   const r = aGet().runs.get(label);
   if (!r) return;
   aSet({ runs: new Map(aGet().runs).set(label, { ...r, ...patch }) });
+}
+
+/** How long after the app starts its analysis worker is started ahead of the design's first study and warmed by two
+ * small studies (fe/warmUp.ts): a session's first study otherwise runs part of its time on code not yet optimised. */
+const WARM_AFTER_MS = 2_000;
+
+/** Start the worker ahead of the design's first study and warm it, unless one has started already. */
+function startWarm() {
+  if (worker || typeof Worker !== "function") return;
+  ensureWorker().postMessage({ warm: true } satisfies FeaWarm);
 }
 
 /** Stop the worker and whatever it is running. */
@@ -864,6 +874,8 @@ export function startAnalysisRuntime() {
   if (started) return;
   started = true;
   registerReportPass("analyses", analysisItems, 20);
+  // once the app has settled after starting
+  setTimeout(() => (typeof requestIdleCallback === "function" ? requestIdleCallback(startWarm, { timeout: 5_000 }) : startWarm()), WARM_AFTER_MS);
   // an air load waits for its airflow run: one that finishes, fails or starts again schedules the strength runs again
   let airSeen = "";
   useAirflow.subscribe((st) => {

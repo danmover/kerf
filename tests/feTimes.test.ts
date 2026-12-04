@@ -3,6 +3,7 @@
 // two parts on the voxels at 150,000 and 350,000 elements. Each runs twice: the first time includes the compiling a
 // browser does on a first study. Off unless FE_TIMES is set, to a file the times are written to (or 1):
 //   FE_TIMES=fe-times.txt npx vitest run tests/feTimes.test.ts
+// FE_WARM=1 runs the two small studies the app's analysis worker runs after the app starts (fe/warmUp.ts) first.
 
 import { writeFileSync } from "node:fs";
 import { availableParallelism, cpus } from "node:os";
@@ -13,6 +14,7 @@ import { runStructural, useTetMesh, type StructuralInput } from "../src/analysis
 import type { TriMesh, V3 } from "../src/analysis/fe/voxel";
 import { mechMaterial } from "../src/analysis/materials";
 import { RESOLUTION_TARGET } from "../src/analysis/spec";
+import { warmUp } from "../src/analysis/fe/warmUp";
 import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
 
 const OUT = process.env.FE_TIMES;
@@ -84,11 +86,16 @@ afterAll(() => {
   return OUT ? stopHelpers() : undefined;
 });
 
-it.skipIf(!OUT)("times strength studies as the app runs them", { timeout: 1_800_000 }, () => {
+it.skipIf(!OUT)("times strength studies as the app runs them", { timeout: 1_800_000 }, async () => {
   const lines = [`${new Date().toISOString()}, ${THREADS} threads of ${availableParallelism()}, ${cpus()[0]?.model.trim()}, node ${process.version}`];
   const failed: string[] = [];
   const save = () => OUT !== "1" && writeFileSync(OUT!, lines.join("\n") + "\n");
   useTetMesh(true);
+  if (process.env.FE_WARM) {
+    const t0 = performance.now();
+    await warmUp(async () => threadedCore(THREADS));
+    lines.push(`warmed up first, as the app's analysis worker after the app starts: ${((performance.now() - t0) / 1000).toFixed(2)} s`);
+  }
   // FE_CASES=<words>: only the cases whose names have them
   for (const [name, make] of CASES.filter(([n]) => !process.env.FE_CASES || n.includes(process.env.FE_CASES)))
     for (const run of [1, 2]) {

@@ -8,6 +8,14 @@ export interface FeaRequest {
   input: StructuralInput;
 }
 
+/**
+ * Sent to a worker the page starts ahead of the design's first study: run two small studies first (fe/warmUp.ts), so
+ * that study runs on code the browser has already optimised. A study sent meanwhile waits for them.
+ */
+export interface FeaWarm {
+  warm: true;
+}
+
 export type FeaResponse =
   /** preview: a topology optimisation's shape so far */
   | { id: number; type: "progress"; stage: string; frac: number; iter?: number; residual?: number; preview?: TopologyPreview }
