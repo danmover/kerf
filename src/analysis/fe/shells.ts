@@ -12,7 +12,7 @@
 import { allowableStress, type MechMaterial } from "../materials";
 import { describeRegion, type RegionSpec } from "../spec";
 import { principal, vonMises } from "./element";
-import { SHELL_SECTION, type ShellCore, type WallSpot } from "./core";
+import { SHELL_SECTION, type ShellBars, type ShellCore, type WallSpot } from "./core";
 import { feCoreNow } from "./solver";
 import { BlockSystem, factorBlocks, nodeLinks, type BlockMatrix } from "./sparse";
 import { planeQ, shellFrame, shellLocalK, shellLocalKg, shellStrains, toLocal18, toWorld18, type ShellFrame, type ShellLocal } from "./shellElement";
@@ -257,7 +257,12 @@ export interface WallMix {
  */
 export type WallAsk =
   | { t: "probe"; pts: Float64Array; ways: Float64Array }
-  | { t: "areas"; loads: number[] }
+  | {
+      t: "areas";
+      loads: number[];
+      /** the walls: their triangles' size (mm, the mean edge), for the members they lie on (mixed.ts thinSteps) */
+      h?: number;
+    }
   | {
       t: "solve";
       sc: ShellCore;
@@ -274,13 +279,34 @@ export type WallAsk =
       links: number[];
       held: number[];
       supports: number[];
+      /** walls (for walls and frame members in one model, mixed.ts thinSteps): the triangles, their corners' normals, their sections and the joins as FeCore.shells took them */
+      made?: { tris: Uint32Array; dirs: Float64Array | null; secs: Float64Array; links: Uint32Array };
+      /** members (likewise): their bars as FeCore.shells takes them, and where a wall's fibre (a to b) lies on them within reach */
+      bars?: ShellBars;
+      follow?: (a: V3, b: V3, reach: number) => MemberTie[];
+      /** walls and members in one model: the nodes before this are the walls', the rest the members' */
+      wallNodes?: number;
     };
+/**
+ * Where a point of a wall's fibre touches a frame member (beams.ts, with walls): the element's nodes, the member's
+ * part, the point, and how it moves as one with the member's section there (3 rows of 12: the element's first node's
+ * six freedoms, then its second's).
+ */
+export interface MemberTie {
+  n0: number;
+  n1: number;
+  part: number;
+  at: V3;
+  C: Float64Array;
+}
 /**
  * The answers: where the points would rest (5 numbers a point, as JoinedTets.probe gives them; null: not known), with
  * the solid parts' element sizes (mm, in the probe's order of parts); each load's share on the walls; the walls'
- * movement (6 a node) and the part each node rests on (−1: none).
+ * movement (6 a node) and the part each node rests on (−1: none; a frame member's for a wall node on one), with
+ * (walls with members) the walls' solve with the members on them, held as they were (what a buckling check takes),
+ * and the forces the ties between walls and members carry at each node (6 a node).
  */
-export type WallAnswer = { seats: Float64Array | null; h?: number[] } | { shares: number[] } | { U: Float64Array; on: Int32Array };
+export type WallAnswer = { seats: Float64Array | null; h?: number[] } | { shares: number[] } | { U: Float64Array; on: Int32Array; solve?: (x: Float64Array) => void; forces?: Float64Array };
 
 function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: ShellCore | null }): StructuralResult {
   const r = shellSteps(inp, progress, kept, null).next();
@@ -539,6 +565,8 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     els: { e: number; n: V3 }[];
     /** an edge region's outline direction at each of its nodes, along the outline it covers */
     tau?: Map<number, V3>;
+    /** where on the wall a node's share of a load acts, from the node: the far face's point, an edge's middle */
+    lever?: Map<number, V3>;
   }
   const inZone = (z: Extract<RegionSpec, { t: "sphere" | "box" | "cyl" }>, p: V3, pad: number): boolean => {
     switch (z.t) {
@@ -583,6 +611,7 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
         const pts = e.n.map((v) => (s > 0 ? posOf(v) : sub(posOf(v), scale(e.nrm, e.t))));
         if (!pts.every((q) => dot(q, dir) >= maxProj - tol)) continue;
         for (const v of e.n) w.set(v, (w.get(v) ?? 0) + e.fr.area / 3);
+        if (s < 0) for (const v of e.n) (sel.lever ??= new Map()).set(v, sub(backOf(v), posOf(v)));
         sel.area += e.fr.area;
         sel.els.push({ e: ei, n: s > 0 ? e.nrm : scale(e.nrm, -1) });
       }
@@ -593,6 +622,7 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
           if (!pset.has(nodePart[v]) || !(rimLen[v] > 0)) continue;
           if (Math.max(dot(posOf(v), dir), dot(backOf(v), dir)) < maxProj - tol) continue;
           w.set(v, rimLen[v] * nT[v]);
+          (sel.lever ??= new Map()).set(v, scale(sub(backOf(v), posOf(v)), 0.5));
           sel.area += rimLen[v] * nT[v];
         }
         // the outline's direction within the region (at a corner, not the other outline leaving it)
@@ -754,6 +784,7 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     return len(cross(sub(q, p), sub(r, p))) / 2;
   };
   const fe = feCoreNow();
+  let made: { tris: Uint32Array; dirs: Float64Array; secs: Float64Array; links: Uint32Array } | null = null;
   if (fe) {
     // each triangle's section about its face, the wall behind it
     const secs = new Float64Array(SHELL_SECTION * ne);
@@ -777,7 +808,8 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       }
       secs[o + 27] = -e.t / 2;
     });
-    kept.core = fe.shells(Float64Array.from(nodeP), Uint32Array.from(els.flatMap((e) => e.n)), dirs, secs, Uint32Array.from(ties.flatMap((t) => [t.a, t.b])));
+    made = { tris: Uint32Array.from(els.flatMap((e) => e.n)), dirs, secs, links: Uint32Array.from(ties.flatMap((t) => [t.a, t.b])) };
+    kept.core = fe.shells(Float64Array.from(nodeP), made.tris, made.dirs, made.secs, made.links);
   }
   const sc = kept.core;
   if (!sc)
@@ -806,7 +838,14 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     const tw = weights.reduce((a, b) => a + b, 0);
     if (!(tw > 0)) return;
     sel.nodes.forEach((n, i) => {
-      for (let k = 0; k < 3; k++) F[6 * n + k] += (f[k] * weights[i]) / tw;
+      const fn = scale(f, weights[i] / tw);
+      for (let k = 0; k < 3; k++) F[6 * n + k] += fn[k];
+      // (acting on the far face or the edge's middle: the turn of it about the node too)
+      const l = sel.lever?.get(n);
+      if (l) {
+        const m = cross(l, fn);
+        for (let k = 0; k < 3; k++) F[6 * n + 3 + k] += m[k];
+      }
     });
   };
   /** a moment M on the region as forces round its centre: no net force, and exactly M */
@@ -847,7 +886,7 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
   const loadSel = mix ? inp.loads.map((ld) => (ld.t === "air" ? null : select(ld.region))) : null;
   let shares: number[] | null = null;
   if (loadSel) {
-    const got = yield { t: "areas", loads: loadSel.map((sl) => sl?.area ?? 0) };
+    const got = yield { t: "areas", loads: loadSel.map((sl) => sl?.area ?? 0), h: hMean };
     if (!("shares" in got)) throw new Error("the mixed study answered the walls' areas with something else");
     shares = got.shares;
   }
@@ -1205,8 +1244,9 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
   };
   let solve: (x: Float64Array) => void;
   let U: Float64Array;
-  /** mixed: the solid part each node rests on (its place in the input; −1: none) */
+  /** mixed: the solid part each node rests on (its place in the input; −1: none), and the forces ties to members carry at the nodes */
   let on: Int32Array | null = null;
+  let tieForces: Float64Array | null = null;
   if (mix) {
     // solved with the solids: the walls' own loads (the pull of their held freedoms the core takes itself), and where
     // each node may rest on them; back come the walls' movement and where they rest
@@ -1232,12 +1272,14 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
       links,
       held: [...heldParts],
       supports: supportSel.map((sel) => sel.nodes.length),
+      ...(made ? { made } : {}),
     };
     if (!("U" in got)) throw new Error("the mixed study answered the walls' solve with something else");
     U = got.U;
     on = got.on;
-    // (the walls back, held where they rest on the solids: what a buckling check solves)
-    solve = (x) => sc.solve(x);
+    tieForces = got.forces ?? null;
+    // (the walls back, held where they rest on the solids, or with the members on them: what a buckling check solves)
+    solve = got.solve ?? ((x) => sc.solve(x));
   } else {
     let freeDof = -1;
     if (sc) {
@@ -1290,13 +1332,14 @@ export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { co
     if (strainsAll) out.set(strainsAll.subarray(24 * ei + 6 * k, 24 * ei + 6 * k + 6));
     else shellStrains(els[ei].loc, k < 3 ? CORNER_L[k] : [1 / 3, 1 / 3, 1 / 3], ql[ei], out);
   };
-  // the joins pull the parts together like any spring inside the model
+  // the joins pull the parts together like any spring inside the model (and the ties to members, theirs)
   for (const t of ties)
     for (let k = 0; k < 3; k++) {
       const f = kTie * (U[6 * t.a + k] - U[6 * t.b + k]);
       Fint[6 * t.a + k] += f;
       Fint[6 * t.b + k] -= f;
     }
+  if (tieForces) for (let g = 0; g < 6 * nn; g++) Fint[g] += tieForces[g];
   const Fspring = new Float64Array(6 * nn);
   for (const s of springs)
     for (let i = 0; i < 3; i++) {

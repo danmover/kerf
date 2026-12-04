@@ -492,7 +492,7 @@ export type SolidAsk =
  * The answers: each load's share on the solids; the points where the walls or frame members rest on them (3 numbers a
  * point; for members, their sections' outlines where they rest); nothing.
  */
-export type SolidAnswer = { shares: number[] } | { rests: Float64Array; by?: "walls" | "members" } | null;
+export type SolidAnswer = { shares: number[] } | { rests: Float64Array; by?: "walls" | "members" | "both" } | null;
 
 /**
  * The study of the solid parts (runJoined). With `mix`, only the parts it marks, as one side of a study with walls: it
@@ -765,7 +765,7 @@ function* solveJoined(
   progress("Setting up the solve", 0.1);
   // mixed: the walls joined to the solids before they are held
   let rests: Float64Array | null = null;
-  let restBy: "walls" | "members" = "walls";
+  let restBy: "walls" | "members" | "both" = "walls";
   if (mix) {
     const heldParts = new Set<number>();
     for (const sel of supportSel) for (const n of sel.held.keys()) heldParts.add(ks[pieceOf(n).k]);
@@ -972,7 +972,9 @@ function* solveJoined(
     warnings.push(
       restBy === "members"
         ? `The lowest safety factor in ${pieceOf(spot).part.name} is next to where a frame member rests on it: the member's section is joined to it as a piece that moves as one, so the stresses right there are rough.`
-        : `The lowest safety factor in ${pieceOf(spot).part.name} is next to where a wall rests on it: the wall's edge is joined to it as a strip that moves as one, so the stresses right there are rough.`,
+        : restBy === "both"
+          ? `The lowest safety factor in ${pieceOf(spot).part.name} is next to where a wall or a frame member rests on it: each is joined to it as a piece that moves as one, so the stresses right there are rough.`
+          : `The lowest safety factor in ${pieceOf(spot).part.name} is next to where a wall rests on it: the wall's edge is joined to it as a strip that moves as one, so the stresses right there are rough.`,
     );
   const missed = pieces.reduce((s, p) => s + p.m.info.missedCorners, 0);
   if (missed > 0) warnings.push(`${missed} of the parts' corners could not be kept sharp in the mesh without flattening an element; stresses right at them are rough.`);

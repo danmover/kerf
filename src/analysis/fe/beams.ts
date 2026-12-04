@@ -16,8 +16,9 @@ import type { BeamSection } from "../../lang/frames";
 import { allowableStress, type MechMaterial } from "../materials";
 import { describeRegion, type RegionSpec } from "../spec";
 import type { ShellCore, WallSpot } from "./core";
-import type { WallAnswer, WallAsk } from "./shells";
+import type { MemberTie, WallAnswer, WallAsk } from "./shells";
 import { feCoreNow } from "./solver";
+import { TriBVH } from "./shellMesh";
 import { FeaError, type BucklingResult, type PartField, type Progress, type SafetyAt, type StructuralInput, type StructuralResult } from "./structural";
 import type { V3 } from "./voxel";
 
@@ -814,11 +815,174 @@ function* runsInSolids(mems: Mem[], near: (m: Mem, s: number) => boolean): Gener
   return { runs, inserted, hOf };
 }
 
+// ---------------------------------------------------------------- with walls
+
+/**
+ * Where a wall lies along each member: the stretches (mm from a, within its material) where its section's outline comes
+ * within a twentieth of its size of a wall part's surface.
+ */
+function wallRuns(mems: Mem[], walls: { positions: ArrayLike<number>; indices: ArrayLike<number> }[]): [number, number][][] {
+  const trees = walls.map((w) => {
+    const lo: V3 = [Infinity, Infinity, Infinity],
+      hi: V3 = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < w.positions.length; i += 3)
+      for (let a = 0; a < 3; a++) {
+        lo[a] = Math.min(lo[a], w.positions[i + a]);
+        hi[a] = Math.max(hi[a], w.positions[i + a]);
+      }
+    return { bvh: new TriBVH(w.positions, w.indices), lo, hi };
+  });
+  return mems.map((m) => {
+    const foot = footprintOf(m.sec);
+    const reach = 0.05 * m.size + 0.05;
+    const step = Math.min(5, Math.max(0.5, m.size / 4));
+    const n = Math.max(2, Math.ceil((m.s1 - m.s0) / step) + 1);
+    const out: [number, number][] = [];
+    let start = -1,
+      prev = m.s0;
+    for (let i = 0; i < n; i++) {
+      const s = m.s0 + ((m.s1 - m.s0) * i) / (n - 1);
+      const c = add(m.a, scale(m.d, s));
+      const touch = trees.some(
+        (t) =>
+          [0, 1, 2].every((a) => c[a] >= t.lo[a] - m.size - reach && c[a] <= t.hi[a] + m.size + reach) &&
+          foot.some(([pu, pv]) => t.bvh.nearest(add(c, add(scale(m.u, pu), scale(m.v, pv))), undefined, reach) !== null),
+      );
+      if (touch && start < 0) start = s;
+      if (!touch && start >= 0) {
+        out.push([start, prev]);
+        start = -1;
+      }
+      prev = s;
+    }
+    if (start >= 0) out.push([start, prev]);
+    return out;
+  });
+}
+
+/** How far (u, v) across a member lies outside its section's outline (0 inside it, a tube's or box's bore counted in). */
+function sectionGap(s: BeamSection, pu: number, pv: number): number {
+  if (s.round) return Math.max(0, Math.hypot(pu, pv) - s.w / 2);
+  const P = outline(s);
+  let inside = false,
+    best = Infinity;
+  for (let i = 0, j = P.length - 1; i < P.length; j = i++) {
+    const [xi, yi] = P[i],
+      [xj, yj] = P[j];
+    if (yi > pv !== yj > pv && pu < ((xj - xi) * (pv - yi)) / (yj - yi) + xi) inside = !inside;
+    const ex = xi - xj,
+      ey = yi - yj;
+    const l2 = ex * ex + ey * ey;
+    const t = l2 > 0 ? Math.max(0, Math.min(1, ((pu - xj) * ex + (pv - yj) * ey) / l2)) : 0;
+    best = Math.min(best, Math.hypot(pu - xj - t * ex, pv - yj - t * ey));
+  }
+  return inside ? 0 : best;
+}
+
+/** How far (u, v) across a member lies from its material: outside its outline, or in a tube's or box's bore. */
+function materialGap(s: BeamSection, pu: number, pv: number): number {
+  const t = s.t ?? 0;
+  if (s.kind === "tube" && t > 0 && t < s.w / 2) return Math.max(0, Math.hypot(pu, pv) - s.w / 2, s.w / 2 - t - Math.hypot(pu, pv));
+  if (s.kind === "box" && t > 0 && 2 * t < Math.min(s.w, s.h)) {
+    const iu = s.w / 2 - t - Math.abs(pu),
+      iv = s.h / 2 - t - Math.abs(pv);
+    if (iu > 0 && iv > 0) return Math.min(iu, iv);
+  }
+  return sectionGap(s, pu, pv);
+}
+
+type M3 = number[];
+const m3 = (f: (i: number, j: number) => number): M3 => Array.from({ length: 9 }, (_, k) => f(Math.floor(k / 3), k % 3));
+const mmul = (A: M3, B: M3): M3 => m3((i, j) => A[3 * i] * B[j] + A[3 * i + 1] * B[3 + j] + A[3 * i + 2] * B[6 + j]);
+const mlin = (...terms: [number, M3][]): M3 => m3((i, j) => terms.reduce((s, [c, A]) => s + c * A[3 * i + j], 0));
+const skew = (v: V3): M3 => [0, -v[2], v[1], v[2], 0, -v[0], -v[1], v[0], 0];
+const outerM = (a: V3, b: V3): M3 => m3((i, j) => a[i] * b[j]);
+
+/**
+ * How a point x held as one with member m's section at ξ along element e moves, by the element's 12 freedoms (its
+ * first node's six, then its second's): 3 rows of 12. Along the element: stretch and twist straight, the bending shape
+ * the element's own stiffness has (cubic, with its shear: a short stocky element bends by shear as much as by
+ * bending), the section turning with it (by its own turn, not its axis's slope, so the member still shears under what
+ * is fixed to it); the rigid links at its ends. A rigid movement of the element moves the point as one with it,
+ * exactly.
+ */
+function tieRows(m: Mem, e: Elem, xi: number, x: V3): Float64Array {
+  const L = e.L,
+    d = e.ex;
+  const As = Math.max(1e-9, m.sec.kappa * m.sec.A);
+  const Pd = outerM(d, d),
+    D = skew(d);
+  const x2 = xi * xi,
+    x3 = x2 * xi;
+  // each bending plane: its way across, and how far shear bends it against bending (as localK has it)
+  let Tu0 = mlin([1 - xi, Pd]),
+    Tu1 = mlin([xi, Pd]),
+    Tt0: M3 = m3(() => 0),
+    Tt1: M3 = m3(() => 0),
+    Su0: M3 = m3(() => 0),
+    Su1: M3 = m3(() => 0),
+    St0: M3 = m3(() => 0),
+    St1: M3 = m3(() => 0);
+  for (const [w, I] of [
+    [e.ey, m.Iz],
+    [e.ez, m.Iy],
+  ] as [V3, number][]) {
+    const ph = (12 * m.E * I) / (m.G * As * L * L);
+    const mu = 1 / (1 + ph);
+    const P = outerM(w, w),
+      PD = mmul(P, D);
+    // across: the move along w; slope: how the section turns there (θ × d along w)
+    const N1 = mu * (1 - 3 * x2 + 2 * x3 + ph * (1 - xi)),
+      N2 = mu * (xi - 2 * x2 + x3 + (ph / 2) * (xi - x2)),
+      N3 = mu * (3 * x2 - 2 * x3 + ph * xi),
+      N4 = mu * (-x2 + x3 - (ph / 2) * (xi - x2));
+    const M1 = 6 * mu * (x2 - xi),
+      M2 = mu * (1 - 4 * xi + 3 * x2 + ph * (1 - xi)),
+      M3_ = 6 * mu * (xi - x2),
+      M4 = mu * (3 * x2 - 2 * xi + ph * xi);
+    Tu0 = mlin([1, Tu0], [N1, P]);
+    Tu1 = mlin([1, Tu1], [N3, P]);
+    Tt0 = mlin([1, Tt0], [-L * N2, PD]);
+    Tt1 = mlin([1, Tt1], [-L * N4, PD]);
+    Su0 = mlin([1, Su0], [M1 / L, P]);
+    Su1 = mlin([1, Su1], [M3_ / L, P]);
+    St0 = mlin([1, St0], [-M2, PD]);
+    St1 = mlin([1, St1], [-M4, PD]);
+  }
+  // the section's turn: its slope's (θ = d × slope across it) and its twist along it
+  const Ru0 = mmul(D, Su0),
+    Ru1 = mmul(D, Su1);
+  const Rt0 = mlin([1, mmul(D, St0)], [1 - xi, Pd]),
+    Rt1 = mlin([1, mmul(D, St1)], [xi, Pd]);
+  // the point's move: the axis's there, and the section's turn about it
+  const Rx = skew(sub(x, add(e.p0, scale(sub(e.p1, e.p0), xi))));
+  const Xu0 = mlin([1, Tu0], [-1, mmul(Rx, Ru0)]),
+    Xu1 = mlin([1, Tu1], [-1, mmul(Rx, Ru1)]);
+  let Xt0 = mlin([1, Tt0], [-1, mmul(Rx, Rt0)]),
+    Xt1 = mlin([1, Tt1], [-1, mmul(Rx, Rt1)]);
+  // the element's ends from its nodes, along their rigid links: an end o from its node moves by u + θ × o
+  if (e.o0) Xt0 = mlin([1, Xt0], [-1, mmul(Xu0, skew(e.o0))]);
+  if (e.o1) Xt1 = mlin([1, Xt1], [-1, mmul(Xu1, skew(e.o1))]);
+  const C = new Float64Array(36);
+  const put = (col0: number, A: M3) => {
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) C[12 * i + col0 + j] = A[3 * i + j];
+  };
+  put(0, Xu0);
+  put(3, Xt0);
+  put(6, Xu1);
+  put(9, Xt1);
+  return C;
+}
+
 // ---------------------------------------------------------------- the solve
 
 /** A study's frame members solved with its solid parts (mixed.ts): which of the parts are members (the rest are solids). */
 export interface MemberMix {
   mine: boolean[];
+  /** which are solid parts (the rest are walls, solved with the members: mixed.ts thinSteps); unset, all but the members */
+  solid?: boolean[];
+  /** with walls: their triangles' size (mm), for the stations along where a wall lies on a member */
+  wallH?: number;
 }
 
 /** Analyse a frame whose parts are all beams (FeaPart.beam). */
@@ -903,7 +1067,7 @@ export function* beamSteps(inp: StructuralInput, progress: Progress, kept: { cor
   if (mix) {
     const boxes: [V3, V3][] = [];
     inp.parts.forEach((p, k) => {
-      if (mix.mine[k]) return;
+      if (!(mix.solid ? mix.solid[k] : !mix.mine[k])) return;
       const P = p.mesh.positions;
       const lo: V3 = [Infinity, Infinity, Infinity],
         hi: V3 = [-Infinity, -Infinity, -Infinity];
@@ -921,6 +1085,9 @@ export function* beamSteps(inp: StructuralInput, progress: Progress, kept: { cor
     };
     ({ runs, inserted, hOf } = yield* runsInSolids(mems, near));
   }
+  // with walls: where one lies along a member (stations along it as along a solid's side, the walls' triangles apart
+  // at its ends)
+  const wRuns = mix?.solid && mix.wallH ? wallRuns(mems, inp.parts.filter((_, k) => !mix.solid![k] && !mix.mine[k]).map((p) => p.mesh)) : mems.map(() => []);
 
   // ---- joints: ends that lie on another member's line, at its end or part way along ----
   interface Pt {
@@ -974,8 +1141,8 @@ export function* beamSteps(inp: StructuralInput, progress: Progress, kept: { cor
   runs.forEach((list, mi) => {
     const m = mems[mi];
     const eps = Math.max(0.01, 1e-4 * m.L);
-    for (const [ra, rb] of list) {
-      for (const sj of graded(ra, rb, Math.min(hOf[mi], m.size / 2), m.size / 2)) {
+    for (const [ra, rb, h] of [...list.map(([a, b]) => [a, b, hOf[mi]]), ...wRuns[mi].map(([a, b]) => [a, b, mix?.wallH ?? Infinity])]) {
+      for (const sj of graded(ra, rb, Math.min(h, m.size / 2), m.size / 2)) {
         if (sj <= Math.max(0, m.s0) + eps || sj >= Math.min(m.L, m.s1) - eps) continue;
         pts.push({ m: mi, s: sj, p: add(m.a, scale(m.d, sj)), tee: false });
         parent.push(pts.length - 1);
@@ -1418,8 +1585,9 @@ export function* beamSteps(inp: StructuralInput, progress: Progress, kept: { cor
   let KA: Skyline | null = null;
   let tSetup = 0,
     tSolve = 0;
-  /** mixed: the solid part each node rests on (its place in the input; −1: none) */
+  /** mixed: the solid part each node rests on (its place in the input; −1: none), and the forces the ties to walls carry at the nodes */
   let on: Int32Array | null = null;
+  let tieForces: Float64Array | null = null;
   const notHeld = (g: number) => {
     const n = Math.floor(g / 6),
       k = g % 6;
@@ -1546,7 +1714,8 @@ export function* beamSteps(inp: StructuralInput, progress: Progress, kept: { cor
     kWorld.forEach((kw, ei) => kb.set(kw, 144 * ei));
     const pos = new Float64Array(3 * nn);
     nodePos.forEach((p, n) => pos.set(p, 3 * n));
-    kept.core = fe.shells(pos, new Uint32Array(0), null, new Float64Array(0), new Uint32Array(0), { nodes: Uint32Array.from(els.flatMap((e) => [e.n0, e.n1])), k: kb });
+    const bars = { nodes: Uint32Array.from(els.flatMap((e) => [e.n0, e.n1])), k: kb };
+    kept.core = fe.shells(pos, new Uint32Array(0), null, new Float64Array(0), new Uint32Array(0), bars);
     const sc = kept.core;
     if (!sc) throw new Error("the finite element core cannot model frame members");
     // where each node may rest on the solids: its members' sides from it to their elements' middles where they run in
@@ -1599,6 +1768,50 @@ export function* beamSteps(inp: StructuralInput, progress: Progress, kept: { cor
     for (let n = 0; n < nn; n++) if (supOfNode[n] >= 0) for (const mi of memOfNode[n]) heldParts.add(mems[mi].part);
     const f = new Float64Array(6 * nn);
     for (let g = 0; g < 6 * nn; g++) if (!isFixed[g]) f[g] = rhs[g];
+    // (with walls) where a wall's fibre through it (a to b) comes within reach of a member's material (its section's
+    // outline along it), and how the wall's node there moves and turns with the member's section
+    const sAlong = els.map((e) => [dot(sub(e.p0, mems[e.m].a), mems[e.m].d), dot(sub(e.p1, mems[e.m].a), mems[e.m].d)]);
+    const boxOf = mems.map((m) => {
+      if (!m.els.length) return null;
+      const lo: V3 = [Infinity, Infinity, Infinity],
+        hi: V3 = [-Infinity, -Infinity, -Infinity];
+      for (const ei of m.els)
+        for (const p of [els[ei].p0, els[ei].p1])
+          for (let k = 0; k < 3; k++) {
+            lo[k] = Math.min(lo[k], p[k] - m.size);
+            hi[k] = Math.max(hi[k], p[k] + m.size);
+          }
+      return [lo, hi] as [V3, V3];
+    });
+    // a wall's fibre is fixed to a member where it touches it: the face lying on it (one end of the fibre), or the
+    // whole fibre where the wall's edge or a hole's side meets it (both ends, so the wall turns with it there too)
+    const follow = (a: V3, b: V3, reach: number): MemberTie[] => {
+      const out: MemberTie[] = [];
+      for (let mi = 0; mi < nm; mi++) {
+        const m = mems[mi],
+          box = boxOf[mi];
+        if (!box || [0, 1, 2].some((k) => Math.max(a[k], b[k]) + reach < box[0][k] || Math.min(a[k], b[k]) - reach > box[1][k])) continue;
+        const along = (q: V3) => dot(sub(q, m.a), m.d);
+        const gap = (q: V3) => {
+          const r = sub(q, m.a),
+            s = dot(r, m.d);
+          return Math.hypot(materialGap(m.sec, dot(r, m.u), dot(r, m.v)), s < m.s0 ? m.s0 - s : s > m.s1 ? s - m.s1 : 0);
+        };
+        let on = [a, b].filter((q) => gap(q) <= reach);
+        if (!on.length) on = [scale(add(a, b), 0.5)].filter((q) => gap(q) <= reach);
+        for (const q of on) {
+          // the element there, its elements in turn along it
+          const at = along(q);
+          let k = 0;
+          while (k < m.els.length - 1 && sAlong[m.els[k]][1] < at) k++;
+          const e = els[m.els[k]];
+          const [s0, s1] = sAlong[m.els[k]];
+          const xi = s1 > s0 ? Math.max(0, Math.min(1, (at - s0) / (s1 - s0))) : 0;
+          out.push({ n0: e.n0, n1: e.n1, part: m.part, at: q, C: tieRows(m, e, xi, q) });
+        }
+      }
+      return out;
+    };
     tSetup = now();
     progress("Beams: solving with the solid parts", 0.3);
     const got = yield {
@@ -1616,10 +1829,13 @@ export function* beamSteps(inp: StructuralInput, progress: Progress, kept: { cor
       links,
       held: [...heldParts],
       supports: supportSel.map((sel) => sel.nodes.length),
+      bars,
+      follow,
     };
     if (!("U" in got)) throw new Error("the mixed study answered the members' solve with something else");
     U = Float64Array.from(got.U);
     on = got.on;
+    tieForces = got.forces ?? null;
     for (let g = 0; g < 6 * nn; g++) if (isFixed[g]) U[g] = fixedVal[g];
     tSolve = now();
   }
@@ -1660,6 +1876,8 @@ export function* beamSteps(inp: StructuralInput, progress: Progress, kept: { cor
     res0.push(r0);
     res1.push(r1);
   }
+  // (the ties to walls carry their share at the nodes)
+  if (tieForces) for (let g = 0; g < 6 * nn; g++) Fint[g] += tieForces[g];
   // springs push back on the frame too
   const Fspring = new Float64Array(6 * nn);
   for (const s of springs)

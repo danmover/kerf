@@ -433,9 +433,9 @@ export function structuralInput(
   };
   const wallOf = (p: EvalPart): ShellPart | undefined => shellOf(p) ?? thinOf(p);
   const shellsAuto = pick && parts.some((p) => wallOf(p));
-  // left to pick, a frame's members with other parts: the members as beams and the other parts as solids, in one
-  // model (not yet with walls as well: then the members are solids with the other parts)
-  const membersAuto = pick && someBeam && !shellsAuto;
+  // left to pick, a frame's members with other parts: the members as beams, walls as shells and the other parts as
+  // solids, in one model (with walls, not for buckling: the members' own buckling is solved alone or all as solids)
+  const membersAuto = pick && someBeam && !(shellsAuto && spec.buckling);
   const shells = spec.elements === "shells" || shellsAuto;
   // a layup's own plies (layup:): the stacks for it, laid from the outside in, then the zones' plies inside them
   const plied = new Map<string, ShellPlies>();

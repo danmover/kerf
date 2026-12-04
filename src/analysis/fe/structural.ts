@@ -29,7 +29,7 @@ import { corotate, elementFrame, internalForce, largeEffect, maxTurn, solveLarge
 import { runBeams, type BeamMember, type BeamResult } from "./beams";
 import type { PlyFailure } from "./laminate";
 import { runShells, ShellFallback, type ShellPart, type ShellResult } from "./shells";
-import { mixedWhy, runMixed } from "./mixed";
+import { mixedWhy, runMixed, runThin } from "./mixed";
 import { FINISHES, criticalStress, cyclesAt, damageOf, damageShares, peakScale, snCurve, strengthAt as snStrengthAt, type FatigueInput, type Finish, type LoadCycle, type MeanStress, type SnCurve } from "./fatigue";
 import { shakeResponse, type ShakeAnswer } from "./vibration";
 
@@ -817,22 +817,24 @@ const asSolid = (inp: StructuralInput, name: string): StructuralInput => ({ ...i
 const thin = (p: FeaPart) => !!p.shell || !!p.beam;
 
 /**
- * Walls or frame members with solid parts (the parts with `shell` or `beam`, and those without): in one model where
- * the solids can be solved in tetrahedra here (mixed.ts), a wall that cannot be modelled as one moved to the solids
- * (`fell`: why, for each so far); else all as solids, saying why (or, where shells or beams were asked for, an error).
+ * Walls or frame members with solid parts (the parts with `shell` or `beam`, and those without), or walls and frame
+ * members together: in one model where the solids can be solved in tetrahedra here (mixed.ts; walls and members alone
+ * need the core only), a wall that cannot be modelled as one moved to the solids (`fell`: why, for each so far); else
+ * all as solids, saying why (or, where shells or beams were asked for, an error).
  */
 function mixedStudy(inp: StructuralInput, progress: Progress, fell: string[]): StructuralResult {
   let cur = inp;
   let why = "";
   while (cur.parts.some(thin)) {
-    const cannot = tetCannot({ ...cur, elements: undefined, elementsAuto: undefined, parts: cur.parts.filter((p) => !thin(p)) });
-    const core = tetMesh && !cannot ? feCoreNow() : null;
+    const alone = cur.parts.every(thin);
+    const cannot = alone ? null : tetCannot({ ...cur, elements: undefined, elementsAuto: undefined, parts: cur.parts.filter((p) => !thin(p)) });
+    const core = (alone || tetMesh) && !cannot ? feCoreNow() : null;
     if (!core) {
-      why = cannot ? `${cannot} needs the parts solved alike` : !tetMesh ? "solid parts are solved in tetrahedra only in the analysis workers" : "the finite element core is not running here";
+      why = cannot ? `${cannot} needs the parts solved alike` : !alone && !tetMesh ? "solid parts are solved in tetrahedra only in the analysis workers" : "the finite element core is not running here";
       break;
     }
     try {
-      const r = runMixed(cur, core, progress);
+      const r = alone ? runThin(cur, core, progress) : runMixed(cur, core, progress);
       if (r) return fell.length ? { ...r, warnings: [...fell.map((m) => `${m}, so it was solved as a solid with the other solid parts.`), ...r.warnings] } : r;
       why = mixedWhy;
       break;

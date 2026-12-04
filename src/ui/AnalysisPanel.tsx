@@ -1737,15 +1737,21 @@ function NotesBox({ spec, r }: { spec: StructuralSpec; r: StructuralResult }) {
       <div className="an-note">
         <Icon.Info size={13} style={{ color: "var(--text-3)" }} />
         <span className="dim">
-          {r.beams ? (
+          {r.beams || r.shells ? (
             <>
-              Linear elastic beams through the members&apos; centre lines: small deflections, {r.beams.notes.slice(1).join("; ") || "joints rigid as welds are"}. Beams follow bending, stretching and twisting exactly, but not what happens inside a joint, at holes or welds, or thin walls crumpling locally; check a joint that matters with elements: &quot;solid&quot;.
-              {r.buckling ? " Buckling assumes straight members, so real ones buckle somewhat sooner." : ""}
-            </>
-          ) : r.shells ? (
-            <>
-              Linear elastic shells on the walls&apos; surfaces: small deflections, {r.shells.notes.filter((n) => !r.shells!.parts.some((p) => n.startsWith(`${p.part} as `))).join("; ") || "each wall as thick as it measures"}. Shells follow a thin wall&apos;s bending, stretching and rippling, but not what happens through its thickness at a hole, a bonded joint or a thick lug; check a part like that with elements: &quot;solid&quot;.
-              {r.buckling ? " Buckling assumes a perfect shape, so real walls buckle somewhat sooner." : ""}
+              {r.beams ? (
+                <>
+                  Linear elastic beams through the members&apos; centre lines: small deflections, {r.beams.notes.slice(1).join("; ") || "joints rigid as welds are"}. Beams follow bending, stretching and twisting exactly, but not what happens inside a joint, at holes or welds, or thin walls crumpling locally; check a joint that matters with elements: &quot;solid&quot;.
+                  {r.buckling ? " Buckling assumes straight members, so real ones buckle somewhat sooner." : ""}
+                </>
+              ) : null}
+              {r.beams && r.shells ? " " : null}
+              {r.shells ? (
+                <>
+                  Linear elastic shells on the walls&apos; surfaces: small deflections, {r.shells.notes.filter((n) => !r.shells!.parts.some((p) => n.startsWith(`${p.part} as `))).join("; ") || "each wall as thick as it measures"}. Shells follow a thin wall&apos;s bending, stretching and rippling, but not what happens through its thickness at a hole, a bonded joint or a thick lug; check a part like that with elements: &quot;solid&quot;.
+                  {r.buckling && !r.beams ? " Buckling assumes a perfect shape, so real walls buckle somewhat sooner." : ""}
+                </>
+              ) : null}
             </>
           ) : r.heatOnly ? (
             `Temperatures on a ${h} mm voxel grid. ${heat}`

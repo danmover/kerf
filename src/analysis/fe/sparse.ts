@@ -3,8 +3,8 @@
 // thousand nodes with six freedoms each factors in about a second, where a banded solver needs minutes and
 // gigabytes, and an iterative one crawls on the stiff-in-plane, soft-in-bending equations of a thin wall.
 //
-// The order splits the nodes in halves by planes across their longest extent and numbers each half before
-// the nodes that separate them, so eliminating one half never fills in the other. The symbolic pass finds
+// The order splits the nodes in halves by planes across the axis that parts them with the fewest nodes between
+// and numbers each half before the nodes that separate them, so eliminating one half never fills in the other. The symbolic pass finds
 // every block the factor will hold (the elimination tree's column structures); the numeric pass then works
 // column by column, subtracting the earlier columns that reach it, each update a dense block product.
 
@@ -15,36 +15,12 @@ export function dissect(pos: ArrayLike<number>, n: number, ptr: Int32Array, idx:
   const out: number[] = [];
   const mark = new Int32Array(n).fill(-1);
   let stamp = 0;
-  const rec = (nodes: number[]) => {
-    if (nodes.length <= LEAF) {
-      for (const v of nodes) out.push(v);
-      return;
-    }
-    let lo0 = Infinity,
-      lo1 = Infinity,
-      lo2 = Infinity,
-      hi0 = -Infinity,
-      hi1 = -Infinity,
-      hi2 = -Infinity;
-    for (const v of nodes) {
-      const x = pos[3 * v],
-        y = pos[3 * v + 1],
-        z = pos[3 * v + 2];
-      if (x < lo0) lo0 = x;
-      if (x > hi0) hi0 = x;
-      if (y < lo1) lo1 = y;
-      if (y > hi1) hi1 = y;
-      if (z < lo2) lo2 = z;
-      if (z > hi2) hi2 = z;
-    }
-    const ext = [hi0 - lo0, hi1 - lo1, hi2 - lo2];
-    const ax = ext[0] >= ext[1] && ext[0] >= ext[2] ? 0 : ext[1] >= ext[2] ? 1 : 2;
-    const sorted = nodes.slice().sort((a, b) => pos[3 * a + ax] - pos[3 * b + ax]);
-    const half = sorted.length >> 1;
+  // splits nodes in order along an axis before the s-th: marks the halves, and gives the nodes of one half that touch
+  // the other (from the half with fewer of them: they separate the halves) and the sizes of the halves without them
+  const cut = (sorted: number[], s: number): { sep: number[]; a: number; b: number } => {
     const left = stamp++,
       right = stamp++;
-    for (let i = 0; i < sorted.length; i++) mark[sorted[i]] = i < half ? left : right;
-    // the nodes of one half that touch the other separate them: take the side with fewer such nodes
+    for (let i = 0; i < sorted.length; i++) mark[sorted[i]] = i < s ? left : right;
     const sepL: number[] = [],
       sepR: number[] = [];
     for (const v of sorted) {
@@ -56,8 +32,50 @@ export function dissect(pos: ArrayLike<number>, n: number, ptr: Int32Array, idx:
           break;
         }
     }
-    const sepIsLeft = sepL.length <= sepR.length;
-    const sep = sepIsLeft ? sepL : sepR;
+    return sepL.length <= sepR.length ? { sep: sepL, a: s - sepL.length, b: sorted.length - s } : { sep: sepR, a: s, b: sorted.length - s - sepR.length };
+  };
+  const rec = (nodes: number[]) => {
+    if (nodes.length <= LEAF) {
+      for (const v of nodes) out.push(v);
+      return;
+    }
+    const lo = [Infinity, Infinity, Infinity],
+      hi = [-Infinity, -Infinity, -Infinity];
+    for (const v of nodes)
+      for (let c = 0; c < 3; c++) {
+        const x = pos[3 * v + c];
+        if (x < lo[c]) lo[c] = x;
+        if (x > hi[c]) hi[c] = x;
+      }
+    const ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    const tol = 1e-9 * Math.max(ext[0], ext[1], ext[2]);
+    // a plane across each axis the nodes spread along, at the change of coordinate nearest their middle (never through
+    // nodes in one plane, as a flat wall's are across its thickness): keep the cut whose separator is smallest for the
+    // nodes it parts, so a wall with a member standing out of it is not cut along the member
+    const m = nodes.length,
+      half = m >> 1;
+    let best: { score: number; sorted: number[]; s: number } | null = null;
+    for (const ax of [0, 1, 2].sort((a, b) => ext[b] - ext[a])) {
+      if (!(ext[ax] > tol)) continue;
+      const sorted = nodes.slice().sort((a, b) => pos[3 * a + ax] - pos[3 * b + ax]);
+      const steps = (i: number) => i >= 1 && i < m && pos[3 * sorted[i] + ax] - pos[3 * sorted[i - 1] + ax] > tol;
+      let s = -1;
+      for (let d = 0; d < m && s < 0; d++) s = d <= half && steps(half - d) ? half - d : steps(half + d) ? half + d : -1;
+      if (s < 0) continue;
+      const c = cut(sorted, s);
+      if (!Math.min(c.a, c.b)) continue;
+      const score = c.sep.length / Math.min(c.a, c.b);
+      if (!best || score < best.score) best = { score, sorted, s };
+    }
+    // no cut separates anything (every node touches the other half): stop dividing here
+    if (!best) {
+      for (const v of nodes) out.push(v);
+      return;
+    }
+    const { sorted } = best;
+    const { sep } = cut(sorted, best.s);
+    const left = stamp - 2,
+      right = stamp - 1;
     const sepMark = stamp++;
     for (const v of sep) mark[v] = sepMark;
     const a: number[] = [],
@@ -65,11 +83,6 @@ export function dissect(pos: ArrayLike<number>, n: number, ptr: Int32Array, idx:
     for (const v of sorted) {
       if (mark[v] === left) a.push(v);
       else if (mark[v] === right) b.push(v);
-    }
-    // a split that separates nothing (every node touches the other half): stop dividing here
-    if (!a.length || !b.length) {
-      for (const v of nodes) out.push(v);
-      return;
     }
     rec(a);
     rec(b);

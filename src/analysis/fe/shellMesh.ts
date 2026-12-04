@@ -530,19 +530,33 @@ export function subSurface(m: SurfaceMesh, tris: number[]): { mesh: SurfaceMesh;
 
 // ---------- sizes ----------
 
+/** The element size wanted over a surface: at each of its own vertices, and at any point on it. */
+export interface SizeField {
+  hv: Float64Array;
+  at: (p: V3) => number;
+}
+
 /**
- * The element size wanted at each vertex: h at most, smaller where the surface curves tightly (a share of the
+ * The element size wanted over a surface: h at most, smaller where the surface curves tightly (a share of the
  * radius) and along tightly curved outlines (small holes), never below hMin, and growing by at most grade per mm
- * away from where it is small.
+ * away from where it is small. It is kept on the surface split finer (no edge over half of h), so that between the
+ * surface's own vertices it is not just theirs: a flat plate drawn as long thin triangles fanned from its rounded
+ * corners has every vertex at a corner, and was as fine all over as there.
  */
-export function sizeField(m: SurfaceMesh, h: number, hMin: number, grade = 0.35): Float64Array {
+export function sizeField(m: SurfaceMesh, h: number, hMin: number, grade = 0.35): SizeField {
   const nv = m.P.length / 3,
     nt = m.T.length / 3;
-  const hv = new Float64Array(nv).fill(h);
+  const P: number[] = Array.from(m.P);
+  const T: number[] = Array.from(m.T);
+  const want: number[] = new Array(nv).fill(h);
   const E = edgeMap(m.T, nv);
   const nrm = Array.from({ length: nt }, (_, t) => norm(triNormal(m.P, m.T, t)));
   const cen = Array.from({ length: nt }, (_, t) => scale(add(add(pt(m.P, m.T[3 * t]), pt(m.P, m.T[3 * t + 1])), pt(m.P, m.T[3 * t + 2])), 1 / 3));
   const featNb: number[][] = Array.from({ length: nv }, () => []);
+  // (each edge's own size where the faces turn over it, for the points it is split at; by vertex pair)
+  const KEY = 2 ** 26;
+  const key = (a: number, b: number) => (a < b ? a * KEY + b : b * KEY + a);
+  const edgeWant = new Map<number, number>();
   for (const [k, l] of E) {
     const a = Math.floor(k / nv),
       b = k % nv;
@@ -551,9 +565,10 @@ export function sizeField(m: SurfaceMesh, h: number, hMin: number, grade = 0.35)
       const d = len(sub(cen[l[0]], cen[l[1]]));
       if (phi > 1e-3 && d > 0) {
         // the radius the faces turn on, and a share of it per element
-        const want = 0.45 * (d / phi);
-        hv[a] = Math.min(hv[a], want);
-        hv[b] = Math.min(hv[b], want);
+        const w = 0.45 * (d / phi);
+        want[a] = Math.min(want[a], w);
+        want[b] = Math.min(want[b], w);
+        edgeWant.set(key(a, b), w);
       }
     } else {
       featNb[a].push(b);
@@ -571,18 +586,72 @@ export function sizeField(m: SurfaceMesh, h: number, hMin: number, grade = 0.35)
     if (!(lu > 0 && lw > 0)) continue;
     const psi = Math.acos(Math.max(-1, Math.min(1, dot(u, w) / (lu * lw))));
     if (psi < 1e-3 || psi > 40 * DEG) continue;
-    const want = 0.5 * (((lu + lw) / 2) / psi);
-    hv[v] = Math.min(hv[v], want);
+    want[v] = Math.min(want[v], 0.5 * (((lu + lw) / 2) / psi));
   }
-  for (let v = 0; v < nv; v++) hv[v] = Math.max(hMin, hv[v]);
-  // grade outward: Dijkstra over the mesh edges
-  const nb: number[][] = Array.from({ length: nv }, () => []);
-  for (const k of E.keys()) {
-    const a = Math.floor(k / nv),
-      b = k % nv;
-    nb[a].push(b);
-    nb[b].push(a);
+  // split every edge longer than h/2 at its middle (a split edge's halves keep its size; edges across a triangle are
+  // as large as can be), each triangle into two, three or four
+  const L = h / 2;
+  for (let pass = 0; pass < 40; pass++) {
+    const mid = new Map<number, number>();
+    const n0 = T.length / 3;
+    for (let t = 0; t < n0; t++)
+      for (let j = 0; j < 3; j++) {
+        const a = T[3 * t + j],
+          b = T[3 * t + ((j + 1) % 3)];
+        const k = key(a, b);
+        if (mid.has(k) || len(sub(pt(P, a), pt(P, b))) <= L) continue;
+        const c = P.length / 3;
+        P.push((P[3 * a] + P[3 * b]) / 2, (P[3 * a + 1] + P[3 * b + 1]) / 2, (P[3 * a + 2] + P[3 * b + 2]) / 2);
+        const w = Math.min(h, edgeWant.get(k) ?? h);
+        want.push(w);
+        mid.set(k, c);
+        if (w < h) {
+          edgeWant.set(key(a, c), w);
+          edgeWant.set(key(c, b), w);
+        }
+      }
+    if (!mid.size) break;
+    const out: number[] = [];
+    for (let t = 0; t < n0; t++) {
+      const v = [T[3 * t], T[3 * t + 1], T[3 * t + 2]];
+      const ms = [0, 1, 2].map((j) => mid.get(key(v[j], v[(j + 1) % 3])) ?? -1);
+      const k = ms.filter((x) => x >= 0).length;
+      if (k === 0) out.push(v[0], v[1], v[2]);
+      else if (k === 3) out.push(v[0], ms[0], ms[2], ms[0], v[1], ms[1], ms[2], ms[1], v[2], ms[0], ms[1], ms[2]);
+      else if (k === 1) {
+        const j = ms.findIndex((x) => x >= 0);
+        const [a, b, c] = [v[j], v[(j + 1) % 3], v[(j + 2) % 3]];
+        out.push(a, ms[j], c, ms[j], b, c);
+      } else {
+        // the edge left whole is c→a: its two others split at x (a→b) and y (b→c); the rest across its shorter diagonal
+        const j = ms.findIndex((x) => x < 0);
+        const [c, a, b] = [v[j], v[(j + 1) % 3], v[(j + 2) % 3]];
+        const x = ms[(j + 1) % 3],
+          y = ms[(j + 2) % 3];
+        out.push(x, b, y);
+        if (len(sub(pt(P, a), pt(P, y))) <= len(sub(pt(P, x), pt(P, c)))) out.push(a, x, y, a, y, c);
+        else out.push(a, x, c, x, y, c);
+      }
+    }
+    T.length = 0;
+    for (const x of out) T.push(x);
   }
+  const N = P.length / 3;
+  const hv = new Float64Array(N);
+  for (let v = 0; v < N; v++) hv[v] = Math.max(hMin, want[v]);
+  // grade outward: Dijkstra over the edges
+  const nb: number[][] = Array.from({ length: N }, () => []);
+  const seen = new Set<number>();
+  for (let t = 0; t < T.length / 3; t++)
+    for (let j = 0; j < 3; j++) {
+      const a = T[3 * t + j],
+        b = T[3 * t + ((j + 1) % 3)];
+      const k = key(a, b);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      nb[a].push(b);
+      nb[b].push(a);
+    }
   const heap: [number, number][] = [];
   const push = (x: [number, number]) => {
     heap.push(x);
@@ -613,20 +682,29 @@ export function sizeField(m: SurfaceMesh, h: number, hMin: number, grade = 0.35)
     }
     return top;
   };
-  for (let v = 0; v < nv; v++) if (hv[v] < h) push([hv[v], v]);
+  for (let v = 0; v < N; v++) if (hv[v] < h) push([hv[v], v]);
   while (heap.length) {
     const [hh, v] = pop();
     if (hh > hv[v]) continue;
-    const p = pt(m.P, v);
+    const p = pt(P, v);
     for (const w of nb[v]) {
-      const cand = hh + grade * len(sub(pt(m.P, w), p));
+      const cand = hh + grade * len(sub(pt(P, w), p));
       if (cand < hv[w]) {
         hv[w] = cand;
         push([cand, w]);
       }
     }
   }
-  return hv;
+  const bvh = new TriBVH(P, T);
+  return {
+    hv: hv.slice(0, nv),
+    at: (p: V3) => {
+      const hit = bvh.nearest(p);
+      if (!hit) return h;
+      const t = hit.tri;
+      return hit.w[0] * hv[T[3 * t]] + hit.w[1] * hv[T[3 * t + 1]] + hit.w[2] * hv[T[3 * t + 2]];
+    },
+  };
 }
 
 // ---------- isotropic remeshing ----------
@@ -636,19 +714,18 @@ export function sizeField(m: SurfaceMesh, h: number, hMin: number, grade = 0.35)
  * between patches, or with one triangle) stay: they are split and shortened along themselves only, and their
  * corners never move. Every triangle keeps the patch it came from.
  */
-export function remesh(src: SurfaceMesh, size: Float64Array, iterations = 6): SurfaceMesh {
+export function remesh(src: SurfaceMesh, size: SizeField, iterations = 6): SurfaceMesh {
   const bvh = new TriBVH(src.P, src.T);
   const P: number[] = Array.from(src.P);
   const T: number[] = Array.from(src.T);
   const patch: number[] = Array.from(src.patch);
-  const hv: number[] = Array.from(size);
+  const hv: number[] = Array.from(size.hv);
   let alive: number[] = new Array(T.length / 3).fill(1);
   const nVerts = () => P.length / 3;
   const nTris = () => T.length / 3;
   const elen = (a: number, b: number) => Math.hypot(P[3 * a] - P[3 * b], P[3 * a + 1] - P[3 * b + 1], P[3 * a + 2] - P[3 * b + 2]);
   const want = (a: number, b: number) => 0.5 * (hv[a] + hv[b]);
   const tnorm = (a: number, b: number, c: number): V3 => cross(sub(pt(P, b), pt(P, a)), sub(pt(P, c), pt(P, a)));
-  const sizeAt = (hit: NearHit) => hit.w[0] * size[src.T[3 * hit.tri]] + hit.w[1] * size[src.T[3 * hit.tri + 1]] + hit.w[2] * size[src.T[3 * hit.tri + 2]];
 
   const compact = () => {
     const nt = nTris();
@@ -735,7 +812,7 @@ export function remesh(src: SurfaceMesh, size: Float64Array, iterations = 6): Su
       if (e.tris.some((t) => dirty[t])) continue;
       const m = nVerts();
       P.push((P[3 * e.a] + P[3 * e.b]) / 2, (P[3 * e.a + 1] + P[3 * e.b + 1]) / 2, (P[3 * e.a + 2] + P[3 * e.b + 2]) / 2);
-      hv.push(want(e.a, e.b));
+      hv.push(size.at(pt(P, m)));
       for (const t of e.tris) {
         let k = 0;
         while (!((T[3 * t + k] === e.a && T[3 * t + ((k + 1) % 3)] === e.b) || (T[3 * t + k] === e.b && T[3 * t + ((k + 1) % 3)] === e.a))) k++;
@@ -980,7 +1057,7 @@ export function remesh(src: SurfaceMesh, size: Float64Array, iterations = 6): Su
       const pp = patch[VT[v][0]];
       const hit = bvh.nearest(q, (t) => src.patch[t] === pp);
       next[v] = hit ? hit.q : q;
-      if (hit) hv[v] = sizeAt(hit);
+      if (hit) hv[v] = size.at(hit.q);
     }
     // move, then put back any vertex whose triangles turned over
     const old = P.slice();

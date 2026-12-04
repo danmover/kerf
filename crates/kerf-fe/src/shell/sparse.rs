@@ -3,12 +3,13 @@
 //! surface mesh of thousands of nodes, where an iterative solve crawls on the stiff-in-plane, soft-in-bending
 //! equations of a thin wall.
 //!
-//! The order is src/analysis/fe/sparse.ts's: the nodes split in halves by planes across their longest extent, each
-//! half numbered before the nodes that separate them, so eliminating one half never fills in the other. The symbolic
-//! pass finds each factor column's rows (the elimination tree's column structures) and gathers runs of columns that
-//! share them into supernodes. The numeric pass then factors each supernode's front (its columns, the matrix's
-//! entries there and its children's updates added in) as one dense matrix, so nearly all the work is dense products
-//! of a few hundred numbers a side, done in tiles the compiler turns into vector instructions.
+//! The order is src/analysis/fe/sparse.ts's: the nodes split in halves by planes across the axis that parts them
+//! with the fewest nodes between, each half numbered before the nodes that separate them, so eliminating one half
+//! never fills in the other. The symbolic pass finds each factor column's rows (the elimination tree's column
+//! structures) and gathers runs of columns that share them into supernodes. The numeric pass then factors each
+//! supernode's front (its columns, the matrix's entries there and its children's updates added in) as one dense
+//! matrix, so nearly all the work is dense products of a few hundred numbers a side, done in tiles the compiler turns
+//! into vector instructions.
 
 use std::cmp::Ordering;
 use std::sync::Mutex;
@@ -57,6 +58,39 @@ struct Dissect<'a> {
 }
 
 impl Dissect<'_> {
+    /// Splits nodes in order along an axis before the s-th: marks the halves, and gives the nodes of one half that
+    /// touch the other (from the half with fewer of them: they separate the halves) and the sizes of the halves
+    /// without them.
+    fn cut(&mut self, sorted: &[u32], s: usize) -> (Vec<u32>, usize, usize) {
+        let (left, right) = (self.stamp, self.stamp + 1);
+        self.stamp += 2;
+        for (i, &v) in sorted.iter().enumerate() {
+            self.mark[v as usize] = if i < s { left } else { right };
+        }
+        let (mut sep_l, mut sep_r) = (Vec::new(), Vec::new());
+        for &v in sorted {
+            let own = self.mark[v as usize];
+            let other = if own == left { right } else { left };
+            for p in self.ptr[v as usize]..self.ptr[v as usize + 1] {
+                if self.mark[self.idx[p] as usize] == other {
+                    if own == left {
+                        sep_l.push(v);
+                    } else {
+                        sep_r.push(v);
+                    }
+                    break;
+                }
+            }
+        }
+        if sep_l.len() <= sep_r.len() {
+            let a = s - sep_l.len();
+            (sep_l, a, sorted.len() - s)
+        } else {
+            let b = sorted.len() - s - sep_r.len();
+            (sep_r, s, b)
+        }
+    }
+
     fn rec(&mut self, nodes: Vec<u32>) {
         if nodes.len() <= LEAF {
             self.out.extend_from_slice(&nodes);
@@ -75,33 +109,43 @@ impl Dissect<'_> {
             }
         }
         let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-        let ax = if ext[0] >= ext[1] && ext[0] >= ext[2] { 0 } else if ext[1] >= ext[2] { 1 } else { 2 };
-        let mut sorted = nodes.clone();
+        let tol = 1e-9 * ext[0].max(ext[1]).max(ext[2]);
+        let mut axes = [0usize, 1, 2];
+        axes.sort_by(|&a, &b| ext[b].partial_cmp(&ext[a]).unwrap_or(Ordering::Equal));
+        // a plane across each axis the nodes spread along, at the change of coordinate nearest their middle (never
+        // through nodes in one plane, as a flat wall's are across its thickness): keep the cut whose separator is
+        // smallest for the nodes it parts, so a wall with a member standing out of it is not cut along the member
         let pos = self.pos;
-        sorted.sort_by(|&a, &b| pos[3 * a as usize + ax].partial_cmp(&pos[3 * b as usize + ax]).unwrap_or(Ordering::Equal));
-        let half = sorted.len() >> 1;
-        let (left, right) = (self.stamp, self.stamp + 1);
-        self.stamp += 2;
-        for (i, &v) in sorted.iter().enumerate() {
-            self.mark[v as usize] = if i < half { left } else { right };
-        }
-        // the nodes of one half that touch the other separate them: take the side with fewer such nodes
-        let (mut sep_l, mut sep_r) = (Vec::new(), Vec::new());
-        for &v in &sorted {
-            let own = self.mark[v as usize];
-            let other = if own == left { right } else { left };
-            for p in self.ptr[v as usize]..self.ptr[v as usize + 1] {
-                if self.mark[self.idx[p] as usize] == other {
-                    if own == left {
-                        sep_l.push(v);
-                    } else {
-                        sep_r.push(v);
-                    }
-                    break;
-                }
+        let n = nodes.len();
+        let half = n >> 1;
+        let mut best: Option<(f64, Vec<u32>, usize)> = None;
+        for ax in axes {
+            if !(ext[ax] > tol) {
+                continue;
+            }
+            let mut sorted = nodes.clone();
+            sorted.sort_by(|&a, &b| pos[3 * a as usize + ax].partial_cmp(&pos[3 * b as usize + ax]).unwrap_or(Ordering::Equal));
+            let steps = |i: usize| i >= 1 && i < n && pos[3 * sorted[i] as usize + ax] - pos[3 * sorted[i - 1] as usize + ax] > tol;
+            let Some(s) = (0..n).find_map(|d| if d <= half && steps(half - d) { Some(half - d) } else if steps(half + d) { Some(half + d) } else { None })
+            else {
+                continue;
+            };
+            let (sep, a, b) = self.cut(&sorted, s);
+            if a.min(b) == 0 {
+                continue;
+            }
+            let score = sep.len() as f64 / a.min(b) as f64;
+            if best.as_ref().map_or(true, |w| score < w.0) {
+                best = Some((score, sorted, s));
             }
         }
-        let sep = if sep_l.len() <= sep_r.len() { sep_l } else { sep_r };
+        // no cut separates anything (every node touches the other half): stop dividing here
+        let Some((_, sorted, s)) = best else {
+            self.out.extend_from_slice(&nodes);
+            return;
+        };
+        let (sep, _, _) = self.cut(&sorted, s);
+        let (left, right) = (self.stamp - 2, self.stamp - 1);
         let sm = self.stamp;
         self.stamp += 1;
         for &v in &sep {
@@ -115,11 +159,6 @@ impl Dissect<'_> {
             } else if m == right {
                 b.push(v);
             }
-        }
-        // a split that separates nothing (every node touches the other half): stop dividing here
-        if a.is_empty() || b.is_empty() {
-            self.out.extend_from_slice(&nodes);
-            return;
         }
         self.rec(a);
         self.rec(b);

@@ -170,21 +170,22 @@ describe("thin walls with solid parts in one model", { timeout: 120_000 }, () =>
   });
 });
 
+/** a design's parts as the app builds them (their shapes built and meshed), and its study's input, changed by `over` */
+function built(src: string, over: (spec: StructuralSpec, P: Float32Array, T: Uint32Array) => StructuralSpec = (s) => s) {
+  const m = evaluate(src);
+  expect(m.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+  const spec = m.analyses[0] as StructuralSpec;
+  const parts = m.parts.filter((p) => spec.parts.includes(p.name) || (p.beam && spec.parts.includes(p.beam.frame)));
+  const meshes = new Map(parts.map((p) => [p.hash, meshShape(buildPart(p.recipe), "preview")]));
+  const first = meshes.get(parts[0].hash)!;
+  const prep = structuralInput(over(spec, first.positions, first.indices), parts, false, new Map(), (h) => meshes.get(h));
+  if (!prep?.input) throw new Error(prep?.error ?? "no input");
+  return { input: prep.input, first };
+}
+
 describe("frame members with solid parts in one model", { timeout: 300_000 }, () => {
   beforeAll(initKernel);
 
-  /** a design's parts as the app builds them (their shapes built and meshed), and its study's input, changed by `over` */
-  function built(src: string, over: (spec: StructuralSpec, P: Float32Array, T: Uint32Array) => StructuralSpec = (s) => s) {
-    const m = evaluate(src);
-    expect(m.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
-    const spec = m.analyses[0] as StructuralSpec;
-    const parts = m.parts.filter((p) => spec.parts.includes(p.name) || (p.beam && spec.parts.includes(p.beam.frame)));
-    const meshes = new Map(parts.map((p) => [p.hash, meshShape(buildPart(p.recipe), "preview")]));
-    const first = meshes.get(parts[0].hash)!;
-    const prep = structuralInput(over(spec, first.positions, first.indices), parts, false, new Map(), (h) => meshes.get(h));
-    if (!prep?.input) throw new Error(prep?.error ?? "no input");
-    return { input: prep.input, first };
-  }
   /** a member standing on a 60 × 60 × 30 steel block (or pushed into it), 200 mm up, pushed 100 N sideways at its top */
   const onBlock = (profile: string, from: number, cut = "") =>
     built(`design "post"
@@ -282,5 +283,108 @@ analysis "Pushed" {
     findPatches(sm, 30);
     const side = wallSide(sm, new TriBVH(sm.P, sm.T), 245);
     expect("why" in side && side.why).toMatch(/its walls hold only 1\d% of its material/);
+  });
+});
+
+describe("walls and frame members together in one model", { timeout: 300_000 }, () => {
+  beforeAll(initKernel);
+
+  it("bends a plate lying on a bar as the two do in one piece all solid, solved at once", () => {
+    // a 360 × 120 × 4 plate on a 20 mm square bar held at both ends, 2000 N down on the plate
+    const { input } = built(`design "rail"
+frame rail {
+  profile: "bar 20x20"
+  material: "Steel"
+  path: [(-200, 0, 0), (200, 0, 0)]
+}
+part plate {
+  material: "Steel"
+  body box(360, 120, 4, at: (0, 0, 10))
+}
+analysis "Pressed" {
+  parts: [rail, plate]
+  fix: [face(rail, -X), face(rail, +X)]
+  load: force(face(plate, +Z), (0, 0, -2000N))
+}
+`);
+    // left to pick: the bar a beam, the plate a wall by its shape
+    expect(input.parts.map((p) => [p.name, !!p.beam, !!p.shell])).toEqual([
+      ["rail_1", true, false],
+      ["plate", false, true],
+    ]);
+    const m = run(input);
+    const s = run(
+      built(`design "rail"
+part base {
+  material: "Steel"
+  body box(400, 20, 20, at: (0, 0, -10))
+  add box(360, 120, 4, at: (0, 0, 10)) as plate
+}
+analysis "Pressed" {
+  parts: [base]
+  fix: [face(base, -X), face(base, +X)]
+  load: force(zone(at: (0, 0, 13.5), size: (360, 120, 1)), (0, 0, -2000N))
+  elements: "solid"
+}
+`).input,
+    );
+    // within 1% (0.5% measured; with the plate turning as one with the bar's section, which then could not shear
+    // under it, and the bar in its ten elements, 12% stiffer)
+    expect(Math.abs(m.maxDisp.value / s.maxDisp.value - 1)).toBeLessThan(0.01);
+    expect(m.solve.iterations).toBe(1);
+    expect(m.beams?.members).toHaveLength(1);
+    expect(m.shells?.parts.map((p) => p.part)).toEqual(["plate"]);
+    expect(m.mesh.tets).toBeUndefined();
+    // the bar's beam elements as short as the plate's triangles along it
+    expect(Number(/\((\d+) elements\)/.exec(m.beams?.notes[0] ?? "")?.[1])).toBeGreaterThan(30);
+    const tied = Number(/the walls lie on the members at ([\d,]+) of their points/.exec(m.beams?.notes.join(" ") ?? "")?.[1].replace(",", ""));
+    expect(tied).toBeGreaterThan(100);
+    expect(m.glued?.map((g) => [...g.parts].sort())).toEqual([["plate", "rail_1"]]);
+    expect(m.reaction[2]).toBeCloseTo(2000, 3);
+    expect(m.equilibrium).toBeLessThan(1e-6);
+    expect(m.parts.every((p) => p.disp.length === p.positions.length)).toBe(true);
+  });
+
+  it("carries a cap plate on a post standing on a block: walls, members and solids in one model", () => {
+    const { input } = built(`design "cap"
+frame post {
+  profile: "bar 20x20"
+  material: "Steel"
+  path: [(0, 0, 0), (0, 0, 150)]
+}
+part base {
+  material: "Steel"
+  body box(60, 60, 30, at: (0, 0, -30))
+}
+part cap {
+  material: "Steel"
+  body box(120, 120, 4, at: (0, 0, 150))
+}
+analysis "Pressed" {
+  parts: [post, base, cap]
+  fix: face(base, -Z)
+  load: force(face(cap, +Z), (300N, 0, -1000N))
+}
+`);
+    expect(input.parts.map((p) => [p.name, !!p.beam, !!p.shell])).toEqual([
+      ["post_1", true, false],
+      ["base", false, false],
+      ["cap", false, true],
+    ]);
+    const m = run(input);
+    // the same in one piece all solid moves 0.2677 mm at the cap's corner: within 2% (1.6% measured; the cap's foot on
+    // the post is taken as rigid, a little stiffer than the solid's)
+    expect(Math.abs(m.maxDisp.value / 0.2677 - 1)).toBeLessThan(0.02);
+    expect(m.solve.iterations).toBeLessThan(30);
+    expect(m.beams && m.shells && m.mesh.tets).toBeTruthy();
+    expect(m.glued?.map((g) => [...g.parts].sort()).sort()).toEqual([
+      ["base", "post_1"],
+      ["cap", "post_1"],
+    ]);
+    expect(m.supports[0].reaction[0]).toBeCloseTo(-300, 3);
+    expect(m.supports[0].reaction[2]).toBeCloseTo(1000, 3);
+    expect(m.equilibrium).toBeLessThan(1e-5);
+    expect(tetModelsLive()).toBe(0);
+    expect(joinedLive()).toBe(0);
   });
 });
