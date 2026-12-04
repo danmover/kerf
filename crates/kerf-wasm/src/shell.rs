@@ -249,6 +249,18 @@ pub unsafe extern "C" fn shell_buckling(handle: u32, n: *const f64) -> u32 {
     .unwrap_or(0)
 }
 
+/// Whether the walls stand `lambda` times their loads without buckling (ShellModel::stands): 1 they do, 0 some load
+/// factor up to it buckles them, 2 not held yet or no buckling stiffness given.
+#[no_mangle]
+pub extern "C" fn shell_stands(handle: u32, lambda: f64) -> u32 {
+    with_shell(handle, |m| match m.stands(lambda) {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => 2,
+    })
+    .unwrap_or(2)
+}
+
 /// y = Kg·x with the stiffness shell_buckling made. Returns 1.
 ///
 /// # Safety

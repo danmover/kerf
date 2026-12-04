@@ -13,7 +13,7 @@ import { BlockSystem, factorBlocks, nodeLinks } from "../src/analysis/fe/sparse"
 import { shellFrame, shellLocalK, shellStrains, toWorld18 } from "../src/analysis/fe/shellElement";
 import { findPatches, ontoSmooth, remesh, sizeField, weld, type SurfaceMesh } from "../src/analysis/fe/shellMesh";
 import { FeCore } from "../src/analysis/fe/core";
-import { useFeCore } from "../src/analysis/fe/solver";
+import { feCoreNow, useFeCore } from "../src/analysis/fe/solver";
 
 const STEEL = mechMaterial("Steel");
 
@@ -478,6 +478,45 @@ const textbook = () => {
     // one half-wave each way: the middle moves most
     expect(Math.hypot(r.buckling!.peaks[0][0] - a / 2, r.buckling!.peaks[0][1] - a / 2)).toBeLessThan(0.15 * a);
   });
+  it("checks a pushed plate for buckling unasked: warns under 3× its loads, gives the factor up to 10×, and is quiet above", () => {
+    const a = 200,
+      t = 2;
+    const AL: MechMaterial = { ...STEEL, name: "plate", E: 70000, nu: 0.3 };
+    const pushed = (F: number) =>
+      runStructural(
+        base({
+          parts: [part("plate", boxMesh([0, 0, 0], [a, a, t]), { kind: "sheet", t })],
+          materials: [AL],
+          supports: [
+            { region: { t: "face", part: "plate", dir: [-1, 0, 0] }, dir: [0, 0, 1] },
+            { region: { t: "face", part: "plate", dir: [1, 0, 0] }, dir: [0, 0, 1] },
+            { region: { t: "face", part: "plate", dir: [0, -1, 0] }, dir: [0, 0, 1] },
+            { region: { t: "face", part: "plate", dir: [0, 1, 0] }, dir: [0, 0, 1] },
+            { region: { t: "sphere", at: [a / 2, a / 2, t], r: 1 }, dir: [1, 0, 0] },
+            { region: { t: "sphere", at: [a / 2, a / 2, t], r: 1 }, dir: [0, 1, 0] },
+            { region: { t: "sphere", at: [a / 2 + 40, a / 2, t], r: 1 }, dir: [0, 1, 0] },
+          ],
+          loads: [
+            { t: "force", region: { t: "face", part: "plate", dir: [1, 0, 0] }, f: [-F, 0, 0] },
+            { t: "force", region: { t: "face", part: "plate", dir: [-1, 0, 0] }, f: [F, 0, 0] },
+          ],
+          band: false,
+        }),
+      );
+    // the plate buckles at k π² D / b² over its 200 mm edge: 10,123 N
+    const D = (AL.E * t ** 3) / (12 * (1 - AL.nu ** 2));
+    const Ncr = ((4 * Math.PI ** 2 * D) / a ** 2) * a;
+    const buckleWarnings = (r: StructuralResult) => r.warnings.filter((w) => /buckle/.test(w));
+    const hard = pushed(Ncr / 2.02);
+    expect(buckleWarnings(hard).join(" ")).toMatch(/plate would buckle at 2\.0\d× these loads/);
+    const near = pushed(Ncr / 6.75);
+    expect(buckleWarnings(near)).toEqual([]);
+    expect(rel(near.shells!.buckling!.factor, 6.75)).toBeLessThan(0.03);
+    // 20 times: no warning (the core's factor of K + 10·Kg says it stands 10 times, and that is all it looks at)
+    const far = pushed(Ncr / 20);
+    expect(buckleWarnings(far)).toEqual([]);
+    if (feCoreNow()) expect(far.shells!.buckling).toBeUndefined();
+  });
   it("a thin carbon tube made as its outer surface bends as a tube of that wall", () => {
     const CF = mechMaterial("Carbon fiber");
     const R = 20,
@@ -656,6 +695,35 @@ analysis "Pull" {
     expect(Math.abs(s.value - 157.2)).toBeLessThan(b.rel * s.value);
     // the study's own: the edge as stretched along it, not averaged with the triangles behind it (128 MPa)
     expect(b.rounds[0]).toBeGreaterThan(0.9 * 157.2);
+  });
+
+  it("warns that a thin sheet pulled past a hole wrinkles beside it, behind the easy folds it would make pushed", () => {
+    // (the core's check: one factor of K + λ·Kg says whether anything buckles below λ. The TS fallback only
+    // searches, from the few largest |μ|, and here those are all the backward folds of the plate pushed)
+    if (!feCoreNow()) return;
+    const sheet = (t: number, F: number) =>
+      prepare(`design "h"
+part plate {
+  material: "Steel"
+  body box(200, 100, ${t})
+  cut hole(d: 20, through: true, at: (0, 0, ${t}))
+}
+analysis "Pull" {
+  parts: [plate]
+  fix: face(plate, -X)
+  load: force(face(plate, +X), (${F}N, 0, 0))
+  elements: "shells"
+}
+`).input;
+    const buckleWarnings = (inp: StructuralInput) => {
+      inp.band = false;
+      return runStructural(inp).warnings.filter((w) => /buckle/.test(w));
+    };
+    // 0.25 mm pulled at 120 MPa: the hoop push beside the hole (as much as the pull) wrinkles it at under 3 times
+    // that (k π² E (t/R)² / 12(1 − ν²) is about 110 MPa for k = 1)
+    expect(buckleWarnings(sheet(0.25, 3000)).join(" ")).toMatch(/would buckle at under 3× these loads/);
+    // 2 mm at 50 MPa: 64 times the bending stiffness, nowhere near
+    expect(buckleWarnings(sheet(2, 10000))).toEqual([]);
   });
 
   it("solves a layup with solid parts in one model, the layup as its laminate, and a thin plate as a wall", () => {

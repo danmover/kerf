@@ -35,6 +35,8 @@ pub struct ShellModel {
     fixed: Vec<bool>,
     /// the entries hold() added (springs, oblique holds, joins), for the forces they carry (internal_all)
     entries: Vec<Entry>,
+    /// the held equations hold() factored (for stands())
+    kval: Vec<f64>,
     fac: Option<Factor>,
     kg: Vec<f64>,
 }
@@ -110,7 +112,7 @@ impl ShellModel {
             }
         }
         let scale = if cnt > 0 { sum / cnt as f64 } else if bcnt > 0 { bsum / bcnt as f64 } else { 1.0 };
-        ShellModel { nodes, tris: tris.to_vec(), els, bars: bars.to_vec(), kb: kb.to_vec(), st, diag, scale, fixed: vec![false; 6 * nodes], entries: Vec::new(), fac: None, kg: Vec::new() }
+        ShellModel { nodes, tris: tris.to_vec(), els, bars: bars.to_vec(), kb: kb.to_vec(), st, diag, scale, fixed: vec![false; 6 * nodes], entries: Vec::new(), kval: Vec::new(), fac: None, kg: Vec::new() }
     }
 
     /// Each member's stiffness, 144 numbers a bar.
@@ -175,6 +177,7 @@ impl ShellModel {
         self.entries = entries.to_vec();
         self.fac = None;
         self.fac = Some(factor(&self.st, &val)?);
+        self.kval = val;
         Ok(())
     }
 
@@ -330,6 +333,17 @@ impl ShellModel {
             self.st.add_element(&mut val, t, &kg);
         }
         self.kg = val;
+    }
+
+    /// Whether the walls stand `lambda` times their loads without buckling: K + λ·Kg positive definite, which it is
+    /// exactly when no load factor up to λ buckles them (each mode x has xᵀ(K + λ·Kg)x = xᵀKx·(1 − λ/λₓ), negative
+    /// only for 0 < λₓ < λ). One factor, made and dropped. None before hold() and buckling().
+    pub fn stands(&self, lambda: f64) -> Option<bool> {
+        if self.kval.is_empty() || self.kg.len() != self.kval.len() {
+            return None;
+        }
+        let val: Vec<f64> = self.kval.iter().zip(&self.kg).map(|(&k, &g)| k + lambda * g).collect();
+        Some(factor(&self.st, &val).is_ok())
     }
 
     /// y = Kg·x (6 a node; 0 before buckling() is given the forces).

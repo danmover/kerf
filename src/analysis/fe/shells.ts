@@ -2333,51 +2333,65 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
       });
       kgMul = (x, y) => Kg.mul(x, y);
     }
-    // asked for: the modes to full accuracy; otherwise a quick look at the lowest, for a warning when it is near
-    // the quick look starts from the bent shape (a pushed wall's first ripple often follows it) and stops at 1 %;
-    // near the warning it goes on (a short subspace run only ever overestimates the factor)
-    let res = inp.buckling ? subspace(kgMul, solve, 6 * nn, want, 2 * want + 6, 80, 1e-7, [U]) : subspace(kgMul, solve, 6 * nn, 1, 3, 10, 1e-2, [U]);
-    const quick = res.mus.find((m) => m > 0);
-    if (!inp.buckling && quick && 1 / quick < 6 && !res.converged) res = subspace(kgMul, solve, 6 * nn, 1, 4, 30, 1e-3, res.X);
-    const factors = res.mus.filter((m) => m > 0).slice(0, want).map((m) => 1 / m);
-    const neg = res.mus.filter((m) => m < 0);
-    const reversed = neg.length ? 1 / -Math.min(...neg) : null;
-    const shapes = res.X.slice(0, factors.length);
-    const peaks: V3[] = [];
-    for (const sh of shapes) {
-      let best = 0,
-        at: V3 = [0, 0, 0],
-        bp = "";
-      for (let n = 0; n < nn; n++) {
-        const dm = Math.hypot(sh[6 * n], sh[6 * n + 1], sh[6 * n + 2]);
-        if (dm > best) {
-          best = dm;
-          at = posOf(n);
-          bp = inp.parts[nodePart[n]].name;
+    // not asked for, a quick check, first of whether the walls stand BUCKLE_SCREEN times the loads at all: one factor
+    // of K + λ·Kg, positive definite exactly when no load factor up to λ buckles them. Where they stand it (nearly
+    // always) that is all the check takes. The search below draws a few vectors towards the largest |μ|, backward
+    // modes too, so it can miss a forward one behind easier backward ones (a plate pulled past a hole: pushed, it
+    // folds at a small fraction of the loads, over and over); the factor cannot
+    const stands = !inp.buckling && sc && !mix ? sc.stands(BUCKLE_SCREEN) : null;
+    if (stands !== true) {
+      // asked for: the modes to full accuracy; otherwise a quick look at the lowest, for a warning when it is near
+      // the quick look starts from the bent shape (a pushed wall's first ripple often follows it) and stops at 1 %;
+      // near the warning it goes on (a short subspace run only ever overestimates the factor)
+      let res = inp.buckling ? subspace(kgMul, solve, 6 * nn, want, 2 * want + 6, 80, 1e-7, [U]) : subspace(kgMul, solve, 6 * nn, 1, 3, 10, 1e-2, [U]);
+      const quick = res.mus.find((m) => m > 0);
+      if (!inp.buckling && quick && 1 / quick < BUCKLE_SCREEN && !res.converged) res = subspace(kgMul, solve, 6 * nn, 1, 4, 30, 1e-3, res.X);
+      const factors = res.mus.filter((m) => m > 0).slice(0, want).map((m) => 1 / m);
+      const neg = res.mus.filter((m) => m < 0);
+      const reversed = neg.length ? 1 / -Math.min(...neg) : null;
+      const shapes = res.X.slice(0, factors.length);
+      const peaks: V3[] = [];
+      for (const sh of shapes) {
+        let best = 0,
+          at: V3 = [0, 0, 0],
+          bp = "";
+        for (let n = 0; n < nn; n++) {
+          const dm = Math.hypot(sh[6 * n], sh[6 * n + 1], sh[6 * n + 2]);
+          if (dm > best) {
+            best = dm;
+            at = posOf(n);
+            bp = inp.parts[nodePart[n]].name;
+          }
         }
+        peaks.push(at);
+        if (!shellBuckling && factors.length) shellBuckling = { factor: factors[0], part: bp };
       }
-      peaks.push(at);
-      if (!shellBuckling && factors.length) shellBuckling = { factor: factors[0], part: bp };
-    }
-    if (inp.buckling) {
-      buckling = { factors, peaks, reversed, iterations: res.iterations, converged: res.converged, ms: now() - tb };
-      partsOut.forEach((pf, pi) => {
-        const sp = spots[pi];
-        pf.modes = shapes.map((sh) => {
-          let mx = 0;
-          for (let n = 0; n < nn; n++) mx = Math.max(mx, Math.hypot(sh[6 * n], sh[6 * n + 1], sh[6 * n + 2]));
-          const out = new Float32Array(3 * sp.length);
-          sp.forEach((x, v) => {
-            const u = moveAt(sh, x.verts, x.w, x.off);
-            for (let k = 0; k < 3; k++) out[3 * v + k] = mx > 0 ? u[k] / mx : 0;
+      if (inp.buckling) {
+        buckling = { factors, peaks, reversed, iterations: res.iterations, converged: res.converged, ms: now() - tb };
+        partsOut.forEach((pf, pi) => {
+          const sp = spots[pi];
+          pf.modes = shapes.map((sh) => {
+            let mx = 0;
+            for (let n = 0; n < nn; n++) mx = Math.max(mx, Math.hypot(sh[6 * n], sh[6 * n + 1], sh[6 * n + 2]));
+            const out = new Float32Array(3 * sp.length);
+            sp.forEach((x, v) => {
+              const u = moveAt(sh, x.verts, x.w, x.off);
+              for (let k = 0; k < 3; k++) out[3 * v + k] = mx > 0 ? u[k] / mx : 0;
+            });
+            return out;
           });
-          return out;
         });
-      });
-    } else if (shellBuckling && shellBuckling.factor < 3)
-      warnings.push(
-        `${shellBuckling.part} would buckle at ${shellBuckling.factor.toFixed(2)}× these loads: thin walls that are pushed or sheared ripple and fold long before the material gives. Add buckling to the analysis to see the shape, and stiffen the wall there (a bend, a rib or a thicker wall).`,
-      );
+      } else if (shellBuckling && shellBuckling.factor < 3)
+        warnings.push(
+          `${shellBuckling.part} would buckle at ${shellBuckling.factor.toFixed(2)}× these loads: thin walls that are pushed or sheared ripple and fold long before the material gives. Add buckling to the analysis to see the shape, and stiffen the wall there (a bend, a rib or a thicker wall).`,
+        );
+      else if (stands === false && !(shellBuckling && shellBuckling.factor <= BUCKLE_SCREEN) && sc!.stands(3) === false)
+        // the factor says they buckle below BUCKLE_SCREEN and the search found nothing there (behind the backward
+        // modes): below the warning's 3 too, it says the same of 3
+        warnings.push(
+          "The walls would buckle at under 3× these loads: thin walls that are pushed or sheared ripple and fold long before the material gives. Add buckling to the analysis to see the shape, and stiffen the wall there (a bend, a rib or a thicker wall).",
+        );
+    }
   }
 
   // ---- notes ----
@@ -2736,6 +2750,9 @@ function wallSingular(v: number[]): boolean {
   const n = v.length;
   return singular(v) && v[n - 1] - v[n - 2] >= 0.01 * Math.abs(v[n - 1]);
 }
+
+/** the load factor a study's quick buckling check makes sure of before it looks for where the walls buckle */
+const BUCKLE_SCREEN = 10;
 
 /**
  * The few largest μ of K⁻¹(−Kg) by subspace iteration (1/μ are the lowest buckling factors), with K-orthonormal

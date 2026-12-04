@@ -74,6 +74,7 @@ interface Exports {
   shell_frames(h: number, out: number): number;
   shell_buckling(h: number, n: number): number;
   shell_buckling_mul(h: number, x: number, y: number): number;
+  shell_stands?(h: number, lambda: number): number;
   shell_drop(h: number): void;
   remesh_new?(head: number, pos: number, tris: number, patch: number): number;
   remesh_info?(h: number, out: number): number;
@@ -1343,6 +1344,17 @@ export class ShellCore {
     this.with(n, (p) => {
       if (!this.core.x.shell_buckling(this.handle, p)) throw new Error("the finite element core no longer holds this shell model");
     });
+  }
+
+  /**
+   * Whether the walls stand `lambda` times their loads without buckling: K + λ·Kg positive definite, as it is exactly
+   * when no load factor up to λ buckles them (one factor, made and dropped). Null where the core cannot say (an older
+   * core, or before hold() and buckling()).
+   */
+  stands(lambda: number): boolean | null {
+    this.live();
+    const r = this.core.x.shell_stands?.(this.handle, lambda);
+    return r === 1 ? true : r === 0 ? false : null;
   }
 
   /** y = Kg·x */
