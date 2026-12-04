@@ -13,7 +13,7 @@ import { thermalMaterial } from "../thermalMaterials";
 import { RESOLUTION_TARGET, type RegionSpec } from "../spec";
 import { MechSystem } from "../../sim/mech/system";
 import { FRAME, type MechModel } from "../../sim/mech/model";
-import { alongPath, quarterEllipse, roofMesh, stripPlate, type Shape, type V2 } from "./shapes";
+import { alongPath, domeMesh, quarterEllipse, roofMesh, stripPlate, type Shape, type V2 } from "./shapes";
 
 export type VerifySolver = "stress" | "shells" | "contact" | "buckling" | "modes" | "heat" | "flow" | "airflow" | "motion";
 
@@ -352,7 +352,7 @@ export const CASES: VerifyCase[] = [
     title: "Scordelis–Lo roof",
     solver: "shells",
     source: "MacNeal and Harder, A proposed standard set of problems to test finite element accuracy (1985)",
-    setup: "A cylindrical roof of radius 25 and length 50 spanning 80°, 0.25 thick, under its own weight of 90 per unit area, held by diaphragms at its ends. Read: how far the middle of a free edge sags.",
+    setup: "A cylindrical roof of radius 25 and length 50 spanning 80°, 0.25 thick, under its own weight of 90 per unit area, held by diaphragms at its ends. Read: how far the middle of a free edge sags (the middle of the wall there).",
     quantities: [{ name: "sag at the free edge's middle", unit: "", reference: 0.3024 }],
     plan: 0.02,
     target: 0.01,
@@ -370,20 +370,81 @@ export const CASES: VerifyCase[] = [
         supports: [...end([-1, 0, 0]), ...end([1, 0, 0]), { region: { t: "sphere", at: [L / 2, 0, R + t / 2], r: 0.6 }, dir: [1, 0, 0] }],
         accel: [0, 0, -1],
       });
-      const v = nearestVertex(r, [L / 2, (R + t / 2) * Math.sin(th), (R + t / 2) * Math.cos(th)]);
-      return { values: [-r.parts[0].disp[3 * v + 2]], size: size(r) };
+      // the middle of the wall, as the benchmark's shell is: the mean of its outside and inside there
+      const at = (rr: number) => nearestVertex(r, [L / 2, rr * Math.sin(th), rr * Math.cos(th)]);
+      const [vo, vi] = [at(R + t / 2), at(R - t / 2)];
+      return { values: [-(r.parts[0].disp[3 * vo + 2] + r.parts[0].disp[3 * vi + 2]) / 2], size: size(r) };
     },
   },
   {
     id: "pinched-hemisphere",
     title: "Pinched hemisphere with an 18° hole",
     solver: "shells",
-    source: "MacNeal and Harder (1985); converged answer from Simo, Fox and Rifai (1989)",
-    setup: "A hemisphere of radius 10 and wall 0.04 with an 18° hole at its top, pinched in and out by four loads at its rim. Read: how far a load's point moves.",
-    quantities: [{ name: "movement under a load", unit: "", reference: 0.0924 }],
+    source: "MacNeal and Harder, A proposed standard set of problems to test finite element accuracy (1985)",
+    setup: "A hemisphere of radius 10 and wall 0.04 with an 18° hole at its top, pinched in and out by four loads of 2 at its rim. A quarter of it is solved, its cut edges held as the whole one's symmetry holds them. Read: how far a load's point moves (the middle of the wall there).",
+    quantities: [{ name: "movement under a load", unit: "", reference: 0.094 }],
     plan: 0.02,
     target: 0.01,
-    pending: { stage: "5.5", why: "quadratic shells. Its symmetry planes need holds that stop a shell's edge turning, which today's supports cannot give." },
+    run: () => {
+      const R = 10,
+        t = 0.04,
+        top = (72 * Math.PI) / 180;
+      const mat: MechMaterial = { ...NAFEMS_STEEL, name: "hemisphere", E: 6.825e7, nu: 0.3 };
+      const at = (p: V3, r = 0.01): RegionSpec => ({ t: "sphere", at: p, r });
+      const r = solve({
+        parts: [{ id: "dome", name: "dome", mesh: domeMesh(R, t, top, 64, 80, Math.PI / 2), material: 0, shell: { kind: "wall" } }],
+        materials: [mat],
+        elements: "shells",
+        supports: [
+          // the cuts: each keeps to its plane and does not turn out of it
+          { region: sideOf("dome", [0, -1, 0]), dir: [0, 1, 0] },
+          { region: sideOf("dome", [-1, 0, 0]), dir: [1, 0, 0] },
+          // one corner of the hole kept from rising: nothing pushes along z, so it carries nothing
+          { region: at([R * Math.cos(top), 0, R * Math.sin(top)]), dir: [0, 0, 1] },
+        ],
+        // the whole one's loads of 2 on the cuts: half of each on the quarter
+        loads: [
+          { t: "force", region: at([R, 0, 0]), f: [1, 0, 0] },
+          { t: "force", region: at([0, R, 0]), f: [0, -1, 0] },
+        ],
+      });
+      // the middle of the wall under each load: the mean of its outside and inside there
+      const d = r.parts[0].disp;
+      const mid = (p: V3, k: number) => {
+        const [o, i] = [nearestVertex(r, [p[0] * (1 + t / (2 * R)), p[1] * (1 + t / (2 * R)), 0]), nearestVertex(r, [p[0] * (1 - t / (2 * R)), p[1] * (1 - t / (2 * R)), 0])];
+        return (d[3 * o + k] + d[3 * i + k]) / 2;
+      };
+      return { values: [(mid([R, 0, 0], 0) - mid([0, R, 0], 1)) / 2], size: size(r) };
+    },
+  },
+  {
+    id: "pinched-cylinder",
+    title: "Pinched cylinder",
+    solver: "shells",
+    source: "Belytschko et al., Stress projection for membrane and shear locking in shell finite elements (1985), from Flügge's series solution",
+    setup: "A tube of radius 300, length 600 and wall 3 with diaphragms at its ends, pinched across its middle by two opposite loads of 1. An eighth of it is solved, its cut edges held as the whole one's symmetry holds them. Read: how far a load's point moves (the middle of the wall there).",
+    quantities: [{ name: "movement under a load", unit: "", reference: 1.8248e-5 }],
+    plan: 0.02,
+    target: 0.01,
+    run: () => {
+      const R = 300,
+        L = 600,
+        t = 3;
+      const mat: MechMaterial = { ...NAFEMS_STEEL, name: "tube", E: 3e6, nu: 0.3 };
+      const held = (side: V3, dir: V3) => ({ region: sideOf("tube", side), dir });
+      const r = solve({
+        // from the top round to +Y, from a diaphragm to the middle
+        parts: [{ id: "tube", name: "tube", mesh: roofMesh(R, L / 2, Math.PI / 4, t, 48, 24, 0), material: 0, shell: { kind: "wall" } }],
+        materials: [mat],
+        elements: "shells",
+        supports: [held([-1, 0, 0], [0, 1, 0]), held([-1, 0, 0], [0, 0, 1]), held([1, 0, 0], [1, 0, 0]), held([0, -1, 0], [0, 1, 0]), held([0, 0, -1], [0, 0, 1])],
+        // the whole one's load of 1 where both cuts meet: a quarter of it on the eighth
+        loads: [{ t: "force", region: { t: "sphere", at: [L / 2, 0, R], r: 0.01 }, f: [0, 0, -0.25] }],
+      });
+      const d = r.parts[0].disp;
+      const [o, i] = [nearestVertex(r, [L / 2, 0, R + t / 2]), nearestVertex(r, [L / 2, 0, R - t / 2])];
+      return { values: [-(d[3 * o + 2] + d[3 * i + 2]) / 2], size: size(r) };
+    },
   },
   {
     id: "nafems-fv32",

@@ -16,6 +16,8 @@ export interface SurfaceMesh {
   T: Int32Array;
   /** smooth patch of each triangle: creases and outlines run between patches */
   patch: Int32Array;
+  /** weld()'s: the triangle of the mesh given that each came from */
+  from?: Int32Array;
 }
 
 const sub = (a: V3, b: V3): V3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -68,6 +70,7 @@ export function weld(positions: ArrayLike<number>, indices: ArrayLike<number>, t
     map[v] = found;
   }
   const T: number[] = [];
+  const from: number[] = [];
   for (let t = 0; t + 2 < indices.length; t += 3) {
     const a = map[indices[t]],
       b = map[indices[t + 1]],
@@ -78,8 +81,9 @@ export function weld(positions: ArrayLike<number>, indices: ArrayLike<number>, t
       pc = pt(out, c);
     if (len(cross(sub(pb, pa), sub(pc, pa))) < 1e-14 * (1 + dot(pa, pa))) continue;
     T.push(a, b, c);
+    from.push(t / 3);
   }
-  return { P: Float64Array.from(out), T: Int32Array.from(T), patch: new Int32Array(T.length / 3) };
+  return { P: Float64Array.from(out), T: Int32Array.from(T), patch: new Int32Array(T.length / 3), from: Int32Array.from(from) };
 }
 
 // ---------- a bounding volume tree over triangles, for rays and nearest points ----------
@@ -1011,4 +1015,144 @@ export function remesh(src: SurfaceMesh, size: Float64Array, iterations = 6): Su
   smoothPass();
   compact();
   return { P: Float64Array.from(P), T: Int32Array.from(T), patch: Int32Array.from(patch) };
+}
+
+// ---------- onto the smooth surface the facets stand for ----------
+
+/**
+ * Moves the remeshed surface's free corners off the display mesh's flat facets onto the smooth surface they stand
+ * for: Phong tessellation (Boubekeur and Alexa, 2008) with shape factor ½, each point halfway between where it lies on
+ * its facet and the mean of its projections onto the tangent planes at the facet's corners, given the true surface's
+ * normals there (`cornerN`, 9 per facet: the kernel's, from its faces). On a circle or sphere sampled by the facets'
+ * corners that lands on the true surface to second order (the facets themselves miss it by an eighth of the square of
+ * their size over the radius), and a flat face stays flat up to a tangent bend, where both faces give one normal.
+ * Corners on creases and outlines move the same way along them: onto the curve through the display's straight
+ * pieces, its tangent at each piece's ends that of the circle through that end and its two neighbours (exact for a
+ * round hole or rim however its points are spaced), each piece bowed only as far as both its ends agree. Where a
+ * crease or outline turns sharply its corners stay.
+ */
+export function ontoSmooth(src: SurfaceMesh, m: SurfaceMesh, cornerN: ArrayLike<number>): void {
+  const nv = m.P.length / 3;
+  const E = edgeMap(m.T, nv);
+  const free = new Uint8Array(nv).fill(1);
+  /** each corner's creases and outlines (counted per edge) */
+  const onFeature = new Uint8Array(nv);
+  for (const [k, l] of E)
+    if (l.length !== 2 || m.patch[l[0]] !== m.patch[l[1]]) {
+      free[Math.floor(k / nv)] = 0;
+      free[k % nv] = 0;
+      onFeature[Math.floor(k / nv)]++;
+      onFeature[k % nv]++;
+    }
+  const patchOf = new Int32Array(nv).fill(-1);
+  for (let t = 0; t < m.T.length / 3; t++) for (let j = 0; j < 3; j++) patchOf[m.T[3 * t + j]] = m.patch[t];
+  const bvh = new TriBVH(src.P, src.T);
+  for (let v = 0; v < nv; v++) {
+    if (!free[v] || patchOf[v] < 0) continue;
+    const pp = patchOf[v];
+    const hit = bvh.nearest(pt(m.P, v), (t) => src.patch[t] === pp);
+    if (!hit) continue;
+    const q = hit.q;
+    let s: V3 = [0, 0, 0];
+    for (let k = 0; k < 3; k++) {
+      const o = 9 * hit.tri + 3 * k;
+      const n = norm([cornerN[o], cornerN[o + 1], cornerN[o + 2]]);
+      const x = pt(src.P, src.T[3 * hit.tri + k]);
+      s = add(s, scale(sub(q, scale(n, dot(sub(q, x), n))), hit.w[k]));
+    }
+    m.P[3 * v] = 0.5 * (q[0] + s[0]);
+    m.P[3 * v + 1] = 0.5 * (q[1] + s[1]);
+    m.P[3 * v + 2] = 0.5 * (q[2] + s[2]);
+  }
+
+  // the display's creases and outlines, and their tangents where they run on smoothly (none at corners and ends)
+  const ns = src.P.length / 3;
+  const nb: number[][] = Array.from({ length: ns }, () => []);
+  const segs: number[] = [];
+  for (const [k, l] of edgeMap(src.T, ns))
+    if (l.length !== 2 || src.patch[l[0]] !== src.patch[l[1]]) {
+      const a = Math.floor(k / ns),
+        b = k % ns;
+      nb[a].push(b);
+      nb[b].push(a);
+      segs.push(a, b);
+    }
+  if (!segs.length) return;
+  const tan = new Float64Array(3 * ns);
+  for (let v = 0; v < ns; v++) {
+    if (nb[v].length !== 2) continue;
+    const u = sub(pt(src.P, v), pt(src.P, nb[v][0])),
+      w = sub(pt(src.P, nb[v][1]), pt(src.P, v));
+    const d1 = len(u),
+      d2 = len(w);
+    if (!(d1 > 0 && d2 > 0) || dot(u, w) < Math.cos(30 * DEG) * d1 * d2) continue;
+    tan.set(norm(add(scale(u, d2 / d1), scale(w, d1 / d2))), 3 * v);
+  }
+  // the pieces by the cells their boxes cross, a cell as long as the longest piece
+  let cell = 0;
+  for (let i = 0; i < segs.length; i += 2) cell = Math.max(cell, len(sub(pt(src.P, segs[i]), pt(src.P, segs[i + 1]))));
+  if (!(cell > 0)) return;
+  const grid = new Map<string, number[]>();
+  const cellOf = (x: number) => Math.floor(x / cell);
+  for (let i = 0; i < segs.length; i += 2) {
+    const a = pt(src.P, segs[i]),
+      b = pt(src.P, segs[i + 1]);
+    const lo = [0, 1, 2].map((c) => cellOf(Math.min(a[c], b[c]) - 1e-6 * cell)),
+      hi = [0, 1, 2].map((c) => cellOf(Math.max(a[c], b[c]) + 1e-6 * cell));
+    for (let x = lo[0]; x <= hi[0]; x++)
+      for (let y = lo[1]; y <= hi[1]; y++)
+        for (let z = lo[2]; z <= hi[2]; z++) {
+          const key = `${x},${y},${z}`;
+          const list = grid.get(key);
+          if (list) list.push(i);
+          else grid.set(key, [i]);
+        }
+  }
+  for (let v = 0; v < nv; v++) {
+    if (onFeature[v] !== 2) continue;
+    const p = pt(m.P, v);
+    let best = -1,
+      bd = Infinity,
+      bs = 0;
+    for (let x = -1; x <= 1; x++)
+      for (let y = -1; y <= 1; y++)
+        for (let z = -1; z <= 1; z++)
+          for (const i of grid.get(`${cellOf(p[0]) + x},${cellOf(p[1]) + y},${cellOf(p[2]) + z}`) ?? []) {
+            const a = pt(src.P, segs[i]),
+              ab = sub(pt(src.P, segs[i + 1]), a);
+            const l2 = dot(ab, ab);
+            const f = l2 > 0 ? Math.max(0, Math.min(1, dot(sub(p, a), ab) / l2)) : 0;
+            const d = len(sub(p, add(a, scale(ab, f))));
+            if (d < bd) [bd, best, bs] = [d, i, f];
+          }
+    if (best < 0) continue;
+    const [ia, ib] = [segs[best], segs[best + 1]];
+    const a = pt(src.P, ia),
+      b = pt(src.P, ib);
+    const L = len(sub(b, a));
+    if (bd > 0.25 * L) continue;
+    const c = scale(sub(b, a), 1 / L);
+    // each end's tangent's lean off the piece (turned to run from a to b): a circle's lean the same at both ends, one
+    // way at a and back at b. Only the lean both ends share is taken (none where one end has none, as where a
+    // straight run meets an arc, or at a corner), so a long straight piece beside a short arc stays straight.
+    const lean = (i: number): V3 => {
+      let t: V3 = [tan[3 * i], tan[3 * i + 1], tan[3 * i + 2]];
+      if (dot(t, c) < 0) t = scale(t, -1);
+      return sub(t, scale(c, dot(t, c)));
+    };
+    const da = lean(ia),
+      db = lean(ib);
+    const la = len(da),
+      lb = len(db);
+    if (!(la > 0 && lb > 0) || dot(da, db) >= 0) continue;
+    let d = scale(sub(da, db), 0.5);
+    const ld = len(d);
+    d = scale(d, Math.min(1, Math.min(la, lb) / ld));
+    // the Phong point with shape factor ½ for that lean: the arc's offset from the piece, to second order
+    const k = bs * (1 - bs) * L * Math.sqrt(Math.max(0, 1 - dot(d, d)));
+    const q = add(a, scale(sub(b, a), bs));
+    m.P[3 * v] = q[0] + k * d[0];
+    m.P[3 * v + 1] = q[1] + k * d[1];
+    m.P[3 * v + 2] = q[2] + k * d[2];
+  }
 }

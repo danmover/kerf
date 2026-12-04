@@ -1,4 +1,5 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runStructural, type FeaPart, type StructuralInput, type StructuralResult } from "../src/analysis/fe/structural";
 import { structuralInput } from "../src/analysis/runtime";
 import type { StructuralSpec } from "../src/analysis/spec";
@@ -10,6 +11,9 @@ import type { V3 } from "../src/analysis/fe/voxel";
 import { mechMaterial, type MechMaterial } from "../src/analysis/materials";
 import { BlockSystem, factorBlocks, nodeLinks } from "../src/analysis/fe/sparse";
 import { shellFrame, shellLocalK, shellStrains, toWorld18 } from "../src/analysis/fe/shellElement";
+import { findPatches, ontoSmooth, remesh, sizeField, weld, type SurfaceMesh } from "../src/analysis/fe/shellMesh";
+import { FeCore } from "../src/analysis/fe/core";
+import { useFeCore } from "../src/analysis/fe/solver";
 
 const STEEL = mechMaterial("Steel");
 
@@ -204,6 +208,75 @@ describe("block sparse solver", () => {
   });
 });
 
+describe("the shells' surface", () => {
+  /** a surface from strips of quads between rows of points (each row along the strips), two triangles a quad */
+  function strips(rows: V3[][], normal: (p: V3) => V3) {
+    const P: number[] = [],
+      T: number[] = [];
+    rows.forEach((r) => r.forEach((p) => P.push(...p)));
+    const n = rows[0].length;
+    for (let j = 0; j + 1 < rows.length; j++)
+      for (let i = 0; i + 1 < n; i++) {
+        const [a, b, c, d] = [j * n + i, j * n + i + 1, (j + 1) * n + i + 1, (j + 1) * n + i];
+        T.push(a, b, c, a, c, d);
+      }
+    const m = weld(P, T, 1e-7);
+    findPatches(m, 30);
+    // the true surface's normals at each triangle's corners, as the kernel gives them
+    const cn = new Float64Array(3 * m.T.length);
+    for (let k = 0; k < m.T.length; k++) cn.set(normal([m.P[3 * m.T[k]], m.P[3 * m.T[k] + 1], m.P[3 * m.T[k] + 2]]), 3 * k);
+    return { m, cn };
+  }
+  const remeshed = (m: SurfaceMesh, h: number) => remesh(m, sizeField(m, h, h));
+  const points = (m: SurfaceMesh) => Array.from({ length: m.P.length / 3 }, (_, i) => [m.P[3 * i], m.P[3 * i + 1], m.P[3 * i + 2]] as V3);
+
+  it("lays a faceted tube's triangles on the round tube, its rims round too", () => {
+    const R = 20,
+      N = 24;
+    const rows = Array.from({ length: N + 1 }, (_, i) => Array.from({ length: 9 }, (_, k) => [R * Math.cos((2 * Math.PI * i) / N), R * Math.sin((2 * Math.PI * i) / N), 12.5 * k] as V3));
+    const { m, cn } = strips(rows, (p) => [p[0] / R, p[1] / R, 0]);
+    const out = remeshed(m, 2);
+    const sag = R * (1 - Math.cos(Math.PI / N));
+    const off = (q: V3) => Math.abs(Math.hypot(q[0], q[1]) - R);
+    // on the facets, as far off as their sag
+    expect(Math.max(...points(out).map(off))).toBeGreaterThan(0.5 * sag);
+    ontoSmooth(m, out, cn);
+    const ps = points(out);
+    expect(Math.max(...ps.map(off))).toBeLessThan(0.05 * sag);
+    // the rims among them
+    const rims = ps.filter((q) => q[2] < 1e-9 || q[2] > 100 - 1e-9);
+    expect(rims.length).toBeGreaterThan(2 * N);
+    expect(Math.max(...rims.map(off))).toBeLessThan(0.05 * sag);
+  });
+
+  it("keeps a bent sheet's flat faces flat up to the bend, however big their triangles", () => {
+    // flat for 60 mm (in two long pieces), a quarter turn of radius 5 in six facets, then 20 mm up
+    const [Rb, W] = [5, 40];
+    const prof: V3[] = [[0, 0, 0], [30, 0, 0], [60, 0, 0]];
+    for (let j = 1; j <= 6; j++) {
+      const a = -Math.PI / 2 + (j * Math.PI) / 12;
+      prof.push([60 + Rb * Math.cos(a), 0, Rb + Rb * Math.sin(a)]);
+    }
+    prof.push([65, 0, 25]);
+    const rows = prof.map((p) => [-W / 2, W / 2].map((y) => [p[0], y, p[2]] as V3));
+    const normal = (p: V3): V3 => (p[0] <= 60 + 1e-9 ? [0, 0, -1] : p[2] >= Rb - 1e-9 ? [1, 0, 0] : [(p[0] - 60) / Rb, 0, (p[2] - Rb) / Rb]);
+    const { m, cn } = strips(rows, normal);
+    const out = remeshed(m, 1.5);
+    ontoSmooth(m, out, cn);
+    const ps = points(out);
+    const flat = ps.filter((q) => q[0] < 60 - 1e-6);
+    expect(flat.length).toBeGreaterThan(100);
+    expect(Math.max(...flat.map((q) => Math.abs(q[2])))).toBeLessThan(1e-9);
+    const up = ps.filter((q) => q[2] > Rb + 1e-6);
+    expect(Math.max(...up.map((q) => Math.abs(q[0] - 65)))).toBeLessThan(1e-9);
+    // inside the bend, on the round
+    const sag = Rb * (1 - Math.cos(Math.PI / 24));
+    const bend = ps.filter((q) => q[0] > 60 + 1e-6 && q[2] < Rb - 1e-6 && Math.abs(q[1]) < W / 2 - 1e-6);
+    expect(bend.length).toBeGreaterThan(20);
+    expect(Math.max(...bend.map((q) => Math.abs(Math.hypot(q[0] - 60, q[2] - Rb) - Rb)))).toBeLessThan(0.1 * sag);
+  });
+});
+
 describe("shell triangle", () => {
   const p1 = [0.3, -0.2, 0.1],
     p2 = [10.2, 1.1, -0.5],
@@ -276,7 +349,16 @@ describe("shell triangle", () => {
   });
 });
 
-describe("shells against textbook answers", { timeout: 60_000 }, () => {
+/** A block's tests again on the finite element core (crates/kerf-fe shell), as the app solves thin walls. */
+function onCore(name: string, opts: { timeout: number }, body: () => void) {
+  describe(`${name}, in the finite element core`, opts, () => {
+    beforeAll(() => useFeCore(FeCore.load(readFileSync(new URL("../src/geom/kerf_geom.wasm", import.meta.url)))));
+    afterAll(() => useFeCore(null));
+    body();
+  });
+}
+
+const textbook = () => {
   it("a cantilever strip bends as beam theory says", () => {
     const mat: MechMaterial = { ...STEEL, nu: 0 };
     const L = 200,
@@ -403,9 +485,11 @@ describe("shells against textbook answers", { timeout: 60_000 }, () => {
     const edge = dispAt(r, [L / 2, (R + t / 2) * s, (R + t / 2) * c]);
     expect(rel(edge[2], -0.3024)).toBeLessThan(0.04);
   });
-});
+};
+describe("shells against textbook answers", { timeout: 60_000 }, textbook);
+onCore("shells against textbook answers", { timeout: 60_000 }, textbook);
 
-describe("thin walls in an analysis block", { timeout: 120_000 }, () => {
+const inBlocks = () => {
   beforeAll(initKernel);
   /** evaluate a design and build its first structural analysis's input from the parts' real meshes */
   function prepare(src: string) {
@@ -451,8 +535,8 @@ ${TUBE}analysis "Bend" {
     const A = Math.PI * (R ** 2 - (R - t) ** 2);
     const exact = (100 * L ** 3) / (3 * E * I) + (100 * L) / (G * (A / 2));
     expect(rel(r.maxDisp.value, exact)).toBeLessThan(0.03);
-    // the laminate's own mass: its area (tube and ends) times the wall
-    expect(rel(r.mass, ((w.area * t) / 1000) * 1.55)).toBeLessThan(0.02);
+    // the laminate's own mass: the wall's volume (the tube's and the ends') behind the outer surface
+    expect(rel(r.mass, ((Math.PI * (R ** 2 * L - (R - t) ** 2 * (L - 2 * t))) / 1000) * 1.55)).toBeLessThan(0.01);
     const text = structuralSummary(spec, { status: "done", result: r, resolution: "standard" });
     expect(text).toMatch(/tube as a 1\.2 mm laminate under its outer surface/);
     expect(text).toMatch(/Walls: tube \(1\.2 mm laminate/);
@@ -532,4 +616,6 @@ ${extra}}
     expect(r.shells).toBeUndefined();
     expect(r.warnings[0]).toMatch(/so it was solved with solid elements/);
   });
-});
+};
+describe("thin walls in an analysis block", { timeout: 120_000 }, inBlocks);
+onCore("thin walls in an analysis block", { timeout: 120_000 }, inBlocks);

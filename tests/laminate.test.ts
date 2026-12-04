@@ -1,4 +1,5 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runStructural, type StructuralInput, type StructuralResult } from "../src/analysis/fe/structural";
 import type { ShellPlies } from "../src/analysis/fe/shells";
 import { mechMaterial } from "../src/analysis/materials";
@@ -10,6 +11,8 @@ import { evaluate } from "../src/lang/evaluator";
 import { initKernel } from "./helpers/kernel";
 import { effectiveEnu, fibreField, laminate, layupText, newPlyCheck, parseLayup, plyCheck, plyMaterial, plyQ, PLY_MATERIALS, qBar, type FibreMesh } from "../src/analysis/fe/laminate";
 import { shellFrame } from "../src/analysis/fe/shellElement";
+import { FeCore } from "../src/analysis/fe/core";
+import { useFeCore } from "../src/analysis/fe/solver";
 import type { V3 } from "../src/analysis/fe/voxel";
 
 const CARBON = PLY_MATERIALS.carbon;
@@ -342,7 +345,7 @@ function pulledU(code: string, N: number, mat = CARBON): number {
   return u;
 }
 
-describe("plies in the shell solver", { timeout: 120_000 }, () => {
+const inShells = () => {
   const R = 30,
     Lt = 300,
     F = 3000;
@@ -408,8 +411,8 @@ describe("plies in the shell solver", { timeout: 120_000 }, () => {
     const w = r.shells!.parts[0];
     expect(w.tMax).toBeCloseTo(0.96 + 0.48, 6);
     expect(w.plies!.stack.filter((p) => p.zone === "the middle band")).toHaveLength(4);
-    // 80 mm of the tube's side gets 0.48 mm more
-    const added = 2 * Math.PI * R * 80 * 0.48 * 1.55 * 1e-3;
+    // 80 mm of the tube's side gets 0.48 mm more, inside the 0.96 mm it had
+    const added = 2 * Math.PI * (R - 0.96 - 0.24) * 80 * 0.48 * 1.55 * 1e-3;
     expect(rel(r.mass - plain.mass, added)).toBeLessThan(0.1);
     const mid = (x: StructuralResult) => x.parts[0].safety[vertexAt(x, [R, 0, Lt / 2])];
     expect(mid(r)).toBeGreaterThan(1.3 * mid(plain));
@@ -436,6 +439,13 @@ describe("plies in the shell solver", { timeout: 120_000 }, () => {
     expect(rel(tip(across), (Fz * L ** 3) / (3 * CARBON.E2 * I))).toBeLessThan(0.04);
     expect(along.shells!.parts[0].plies!.fibre).toBe("along X");
   });
+};
+describe("plies in the shell solver", { timeout: 120_000 }, inShells);
+// again on the finite element core (crates/kerf-fe shell), as the app solves them: the plies' directions must reach it
+describe("plies in the shell solver, in the finite element core", { timeout: 120_000 }, () => {
+  beforeAll(() => useFeCore(FeCore.load(readFileSync(new URL("../src/geom/kerf_geom.wasm", import.meta.url)))));
+  afterAll(() => useFeCore(null));
+  inShells();
 });
 
 describe("plies in an analysis block", { timeout: 120_000 }, () => {

@@ -12,9 +12,11 @@
 import { allowableStress, type MechMaterial } from "../materials";
 import { describeRegion, type RegionSpec } from "../spec";
 import { principal, vonMises } from "./element";
+import { SHELL_SECTION, type ShellCore } from "./core";
+import { feCoreNow } from "./solver";
 import { BlockSystem, factorBlocks, nodeLinks, type BlockMatrix } from "./sparse";
 import { planeQ, shellFrame, shellLocalK, shellLocalKg, shellStrains, toLocal18, toWorld18, type ShellFrame, type ShellLocal } from "./shellElement";
-import { findPatches, remesh, sizeField, subSurface, TriBVH, wallSide, weld, type SurfaceMesh } from "./shellMesh";
+import { findPatches, ontoSmooth, remesh, sizeField, subSurface, TriBVH, wallSide, weld, type SurfaceMesh } from "./shellMesh";
 import { failureStrength, fibreField, laminate, newPlyCheck, plyCheck, PLY_FAILURES, qBar, type FibreField, type FibreRule, type Laminate, type PlyFailure, type PlyMaterial } from "./laminate";
 import { FeaError, type BucklingResult, type PartField, type Progress, type SafetyAt, type StructuralInput, type StructuralResult } from "./structural";
 import type { V3 } from "./voxel";
@@ -175,6 +177,8 @@ interface PartSurf {
   full: TriBVH;
   /** the face kept, before and after remeshing */
   side: SurfaceMesh;
+  /** the true surface's normals at the side's triangles' corners, 9 per triangle (the kernel's, where the part has them) */
+  sideN: Float64Array | null;
   sideT: number[];
   /** each side triangle's room for the wall, mm (Infinity where nothing is behind it) */
   sideRoom: number[];
@@ -191,6 +195,18 @@ interface PartSurf {
 }
 
 export function runShells(inp: StructuralInput, progress: Progress = () => undefined): StructuralResult {
+  const kept: { core: ShellCore | null } = { core: null };
+  try {
+    return shellStudy(inp, progress, kept);
+  } finally {
+    kept.core?.drop();
+  }
+}
+
+/** Where a wall's surface normal turns by more than this between two triangles, each side keeps its own. */
+const FOLD_COS = Math.cos((35 * Math.PI) / 180);
+
+function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: ShellCore | null }): StructuralResult {
   const t0 = now();
   const warnings: string[] = [];
   const notes: string[] = [];
@@ -213,6 +229,15 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
     const size = len(sub(hi, lo));
     if (!(size > 0)) throw new FeaError(`${p.name} has no size to analyse.`);
     const m = weld(Pp, p.mesh.indices, 1e-5 * size + 1e-7);
+    // the true surface's normals at each triangle's corners, where the part brings them (the kernel's, from its faces)
+    const Np = p.normals && p.normals.length === Pp.length ? p.normals : null;
+    const cn = Np ? new Float64Array(9 * (m.T.length / 3)) : null;
+    if (cn && Np && m.from)
+      for (let t = 0; t < m.from.length; t++)
+        for (let k = 0; k < 3; k++) {
+          const v = p.mesh.indices[3 * m.from[t] + k];
+          for (let c = 0; c < 3; c++) cn[9 * t + 3 * k + c] = Np[3 * v + c];
+        }
     // a closed surface listed inside out is turned the right way
     let vol = 0;
     for (let t = 0; t < m.T.length; t += 3) {
@@ -226,6 +251,12 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
         const x = m.T[t + 1];
         m.T[t + 1] = m.T[t + 2];
         m.T[t + 2] = x;
+        if (cn)
+          for (let c = 0; c < 3; c++) {
+            const y = cn[3 * t + 3 + c];
+            cn[3 * t + 3 + c] = cn[3 * t + 6 + c];
+            cn[3 * t + 6 + c] = y;
+          }
       }
     findPatches(m, 30);
     const full = new TriBVH(m.P, m.T);
@@ -263,6 +294,8 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
       room = tt.map(() => Infinity);
     }
     const { mesh: sideMesh } = subSurface(m, tris);
+    const sideN = cn ? new Float64Array(9 * tris.length) : null;
+    if (cn && sideN) tris.forEach((t, j) => sideN.set(cn.subarray(9 * t, 9 * t + 9), 9 * j));
     let area = 0;
     for (let t = 0; t < sideMesh.T.length / 3; t++) {
       const a: V3 = [sideMesh.P[3 * sideMesh.T[3 * t]], sideMesh.P[3 * sideMesh.T[3 * t] + 1], sideMesh.P[3 * sideMesh.T[3 * t] + 2]];
@@ -270,7 +303,7 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
       const c: V3 = [sideMesh.P[3 * sideMesh.T[3 * t + 2]], sideMesh.P[3 * sideMesh.T[3 * t + 2] + 1], sideMesh.P[3 * sideMesh.T[3 * t + 2] + 2]];
       area += len(cross(sub(b, a), sub(c, a))) / 2;
     }
-    surfs.push({ pi, kind: sp.kind, full, side: sideMesh, sideT: tt, sideRoom: room, mesh: sideMesh, meshBvh: full, node0: 0, el0: 0, elN: 0, elOfTri: new Int32Array(0), area, size, h: 0 });
+    surfs.push({ pi, kind: sp.kind, full, side: sideMesh, sideN, sideT: tt, sideRoom: room, mesh: sideMesh, meshBvh: full, node0: 0, el0: 0, elN: 0, elOfTri: new Int32Array(0), area, size, h: 0 });
   }
 
   // ---- triangles of about the size the resolution asks for (a few thousand corners in all) ----
@@ -284,6 +317,8 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
     const hMin = Math.max(0.6 * tMin, s.h / 12);
     const field = sizeField(s.side, s.h, Math.min(hMin, s.h));
     s.mesh = remesh(s.side, field);
+    // off the display's flat facets onto the curved surface they stand for, where the kernel gives its normals
+    if (s.sideN) ontoSmooth(s.side, s.mesh, s.sideN);
     s.meshBvh = new TriBVH(s.mesh.P, s.mesh.T);
   }
 
@@ -598,11 +633,65 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
     const areaPart = ids.reduce((x, e) => x + els[e].fr.area, 0);
     partPlies.set(s.pi, { list, field, t: stackT, squeezedA, fitted: areaPart > 0 ? fit / areaPart : 0 });
   }
-  for (const e of els) {
-    const mat = mats[e.part];
-    e.loc = shellLocalK(e.fr.xy, { E: mat.E, nu: mat.nu, z0: -e.t, z1: 0, ...(e.lam ? { abd: e.lam.L } : {}) });
-    e.Kw = toWorld18(e.loc.K, e.fr.R);
+  // the walls' stiffness: in the finite element core where there is one (crates/kerf-fe shell: each wall in the middle
+  // of its material, joined to its face by rigid links), else here as before
+  // each corner's surface normal: the mean of its triangles' that face within FOLD_COS of this one's
+  const dirs = new Float64Array(9 * ne);
+  els.forEach((e, ei) => {
+    for (let a = 0; a < 3; a++) {
+      let d: V3 = [0, 0, 0];
+      for (const fi of elsOf[e.n[a]]) {
+        const f = els[fi];
+        if (dot(f.nrm, e.nrm) >= FOLD_COS) d = add(d, scale(f.nrm, f.fr.area));
+      }
+      d = len(d) > 0 ? norm(d) : e.nrm;
+      dirs.set(d, 9 * ei + 3 * a);
+    }
+  });
+  /** from corner a of triangle ei to the middle of the wall behind it */
+  const toMiddle = (ei: number, a: number): V3 => {
+    const h = -els[ei].t / 2;
+    return [h * dirs[9 * ei + 3 * a], h * dirs[9 * ei + 3 * a + 1], h * dirs[9 * ei + 3 * a + 2]];
+  };
+  /** the area of triangle ei's middle (a curved wall's middle is smaller than its outside, larger than its inside) */
+  const midArea = (ei: number): number => {
+    const e = els[ei];
+    const [p, q, r] = [0, 1, 2].map((a) => add(posOf(e.n[a]), toMiddle(ei, a)));
+    return len(cross(sub(q, p), sub(r, p))) / 2;
+  };
+  const fe = feCoreNow();
+  if (fe) {
+    // each triangle's section about its face, the wall behind it
+    const secs = new Float64Array(SHELL_SECTION * ne);
+    els.forEach((e, ei) => {
+      const o = SHELL_SECTION * ei;
+      if (e.lam) {
+        secs.set(e.lam.L.A, o);
+        secs.set(e.lam.L.B, o + 9);
+        secs.set(e.lam.L.D, o + 18);
+        secs[o + 28] = e.lam.L.A[8];
+      } else {
+        const mat = mats[e.part];
+        const Q = planeQ(mat.E, mat.nu);
+        const t = e.t;
+        for (let k = 0; k < 9; k++) {
+          secs[o + k] = Q[k] * t;
+          secs[o + 9 + k] = (-Q[k] * t * t) / 2;
+          secs[o + 18 + k] = (Q[k] * t * t * t) / 3;
+        }
+        secs[o + 28] = (mat.E / (2 * (1 + mat.nu))) * t;
+      }
+      secs[o + 27] = -e.t / 2;
+    });
+    kept.core = fe.shells(Float64Array.from(nodeP), Uint32Array.from(els.flatMap((e) => e.n)), dirs, secs, Uint32Array.from(ties.flatMap((t) => [t.a, t.b])));
   }
+  const sc = kept.core;
+  if (!sc)
+    for (const e of els) {
+      const mat = mats[e.part];
+      e.loc = shellLocalK(e.fr.xy, { E: mat.E, nu: mat.nu, z0: -e.t, z1: 0, ...(e.lam ? { abd: e.lam.L } : {}) });
+      e.Kw = toWorld18(e.loc.K, e.fr.R);
+    }
   if (partPlies.size) {
     // the zones' plies thicken the wall
     nT.fill(0);
@@ -710,10 +799,12 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
   let gravity: StructuralResult["gravity"] = null;
   let massKg = 0;
   let volume = 0;
-  const elMass = els.map((e) => (e.lam ? e.lam.L.rhoT : mats[e.part].density * e.t) * 1e-6 * e.fr.area);
+  // the wall's material lies behind its face: its mass is the middle's area times the wall, and it weighs there
+  const elArea = els.map((_, ei) => midArea(ei));
+  const elMass = els.map((e, ei) => (e.lam ? e.lam.L.rhoT : mats[e.part].density * e.t) * 1e-6 * elArea[ei]);
   els.forEach((e, ei) => {
     massKg += elMass[ei];
-    volume += e.t * e.fr.area;
+    volume += e.t * elArea[ei];
   });
   if (inp.accel) {
     const a = inp.accel;
@@ -721,9 +812,18 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
     let c: V3 = [0, 0, 0];
     els.forEach((e, ei) => {
       const me = elMass[ei];
-      for (const v of e.n) for (let k = 0; k < 3; k++) F[6 * v + k] += (me / 3) * a[k] * G0;
+      const f = scale(a, (me / 3) * G0);
+      e.n.forEach((v, k) => {
+        // a third of the weight at the middle behind corner k: at the corner, with the turn that carries it there
+        const o = toMiddle(ei, k);
+        const m = cross(o, f);
+        for (let j = 0; j < 3; j++) {
+          F[6 * v + j] += f[j];
+          F[6 * v + 3 + j] += m[j];
+        }
+        c = add(c, scale(add(posOf(v), o), me / 3));
+      });
       mt += me;
-      c = add(c, scale(add(add(posOf(e.n[0]), posOf(e.n[1])), posOf(e.n[2])), me / 3));
     });
     for (const ms of inp.masses ?? []) {
       const sel = select(ms.region);
@@ -856,47 +956,70 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
 
   // ---- the equations ----
   progress("Shells: building the equations", 0.3);
-  const extra: [number, number][] = ties.map((t) => [t.a, t.b]);
-  const { ptr, idx } = nodeLinks(
-    nn,
-    els.map((e) => e.n),
-    extra,
-  );
-  const sys = new BlockSystem(nn, 6, nodeP, ptr, idx);
-  const K = sys.matrix();
   const rhs = new Float64Array(6 * nn);
   for (let g = 0; g < 6 * nn; g++) rhs[g] = F[g];
-  const kc = new Float64Array(18 * 18);
   const dofs = new Int32Array(18);
-  let diagSum = 0,
-    diagN = 0;
-  /** each freedom's own stiffness, before any holds */
-  const diagK = new Float64Array(6 * nn);
-  for (const e of els) for (let a = 0; a < 3; a++) for (let k = 0; k < 6; k++) diagK[6 * e.n[a] + k] += e.Kw[19 * (6 * a + k)];
-  for (const e of els) {
-    for (let a = 0; a < 3; a++) for (let k = 0; k < 6; k++) dofs[6 * a + k] = 6 * e.n[a] + k;
-    kc.set(e.Kw);
-    for (let i = 0; i < 18; i++) {
-      if (isFixed[dofs[i]]) continue;
-      for (let j = 0; j < 18; j++) if (isFixed[dofs[j]]) rhs[dofs[i]] -= e.Kw[18 * i + j] * fixedVal[dofs[j]];
-    }
-    for (let i = 0; i < 18; i++)
-      if (isFixed[dofs[i]])
-        for (let j = 0; j < 18; j++) {
-          kc[18 * i + j] = 0;
-          kc[18 * j + i] = 0;
-        }
-    for (let i = 0; i < 18; i++)
-      if (i % 6 < 3) {
-        diagSum += e.Kw[19 * i];
-        diagN++;
+  /** each freedom's own stiffness, before any holds, and the scale held freedoms and joins take */
+  let diagK: Float64Array;
+  let dScale: number;
+  /** here (without the core): the system and its matrix */
+  let sys: BlockSystem | null = null;
+  let K: BlockMatrix | null = null;
+  // the core's entries beyond the walls' own: node, freedom, node, freedom; and their values
+  const entIdx: number[] = [],
+    entVal: number[] = [];
+  if (sc) {
+    diagK = sc.diag();
+    dScale = sc.scale;
+    const load = sc.heldLoad(fixedVal);
+    for (let g = 0; g < 6 * nn; g++) if (!isFixed[g]) rhs[g] += load[g];
+  } else {
+    const extra: [number, number][] = ties.map((t) => [t.a, t.b]);
+    const { ptr, idx } = nodeLinks(
+      nn,
+      els.map((e) => e.n),
+      extra,
+    );
+    sys = new BlockSystem(nn, 6, nodeP, ptr, idx);
+    K = sys.matrix();
+    const kc = new Float64Array(18 * 18);
+    let diagSum = 0,
+      diagN = 0;
+    diagK = new Float64Array(6 * nn);
+    for (const e of els) for (let a = 0; a < 3; a++) for (let k = 0; k < 6; k++) diagK[6 * e.n[a] + k] += e.Kw[19 * (6 * a + k)];
+    for (const e of els) {
+      for (let a = 0; a < 3; a++) for (let k = 0; k < 6; k++) dofs[6 * a + k] = 6 * e.n[a] + k;
+      kc.set(e.Kw);
+      for (let i = 0; i < 18; i++) {
+        if (isFixed[dofs[i]]) continue;
+        for (let j = 0; j < 18; j++) if (isFixed[dofs[j]]) rhs[dofs[i]] -= e.Kw[18 * i + j] * fixedVal[dofs[j]];
       }
-    K.addElement(e.n, kc);
+      for (let i = 0; i < 18; i++)
+        if (isFixed[dofs[i]])
+          for (let j = 0; j < 18; j++) {
+            kc[18 * i + j] = 0;
+            kc[18 * j + i] = 0;
+          }
+      for (let i = 0; i < 18; i++)
+        if (i % 6 < 3) {
+          diagSum += e.Kw[19 * i];
+          diagN++;
+        }
+      K.addElement(e.n, kc);
+    }
+    dScale = diagN ? diagSum / diagN : 1;
   }
-  const dScale = diagN ? diagSum / diagN : 1;
+  const addEntry = (a: number, r: number, b: number, c: number, k: number) => {
+    if (K) K.addEntry(a, r, b, c, k);
+    else {
+      entIdx.push(a, r, b, c);
+      entVal.push(k);
+    }
+  };
   for (let g = 0; g < 6 * nn; g++)
     if (isFixed[g]) {
-      K.addEntry(Math.floor(g / 6), g % 6, Math.floor(g / 6), g % 6, dScale);
+      // (the core puts the scale on the held freedoms itself)
+      if (K) K.addEntry(Math.floor(g / 6), g % 6, Math.floor(g / 6), g % 6, dScale);
       rhs[g] = dScale * fixedVal[g];
     }
   // oblique holds as stiff springs, springs, and the joins between parts
@@ -909,7 +1032,7 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
       for (let j = 0; j < 3; j++) {
         const gj = 6 * n + 3 * kind + j;
         if (isFixed[gj] || M[3 * i + j] === 0) continue;
-        K.addEntry(n, 3 * kind + i, n, 3 * kind + j, i === j ? M[3 * i + j] : M[3 * i + j] / 2);
+        addEntry(n, 3 * kind + i, n, 3 * kind + j, i === j ? M[3 * i + j] : M[3 * i + j] / 2);
       }
     }
   };
@@ -924,43 +1047,71 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
     for (let k = 0; k < 3; k++) {
       const ga = 6 * t.a + k,
         gb = 6 * t.b + k;
-      if (!isFixed[ga]) K.addEntry(t.a, k, t.a, k, kTie);
-      if (!isFixed[gb]) K.addEntry(t.b, k, t.b, k, kTie);
-      if (!isFixed[ga] && !isFixed[gb]) K.addEntry(t.a, k, t.b, k, -kTie);
+      if (!isFixed[ga]) addEntry(t.a, k, t.a, k, kTie);
+      if (!isFixed[gb]) addEntry(t.b, k, t.b, k, kTie);
+      if (!isFixed[ga] && !isFixed[gb]) addEntry(t.a, k, t.b, k, -kTie);
       else if (isFixed[gb] && !isFixed[ga]) rhs[ga] += kTie * fixedVal[gb];
       else if (isFixed[ga] && !isFixed[gb]) rhs[gb] += kTie * fixedVal[ga];
     }
   const tSetup = now();
   progress("Shells: solving", 0.4);
-  const fac = factorBlocks(K);
-  if (!fac.ok) {
-    const n = Math.floor(fac.dof / 6),
-      k = fac.dof % 6;
+  let solve: (x: Float64Array) => void;
+  let freeDof = -1;
+  if (sc) {
+    freeDof = sc.hold(isFixed, Uint32Array.from(entIdx), Float64Array.from(entVal));
+    solve = (x) => sc.solve(x);
+  } else {
+    const fac = factorBlocks(K!);
+    if (fac.ok) solve = fac.solve;
+    else {
+      freeDof = fac.dof;
+      solve = () => undefined;
+    }
+  }
+  if (freeDof >= 0) {
+    const n = Math.floor(freeDof / 6),
+      k = freeDof % 6;
     throw new FeaError(
       `${inp.parts[nodePart[n]].name} is not held enough: it can ${k < 3 ? `move along ${AXIS[k]}` : `turn about ${AXIS[k - 3]}`} near (${posOf(n).map((x) => fmt(x)).join(", ")}) without bending. Hold it more firmly (fix: rather than a roller), or add a support.`,
     );
   }
   const U = Float64Array.from(rhs);
-  fac.solve(U);
+  solve(U);
   for (let g = 0; g < 6 * nn; g++) if (isFixed[g]) U[g] = fixedVal[g];
   const tSolve = now();
   progress("Shells: stresses", 0.6);
 
   // ---- internal forces and reactions ----
-  const Fint = new Float64Array(6 * nn);
-  const dw = new Float64Array(18);
+  let Fint: Float64Array;
+  /** each triangle's strains at its corners and centre (24 numbers a triangle; the core's), or its local freedoms (here) */
+  let strainsAll: Float64Array | null = null;
   const ql: Float64Array[] = [];
-  for (const e of els) {
-    for (let a = 0; a < 3; a++) for (let k = 0; k < 6; k++) dw[6 * a + k] = U[6 * e.n[a] + k];
-    for (let i = 0; i < 18; i++) {
-      let s = 0;
-      for (let j = 0; j < 18; j++) s += e.Kw[18 * i + j] * dw[j];
-      Fint[6 * e.n[Math.floor(i / 6)] + (i % 6)] += s;
+  if (sc) {
+    Fint = sc.internal(U);
+    strainsAll = sc.strains(U);
+  } else {
+    Fint = new Float64Array(6 * nn);
+    const dw = new Float64Array(18);
+    for (const e of els) {
+      for (let a = 0; a < 3; a++) for (let k = 0; k < 6; k++) dw[6 * a + k] = U[6 * e.n[a] + k];
+      for (let i = 0; i < 18; i++) {
+        let s = 0;
+        for (let j = 0; j < 18; j++) s += e.Kw[18 * i + j] * dw[j];
+        Fint[6 * e.n[Math.floor(i / 6)] + (i % 6)] += s;
+      }
+      const q = new Float64Array(18);
+      toLocal18(dw, e.fr.R, q);
+      ql.push(q);
     }
-    const q = new Float64Array(18);
-    toLocal18(dw, e.fr.R, q);
-    ql.push(q);
   }
+  /** each triangle's axes, which its strains are in */
+  const frames = sc ? sc.frames() : null;
+  const axesOf = (ei: number): Float64Array => (frames ? frames.subarray(9 * ei, 9 * ei + 9) : els[ei].fr.R);
+  /** triangle ei's strains at area coordinates point k (0–2 its corners, 3 its centre) */
+  const strainsAt = (ei: number, k: number, out: Float64Array) => {
+    if (strainsAll) out.set(strainsAll.subarray(24 * ei + 6 * k, 24 * ei + 6 * k + 6));
+    else shellStrains(els[ei].loc, k < 3 ? CORNER_L[k] : [1 / 3, 1 / 3, 1 / 3], ql[ei], out);
+  };
   // the joins pull the parts together like any spring inside the model
   for (const t of ties)
     for (let k = 0; k < 3; k++) {
@@ -1066,24 +1217,145 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
     plyTop = new Float64Array(plyOff[nn]);
   const plyMode = new Uint8Array(plyOff[nn]);
   const pc = newPlyCheck();
+  // a laminate's strains at each triangle's centre in world axes (stretch, then bend), for the ply checks. Tsai–Wu is
+  // far from linear in the stress across the fibres (a UD ply pulled along them loses half its margin to 1 MPa across
+  // them), and a flat triangle's corners scatter where its neighbours meet it at an angle, so the strains at a node are
+  // recovered from the centres round it before the check, not its answers averaged after.
+  const lamC = new Float64Array(12 * ne);
+  const cen = new Float64Array(3 * ne);
+  els.forEach((e, ei) => {
+    for (let a = 0; a < 3; a++) for (let k = 0; k < 3; k++) cen[3 * ei + k] += nodeP[3 * e.n[a] + k] / 3;
+    if (!e.lam) return;
+    strainsAt(ei, 3, st);
+    tensor(axesOf(ei), [st[0], st[1], st[2]], lamC, 12 * ei, 1, 2);
+    tensor(axesOf(ei), [st[3], st[4], st[5]], lamC, 12 * ei + 6, 1, 2);
+  });
+  const stamp = new Int32Array(ne).fill(-1);
+  let stampN = 0;
+  const patchEls: number[] = [];
+  const edgeUse = new Map<number, number>();
+  const fit = new Float64Array(12);
+  const slope = new Float64Array(12);
+  const sl = new Float64Array(6);
+  /**
+   * Corner a of laminate triangle ei: its strains (in its axes) recovered from the centres of the triangles round its
+   * node that face within FOLD_COS of it, by Zienkiewicz and Zhu's patch recovery: a plane through those centres' values
+   * by least squares, taken at the node. Where the node is on the patch's edge (or has few triangles round it) the next
+   * ring joins, so the plane leans on the inside.
+   */
+  const recovered = (ei: number, a: number) => {
+    const e = els[ei];
+    const v = e.n[a];
+    const id = stampN++;
+    patchEls.length = 0;
+    const take = (u: number) => {
+      for (const fi of elsOf[u]) {
+        if (stamp[fi] === id) continue;
+        const f = els[fi];
+        if (!f.lam || dot(f.nrm, e.nrm) < FOLD_COS) continue;
+        stamp[fi] = id;
+        patchEls.push(fi);
+      }
+    };
+    take(v);
+    let open = patchEls.length < 5;
+    if (!open) {
+      edgeUse.clear();
+      for (const fi of patchEls) for (const w of els[fi].n) if (w !== v) edgeUse.set(w, (edgeUse.get(w) ?? 0) + 1);
+      for (const c of edgeUse.values()) if (c < 2) open = true;
+    }
+    if (open) for (const fi of patchEls.slice()) for (const w of els[fi].n) if (w !== v) take(w);
+    const R = axesOf(ei);
+    const x: V3 = [R[0], R[1], R[2]],
+      y: V3 = [R[3], R[4], R[5]];
+    // weighted means of the centres' places in the triangle's plane (from the node) and of their strains
+    let W = 0,
+      mx = 0,
+      my = 0;
+    fit.fill(0);
+    for (const fi of patchEls) {
+      const w = els[fi].fr.area;
+      const d: V3 = [cen[3 * fi] - nodeP[3 * v], cen[3 * fi + 1] - nodeP[3 * v + 1], cen[3 * fi + 2] - nodeP[3 * v + 2]];
+      W += w;
+      mx += w * dot(d, x);
+      my += w * dot(d, y);
+      for (let i = 0; i < 12; i++) fit[i] += w * lamC[12 * fi + i];
+    }
+    mx /= W;
+    my /= W;
+    for (let i = 0; i < 12; i++) fit[i] /= W;
+    // the plane's slopes: across the centres' spread, or along it alone where they lie in a line
+    let cxx = 0,
+      cxy = 0,
+      cyy = 0;
+    for (const fi of patchEls) {
+      const w = els[fi].fr.area;
+      const d: V3 = [cen[3 * fi] - nodeP[3 * v], cen[3 * fi + 1] - nodeP[3 * v + 1], cen[3 * fi + 2] - nodeP[3 * v + 2]];
+      const px = dot(d, x) - mx,
+        py = dot(d, y) - my;
+      cxx += w * px * px;
+      cxy += w * px * py;
+      cyy += w * py * py;
+    }
+    const det = cxx * cyy - cxy * cxy;
+    const tr = cxx + cyy;
+    if (tr > 0) {
+      // node − mean place, through the inverse spread: the weights of each centre's departure from the mean
+      let gx = 0,
+        gy = 0;
+      if (det > 1e-3 * tr * tr) {
+        gx = (cyy * -mx - cxy * -my) / det;
+        gy = (cxx * -my - cxy * -mx) / det;
+      } else {
+        // along the line of centres: its direction, the larger eigenvector of the spread
+        const l1 = tr / 2 + Math.sqrt(((cxx - cyy) / 2) ** 2 + cxy * cxy);
+        let ux = cxy,
+          uy = l1 - cxx;
+        if (Math.abs(l1 - cyy) + Math.abs(cxy) > Math.abs(ux) + Math.abs(uy)) [ux, uy] = [l1 - cyy, cxy];
+        const ul = Math.sqrt(ux * ux + uy * uy) || 1;
+        [ux, uy] = [ux / ul, uy / ul];
+        const css = ux * ux * cxx + 2 * ux * uy * cxy + uy * uy * cyy;
+        const s0 = (ux * -mx + uy * -my) / css;
+        gx = ux * s0;
+        gy = uy * s0;
+      }
+      slope.fill(0);
+      for (const fi of patchEls) {
+        const w = els[fi].fr.area;
+        const d: V3 = [cen[3 * fi] - nodeP[3 * v], cen[3 * fi + 1] - nodeP[3 * v + 1], cen[3 * fi + 2] - nodeP[3 * v + 2]];
+        const c = w * (gx * (dot(d, x) - mx) + gy * (dot(d, y) - my));
+        for (let i = 0; i < 12; i++) slope[i] += c * (lamC[12 * fi + i] - fit[i]);
+      }
+      for (let i = 0; i < 12; i++) fit[i] += slope[i];
+    }
+    const q = (o: number, p: V3, r: V3) =>
+      fit[o] * p[0] * r[0] + fit[o + 1] * p[1] * r[1] + fit[o + 2] * p[2] * r[2] + fit[o + 3] * (p[0] * r[1] + p[1] * r[0]) + fit[o + 4] * (p[1] * r[2] + p[2] * r[1]) + fit[o + 5] * (p[2] * r[0] + p[0] * r[2]);
+    for (let h = 0; h < 2; h++) {
+      sl[3 * h] = q(6 * h, x, x);
+      sl[3 * h + 1] = q(6 * h, y, y);
+      sl[3 * h + 2] = 2 * q(6 * h, x, y);
+    }
+    return sl;
+  };
   els.forEach((e, ei) => {
     const mat = mats[e.part];
     const Q = planeQ(mat.E, mat.nu);
     const nuz = mat.nu / (1 - mat.nu);
     const lam = e.lam;
     for (let a = 0; a < 3; a++) {
-      shellStrains(e.loc, CORNER_L[a], ql[ei], st);
+      strainsAt(ei, a, st);
       const v = e.n[a];
       const w = e.fr.area;
       nW[v] += w;
-      if (lam)
+      if (lam) {
+        const sv = recovered(ei, a);
         for (let k = 0; k < lam.m.length; k++) {
           let u = 0,
             f = 0,
             mode = 0;
           for (let side = 0; side < 2; side++) {
             const z = lam.L.z[k + side];
-            plyCheck(lam.m[k], st[0] + z * st[3], st[1] + z * st[4], st[2] + z * st[5], lam.a[k], pc);
+            plyCheck(lam.m[k], sv[0] + z * sv[3], sv[1] + z * sv[4], sv[2] + z * sv[5], lam.a[k], pc);
             if (pc.u > u) {
               u = pc.u;
               mode = pc.mode;
@@ -1099,6 +1371,7 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
             plyMode[j] = mode;
           }
         }
+      }
       for (let face = 0; face < 2; face++) {
         const z = face ? -e.t : 0;
         const ex = st[0] + z * st[3],
@@ -1107,9 +1380,9 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
         // a laminate's faces are its outer and inner plies, at their own angles
         const q = lam ? (face ? lam.qBot : lam.qTop) : Q;
         const s: [number, number, number] = [q[0] * ex + q[1] * ey + q[2] * gxy, q[3] * ex + q[4] * ey + q[5] * gxy, q[6] * ex + q[7] * ey + q[8] * gxy];
-        tensor(e.fr.R, s, nS, 12 * v + 6 * face, w);
+        tensor(axesOf(ei), s, nS, 12 * v + 6 * face, w);
         const ez = -nuz * (ex + ey);
-        tensor(e.fr.R, [ex, ey, gxy], nE, 12 * v + 6 * face, w, 2);
+        tensor(axesOf(ei), [ex, ey, gxy], nE, 12 * v + 6 * face, w, 2);
         // through the wall (along the normal)
         const nrm = e.nrm;
         const zz = (i: number, j: number) => ez * nrm[i] * nrm[j];
@@ -1123,7 +1396,7 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
       }
     }
     // membrane forces per width at the centre, for buckling
-    shellStrains(e.loc, [1 / 3, 1 / 3, 1 / 3], ql[ei], st);
+    strainsAt(ei, 3, st);
     if (lam) {
       const { A, B } = lam.L;
       const N = new Float64Array(3);
@@ -1406,27 +1679,36 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
     progress("Shells: buckling", 0.75);
     const tb = now();
     const want = Math.max(1, inp.buckling?.modes ?? 1);
-    const Kg = sys.matrix();
-    const kg = new Float64Array(18 * 18);
-    els.forEach((e, ei) => {
-      const kl = shellLocalKg(e.loc, memN[ei]);
-      const kw = toWorld18(kl, e.fr.R);
-      for (let a = 0; a < 3; a++) for (let k = 0; k < 6; k++) dofs[6 * a + k] = 6 * e.n[a] + k;
-      kg.set(kw);
-      for (let i = 0; i < 18; i++)
-        if (isFixed[dofs[i]])
-          for (let j = 0; j < 18; j++) {
-            kg[18 * i + j] = 0;
-            kg[18 * j + i] = 0;
-          }
-      Kg.addElement(e.n, kg);
-    });
+    let kgMul: (x: Float64Array, y: Float64Array) => void;
+    if (sc) {
+      const nf = new Float64Array(3 * ne);
+      memN.forEach((N, ei) => nf.set(N, 3 * ei));
+      sc.buckling(nf);
+      kgMul = (x, y) => sc.bucklingMul(x, y);
+    } else {
+      const Kg = sys!.matrix();
+      const kg = new Float64Array(18 * 18);
+      els.forEach((e, ei) => {
+        const kl = shellLocalKg(e.loc, memN[ei]);
+        const kw = toWorld18(kl, e.fr.R);
+        for (let a = 0; a < 3; a++) for (let k = 0; k < 6; k++) dofs[6 * a + k] = 6 * e.n[a] + k;
+        kg.set(kw);
+        for (let i = 0; i < 18; i++)
+          if (isFixed[dofs[i]])
+            for (let j = 0; j < 18; j++) {
+              kg[18 * i + j] = 0;
+              kg[18 * j + i] = 0;
+            }
+        Kg.addElement(e.n, kg);
+      });
+      kgMul = (x, y) => Kg.mul(x, y);
+    }
     // asked for: the modes to full accuracy; otherwise a quick look at the lowest, for a warning when it is near
     // the quick look starts from the bent shape (a pushed wall's first ripple often follows it) and stops at 1 %;
     // near the warning it goes on (a short subspace run only ever overestimates the factor)
-    let res = inp.buckling ? subspace(Kg, fac.solve, 6 * nn, want, 2 * want + 6, 80, 1e-7, [U]) : subspace(Kg, fac.solve, 6 * nn, 1, 3, 10, 1e-2, [U]);
+    let res = inp.buckling ? subspace(kgMul, solve, 6 * nn, want, 2 * want + 6, 80, 1e-7, [U]) : subspace(kgMul, solve, 6 * nn, 1, 3, 10, 1e-2, [U]);
     const quick = res.mus.find((m) => m > 0);
-    if (!inp.buckling && quick && 1 / quick < 6 && !res.converged) res = subspace(Kg, fac.solve, 6 * nn, 1, 4, 30, 1e-3, res.X);
+    if (!inp.buckling && quick && 1 / quick < 6 && !res.converged) res = subspace(kgMul, solve, 6 * nn, 1, 4, 30, 1e-3, res.X);
     const factors = res.mus.filter((m) => m > 0).slice(0, want).map((m) => 1 / m);
     const neg = res.mus.filter((m) => m < 0);
     const reversed = neg.length ? 1 / -Math.min(...neg) : null;
@@ -1549,7 +1831,16 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
  * The few largest μ of K⁻¹(−Kg) by subspace iteration (1/μ are the lowest buckling factors), with K-orthonormal
  * vectors kept apart by Gram–Schmidt and a Rayleigh–Ritz step on each round.
  */
-function subspace(Kg: BlockMatrix, solve: (x: Float64Array) => void, n: number, want: number, size: number, maxIt: number, tol: number, start: Float64Array[] = []): { mus: number[]; X: Float64Array[]; iterations: number; converged: boolean } {
+function subspace(
+  kgMul: (x: Float64Array, y: Float64Array) => void,
+  solve: (x: Float64Array) => void,
+  n: number,
+  want: number,
+  size: number,
+  maxIt: number,
+  tol: number,
+  start: Float64Array[] = [],
+): { mus: number[]; X: Float64Array[]; iterations: number; converged: boolean } {
   const q = Math.min(n, size);
   const dotv = (a: Float64Array, b: Float64Array) => {
     let t = 0;
@@ -1572,7 +1863,7 @@ function subspace(Kg: BlockMatrix, solve: (x: Float64Array) => void, n: number, 
     const Q: Float64Array[] = [],
       KQ: Float64Array[] = [];
     for (const xv of X) {
-      Kg.mul(xv, tmp);
+      kgMul(xv, tmp);
       const ky = new Float64Array(n);
       for (let j = 0; j < n; j++) ky[j] = -tmp[j];
       const y = Float64Array.from(ky);
@@ -1600,7 +1891,7 @@ function subspace(Kg: BlockMatrix, solve: (x: Float64Array) => void, n: number, 
     if (!qq) break;
     const Ar = new Float64Array(qq * qq);
     for (let j = 0; j < qq; j++) {
-      Kg.mul(Q[j], tmp);
+      kgMul(Q[j], tmp);
       for (let i = 0; i <= j; i++) Ar[i * qq + j] = Ar[j * qq + i] = -dotv(Q[i], tmp);
     }
     const { val, V } = jacobi(Ar, qq);

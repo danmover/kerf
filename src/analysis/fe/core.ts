@@ -42,6 +42,18 @@ interface Exports {
   tet_sub(h: number, head: number): number;
   tet_disp_at(h: number, u: number, points: number, n: number, out: number): number;
   tet_drop(h: number): void;
+  shell_new(head: number, pos: number, tris: number, dirs: number, secs: number, links: number): number;
+  shell_info(h: number, out: number): number;
+  shell_diag(h: number, out: number): number;
+  shell_hold(h: number, fixed: number, n: number, idx: number, val: number): number;
+  shell_held_load(h: number, vals: number, out: number): number;
+  shell_solve(h: number, x: number): number;
+  shell_internal(h: number, u: number, out: number): number;
+  shell_strains(h: number, u: number, out: number): number;
+  shell_frames(h: number, out: number): number;
+  shell_buckling(h: number, n: number): number;
+  shell_buckling_mul(h: number, x: number, y: number): number;
+  shell_drop(h: number): void;
 }
 
 /** A fine level as makeLevel takes it. */
@@ -299,6 +311,26 @@ export class FeCore {
     try {
       const handle = this.x.tet_new(at[0], at[1], at[2], at[3], at[4]);
       return handle < 0 ? null : new TetModel(this, handle);
+    } finally {
+      ins.forEach((a, k) => this.free(at[k], a));
+    }
+  }
+
+  /**
+   * A study's thin walls as shells (crates/kerf-fe shell): its nodes (3 numbers each), triangles (corners
+   * counter-clockwise seen from the face the sections are given about), each triangle's corners' surface normals (9
+   * numbers a triangle, or null: each triangle's own), each triangle's section (SHELL_SECTION numbers: A, B and D
+   * row-major about that face, where the middle of the wall lies from it along the normal, and G·t), and pairs of
+   * nodes the study joins. Null where the core does not have shells.
+   */
+  shells(pos: Float64Array, tris: Uint32Array, dirs: Float64Array | null, secs: Float64Array, links: Uint32Array): ShellCore | null {
+    if (!this.x.shell_new) return null;
+    const head = Float64Array.of(pos.length / 3, tris.length / 3, dirs ? 1 : 0, links.length / 2);
+    const ins: (Numbers | null)[] = [head, pos, tris, dirs, secs, links.length ? links : null];
+    const at = ins.map((a) => this.put(a));
+    try {
+      const handle = this.x.shell_new(at[0], at[1], at[2], at[3], at[4], at[5]);
+      return handle < 0 ? null : new ShellCore(this, handle, pos.length / 3, tris.length / 3);
     } finally {
       ins.forEach((a, k) => this.free(at[k], a));
     }
@@ -788,5 +820,148 @@ export class TetModel {
     } catch {
       // (a core that stopped on an error holds nothing worth giving back)
     }
+  }
+}
+
+/** Numbers a triangle's section takes in FeCore.shells. */
+export const SHELL_SECTION = 29;
+
+let shellsLive = 0;
+/** How many shell models are not given back yet (for the tests: none once a run has ended). */
+export const shellModelsLive = () => shellsLive;
+
+/**
+ * A study's thin walls in the finite element core: their equations held and factored once (hold), then solved for
+ * each load, and each triangle's strains, the forces at the nodes and the stiffness against buckling read back.
+ * Vectors are 6 numbers a node (three moves, three turns). drop() gives it back.
+ */
+export class ShellCore {
+  private dropped = false;
+  /** the scale held freedoms and joins take: the triangles' mean stiffness along their moves */
+  readonly scale: number;
+  /** the factor's supernodes, its numbers, and the multiplications its making takes */
+  readonly factor: { supernodes: number; numbers: number; work: number };
+
+  constructor(
+    private core: FeCore,
+    readonly handle: number,
+    readonly nodes: number,
+    readonly triangles: number,
+  ) {
+    shellsLive++;
+    const o = this.f64(4, (at) => core.x.shell_info(handle, at));
+    this.scale = o[0];
+    this.factor = { supernodes: o[1], numbers: o[2], work: o[3] };
+  }
+
+  private live() {
+    if (this.dropped) throw new Error("this shell model was given back");
+  }
+
+  private f64(n: number, f: (at: number) => number): Float64Array {
+    const x = this.core.x;
+    const at = x.kerf_alloc(8 * Math.max(1, n));
+    try {
+      if (!f(at)) throw new Error("the finite element core no longer holds this shell model");
+      return new Float64Array(x.memory.buffer, at, n).slice();
+    } finally {
+      x.kerf_free(at, 8 * Math.max(1, n));
+    }
+  }
+
+  /** with `a` copied in for the call */
+  private with<T>(a: Numbers, f: (at: number) => T): T {
+    const p = this.core.put(a);
+    try {
+      return f(p);
+    } finally {
+      this.core.free(p, a);
+    }
+  }
+
+  /** each freedom's stiffness from the triangles alone */
+  diag(): Float64Array {
+    this.live();
+    return this.f64(6 * this.nodes, (at) => this.core.x.shell_diag(this.handle, at));
+  }
+
+  /**
+   * Holds the freedoms marked 1 (6 a node), adds the entries (4 numbers each in idx: node a, its freedom, node b,
+   * its freedom; val at (a, b) and its mirror) and factors. Returns −1, or the first freedom with nothing to stop it
+   * (6·node + freedom).
+   */
+  hold(fixed: Uint8Array, idx: Uint32Array, val: Float64Array): number {
+    this.live();
+    const x = this.core.x;
+    const pf = this.core.put(fixed);
+    const pi = this.core.put(idx.length ? idx : null);
+    const pv = this.core.put(val.length ? val : null);
+    try {
+      const r = x.shell_hold(this.handle, pf, val.length, pi, pv);
+      if (r === -2) throw new Error("the finite element core no longer holds this shell model");
+      return r;
+    } finally {
+      this.core.free(pf, fixed);
+      this.core.free(pi, idx.length ? idx : null);
+      this.core.free(pv, val.length ? val : null);
+    }
+  }
+
+  /** what holding the held freedoms at `vals` puts on the free ones */
+  heldLoad(vals: Float64Array): Float64Array {
+    this.live();
+    return this.with(vals, (p) => this.f64(6 * this.nodes, (at) => this.core.x.shell_held_load(this.handle, p, at)));
+  }
+
+  /** solves the held equations for x, in place */
+  solve(x: Float64Array) {
+    this.live();
+    const c = this.core.x;
+    const p = this.core.put(x);
+    try {
+      if (!c.shell_solve(this.handle, p)) throw new Error("the shell model is not held yet, or is gone");
+      x.set(new Float64Array(c.memory.buffer, p, x.length));
+    } finally {
+      this.core.free(p, x);
+    }
+  }
+
+  /** the forces the triangles carry at the nodes, K·u */
+  internal(u: Float64Array): Float64Array {
+    this.live();
+    return this.with(u, (p) => this.f64(6 * this.nodes, (at) => this.core.x.shell_internal(this.handle, p, at)));
+  }
+
+  /** each triangle's [ε_x ε_y γ_xy κ_x κ_y κ_xy] at its corners, then its centre (24 numbers a triangle), on the face its section was given about, in its own axes */
+  strains(u: Float64Array): Float64Array {
+    this.live();
+    return this.with(u, (p) => this.f64(24 * this.triangles, (at) => this.core.x.shell_strains(this.handle, p, at)));
+  }
+
+  /** each triangle's axes in the world (9 numbers a triangle, rows x, y, z) */
+  frames(): Float64Array {
+    this.live();
+    return this.f64(9 * this.triangles, (at) => this.core.x.shell_frames(this.handle, at));
+  }
+
+  /** the stiffness against buckling under in-plane forces per width (3 a triangle, in its axes) */
+  buckling(n: Float64Array) {
+    this.live();
+    this.with(n, (p) => {
+      if (!this.core.x.shell_buckling(this.handle, p)) throw new Error("the finite element core no longer holds this shell model");
+    });
+  }
+
+  /** y = Kg·x */
+  bucklingMul(x: Float64Array, y: Float64Array) {
+    this.live();
+    y.set(this.with(x, (p) => this.f64(6 * this.nodes, (at) => this.core.x.shell_buckling_mul(this.handle, p, at))));
+  }
+
+  drop() {
+    if (this.dropped) return;
+    this.dropped = true;
+    shellsLive--;
+    this.core.x.shell_drop(this.handle);
   }
 }

@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 
 mod fe;
+mod shell;
 mod tet;
 
 use kerf_geom::clash;

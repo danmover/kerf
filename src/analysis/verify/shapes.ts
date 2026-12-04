@@ -93,12 +93,13 @@ export function alongPath(corners: V2[], n: number): V2[] {
 /**
  * A thin cylindrical roof about the X axis, as a closed solid with its corners shared (the shells find its wall from
  * its two faces): mid-surface radius R, length L along X from 0, spanning th either side of the top (+Z), t thick.
+ * `a0` starts its arc elsewhere (from the top toward +Y), spanning 2·th from there.
  */
-export function roofMesh(R: number, L: number, th: number, t: number, nArc: number, nLen: number): TriMesh {
+export function roofMesh(R: number, L: number, th: number, t: number, nArc: number, nLen: number, a0 = -th): TriMesh {
   const P: number[] = [];
   const T: number[] = [];
   const at = (r: number, i: number, k: number) => {
-    const a = -th + (2 * th * i) / nArc;
+    const a = a0 + (2 * th * i) / nArc;
     return [(L * k) / nLen, r * Math.sin(a), r * Math.cos(a)];
   };
   const id = (side: number, i: number, k: number) => side * (nArc + 1) * (nLen + 1) + k * (nArc + 1) + i;
@@ -128,6 +129,61 @@ export function roofMesh(R: number, L: number, th: number, t: number, nArc: numb
       const [a, b, c, d] = [id(0, i, k), id(0, i + 1, k), id(1, i + 1, k), id(1, i, k)];
       if (flip) T.push(a, c, b, a, d, c);
       else T.push(a, b, c, a, c, d);
+    }
+  return { positions: new Float32Array(P), indices: new Uint32Array(T) };
+}
+
+/**
+ * A hemispherical wall of middle radius R and thickness t, open at its rim (z = 0) and with a hole round its top from
+ * latitude `top` (radians) up, over azimuths 0 to `sweep` (2π: all round; less: cut by the planes there): its outside
+ * and inside nLat × nLon cells each, its rim's and hole's edges, and the cut faces.
+ */
+export function domeMesh(R: number, t: number, top: number, nLat: number, nLon: number, sweep = 2 * Math.PI): TriMesh {
+  const P: number[] = [];
+  const T: number[] = [];
+  const whole = sweep >= 2 * Math.PI - 1e-9;
+  const nI = whole ? nLon : nLon + 1;
+  const at = (r: number, i: number, k: number) => {
+    const az = (sweep * i) / nLon,
+      la = (top * k) / nLat;
+    return [r * Math.cos(la) * Math.cos(az), r * Math.cos(la) * Math.sin(az), r * Math.sin(la)];
+  };
+  // points: side 0 outside, 1 inside; i round, k up (0..nLat)
+  const id = (side: number, i: number, k: number) => side * nI * (nLat + 1) + k * nI + (whole ? i % nLon : i);
+  for (const side of [0, 1]) for (let k = 0; k <= nLat; k++) for (let i = 0; i < nI; i++) P.push(...at(side ? R - t / 2 : R + t / 2, i, k));
+  /** a quad's two triangles turned to face `out` */
+  const quad = (a: number, b: number, c: number, d: number, out: number[]) => {
+    for (const [p, q, r] of [
+      [a, b, c],
+      [a, c, d],
+    ]) {
+      const u = [P[3 * q] - P[3 * p], P[3 * q + 1] - P[3 * p + 1], P[3 * q + 2] - P[3 * p + 2]];
+      const v = [P[3 * r] - P[3 * p], P[3 * r + 1] - P[3 * p + 1], P[3 * r + 2] - P[3 * p + 2]];
+      const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+      if (n[0] * out[0] + n[1] * out[1] + n[2] * out[2] < 0) T.push(p, r, q);
+      else T.push(p, q, r);
+    }
+  };
+  const mid = (a: number, b: number, c: number, d: number) => [0, 1, 2].map((j) => (P[3 * a + j] + P[3 * b + j] + P[3 * c + j] + P[3 * d + j]) / 4);
+  for (let k = 0; k < nLat; k++)
+    for (let i = 0; i < nLon; i++) {
+      const o = [id(0, i, k), id(0, i + 1, k), id(0, i + 1, k + 1), id(0, i, k + 1)];
+      quad(o[0], o[1], o[2], o[3], mid(o[0], o[1], o[2], o[3]));
+      const n = [id(1, i, k), id(1, i + 1, k), id(1, i + 1, k + 1), id(1, i, k + 1)];
+      const m = mid(n[0], n[1], n[2], n[3]);
+      quad(n[0], n[1], n[2], n[3], [-m[0], -m[1], -m[2]]);
+    }
+  for (let i = 0; i < nLon; i++) {
+    // the rim (facing down) and the hole's edge (facing up and in)
+    quad(id(0, i, 0), id(0, i + 1, 0), id(1, i + 1, 0), id(1, i, 0), [0, 0, -1]);
+    const az = (sweep * (i + 0.5)) / nLon;
+    quad(id(0, i, nLat), id(0, i + 1, nLat), id(1, i + 1, nLat), id(1, i, nLat), [-Math.sin(top) * Math.cos(az), -Math.sin(top) * Math.sin(az), Math.cos(top)]);
+  }
+  if (!whole)
+    for (let k = 0; k < nLat; k++) {
+      // the cuts: at azimuth 0 facing −y round, at `sweep` facing the other way
+      quad(id(0, 0, k), id(0, 0, k + 1), id(1, 0, k + 1), id(1, 0, k), [0, -1, 0]);
+      quad(id(0, nLon, k), id(0, nLon, k + 1), id(1, nLon, k + 1), id(1, nLon, k), [-Math.sin(sweep), Math.cos(sweep), 0]);
     }
   return { positions: new Float32Array(P), indices: new Uint32Array(T) };
 }
