@@ -247,6 +247,60 @@ fn a_wall_carried_on_from_a_solid_root_bends_as_a_wall_all_shell() {
 }
 
 #[test]
+fn a_block_held_only_through_a_wall_solves_in_a_few_iterations() {
+    // the plate of the test above, a solid block at each end: held at x = 0, loaded down at x = 100. The far block is
+    // held only through the wall, which the solver's corners' model does not have; with the wall's hold on the
+    // block's rigid movements put on that model's coarsest level it solves in 59 iterations (737 without), and the
+    // plate bends as it does all solid.
+    let (e, nu, t, p) = (210000.0, 0.3, 2.0, 10.0);
+    let root = box_model([0.0, 0.0, 0.0], [20.0, 20.0, t], 0.5, e, nu);
+    let end = box_model([80.0, 0.0, 0.0], [100.0, 20.0, t], 0.5, e, nu);
+    let (pos, tris) = plate([20.0, 0.0, t / 2.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 60.0, 20.0, 30, 10);
+    let secs = vec![Section::isotropic(e, nu, -t / 2.0, t / 2.0); tris.len()];
+    let model = ShellModel::new(&pos, &tris, None, &secs, &[]);
+    let nw = model.nodes;
+    let spots: Vec<Spot> = (0..nw)
+        .filter(|&v| {
+            let x = at(&pos, v)[0];
+            x < 20.0 + 1e-9 || x > 80.0 - 1e-9
+        })
+        .map(|v| {
+            let p = at(&pos, v);
+            let ends = [[p[0], (p[1] - 1.0).max(0.0), p[2]], [p[0], (p[1] + 1.0).min(20.0), p[2]]];
+            Spot { node: v as u32, foot: Footing::Wall { a: [p[0], p[1], p[2] - t / 2.0], b: [p[0], p[1], p[2] + t / 2.0], ends: Some(ends) } }
+        })
+        .collect();
+    let (n0, n1) = (root.t.nodes(), end.t.nodes());
+    let mut held: Vec<bool> = (0..3 * n0).map(|g| root.t.x[g / 3][0].abs() < 1e-9).collect();
+    held.extend(std::iter::repeat_n(false, 3 * n1));
+    let mut b = vec![0.0; 3 * (n0 + n1)];
+    for (q, ar) in faces_where(&end, n0 as u32, &|x| (x[0] - 100.0).abs() < 1e-9) {
+        for &v in &q[3..] {
+            b[3 * v as usize + 2] -= p * ar / (20.0 * t) / 3.0;
+        }
+    }
+    let (u, _, it) = solve_joined(&[&root, &end], model, &pos, &spots, held, &b, &vec![false; 6 * nw], &vec![0.0; 6 * nw]);
+    let tip: Vec<usize> = (0..n1).filter(|&v| (end.t.x[v][0] - 100.0).abs() < 1e-9).collect();
+    let joined = -tip.iter().map(|&v| u[3 * (n0 + v) + 2]).sum::<f64>() / tip.len() as f64;
+    // all solid
+    let whole = box_model([0.0, 0.0, 0.0], [100.0, 20.0, t], 0.5, e, nu);
+    let nn = whole.t.nodes();
+    let held: Vec<bool> = (0..3 * nn).map(|g| whole.t.x[g / 3][0].abs() < 1e-9).collect();
+    let mut b = vec![0.0; 3 * nn];
+    for (q, ar) in faces_where(&whole, 0, &|x| (x[0] - 100.0).abs() < 1e-9) {
+        for &v in &q[3..] {
+            b[3 * v as usize + 2] -= p * ar / (20.0 * t) / 3.0;
+        }
+    }
+    let (us, its) = solve_solids(&[&whole], held, &b);
+    let ends: Vec<usize> = (0..nn).filter(|&v| (whole.t.x[v][0] - 100.0).abs() < 1e-9).collect();
+    let solid = -ends.iter().map(|&v| us[3 * v + 2]).sum::<f64>() / ends.len() as f64;
+    println!("a block held through a wall: its end moves {joined:.5} ({it} iterations), all solid {solid:.5} ({its} iterations), {:+.2}%", 100.0 * (joined / solid - 1.0));
+    assert!(it < 120);
+    assert!((joined / solid - 1.0).abs() < 0.005);
+}
+
+#[test]
 fn a_rib_standing_on_a_block_bends_as_the_rib_all_solid() {
     // a 2 mm rib 30 wide and 30 tall standing on a block's top face, pushed sideways at its top edge: the rib as a
     // wall joined to the block bends as the rib as a solid glued to it. Its foot spreads its moment over the strip it

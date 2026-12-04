@@ -29,7 +29,7 @@ const FACE_ANGLE = 30;
 /** a part this many tetrahedra or more is not meshed this way (memory) */
 const MAX_TETS = 2_500_000;
 /** past this turn (1°) the small-deflection answer may not do: the voxel solve checks it with a large-deflection step */
-const TURN_LOOK = Math.PI / 180;
+export const TURN_LOOK = Math.PI / 180;
 const G0 = 9.80665;
 
 /** Why the tetrahedral solve cannot take this study (null: it can). */
@@ -468,13 +468,45 @@ interface Over {
  * (as runTet), or where a part is held by no support, itself or through the parts it is glued to (the voxels say so).
  */
 export function runJoined(inp: StructuralInput, core: FeCore, progress: Progress): StructuralResult | null {
+  const r = joinedSteps(inp, core, progress, null).next();
+  if (!r.done) throw new Error("the solids' study asked for the walls joined to them, and it has none");
+  return r.value;
+}
+
+/** A study's solid parts solved with its walls (mixed.ts): which of the parts are solids (the rest are walls). */
+export interface SolidMix {
+  mine: boolean[];
+}
+
+/**
+ * What the solids' side of a mixed study asks (joinedSteps): each load's region's area on the solids, for its share of
+ * the load; to join the walls to the model before it is held (the model, its parts' places in the input, those a
+ * support holds, and how many nodes each support holds); and, solved, for the walls' movement while the model is
+ * still there.
+ */
+export type SolidAsk =
+  | { t: "areas"; loads: number[] }
+  | { t: "hold"; j: JoinedTets; parts: number[]; held: number[]; supports: number[] }
+  | { t: "solved"; j: JoinedTets; u: Float64Array; turn: number };
+/** The answers: each load's share on the solids; the points where the walls rest on them (3 numbers a point); nothing. */
+export type SolidAnswer = { shares: number[] } | { rests: Float64Array } | null;
+
+/**
+ * The study of the solid parts (runJoined). With `mix`, only the parts it marks, as one side of a study with walls: it
+ * asks for each load's share, to join the walls before holding, and to give the walls their movement (SolidAsk);
+ * supports and loads that reach none of its parts hold and load nothing here, and whether every part is held is the
+ * mixed study's to say.
+ */
+export function* joinedSteps(inp: StructuralInput, core: FeCore, progress: Progress, mix: SolidMix | null): Generator<SolidAsk, StructuralResult | null, SolidAnswer> {
   joinedWhy = "";
   if (!core.joins) return none("the core cannot join parts");
   const t0 = now();
+  // the parts solved here, by their places in the input
+  const ks = inp.parts.flatMap((_, k) => (!mix || mix.mine[k] ? [k] : []));
   const lo: V3 = [Infinity, Infinity, Infinity],
     hi: V3 = [-Infinity, -Infinity, -Infinity];
-  for (const part of inp.parts) {
-    const P = part.mesh.positions;
+  for (const k of ks) {
+    const P = inp.parts[k].mesh.positions;
     for (let i = 0; i < P.length; i += 3)
       for (let a = 0; a < 3; a++) {
         lo[a] = Math.min(lo[a], P[i + a]);
@@ -482,7 +514,7 @@ export function runJoined(inp: StructuralInput, core: FeCore, progress: Progress
       }
   }
   const diag = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
-  const vols = inp.parts.map((p) => Math.abs(surfaceVolume(p.mesh.positions, p.mesh.indices)));
+  const vols = ks.map((k) => Math.abs(surfaceVolume(inp.parts[k].mesh.positions, inp.parts[k].mesh.indices)));
   const vol = vols.reduce((s, v) => s + v, 0);
   if (!vols.every((v) => v > 0) || !(diag > 0)) return none("a part has no volume");
   // one lattice spacing for the whole assembly, from its volume (as for one part)
@@ -492,9 +524,9 @@ export function runJoined(inp: StructuralInput, core: FeCore, progress: Progress
   const hs: number[] = [];
   try {
     let tets = 0;
-    for (let k = 0; k < inp.parts.length; k++) {
-      progress(`Meshing the parts in tetrahedra (${k + 1} of ${inp.parts.length})`, 0.02 + (0.06 * k) / inp.parts.length);
-      const part = inp.parts[k];
+    for (let k = 0; k < ks.length; k++) {
+      progress(`Meshing the parts in tetrahedra (${k + 1} of ${ks.length})`, 0.02 + (0.06 * k) / ks.length);
+      const part = inp.parts[ks[k]];
       const mat = inp.materials[part.material];
       let got: TetModel | null = null;
       let hk = h;
@@ -523,7 +555,7 @@ export function runJoined(inp: StructuralInput, core: FeCore, progress: Progress
     const j = core.join(models);
     if (!j) return none("the core could not join the parts");
     try {
-      return solveJoined(core, j, models, hs, inp, t0, h, lo, hi, diag, progress);
+      return yield* solveJoined(core, j, models, ks, hs, inp, t0, h, lo, hi, diag, progress, mix);
     } finally {
       j.drop();
     }
@@ -532,10 +564,11 @@ export function runJoined(inp: StructuralInput, core: FeCore, progress: Progress
   }
 }
 
-function solveJoined(
+function* solveJoined(
   core: FeCore,
   j: JoinedTets,
   models: TetModel[],
+  ks: number[],
   hs: number[],
   inp: StructuralInput,
   t0: number,
@@ -544,12 +577,13 @@ function solveJoined(
   hi: V3,
   diag: number,
   progress: Progress,
-): StructuralResult | null {
+  mix: SolidMix | null,
+): Generator<SolidAsk, StructuralResult | null, SolidAnswer> {
   const pieces: Piece[] = [];
   let nn = 0;
   let nf = 0;
   models.forEach((m, k) => {
-    const part = inp.parts[k];
+    const part = inp.parts[ks[k]];
     const mat = inp.materials[part.material];
     const hooke = { E: mat.E, nu: mat.nu, G: mat.E / (2 * (1 + mat.nu)) };
     pieces.push({ k, part, mat, allow: allowableStress(mat, inp.cycles).value, hooke, m, h: hs[k], node0: nn, face0: nf, X: m.nodes(), F: m.faces() });
@@ -580,7 +614,8 @@ function solveJoined(
   const subLoads: SubLoad[] = [];
   const supportSel = inp.supports.map((s, i) => {
     const sel = select(s.region);
-    if (!sel.held.size) throw new FeaError(`Support ${i + 1} (${describeRegion(s.region)}) does not touch the parts' outside. Move the zone onto a part.`);
+    // (mixed: it may hold walls only)
+    if (!sel.held.size && !mix) throw new FeaError(`Support ${i + 1} (${describeRegion(s.region)}) does not touch the parts' outside. Move the zone onto a part.`);
     return sel;
   });
   const supportInfo: StructuralResult["supports"] = inp.supports.map((s, i) => {
@@ -618,25 +653,46 @@ function solveJoined(
       const l = Math.hypot(...a) || 1;
       markers.push(...pos(n), a[0] / l, a[1] / l, a[2] / l);
     }
-    return { region: describeRegion(s.region), dir, at: [c[0] / count, c[1] / count, c[2] / count] as V3, nodes: count, reaction: [0, 0, 0] as V3, markers: Float32Array.from(markers), ...extra };
+    return { region: describeRegion(s.region), dir, at: (count ? [c[0] / count, c[1] / count, c[2] / count] : [0, 0, 0]) as V3, nodes: count, reaction: [0, 0, 0] as V3, markers: Float32Array.from(markers), ...extra };
   });
   // a part that no support holds, itself or through the parts it is glued to, would fly away: the voxels say so
-  const root = pieces.map((_, i) => i);
-  const find = (i: number): number => (root[i] === i ? i : (root[i] = find(root[i])));
-  for (const pr of j.pairs) root[find(pr.from)] = find(pr.to);
-  const heldSets = new Set<number>();
-  for (const sel of supportSel) for (const n of sel.held.keys()) heldSets.add(find(pieceOf(n).k));
-  const loose = pieces.find((p) => !heldSets.has(find(p.k)));
-  if (loose) return none(`${loose.part.name} is held by no support, itself or through the parts it is glued to`);
+  // (mixed: or through the walls, which the mixed study checks)
+  if (!mix) {
+    const root = pieces.map((_, i) => i);
+    const find = (i: number): number => (root[i] === i ? i : (root[i] = find(root[i])));
+    for (const pr of j.pairs) root[find(pr.from)] = find(pr.to);
+    const heldSets = new Set<number>();
+    for (const sel of supportSel) for (const n of sel.held.keys()) heldSets.add(find(pieceOf(n).k));
+    const loose = pieces.find((p) => !heldSets.has(find(p.k)));
+    if (loose) return none(`${loose.part.name} is held by no support, itself or through the parts it is glued to`);
+  }
 
   // ---------- loads ----------
   const f = new Float64Array(3 * nn);
   const loadNodes: number[] = [];
   const loadInfo: StructuralResult["loads"] = [];
-  inp.loads.forEach((ld, i) => {
-    if (ld.t === "air") return;
-    const sel = select(ld.region);
-    if (!sel.nodes.length) throw new FeaError(`Load ${i + 1} (${ld.t} on ${describeRegion(ld.region)}) does not touch the parts' outside. Move the zone onto a part.`);
+  // mixed: each load's region on the solids first, for the share of the load that lands on them (by area; a pressure
+  // presses on each side's own area)
+  const loadSel = inp.loads.map((ld) => (ld.t === "air" ? null : select(ld.region)));
+  let shares: number[] | null = null;
+  if (mix) {
+    const got = yield { t: "areas", loads: loadSel.map((sl) => sl?.area ?? 0) };
+    if (!got || !("shares" in got)) throw new Error("the mixed study answered the solids' areas with something else");
+    shares = got.shares;
+  }
+  inp.loads.forEach((ld0, i) => {
+    if (ld0.t === "air") return;
+    const sel = loadSel[i]!;
+    if (!sel.nodes.length) {
+      // (mixed: it may load walls only; listed with nothing, so the list keeps to the walls', one to one)
+      if (mix) {
+        loadInfo.push({ kind: ld0.t, region: describeRegion(ld0.region), at: [0, 0, 0], vector: [0, 0, 0], magnitude: 0, area: 0, nodes: 0 });
+        return;
+      }
+      throw new FeaError(`Load ${i + 1} (${ld0.t} on ${describeRegion(ld0.region)}) does not touch the parts' outside. Move the zone onto a part.`);
+    }
+    const k0 = shares ? shares[i] : 1;
+    const ld = k0 === 1 ? ld0 : ld0.t === "torque" ? { ...ld0, torque: ld0.torque * k0 } : ld0.t === "force" || ld0.t === "bearing" ? { ...ld0, f: [ld0.f[0] * k0, ld0.f[1] * k0, ld0.f[2] * k0] as V3 } : ld0;
     const tot = sel.w.reduce((s, v) => s + v, 0);
     let R: V3 = [0, 0, 0];
     let c: V3 = [0, 0, 0];
@@ -704,6 +760,15 @@ function solveJoined(
   const applied = sum3(f, null);
   // ---------- solve ----------
   progress("Setting up the solve", 0.1);
+  // mixed: the walls joined to the solids before they are held
+  let rests: Float64Array | null = null;
+  if (mix) {
+    const heldParts = new Set<number>();
+    for (const sel of supportSel) for (const n of sel.held.keys()) heldParts.add(ks[pieceOf(n).k]);
+    const got = yield { t: "hold", j, parts: ks, held: [...heldParts], supports: supportSel.map((sel) => sel.held.size) };
+    if (!got || !("rests" in got)) throw new Error("the mixed study answered the solids' hold with something else");
+    rests = got.rests;
+  }
   j.hold(held);
   const glue = j.held();
   const tSetup = now();
@@ -717,8 +782,11 @@ function solveJoined(
   });
   const tSolve = now();
   if (!(stats.residual <= UNRELIABLE_RESIDUAL)) return none(`the solve did not converge (${stats.residual.toExponential(1)})`);
+  // mixed: the walls' movement from the solids', while the walls are joined
   const us = pieces.map((p) => u.subarray(3 * p.node0, 3 * (p.node0 + p.m.info.nodes)));
-  if (inp.large !== false && pieces.some((p, i) => p.m.turn(us[i]) > TURN_LOOK)) return none("a part turns more than a degree (the voxels check large deflection)");
+  // (with walls, how far the parts turn is the mixed study's to weigh, with the walls' turns)
+  if (mix) yield { t: "solved", j, u, turn: Math.max(0, ...pieces.map((p, i) => p.m.turn(us[i]))) };
+  else if (inp.large !== false && pieces.some((p, i) => p.m.turn(us[i]) > TURN_LOOK)) return none("a part turns more than a degree (the voxels check large deflection)");
   // ---------- reactions ----------
   // what holds each held unknown, less the loads on it, those on the nodes that follow it handed to it
   const Ku = j.apply(u);
@@ -858,9 +926,16 @@ function solveJoined(
   bc.forEach((n, i) => bcAt.set(pos(n), 3 * i));
   const look: JLook = { core, pieces, us, diag, bcAt, tol, supports: subSupports, loads: subLoads, accel, all: inp.parts };
   const spot = nearBC[iF] ? iFA : iF;
-  const peak = spot >= 0 && inp.band !== false ? settleJoined(look, pos(spot), [vm[spot]], false, pieceOf(spot).h) : null;
+  // (mixed: a look round where the walls rest on the solids would miss what they put on them there)
+  const nearRest = (p: V3, hp: number) => {
+    if (!rests) return false;
+    for (let i = 0; i < rests.length; i += 3) if (Math.hypot(rests[i] - p[0], rests[i + 1] - p[1], rests[i + 2] - p[2]) <= (LOOK_REACH + 2) * hp) return true;
+    return false;
+  };
+  const atRest = spot >= 0 && nearRest(pos(spot), pieceOf(spot).h);
+  const peak = spot >= 0 && inp.band !== false && !atRest ? settleJoined(look, pos(spot), [vm[spot]], false, pieceOf(spot).h) : null;
   probes?.forEach((pr, k) => {
-    if (!pr || inp.band === false) return;
+    if (!pr || inp.band === false || nearRest(probeAt[k], pieces[probeOwner[k]].h)) return;
     const s = settleJoined(look, probeAt[k], pr.stress, true, pieces[probeOwner[k]].h);
     if (s) probes[k] = { stress: s.last, disp: pr.disp, band: s.band };
   });
@@ -888,6 +963,8 @@ function solveJoined(
   const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...insideOver(post, pieces, probeAt.length, nGrid) };
   const warnings: string[] = [];
   if (stats.residual > tol * 10) warnings.push(`The solve stopped at a residual of ${stats.residual.toExponential(1)}, short of the ${tol.toExponential(0)} asked for: the answers are rough.`);
+  if (atRest)
+    warnings.push(`The lowest safety factor in ${pieceOf(spot).part.name} is next to where a wall rests on it: the wall's edge is joined to it as a strip that moves as one, so the stresses right there are rough.`);
   const missed = pieces.reduce((s, p) => s + p.m.info.missedCorners, 0);
   if (missed > 0) warnings.push(`${missed} of the parts' corners could not be kept sharp in the mesh without flattening an element; stresses right at them are rough.`);
   const tEnd = now();

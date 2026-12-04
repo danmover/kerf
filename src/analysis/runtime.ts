@@ -20,7 +20,7 @@ import { componentLosses } from "../machine/heat";
 import { runDrivetrain, type DrivetrainResult } from "./drivetrain";
 import { RESOLUTION_TARGET, type DrivetrainSpec, type HeatLoadSpec, type StructuralSpec } from "./spec";
 import type { FeaPart, PartPrint, StructuralInput, StructuralResult, TopologyPreview } from "./fe/structural";
-import type { ShellPart, ShellPlies } from "./fe/shells";
+import { thinByShape, type ShellPart, type ShellPlies } from "./fe/shells";
 import { PLY_MATERIALS } from "./fe/laminate";
 import { resolvedSettings } from "../mfg/profiles";
 import { plyBook, plyStacks } from "../mfg/plies";
@@ -307,11 +307,18 @@ export function partFinish(p: EvalPart): Finish {
  * process settings (Kerf's defaults otherwise); its layers stack the way the analysis's build: says, else its process's
  * build:, else the way the build pack lays it on the bed. rot turns a direction from the part's frame to the world.
  */
-export function partPrint(spec: StructuralSpec, p: EvalPart, m: MechMaterial, mesh: MeshData, rot: (v: [number, number, number]) => [number, number, number]): PartPrint | undefined {
-  if (spec.printed === false) return undefined;
+/** Whether a part of material m is analysed as printed in layers. */
+function printsInLayers(spec: StructuralSpec, p: EvalPart, m: MechMaterial): boolean {
+  if (spec.printed === false) return false;
   const proc = p.process?.id;
-  const fdm = proc === "fdm" || (!proc && (m.printedByDefault || (spec.printed === true && m.layerFactor < 1)));
-  if (!fdm) return undefined;
+  return proc === "fdm" || (!proc && (m.printedByDefault || (spec.printed === true && m.layerFactor < 1)));
+}
+
+/** Whether a part is analysed as printed in layers (partPrint's test, before its material is settled). */
+const printedPart = (spec: StructuralSpec, p: EvalPart) => printsInLayers(spec, p, mechMaterial(spec.material ?? p.material));
+
+export function partPrint(spec: StructuralSpec, p: EvalPart, m: MechMaterial, mesh: MeshData, rot: (v: [number, number, number]) => [number, number, number]): PartPrint | undefined {
+  if (!printsInLayers(spec, p, m)) return undefined;
   const fp = fdmPrint(p.process);
   const given = p.process?.settings.build;
   const own = Array.isArray(given) && typeof given[0] === "number" ? (given as [number, number, number]) : undefined;
@@ -412,7 +419,18 @@ export function structuralInput(
         : spec.elements === "shells"
           ? { kind: "wall" }
           : undefined;
-  const shellsAuto = spec.elements === undefined && !beams && beamsCan && parts.every((p) => shellOf(p));
+  // left to pick, a part thin for its size (a tube's, a sheet's or an enclosure's wall) is a wall as well, solved as a
+  // shell, with the other parts as solids in one model where they are not all walls; not where the solids follow
+  // something better (air loads, seats pressed on, loose pins; a printed part's layers)
+  const pick =
+    spec.elements === undefined && !beams && beamsCan && !spec.loads.some((l) => l.t === "air") && !spec.supports.some((s) => s.contact || (s.pin && !s.pin.tight));
+  const thinOf = (p: EvalPart): ShellPart | undefined => {
+    if (!pick || p.fastener || p.beam || JOINING_KINDS.has(p.libKind ?? "") || printedPart(spec, p)) return undefined;
+    const data = meshOf(p.hash);
+    return data && thinByShape(data.positions, data.indices) ? { kind: "wall", byShape: true } : undefined;
+  };
+  const wallOf = (p: EvalPart): ShellPart | undefined => shellOf(p) ?? thinOf(p);
+  const shellsAuto = pick && parts.some((p) => wallOf(p));
   const shells = spec.elements === "shells" || shellsAuto;
   // a layup's own plies (layup:): the stacks for it, laid from the outside in, then the zones' plies inside them
   const plied = new Map<string, ShellPlies>();
@@ -512,7 +530,7 @@ export function structuralInput(
     const bolt = fi && fi.head !== "set" ? { headTop: fi.headTop, outward: fi.outward, size: fi.size, headD: fi.headD, ...(headH !== undefined ? { headH } : {}), ...(fi.grade ? { grade: fi.grade } : {}) } : undefined;
     const threads = p.libKind === "nut" || p.libKind === "standoff" ? ("nut" as const) : p.libKind === "insert" ? ("insert" as const) : undefined;
     const beam = beams && p.beam ? { a: p.beam.a, b: p.beam.b, u: p.beam.u, v: p.beam.v, section: p.beam.section, ...(p.beam.span ? { span: p.beam.span } : {}) } : undefined;
-    const sh = shells ? shellOf(p) : undefined;
+    const sh = shells ? wallOf(p) : undefined;
     const plies = plied.get(p.name);
     const shell = sh && plies ? { ...sh, plies } : sh;
     // face(frame, ...), face(bar, ...) and face(mount, ...) take every member of the frame, piece of the part made in

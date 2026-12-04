@@ -629,15 +629,23 @@ pub fn rigid(x: [f64; 3], c: usize) -> [f64; 6] {
 impl Amg {
     /// The hierarchy over A, whose unknown i belongs to node `node[i]` (of `nodes`), with the rigid movements' rows `b`.
     pub fn new(a: Csr, node: Vec<u32>, nodes: usize, b: Vec<[f64; 6]>, degree: usize) -> Amg {
+        Amg::held(a, node, nodes, b, degree, None)
+    }
+
+    /// As new, with groups of nodes that A does not hold but something outside it does (Outside), their stiffness put
+    /// on the coarsest level.
+    pub fn held(a: Csr, node: Vec<u32>, nodes: usize, b: Vec<[f64; 6]>, degree: usize, outside: Option<Outside>) -> Amg {
         let mut levels = Vec::new();
         let (mut a, mut node, mut nodes, mut b) = (a, node, nodes, b);
+        // each node's group, carried to the aggregates it makes
+        let mut group = outside.as_ref().map(|o| o.group.clone());
         let mut strong = false;
         loop {
             let n = a.rows;
             if n <= COARSEST || levels.len() >= 12 {
                 break;
             }
-            let (agg, mut count) = aggregate(&a, &node, nodes, if strong { STRONG } else { 0.0 });
+            let (mut agg, mut count) = aggregate(&a, &node, nodes, if strong { STRONG } else { 0.0 });
             let (mut pt, mut cnode, mut cb) = tentative(&node, &agg, count, &b);
             // A coarse level's ties reach two rings out, and aggregates of all of them take some forty nodes. Where
             // that makes the next level the coarsest (solved exactly) it does no harm, but where the next would be
@@ -645,12 +653,19 @@ impl Amg {
             // took 16. From there on only the strong ties make aggregates (15 iterations).
             if !levels.is_empty() && !strong && pt.cols > COARSEST {
                 strong = true;
-                let agg;
                 (agg, count) = aggregate(&a, &node, nodes, STRONG);
                 (pt, cnode, cb) = tentative(&node, &agg, count, &b);
             }
             if pt.cols as f64 > 0.8 * n as f64 {
                 break;
+            }
+            // (an aggregate is a node and nodes tied to it, so all of one group)
+            if let Some(g) = group.as_mut() {
+                let mut cg = vec![u32::MAX; count];
+                for (i, &k) in agg.iter().enumerate() {
+                    cg[k as usize] = g[i];
+                }
+                *g = cg;
             }
             a.group();
             let d = a.diag();
@@ -673,7 +688,12 @@ impl Amg {
             b = cb;
         }
         let nc = a.rows;
-        let coarse = cholesky(&a);
+        let mut coarse = dense(&a);
+        if let (Some(o), Some(g)) = (&outside, &group) {
+            let per: Vec<u32> = node.iter().map(|&k| g[k as usize]).collect();
+            stiffen(&mut coarse, nc, &per, &b, o.groups, &o.e);
+        }
+        factor(&mut coarse, nc);
         let work = (0..=levels.len()).map(|_| (Work::default(), Vec::new(), Vec::new(), Vec::new())).collect();
         Amg { levels, coarse, nc, degree, work }
     }
@@ -996,8 +1016,8 @@ fn tentative(node: &[u32], agg: &[u32], count: usize, b: &[[f64; 6]]) -> (Csr, V
     (p, cnode, cb)
 }
 
-/// The lower triangle of A = L·Lᵀ, dense (a pivot that is not positive is taken as a tiny one: a movement nothing holds).
-fn cholesky(a: &Csr) -> Vec<f64> {
+/// A, dense (n × n, row by row).
+fn dense(a: &Csr) -> Vec<f64> {
     let n = a.rows;
     let mut l = vec![0.0; n * n];
     for r in 0..n {
@@ -1005,6 +1025,75 @@ fn cholesky(a: &Csr) -> Vec<f64> {
             l[r * n + a.col[k] as usize] = a.val[k];
         }
     }
+    l
+}
+
+/// Groups of a model's nodes whose rigid movements the model does not hold but something outside it does (thin walls
+/// joined to the parts, tet::joined): per node its group (u32::MAX: none), how many groups, and the stiffness of their
+/// rigid movements, E = Wᵀ·A·W over the whole of what holds them (6 a group, row by row; W's movements about the same
+/// middle as the rows of b given to Amg::held).
+pub struct Outside {
+    pub group: Vec<u32>,
+    pub groups: usize,
+    pub e: Vec<f64>,
+}
+
+/// Puts the groups' stiffness E on the coarsest level (l, dense, n unknowns; `group` per unknown). There a group's
+/// rigid movements are B_g, its unknowns' rows of b (the rest none), and B_g·M_gh·B_hᵀ with M_gh = G_g⁻¹·E_gh·G_h⁻¹,
+/// G_g = B_gᵀ·B_g, gives the movement B_g·c the stiffness cᵀ·E_gg·c on top of the level's own: none where the level
+/// does not hold the group, which left alone takes a pivot of nothing as a tiny one and its movement as huge.
+fn stiffen(l: &mut [f64], n: usize, group: &[u32], b: &[[f64; 6]], groups: usize, e: &[f64]) {
+    let m6 = 6 * groups;
+    let mut gm = vec![[[0.0; 6]; 6]; groups];
+    for i in 0..n {
+        if let Some(m) = gm.get_mut(group[i] as usize) {
+            for p in 0..6 {
+                for q in 0..6 {
+                    m[p][q] += b[i][p] * b[i][q];
+                }
+            }
+        }
+    }
+    let gi: Vec<Option<[[f64; 6]; 6]>> = gm.into_iter().map(super::joined::inverse6).collect();
+    let mut m = vec![0.0; m6 * m6];
+    for g in 0..groups {
+        for h in 0..groups {
+            let (Some(a), Some(c)) = (&gi[g], &gi[h]) else { continue };
+            for p in 0..6 {
+                for q in 0..6 {
+                    let mut s = 0.0;
+                    for r in 0..6 {
+                        for t in 0..6 {
+                            s += a[p][r] * e[(6 * g + r) * m6 + 6 * h + t] * c[t][q];
+                        }
+                    }
+                    m[(6 * g + p) * m6 + 6 * h + q] = s;
+                }
+            }
+        }
+    }
+    // per unknown of a group: its row of B·M, then times each unknown's row of b
+    let mut bm = vec![0.0; m6];
+    for i in 0..n {
+        let g = group[i] as usize;
+        if g >= groups {
+            continue;
+        }
+        for (col, v) in bm.iter_mut().enumerate() {
+            *v = (0..6).map(|p| b[i][p] * m[(6 * g + p) * m6 + col]).sum();
+        }
+        for j in 0..n {
+            let h = group[j] as usize;
+            if h < groups {
+                l[i * n + j] += (0..6).map(|q| bm[6 * h + q] * b[j][q]).sum::<f64>();
+            }
+        }
+    }
+}
+
+/// The lower triangle of A = L·Lᵀ in place (l: A dense, n × n), a pivot that is not positive taken as a tiny one: a
+/// movement nothing holds.
+fn factor(l: &mut [f64], n: usize) {
     let big = (0..n).map(|i| l[i * n + i]).fold(0.0, f64::max);
     for j in 0..n {
         let mut d = l[j * n + j];
@@ -1021,7 +1110,6 @@ fn cholesky(a: &Csr) -> Vec<f64> {
             l[i * n + j] = s / d;
         }
     }
-    l
 }
 
 fn solve_cholesky(l: &[f64], n: usize, x: &mut [f64]) {

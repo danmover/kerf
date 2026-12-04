@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 
-use super::amg::{chebyshev, rigid, top, Amg, Csr, Work, RATIO};
+use super::amg::{chebyshev, rigid, top, Amg, Csr, Outside, Work, RATIO};
 use super::fx::FxMap;
 use super::par;
 use super::solve::{linear_stiffness, Pcg};
@@ -474,7 +474,7 @@ fn mortar_shapes(l: [f64; 3]) -> [f64; 6] {
 }
 
 /// A 6 × 6 matrix's inverse (Gauss and Jordan, the largest pivot first); None where it has none.
-fn inverse6(m: [[f64; 6]; 6]) -> Option<[[f64; 6]; 6]> {
+pub(crate) fn inverse6(m: [[f64; 6]; 6]) -> Option<[[f64; 6]; 6]> {
     let mut a = m;
     let mut b = [[0.0; 6]; 6];
     for (i, r) in b.iter_mut().enumerate() {
@@ -886,7 +886,7 @@ struct JoinedMg {
 
 impl JoinedMg {
     #[allow(clippy::too_many_arguments)]
-    fn new(parts: &[&Tet10], first: &[usize], cfirst: &[usize], op: &dyn Fn(&[f64], &mut [f64]), ties: &Ties, cties: Ties, supports: &[bool], held: &[bool], degree: usize, extra: Option<&[f64]>) -> JoinedMg {
+    fn new(parts: &[&Tet10], first: &[usize], cfirst: &[usize], op: &dyn Fn(&[f64], &mut [f64]), ties: &Ties, cties: Ties, supports: &[bool], held: &[bool], degree: usize, walls: Option<&Walls>, float: Option<(&[u32], usize)>) -> JoinedMg {
         let n2 = held.len();
         // the diagonal: each part's (and the walls' joined to them), a tied unknown's added to each it follows by the
         // square of its weight (the product's own diagonal less the cross terms between tied nodes, enough for the
@@ -895,8 +895,8 @@ impl JoinedMg {
         for (k, t) in parts.iter().enumerate() {
             d[3 * first[k]..3 * first[k + 1]].copy_from_slice(&t.diagonal());
         }
-        if let Some(x) = extra {
-            for (a, b) in d.iter_mut().zip(x) {
+        if let Some(w) = walls {
+            for (a, b) in d.iter_mut().zip(w.diagonal(n2)) {
                 *a += b;
             }
         }
@@ -942,6 +942,11 @@ impl JoinedMg {
             own.push(back);
         }
         let a1 = fold(&blocks, &own, cfirst, &dof1, &free1, &cties, &ctied);
+        // walls lying on the parts: their stiffness where they lie, on the corners' model too
+        let a1 = match walls.filter(|w| !w.rows.is_empty()) {
+            Some(w) => plus(&a1, skin(w, parts, first, cfirst, &dof1, &cties, &ctied)),
+            None => a1,
+        };
         // rigid movements about the parts' middle, over the corners with free unknowns numbered in turn
         let mut pos = Vec::with_capacity(nc);
         for t in parts {
@@ -973,7 +978,52 @@ impl JoinedMg {
                 rigid([p[0] - mid[0], p[1] - mid[1], p[2] - mid[2]], j as usize % 3)
             })
             .collect();
-        let amg = Amg::new(a1, node, nodes as usize, b, 2);
+        // Groups of parts held only through walls joined to them: the corners' model, which has the parts and not the
+        // walls, holds nothing of their rigid movements, so its coarsest level would take them as huge, and the
+        // solve crawls (two blocks bridged by a plate, one held: 209 iterations) or stalls. Their stiffness with the
+        // walls, E = Wᵀ·A·W (W their rigid movements over all their unknowns), is put on that level instead.
+        let outside = float.filter(|f| f.1 > 0).map(|(of, groups)| {
+            let part_of = |v: usize| first.partition_point(|&f| f <= v) - 1;
+            let gq: Vec<u32> = (0..n2).map(|q| if held[q] { u32::MAX } else { of[part_of(q / 3)] }).collect();
+            let at = |q: usize| {
+                let k = part_of(q / 3);
+                let p = parts[k].x[q / 3 - first[k]];
+                rigid([p[0] - mid[0], p[1] - mid[1], p[2] - mid[2]], q % 3)
+            };
+            let m6 = 6 * groups;
+            let mut e = vec![0.0; m6 * m6];
+            let (mut w, mut y) = (vec![0.0; n2], vec![0.0; n2]);
+            for col in 0..m6 {
+                let (g, c) = ((col / 6) as u32, col % 6);
+                for (q, v) in w.iter_mut().enumerate() {
+                    *v = if gq[q] == g { at(q)[c] } else { 0.0 };
+                }
+                op(&w, &mut y);
+                for q in 0..n2 {
+                    let h = gq[q] as usize;
+                    if h < groups {
+                        let r = at(q);
+                        for p in 0..6 {
+                            e[(6 * h + p) * m6 + col] += r[p] * y[q];
+                        }
+                    }
+                }
+            }
+            for i in 0..m6 {
+                for j in 0..i {
+                    let s = 0.5 * (e[i * m6 + j] + e[j * m6 + i]);
+                    e[i * m6 + j] = s;
+                    e[j * m6 + i] = s;
+                }
+            }
+            let mut group = vec![u32::MAX; nodes as usize];
+            for (&j, &k) in free1.iter().zip(&node) {
+                let c = j as usize / 3;
+                group[k as usize] = of[cfirst.partition_point(|&f| f <= c) - 1];
+            }
+            Outside { group, groups, e }
+        });
+        let amg = Amg::held(a1, node, nodes as usize, b, 2, outside);
         let n1 = free1.len();
         JoinedMg { dinv, top: tp, degree, mids, dof1, free1, cties, amg, work: Work::default(), res: vec![0.0; n2], r1: vec![0.0; n1], x1: vec![0.0; n1], full: vec![0.0; 3 * nc] }
     }
@@ -1047,6 +1097,133 @@ impl JoinedMg {
         }
         chebyshev(op, &self.dinv, (self.top / RATIO, self.top), self.degree, r, z, false, Some(held), &mut self.work);
     }
+}
+
+/// Walls lying on the parts, as they stiffen the faces they lie on, for the corners' model: each wall triangle whose
+/// corners all rest on one part, its stiffness taken through the rows its freedoms follow (to the parts' nodes, then
+/// to their corners: a middle node half to each end, a tied corner to those it follows, a held one to nothing). The
+/// corners' model has the parts alone, and where a wall is bonded over a part's face (a tube into a thin socket) the
+/// two bend as one, far stiffer than the part: without the wall there its corrections overshoot (the robot dog's foot
+/// hub: 169 iterations). The walls beyond where they rest stay out (the smoothing has them, and the hold of a group
+/// they alone hold is on the coarsest level, Outside); a triangle on one part moves with it as one, so adds nothing
+/// to that. Per row of the corners' model, the entries to add.
+fn skin(w: &Walls, parts: &[&Tet10], first: &[usize], cfirst: &[usize], dof1: &[u32], cties: &Ties, ctied: &[u32]) -> Vec<FxMap<u32, f64>> {
+    let nw = w.model.nodes;
+    let mut on = vec![u32::MAX; nw];
+    for r in &w.rests {
+        on[r.node as usize] = r.part;
+    }
+    let mut row_of = vec![u32::MAX; 6 * nw];
+    for (i, &g) in w.rows.dof.iter().enumerate() {
+        row_of[g as usize] = i as u32;
+    }
+    // a solid unknown (3 a node over all the parts' nodes) on the corners' model, times s
+    let corner = |j: usize, s: f64, out: &mut Vec<(u32, f64)>| {
+        let (v, d) = (j / 3, j % 3);
+        let k = first.partition_point(|&f| f <= v) - 1;
+        let (l, t) = (v - first[k], parts[k]);
+        let mut put = |c: usize, s: f64| {
+            let jc = 3 * (cfirst[k] + c) + d;
+            if dof1[jc] != u32::MAX {
+                out.push((dof1[jc], s));
+            } else if ctied[jc] != u32::MAX {
+                let (to, wt) = cties.row(ctied[jc] as usize);
+                for (&q, &wq) in to.iter().zip(wt) {
+                    if dof1[q as usize] != u32::MAX {
+                        out.push((dof1[q as usize], s * wq));
+                    }
+                }
+            }
+        };
+        if l < t.corners {
+            put(l, s);
+        } else {
+            let (a, b) = t.ends[l - t.corners];
+            put(a as usize, 0.5 * s);
+            put(b as usize, 0.5 * s);
+        }
+    };
+    let mut add: Vec<FxMap<u32, f64>> = (0..dof1.iter().filter(|&&f| f != u32::MAX).count()).map(|_| FxMap::default()).collect();
+    let mut rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); 18];
+    let mut cols: Vec<u32> = Vec::new();
+    for (e, tri) in w.model.tris.iter().enumerate() {
+        let p = on[tri[0] as usize];
+        if p == u32::MAX || tri.iter().any(|&v| on[v as usize] != p) {
+            continue;
+        }
+        // R: the triangle's 18 freedoms (those held by the walls' own supports: none) on the corners' model
+        cols.clear();
+        for (a, &v) in tri.iter().enumerate() {
+            for f in 0..6 {
+                let r = &mut rows[6 * a + f];
+                r.clear();
+                let i = row_of[6 * v as usize + f];
+                if i == u32::MAX {
+                    continue;
+                }
+                let (to, wt) = w.rows.row(i as usize);
+                for (&j, &wj) in to.iter().zip(wt) {
+                    corner(j as usize, wj, r);
+                }
+                cols.extend(r.iter().map(|x| x.0));
+            }
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        let m = cols.len();
+        let mut r = vec![0.0; 18 * m];
+        for (i, row) in rows.iter().enumerate() {
+            for &(c, x) in row {
+                r[i * m + cols.binary_search(&c).unwrap()] += x;
+            }
+        }
+        // Rᵀ·K·R
+        let k = &w.model.els[e].k;
+        let mut kr = vec![0.0; 18 * m];
+        for i in 0..18 {
+            for l in 0..18 {
+                let kil = k[18 * i + l];
+                if kil != 0.0 {
+                    for c in 0..m {
+                        kr[i * m + c] += kil * r[l * m + c];
+                    }
+                }
+            }
+        }
+        for a in 0..m {
+            let row = &mut add[cols[a] as usize];
+            for b in 0..m {
+                let v: f64 = (0..18).map(|i| r[i * m + a] * kr[i * m + b]).sum();
+                if v != 0.0 {
+                    *row.entry(cols[b]).or_insert(0.0) += v;
+                }
+            }
+        }
+    }
+    add
+}
+
+/// a with each row's entries in add added (new columns after its own).
+fn plus(a: &Csr, add: Vec<FxMap<u32, f64>>) -> Csr {
+    let n = a.rows;
+    let mut ptr = vec![0u32; n + 1];
+    let (mut col, mut val) = (Vec::with_capacity(a.col.len()), Vec::with_capacity(a.val.len()));
+    for (r, extra) in add.into_iter().enumerate() {
+        let (s, e) = (a.ptr[r] as usize, a.ptr[r + 1] as usize);
+        let mut extra = extra;
+        for i in s..e {
+            col.push(a.col[i]);
+            val.push(a.val[i] + extra.remove(&a.col[i]).unwrap_or(0.0));
+        }
+        let mut rest: Vec<(u32, f64)> = extra.into_iter().collect();
+        rest.sort_unstable_by_key(|x| x.0);
+        for (c, v) in rest {
+            col.push(c);
+            val.push(v);
+        }
+        ptr[r + 1] = col.len() as u32;
+    }
+    Csr { rows: n, cols: a.cols, ptr, col, val, run: Vec::new() }
 }
 
 /// The corners' model over the free unknowns `free1` (dof1 back): Tᵀ·K·T, K each part's model (blocks, over its corner
@@ -1344,8 +1521,48 @@ impl Joined {
         }
         let op = Op { parts, first: &self.first, ties: &self.ties, full: &self.full, walls: self.walls.as_ref() };
         let f = |x: &[f64], y: &mut [f64]| op.apply(x, y);
-        let extra = self.walls.as_ref().map(|w| w.diagonal(n));
-        self.mg = Some(JoinedMg::new(parts, &self.first, &self.cfirst, &f, &self.ties, cties, &supports, &held, 2, extra.as_deref()));
+        // with walls: the parts glued together in groups, and the groups no support holds (held through the walls)
+        let float = self.walls.as_ref().filter(|w| !w.rows.is_empty()).map(|_| {
+            let np = parts.len();
+            let mut root: Vec<usize> = (0..np).collect();
+            let find = |r: &mut Vec<usize>, mut i: usize| {
+                while r[i] != i {
+                    r[i] = r[r[i]];
+                    i = r[i];
+                }
+                i
+            };
+            for i in 0..self.ties.len() {
+                let a = part_of(self.ties.dof[i] / 3);
+                for &j in self.ties.row(i).0 {
+                    let (ra, rb) = (find(&mut root, a), find(&mut root, part_of(j / 3)));
+                    root[ra] = rb;
+                }
+            }
+            let mut held_by = vec![false; np];
+            for k in 0..np {
+                if supports[3 * self.first[k]..3 * self.first[k + 1]].iter().any(|&s| s) {
+                    let r = find(&mut root, k);
+                    held_by[r] = true;
+                }
+            }
+            let (mut id, mut groups) = (vec![u32::MAX; np], 0u32);
+            let mut of = vec![u32::MAX; np];
+            for k in 0..np {
+                let r = find(&mut root, k);
+                if held_by[r] {
+                    continue;
+                }
+                if id[r] == u32::MAX {
+                    id[r] = groups;
+                    groups += 1;
+                }
+                of[k] = id[r];
+            }
+            (of, groups as usize)
+        });
+        let fl = float.as_ref().map(|(of, g)| (of.as_slice(), *g));
+        self.mg = Some(JoinedMg::new(parts, &self.first, &self.cfirst, &f, &self.ties, cties, &supports, &held, 2, self.walls.as_ref(), fl));
         self.supports = supports;
         self.held = held;
         self.run = None;

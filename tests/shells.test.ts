@@ -569,20 +569,28 @@ analysis "Push" {
     expect(rel(w.stress, sigma)).toBeLessThan(0.15);
   });
 
-  it("solves a layup with other parts as solid, and says so", () => {
+  it("solves a layup with solid parts in one model, the layup as its laminate, and a thin plate as a wall", () => {
     const { input } = prepare(`design "t"
-${TUBE}part plate {
+${TUBE}part block {
   material: "Steel"
-  body box(60, 60, 5, at: (0, 0, -5), center: false)
+  body box(60, 60, 20, at: (0, 0, -20), center: false)
+}
+part plate {
+  material: "Steel"
+  body box(60, 60, 5, at: (0, 0, -25), center: false)
 }
 analysis "Bend" {
-  parts: [tube, plate]
+  parts: [tube, block, plate]
   fix: face(plate, -Z)
   load: force(face(tube, +Z), (100, 0, 0))
 }
 `);
-    expect(input.elements).toBeUndefined();
-    expect(input.inputWarnings?.[0]).toMatch(/tube is a carbon layup, solved here as if solid carbon.*analyse it on its own/);
+    expect(input.elements).toBe("shells");
+    expect(input.elementsAuto).toBe(true);
+    // the layup as its laminate, the 5 mm plate (12 times as wide) as a wall by its shape, the block a solid
+    expect(input.parts.map((p) => p.shell?.kind ?? "solid")).toEqual(["laminate", "solid", "wall"]);
+    expect(input.parts[2].shell?.byShape).toBe(true);
+    expect(input.inputWarnings ?? []).toEqual([]);
   });
 
   it("refuses shells with what they cannot follow, and takes shell or shells", () => {

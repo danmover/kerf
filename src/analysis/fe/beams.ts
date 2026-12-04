@@ -1109,8 +1109,12 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
       for (let k = 0; k < 3; k++) R[k] += s.spring ? -Fspring[6 * n + k] : Fint[6 * n + k] + Fspring[6 * n + k] - F[6 * n + k];
     }
     const at = centroid(sel);
-    const markers = new Float32Array(3 * sel.nodes.length);
-    sel.nodes.forEach((n, i) => markers.set(nodePos[n], 3 * i));
+    // each held node and the way out of the face it is held on (6 numbers each, as the results' view reads them)
+    const markers = new Float32Array(6 * sel.nodes.length);
+    sel.nodes.forEach((n, i) => {
+      markers.set(nodePos[n], 6 * i);
+      markers.set(sel.dir ?? [0, 0, 1], 6 * i + 3);
+    });
     let give = 0;
     if (s.spring) {
       for (const n of sel.nodes) give += s.dir ? Math.abs(dot([U[6 * n], U[6 * n + 1], U[6 * n + 2]], norm(s.dir))) : Math.hypot(U[6 * n], U[6 * n + 1], U[6 * n + 2]);

@@ -29,6 +29,7 @@ import { corotate, elementFrame, internalForce, largeEffect, maxTurn, solveLarge
 import { runBeams, type BeamMember, type BeamResult } from "./beams";
 import type { PlyFailure } from "./laminate";
 import { runShells, ShellFallback, type ShellPart, type ShellResult } from "./shells";
+import { mixedWhy, runMixed } from "./mixed";
 import { FINISHES, criticalStress, cyclesAt, damageOf, damageShares, peakScale, snCurve, strengthAt as snStrengthAt, type FatigueInput, type Finish, type LoadCycle, type MeanStress, type SnCurve } from "./fatigue";
 import { shakeResponse, type ShakeAnswer } from "./vibration";
 
@@ -806,6 +807,54 @@ function tetStudy(inp: StructuralInput, progress: Progress): StructuralResult | 
   }
 }
 
+/** What to say of a wall that could not be modelled as one (nothing, where it was picked by its shape, not asked for). */
+const said = (inp: StructuralInput, e: ShellFallback): string[] => (inp.parts.find((p) => p.name === e.part)?.shell?.byShape ? [] : [e.message]);
+
+/** The study with one part solved as a solid, not as a wall. */
+const asSolid = (inp: StructuralInput, name: string): StructuralInput => ({ ...inp, parts: inp.parts.map((p) => (p.name === name ? { ...p, shell: undefined } : p)) });
+
+/**
+ * Walls with solid parts (the parts with `shell`, and those without): in one model where the solids can be solved in
+ * tetrahedra here (mixed.ts), a wall that cannot be modelled as one moved to the solids (`fell`: why, for each so far);
+ * else all as solids, saying why (or, where shells were asked for, an error).
+ */
+function mixedStudy(inp: StructuralInput, progress: Progress, fell: string[]): StructuralResult {
+  let cur = inp;
+  let why = "";
+  while (cur.parts.some((p) => p.shell)) {
+    const cannot = tetCannot({ ...cur, elements: undefined, elementsAuto: undefined, parts: cur.parts.filter((p) => !p.shell) });
+    const core = tetMesh && !cannot ? feCoreNow() : null;
+    if (!core) {
+      why = cannot ? `${cannot} needs the parts solved alike` : !tetMesh ? "solid parts are solved in tetrahedra only in the analysis workers" : "the finite element core is not running here";
+      break;
+    }
+    try {
+      const r = runMixed(cur, core, progress);
+      if (r) return fell.length ? { ...r, warnings: [...fell.map((m) => `${m}, so it was solved as a solid with the other solid parts.`), ...r.warnings] } : r;
+      why = mixedWhy;
+      break;
+    } catch (e) {
+      if (e instanceof ShellFallback && inp.elementsAuto) {
+        fell.push(...said(cur, e));
+        cur = asSolid(cur, e.part);
+        continue;
+      }
+      if (e instanceof ShellFallback) throw new FeaError(`${e.message}. Use elements: "solid" to analyse it with solid elements.`);
+      if (!(e instanceof WebAssembly.RuntimeError || e instanceof RangeError)) throw e;
+      feCoreFailed();
+      why = "the finite element core stopped";
+      break;
+    }
+  }
+  if (!inp.elementsAuto) throw new FeaError(`The walls could not be solved with the solid parts here (${why}). Use elements: "solid" to analyse them all with solid elements.`);
+  const r = runStructural({ ...inp, elements: undefined, elementsAuto: undefined, parts: inp.parts.map((p) => ({ ...p, shell: undefined })) }, progress);
+  const words = fell.map((m) => `${m}, so it was solved with solid elements.`);
+  // (sheets and walls picked by their shape solve well enough as solids; a carbon layup looks far stiffer and stronger)
+  const layups = cur.parts.filter((p) => p.shell?.kind === "laminate").map((p) => p.name);
+  if (why && layups.length) words.push(`${layups.join(", ")} ${layups.length > 1 ? "were" : "was"} solved as solid carbon with the other parts (${why}), which looks far stiffer and stronger than a laminate.`);
+  return { ...r, warnings: [...words, ...r.warnings] };
+}
+
 function structural(inp: StructuralInput, progress: Progress): StructuralResult {
   if (!inp.parts.length) throw new FeaError("Nothing to analyse: the analysis names no parts with built geometry.");
   if (inp.inputWarnings?.length) {
@@ -820,12 +869,14 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   if (inp.elements === "shells") {
     if (!inp.supports.length) throw new FeaError("The analysis has no supports. Add fix: to say how the part is held, for example fix: face(bracket, -Z).");
     if (!inp.loads.length && !inp.accel && !inp.supports.some((s) => s.move)) throw new FeaError("The analysis has no loads. Add load: force(...), pressure(...) or torque(...), or gravity.");
+    // walls with solid parts: one model, the walls as shells joined to the solids in tetrahedra
+    if (inp.parts.some((p) => !p.shell)) return mixedStudy(inp, progress, []);
     try {
       return runShells(inp, progress);
     } catch (e) {
       if (!(e instanceof ShellFallback) || !inp.elementsAuto) throw e instanceof ShellFallback ? new FeaError(`${e.message}. Use elements: "solid" to analyse it with solid elements.`) : e;
-      const r = runStructural({ ...inp, elements: undefined, elementsAuto: undefined }, progress);
-      return { ...r, warnings: [`${e.message}, so it was solved with solid elements.`, ...r.warnings] };
+      // that part as a solid with the walls, where the core can join them; else all as solids
+      return mixedStudy(asSolid(inp, e.part), progress, said(inp, e));
     }
   }
   const t0 = now();

@@ -12,7 +12,7 @@
 import { allowableStress, type MechMaterial } from "../materials";
 import { describeRegion, type RegionSpec } from "../spec";
 import { principal, vonMises } from "./element";
-import { SHELL_SECTION, type ShellCore } from "./core";
+import { SHELL_SECTION, type ShellCore, type WallSpot } from "./core";
 import { feCoreNow } from "./solver";
 import { BlockSystem, factorBlocks, nodeLinks, type BlockMatrix } from "./sparse";
 import { planeQ, shellFrame, shellLocalK, shellLocalKg, shellStrains, toLocal18, toWorld18, type ShellFrame, type ShellLocal } from "./shellElement";
@@ -35,6 +35,43 @@ export interface ShellPart {
   t?: number;
   /** a composite wall's plies, in place of an even quasi-isotropic laminate */
   plies?: ShellPlies;
+  /** a wall picked by its shape (thinByShape), not asked for: where it cannot be modelled as one wall it is a solid, unremarked */
+  byShape?: boolean;
+}
+
+/** A part is a thin wall by its shape when its material's mean thickness is under this share of its size... */
+const THIN_OF_SIZE = 0.08;
+/** ...and its surface is this many times wider than that thickness (so a rod or a shaft, thin but narrow, is not one). */
+const WIDE_OF_THICK = 8;
+
+/**
+ * Whether a closed surface (positions, 3 numbers a point, and triangles) is a thin wall for its size, as a tube's, a
+ * sheet's or an enclosure's wall is: its material's mean thickness (twice its volume over its area) small beside its
+ * size, and its surface (half its area, over its size) wide beside that thickness.
+ */
+export function thinByShape(P: ArrayLike<number>, I: ArrayLike<number>): boolean {
+  let vol = 0,
+    area = 0;
+  const lo = [Infinity, Infinity, Infinity],
+    hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < P.length; i += 3)
+    for (let k = 0; k < 3; k++) {
+      lo[k] = Math.min(lo[k], P[i + k]);
+      hi[k] = Math.max(hi[k], P[i + k]);
+    }
+  for (let t = 0; t < I.length; t += 3) {
+    const a = 3 * I[t],
+      b = 3 * I[t + 1],
+      c = 3 * I[t + 2];
+    const u = [P[b] - P[a], P[b + 1] - P[a + 1], P[b + 2] - P[a + 2]];
+    const v = [P[c] - P[a], P[c + 1] - P[a + 1], P[c + 2] - P[a + 2]];
+    const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    area += Math.hypot(n[0], n[1], n[2]) / 2;
+    vol += (P[a] * n[0] + P[a + 1] * n[1] + P[a + 2] * n[2]) / 6;
+  }
+  const size = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+  const t = (2 * Math.abs(vol)) / area;
+  return t > 0 && t <= THIN_OF_SIZE * size && area / 2 / size >= WIDE_OF_THICK * t;
 }
 
 /** One ply of a stack: its angle from 0° (degrees, counterclockwise seen from outside), material and thickness, mm. */
@@ -206,7 +243,51 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
 /** Where a wall's surface normal turns by more than this between two triangles, each side keeps its own. */
 const FOLD_COS = Math.cos((35 * Math.PI) / 180);
 
+/** A study's walls solved with its solid parts (mixed.ts): which of the parts are walls (the rest are solids). */
+export interface WallMix {
+  mine: boolean[];
+}
+
+/**
+ * What the walls' side of a mixed study asks (shellSteps): each load's region's area on the walls, for its share of
+ * the load; then to be solved with the solids, given the walls' model (not held), their own supports, loads and
+ * entries (as ShellCore.hold takes them), where each node may rest on a solid, what to say of a wall freedom nothing
+ * holds, and which parts hold which.
+ */
+export type WallAsk =
+  | { t: "areas"; loads: number[] }
+  | {
+      t: "solve";
+      sc: ShellCore;
+      pos: Float64Array;
+      isFixed: Uint8Array;
+      fixedVal: Float64Array;
+      f: Float64Array;
+      idx: Uint32Array;
+      val: Float64Array;
+      spots: WallSpot[];
+      notHeld: (dof: number) => string;
+      /** each node's part (its place in the input), the parts joined to each other (two numbers a join), those a support holds, and how many nodes each support holds */
+      partOf: Int32Array;
+      links: number[];
+      held: number[];
+      supports: number[];
+    };
+/** The answers: each load's share on the walls; the walls' movement (6 a node) and the part each node rests on (−1: none). */
+export type WallAnswer = { shares: number[] } | { U: Float64Array; on: Int32Array };
+
 function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: ShellCore | null }): StructuralResult {
+  const r = shellSteps(inp, progress, kept, null).next();
+  if (!r.done) throw new Error("the walls' study asked for the solids it is joined to, and it has none");
+  return r.value;
+}
+
+/**
+ * The study of the walls (shellStudy). With `mix`, only the parts it marks, as one side of a study with solid parts:
+ * it asks for each load's share and to be solved with the solids (WallAsk), regions that reach none of its walls hold
+ * and load nothing here, and the rest is as alone.
+ */
+export function* shellSteps(inp: StructuralInput, progress: Progress, kept: { core: ShellCore | null }, mix: WallMix | null): Generator<WallAsk, StructuralResult, WallAnswer> {
   const t0 = now();
   const warnings: string[] = [];
   const notes: string[] = [];
@@ -215,6 +296,7 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
   // ---- each part's wall: the face to model and the thickness behind it ----
   const surfs: PartSurf[] = [];
   for (let pi = 0; pi < inp.parts.length; pi++) {
+    if (mix && !mix.mine[pi]) continue;
     const p = inp.parts[pi];
     const sp = p.shell;
     if (!sp) throw new FeaError(`${p.name} is not a thin-walled part, so it cannot be analysed with shells. Analyse the thin parts on their own, or use elements: "solid".`);
@@ -521,8 +603,10 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
           }
         }
       }
-    } else if (r.t === "tris") throw new FeaError(`${describeRegion(r)}: faces named by their triangles are for solids, not thin walls.`);
-    else {
+    } else if (r.t === "tris") {
+      if (mix) return sel;
+      throw new FeaError(`${describeRegion(r)}: faces named by their triangles are for solids, not thin walls.`);
+    } else {
       for (let v = 0; v < nn; v++) {
         const pad = 0.5 * nT[v] + 0.05 * hMean;
         const p = posOf(v),
@@ -534,7 +618,11 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
       }
       for (let ei = 0; ei < ne; ei++) if (els[ei].n.every((v) => w.has(v))) sel.els.push({ e: ei, n: els[ei].nrm });
     }
-    if (!w.size) throw new FeaError(`${describeRegion(r)} reaches none of the shells' surface, so it holds or loads nothing. Use face(part, dir) on a face or an edge of the wall, or a zone around the place.`);
+    if (!w.size) {
+      // (mixed: it may reach the solids instead)
+      if (mix) return sel;
+      throw new FeaError(`${describeRegion(r)} reaches none of the shells' surface, so it holds or loads nothing. Use face(part, dir) on a face or an edge of the wall, or a zone around the place.`);
+    }
     for (const [v, x] of w) {
       sel.nodes.push(v);
       sel.w.push(x);
@@ -749,19 +837,40 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
     const rest = sub(M, got);
     if (len(rest) > 1e-6 * (len(M) + 1e-30)) for (const n of sel.nodes) for (let k = 0; k < 3; k++) F[6 * n + 3 + k] += rest[k] / sel.nodes.length;
   };
-  for (const ld of inp.loads) {
-    if (ld.t === "air") throw new FeaError(`air("${ld.analysis}") loads solid parts; it does not go on thin walls analysed as shells yet. Analyse the parts as solids for the air's loads.`);
-    const sel = select(ld.region);
+  // mixed: each load's region on the walls first, for the share of the load that lands on them (by area)
+  const loadSel = mix ? inp.loads.map((ld) => (ld.t === "air" ? null : select(ld.region))) : null;
+  let shares: number[] | null = null;
+  if (loadSel) {
+    const got = yield { t: "areas", loads: loadSel.map((sl) => sl?.area ?? 0) };
+    if (!("shares" in got)) throw new Error("the mixed study answered the walls' areas with something else");
+    shares = got.shares;
+  }
+  for (let li = 0; li < inp.loads.length; li++) {
+    const ld = inp.loads[li];
+    if (ld.t === "air") {
+      if (mix) continue;
+      throw new FeaError(`air("${ld.analysis}") loads solid parts; it does not go on thin walls analysed as shells yet. Analyse the parts as solids for the air's loads.`);
+    }
+    const sel = loadSel ? loadSel[li]! : select(ld.region);
+    // (mixed: a load that reaches no wall is listed with nothing, so the list keeps to the solids', one to one)
+    if (mix && !sel.nodes.length) {
+      loadsOut.push({ kind: ld.t, region: describeRegion(ld.region), at: [0, 0, 0], vector: [0, 0, 0], magnitude: 0, area: 0, nodes: 0 });
+      continue;
+    }
+    /** this side's share of the load (all of it alone) */
+    const k = shares ? shares[li] : 1;
     const c = centroid(sel);
     if (ld.t === "force") {
-      spread(sel, ld.f);
-      if (ld.from) spreadMoment(sel, cross(sub(ld.from, c), ld.f));
-      loadsOut.push({ kind: "force", region: describeRegion(ld.region), at: ld.from ?? c, vector: ld.f, magnitude: len(ld.f), area: sel.area, nodes: sel.nodes.length });
+      const fv = k === 1 ? ld.f : scale(ld.f, k);
+      spread(sel, fv);
+      if (ld.from) spreadMoment(sel, cross(sub(ld.from, c), fv));
+      loadsOut.push({ kind: "force", region: describeRegion(ld.region), at: ld.from ?? c, vector: fv, magnitude: len(fv), area: sel.area, nodes: sel.nodes.length });
     } else if (ld.t === "bearing") {
       // pressed onto the half of the bore it pushes toward, with a cosine; along the axis, evenly
       const axis = ld.region.t === "cyl" ? norm(ld.region.axis) : null;
-      const fAx = axis ? scale(axis, dot(ld.f, axis)) : ([0, 0, 0] as V3);
-      const fPerp = sub(ld.f, fAx);
+      const fb = k === 1 ? ld.f : scale(ld.f, k);
+      const fAx = axis ? scale(axis, dot(fb, axis)) : ([0, 0, 0] as V3);
+      const fPerp = sub(fb, fAx);
       if (axis && len(fPerp) > 0) {
         const fh = norm(fPerp);
         const at = (ld.region as { at: V3 }).at;
@@ -773,8 +882,8 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
         if (ws.some((x) => x > 0)) spread(sel, fPerp, ws);
         else spread(sel, fPerp);
         spread(sel, fAx);
-      } else spread(sel, ld.f);
-      loadsOut.push({ kind: "bearing", region: describeRegion(ld.region), at: c, vector: ld.f, magnitude: len(ld.f), area: sel.area, nodes: sel.nodes.length });
+      } else spread(sel, fb);
+      loadsOut.push({ kind: "bearing", region: describeRegion(ld.region), at: c, vector: fb, magnitude: len(fb), area: sel.area, nodes: sel.nodes.length });
     } else if (ld.t === "pressure") {
       let total: V3 = [0, 0, 0];
       if (sel.els.length) {
@@ -791,8 +900,9 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
       loadsOut.push({ kind: "pressure", region: describeRegion(ld.region), at: c, vector: total, magnitude: len(total), area: sel.area, nodes: sel.nodes.length });
     } else if (ld.t === "torque") {
       const ax = norm(ld.axis);
-      spreadMoment(sel, scale(ax, ld.torque));
-      loadsOut.push({ kind: "torque", region: describeRegion(ld.region), at: ld.at ?? c, vector: [0, 0, 0], magnitude: ld.torque, area: sel.area, nodes: sel.nodes.length, axis: ax });
+      const tq = ld.torque * k;
+      spreadMoment(sel, scale(ax, tq));
+      loadsOut.push({ kind: "torque", region: describeRegion(ld.region), at: ld.at ?? c, vector: [0, 0, 0], magnitude: tq, area: sel.area, nodes: sel.nodes.length, axis: ax });
     }
   }
   // the walls' own weight (and what they carry) under gravity or an acceleration
@@ -937,8 +1047,9 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
     }
   for (const s of springs) if (supOfNode[s.n] < 0) supOfNode[s.n] = s.sup;
 
-  // every part must reach a support, through its own wall or the parts it is joined to
-  {
+  // every part must reach a support, through its own wall or the parts it is joined to (mixed: or the solids, which
+  // the mixed study checks)
+  if (!mix) {
     const adj: number[][] = Array.from({ length: nn }, () => []);
     for (const e of els)
       for (let j = 0; j < 3; j++) {
@@ -971,8 +1082,11 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
   if (sc) {
     diagK = sc.diag();
     dScale = sc.scale;
-    const load = sc.heldLoad(fixedVal);
-    for (let g = 0; g < 6 * nn; g++) if (!isFixed[g]) rhs[g] += load[g];
+    // (mixed: the walls joined to the solids take what their held freedoms put on the rest themselves)
+    if (!mix) {
+      const load = sc.heldLoad(fixedVal);
+      for (let g = 0; g < 6 * nn; g++) if (!isFixed[g]) rhs[g] += load[g];
+    }
   } else {
     const extra: [number, number][] = ties.map((t) => [t.a, t.b]);
     const { ptr, idx } = nodeLinks(
@@ -1053,30 +1167,88 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
       else if (isFixed[gb] && !isFixed[ga]) rhs[ga] += kTie * fixedVal[gb];
       else if (isFixed[ga] && !isFixed[gb]) rhs[gb] += kTie * fixedVal[ga];
     }
+  /**
+   * where each node may rest on the solids (mixed): its fibre from the face it lies on through the wall, and on the
+   * outline its share of the edge (halfway to its neighbours along it), which a wall standing on a solid spreads its
+   * moment over
+   */
+  const wallSpots = (): WallSpot[] => {
+    const along: number[][] = Array.from({ length: nn }, () => []);
+    for (const [k, c] of edgeCount) {
+      if (c !== 1) continue;
+      const a = Math.floor(k / nn),
+        b = k % nn;
+      along[a].push(b);
+      along[b].push(a);
+    }
+    const out: WallSpot[] = [];
+    for (let v = 0; v < nn; v++) {
+      const p = posOf(v);
+      const q = along[v];
+      const half = (o: number): V3 => scale(add(p, posOf(o)), 0.5);
+      out.push(q.length ? { node: v, a: p, b: backOf(v), ends: q.length > 1 ? [half(q[0]), half(q[1])] : [p, half(q[0])] } : { node: v, a: p, b: backOf(v) });
+    }
+    return out;
+  };
   const tSetup = now();
   progress("Shells: solving", 0.4);
+  const notHeld = (dof: number) => {
+    const n = Math.floor(dof / 6),
+      k = dof % 6;
+    return `${inp.parts[nodePart[n]].name} is not held enough: it can ${k < 3 ? `move along ${AXIS[k]}` : `turn about ${AXIS[k - 3]}`} near (${posOf(n).map((x) => fmt(x)).join(", ")}) without bending. Hold it more firmly (fix: rather than a roller), or add a support.`;
+  };
   let solve: (x: Float64Array) => void;
-  let freeDof = -1;
-  if (sc) {
-    freeDof = sc.hold(isFixed, Uint32Array.from(entIdx), Float64Array.from(entVal));
+  let U: Float64Array;
+  /** mixed: the solid part each node rests on (its place in the input; −1: none) */
+  let on: Int32Array | null = null;
+  if (mix) {
+    // solved with the solids: the walls' own loads (the pull of their held freedoms the core takes itself), and where
+    // each node may rest on them; back come the walls' movement and where they rest
+    if (!sc) throw new Error("the walls of a study with solid parts are solved in the finite element core");
+    const f = new Float64Array(6 * nn);
+    for (let g = 0; g < 6 * nn; g++) if (!isFixed[g]) f[g] = rhs[g];
+    const links: number[] = [];
+    for (const t of ties) if (nodePart[t.a] !== nodePart[t.b]) links.push(nodePart[t.a], nodePart[t.b]);
+    const heldParts = new Set<number>();
+    for (let n = 0; n < nn; n++) if (supOfNode[n] >= 0) heldParts.add(nodePart[n]);
+    const got = yield {
+      t: "solve",
+      sc,
+      pos: Float64Array.from(nodeP),
+      isFixed,
+      fixedVal,
+      f,
+      idx: Uint32Array.from(entIdx),
+      val: Float64Array.from(entVal),
+      spots: wallSpots(),
+      notHeld,
+      partOf: Int32Array.from(nodePart),
+      links,
+      held: [...heldParts],
+      supports: supportSel.map((sel) => sel.nodes.length),
+    };
+    if (!("U" in got)) throw new Error("the mixed study answered the walls' solve with something else");
+    U = got.U;
+    on = got.on;
+    // (the walls back, held where they rest on the solids: what a buckling check solves)
     solve = (x) => sc.solve(x);
   } else {
-    const fac = factorBlocks(K!);
-    if (fac.ok) solve = fac.solve;
-    else {
-      freeDof = fac.dof;
-      solve = () => undefined;
+    let freeDof = -1;
+    if (sc) {
+      freeDof = sc.hold(isFixed, Uint32Array.from(entIdx), Float64Array.from(entVal));
+      solve = (x) => sc.solve(x);
+    } else {
+      const fac = factorBlocks(K!);
+      if (fac.ok) solve = fac.solve;
+      else {
+        freeDof = fac.dof;
+        solve = () => undefined;
+      }
     }
+    if (freeDof >= 0) throw new FeaError(notHeld(freeDof));
+    U = Float64Array.from(rhs);
+    solve(U);
   }
-  if (freeDof >= 0) {
-    const n = Math.floor(freeDof / 6),
-      k = freeDof % 6;
-    throw new FeaError(
-      `${inp.parts[nodePart[n]].name} is not held enough: it can ${k < 3 ? `move along ${AXIS[k]}` : `turn about ${AXIS[k - 3]}`} near (${posOf(n).map((x) => fmt(x)).join(", ")}) without bending. Hold it more firmly (fix: rather than a roller), or add a support.`,
-    );
-  }
-  const U = Float64Array.from(rhs);
-  solve(U);
   for (let g = 0; g < 6 * nn; g++) if (isFixed[g]) U[g] = fixedVal[g];
   const tSolve = now();
   progress("Shells: stresses", 0.6);
@@ -1129,7 +1301,7 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
   let resid = 0,
     fmax = 0;
   const held = new Uint8Array(nn);
-  for (let n = 0; n < nn; n++) if (holds[n][0].length || holds[n][1].length) held[n] = 1;
+  for (let n = 0; n < nn; n++) if (holds[n][0].length || holds[n][1].length || (on && on[n] >= 0)) held[n] = 1;
   for (let g = 0; g < 6 * nn; g++) {
     fmax = Math.max(fmax, Math.abs(F[g]));
     if (!held[Math.floor(g / 6)]) resid = Math.max(resid, Math.abs(Fint[g] + Fspring[g] - F[g]));
@@ -1143,8 +1315,12 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
       for (let k = 0; k < 3; k++) R[k] += s.spring ? -Fspring[6 * n + k] : Fint[6 * n + k] + Fspring[6 * n + k] - F[6 * n + k];
     }
     const at = centroid(sel);
-    const markers = new Float32Array(3 * sel.nodes.length);
-    sel.nodes.forEach((n, i) => markers.set(posOf(n), 3 * i));
+    // each held node and the way out of the face it is held on (the region's, else the wall's)
+    const markers = new Float32Array(6 * sel.nodes.length);
+    sel.nodes.forEach((n, i) => {
+      markers.set(posOf(n), 6 * i);
+      markers.set(sel.dir ?? normalOf(n), 6 * i + 3);
+    });
     let give = 0;
     if (s.spring) {
       for (const n of sel.nodes) give += s.dir ? Math.abs(dot([U[6 * n], U[6 * n + 1], U[6 * n + 2]], norm(s.dir))) : Math.hypot(U[6 * n], U[6 * n + 1], U[6 * n + 2]);
@@ -1546,7 +1722,13 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
   }
   const spots: Spot[][] = [];
   const partsOut: PartField[] = inp.parts.map((p, pi) => {
-    const s = surfOfPart.get(pi)!;
+    const s = surfOfPart.get(pi);
+    // (mixed: a solid part's field is the solids' study's)
+    if (!s) {
+      spots.push([]);
+      const none = new Float32Array(0);
+      return { id: p.id, name: p.name, positions: none, normals: null, indices: new Uint32Array(0), disp: none, stress: none, strain: none, safety: none };
+    }
     const P = p.mesh.positions;
     const nv = P.length / 3;
     const disp = new Float32Array(3 * nv),
@@ -1787,6 +1969,30 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
       warnings.push(`The 0° direction asked for runs nearly square to ${p.part}'s wall over ${fmt(q.fallback * 100, 0)} % of it; its 0° plies follow the part there instead. Give fibre: a direction that lies along the wall.`);
   }
   if (ties.length) notes.push(`the parts are joined where they touch (${ties.length} points), as if bonded`);
+  // mixed: where the walls rest on the solids, each pair with the area joined: a wall lying on a solid over the
+  // triangles that rest on it whole, one standing on it over its edge's strip
+  const glued: { parts: [string, string]; area: number }[] = [];
+  if (on) {
+    const got = new Map<string, { parts: [string, string]; area: number }>();
+    const put = (solid: number, wall: number, area: number) => {
+      const key = `${solid} ${wall}`;
+      const g = got.get(key) ?? { parts: [inp.parts[solid].name, inp.parts[wall].name] as [string, string], area: 0 };
+      g.area += area;
+      got.set(key, g);
+    };
+    const whole = (ei: number) => on[els[ei].n[0]] >= 0 && els[ei].n.every((v) => on[v] === on[els[ei].n[0]]);
+    els.forEach((e, ei) => {
+      if (whole(ei)) put(on[e.n[0]], e.part, e.fr.area);
+    });
+    for (const [k, c] of edgeCount) {
+      if (c !== 1) continue;
+      const a = Math.floor(k / nn),
+        b = k % nn;
+      if (on[a] < 0 || on[a] !== on[b] || elsOf[a].some((ei) => els[ei].n.includes(b) && whole(ei))) continue;
+      put(on[a], nodePart[a], (len(sub(posOf(b), posOf(a))) * (nT[a] + nT[b])) / 2);
+    }
+    glued.push(...got.values());
+  }
   if (residual > 1e-6) warnings.push(`The shell solve left a residual of ${residual.toExponential(1)}; a part may be close to moving freely somewhere.`);
 
   // a material only plied walls use is their plies
@@ -1823,6 +2029,7 @@ function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: Shel
     warnings,
     materials,
     ...(buckling ? { buckling } : {}),
+    ...(glued.length ? { glued } : {}),
     shells: { parts: partOut, elements: ne, nodes: nn, ties: ties.length, ...(shellBuckling ? { buckling: shellBuckling } : {}), notes },
   };
 }

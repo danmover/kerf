@@ -519,8 +519,10 @@ ${body}
     expect(err('  layup: plies("[0/90]s")\n  elements: "solid"')).toMatch(/elements: "solid" cannot follow them/);
     expect(err('  layup: plies("[0/90]", zone: zone(at: (0, 0, 0), r: 40))')).toMatch(/only zones' plies/);
     expect(err('  layup: "[0/90]s"')).toMatch(/layup: should be plies/);
-    // solved as solids with a metal part, so the plies cannot be followed
-    const { error } = prepare(design('  layup: plies("[0/90]s")', 'part block {\n  material: "Steel"\n  at: (0, 0, -20)\n  body box(20, 20, 20)\n}\n'));
-    expect(error).toMatch(/block is not a thin wall, so the parts are solved as solids/);
+    // with a metal part, in one model: the layup as its plies, the block as a solid
+    const { input, error } = prepare(design('  layup: plies("[0/90]s")', 'part block {\n  material: "Steel"\n  at: (0, 0, -20)\n  body box(20, 20, 20)\n}\n'));
+    expect(error).toBeUndefined();
+    expect(input!.elements).toBe("shells");
+    expect(input!.parts.map((p) => (p.shell?.plies ? "plies" : (p.shell?.kind ?? "solid")))).toEqual(["plies", "solid"]);
   });
 });
