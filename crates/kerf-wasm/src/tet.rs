@@ -685,6 +685,29 @@ pub unsafe extern "C" fn tet_join_walls(handle: u32, shell: u32, pos: *const f64
     }
 }
 
+/// Where each of `n` points (3 a point) would rest on the joined model's parts, as a member's footprint point does
+/// (kerf_fe::tet::walls::probe; of faces as near, the one most along the point's way, 3 a point in `ways`, or null),
+/// 5 numbers a point into `out`: the part (by its place in the handles given; −1: none), how far it is from where it
+/// rests (mm), and the outward normal of the face it rests on (0 inside a part). Returns 1 (0: no such model).
+///
+/// # Safety
+/// `pts` is 3n numbers, `ways` 3n or null; `out` has room for 5n.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_probe(handle: u32, pts: *const f64, ways: *const f64, n: u32, out: *mut f64) -> u32 {
+    let n = n as usize;
+    let p: &[f64] = if n > 0 { std::slice::from_raw_parts(pts, 3 * n) } else { &[] };
+    let w: &[f64] = if n > 0 && !ways.is_null() { std::slice::from_raw_parts(ways, 3 * n) } else { &[] };
+    match with_join(handle, |j, parts| j.probe(parts, p, w)) {
+        Some(r) => {
+            if n > 0 {
+                std::slice::from_raw_parts_mut(out, 5 * n).copy_from_slice(&r);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
 /// The walls joined, into `out` (3 numbers): the wall nodes that rest on the parts, the walls' freedoms that follow
 /// them, and the shell handle the walls came from. Returns 1 (0: no such model, or no walls).
 ///

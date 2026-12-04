@@ -1,14 +1,16 @@
-// A strength study of thin walls with solid parts, in one model (stage 5.5). The walls are solved as shells in the
-// middle of their material (shells.ts, shellSteps) and the solid parts in quadratic tetrahedra on their own shapes
-// (tetStructural.ts, joinedSteps). Where a wall rests on a solid, standing on it, lying on it or carried on from its
-// face, it follows the solid there as a rigid body (crates/kerf-fe/src/tet/walls.rs), and the rest of the walls are
-// solved inside each step of the solids' solve, so the two are one model. Each side takes its share of each load by
-// the area of the load's region on it, a support holds whichever side it reaches, and the results are put back
-// together part by part.
+// A strength study of thin walls or frame members with solid parts, in one model (stage 5.5). The walls are solved as
+// shells in the middle of their material (shells.ts, shellSteps), frame members as beams (beams.ts, beamSteps), and
+// the solid parts in quadratic tetrahedra on their own shapes (tetStructural.ts, joinedSteps). Where a wall rests on a
+// solid, standing on it, lying on it or carried on from its face, it follows the solid there as a rigid body
+// (crates/kerf-fe/src/tet/walls.rs), as does a member where its section rests on one (pushed into a socket, standing
+// on a face); the rest of the walls or members are solved inside each step of the solids' solve, so the two are one
+// model. Each side takes its share of each load by the area of the load's region on it, a support holds whichever
+// side it reaches, and the results are put back together part by part.
 
 import type { FeCore, ShellCore } from "./core";
 import { describeRegion } from "../spec";
-import { shellSteps } from "./shells";
+import { beamSteps } from "./beams";
+import { shellSteps, type WallAnswer, type WallAsk } from "./shells";
 import { FeaError, LARGE_TURN, type Progress, type StructuralInput, type StructuralResult } from "./structural";
 import { joinedSteps, joinedWhy, TURN_LOOK } from "./tetStructural";
 import type { V3 } from "./voxel";
@@ -23,27 +25,41 @@ const give = (why: string): null => {
 };
 
 /**
- * The study with its walls (the parts with `shell`) solved as shells and its other parts as solids, joined where the
- * walls rest on them; or null where the solids' side cannot be solved so here (mixedWhy says why), for the study to be
- * solved all as solids. A wall that cannot be modelled as one throws ShellFallback, as with walls alone.
+ * The study with its walls (the parts with `shell`) solved as shells, or its frame members (the parts with `beam`) as
+ * beams, and its other parts as solids, joined where the walls or members rest on them; or null where the solids'
+ * side cannot be solved so here (mixedWhy says why), for the study to be solved all as solids. A wall that cannot be
+ * modelled as one throws ShellFallback, as with walls alone.
  */
 export function runMixed(inp: StructuralInput, core: FeCore, progress: Progress): StructuralResult | null {
   mixedWhy = "";
   const t0 = now();
-  const wall = inp.parts.map((p) => !!p.shell);
-  // the walls set up first (to 0.4 of theirs), the solids, then the walls' stresses (from 0.6 of theirs)
+  const members = inp.parts.some((p) => !!p.beam);
+  const wall = inp.parts.map((p) => (members ? !!p.beam : !!p.shell));
+  // the walls set up first (to 0.4 of theirs), the solids, then the walls' stresses (from 0.6 of theirs); members are
+  // set up once the solids are meshed, as they ask where they rest on them (quick: the progress waits for the solids)
   let after = false;
+  let shown = 0;
   const span = (a: number, b: number, f: number) => a + (b - a) * Math.min(1, Math.max(0, f));
-  const wallProgress: Progress = (stage, f, info) => progress(stage, after ? span(0.94, 1, (f - 0.6) / 0.4) : span(0, 0.2, f / 0.4), info);
-  const solidProgress: Progress = (stage, f, info) => progress(stage, span(0.2, 0.94, f), info);
+  const onward: Progress = (stage, f, info) => progress(stage, (shown = Math.max(shown, f)), info);
+  const wallProgress: Progress = (stage, f, info) => onward(stage, after ? span(0.94, 1, (f - 0.6) / 0.4) : span(0, 0.2, f / 0.4), info);
+  const solidProgress: Progress = (stage, f, info) => onward(stage, span(0.2, 0.94, f), info);
   const kept: { core: ShellCore | null } = { core: null };
-  const ws = shellSteps(inp, wallProgress, kept, { mine: wall });
+  const ws: Generator<WallAsk, StructuralResult, WallAnswer> = members ? beamSteps(inp, wallProgress, kept, { mine: wall }) : shellSteps(inp, wallProgress, kept, { mine: wall });
   const ss = joinedSteps(inp, core, solidProgress, { mine: wall.map((w) => !w) });
   try {
     // ---- each load's share on each side, by the area of its region there ----
-    const wa = ws.next();
-    if (wa.done || wa.value.t !== "areas") throw new Error("the walls' study did not ask for its share of the loads");
-    const sa = ss.next();
+    // (members first ask where they run into the solids, so the solids are meshed first)
+    let sa = members ? ss.next() : null;
+    let wa = ws.next();
+    while (!wa.done && wa.value.t === "probe") {
+      if (!sa || sa.done || sa.value.t !== "areas") break;
+      wa = ws.next({ seats: sa.value.j.probe(wa.value.pts, wa.value.ways), h: sa.value.j.parts.map((p) => p.info.h) });
+    }
+    if (wa.done || wa.value.t !== "areas") {
+      if (sa?.done) return give(joinedWhy || "the solid parts could not be solved in tetrahedra");
+      throw new Error("the walls' study did not ask for its share of the loads");
+    }
+    sa ??= ss.next();
     if (sa.done) return give(joinedWhy || "the solid parts could not be solved in tetrahedra");
     if (sa.value.t !== "areas") throw new Error("the solids' study did not ask for its share of the loads");
     const onW = wa.value.loads,
@@ -87,11 +103,18 @@ export function runMixed(inp: StructuralInput, core: FeCore, progress: Progress)
       const many = loose.length > 1;
       throw new FeaError(`${loose.join(", ")} ${many ? "are" : "is"} not held: nothing holds ${many ? "them" : "it"}, and ${many ? "they do" : "it does"} not touch a part that is held. Hold ${many ? "them" : "it"} too.`);
     }
-    const restAt = new Float64Array(3 * rests.length);
-    rests.forEach((r, i) => restAt.set(wv.pos.subarray(3 * r.node, 3 * r.node + 3), 3 * i));
+    // (for members, the points of their sections' footprints where they rest)
+    const spotOf = new Map(wv.spots.map((sp) => [sp.node, sp] as const));
+    const at: number[] = [];
+    for (const r of rests) {
+      const sp = spotOf.get(r.node);
+      if (members && sp && "pts" in sp) for (const q of sp.pts) at.push(q[0], q[1], q[2]);
+      else at.push(wv.pos[3 * r.node], wv.pos[3 * r.node + 1], wv.pos[3 * r.node + 2]);
+    }
+    const restAt = Float64Array.from(at);
 
     // ---- solved as one; the walls' movement from the solids' while they are joined ----
-    const solved = ss.next({ rests: restAt });
+    const solved = ss.next({ rests: restAt, by: members ? "members" : "walls" });
     if (solved.done) return give(joinedWhy || "the solid parts could not be solved in tetrahedra");
     if (solved.value.t !== "solved") throw new Error("the solids' study did not give its movement");
     const U = j.wallMoves(solved.value.u);
@@ -113,7 +136,9 @@ export function runMixed(inp: StructuralInput, core: FeCore, progress: Progress)
     const r = merge(inp, wall, sv.parts, wr.value, sr.value, rests.length, t0);
     if (inp.large !== false && turn > TURN_LOOK)
       r.warnings.push(
-        `Parts turn up to ${Math.max(1, Math.round((turn * 180) / Math.PI))}° under the loads, and the walls with them are solved for small deflection: rough where a wall stretches as it bends, as a plate held all round and pushed in does. large_deflection: true solves it with the parts turning as they bend (all as solids).`,
+        members
+          ? `Parts turn up to ${Math.max(1, Math.round((turn * 180) / Math.PI))}° under the loads, and the frame members with them are solved for small deflection: rough where a member is pulled as it bends. large_deflection: true solves it with the parts turning as they bend (all as solids).`
+          : `Parts turn up to ${Math.max(1, Math.round((turn * 180) / Math.PI))}° under the loads, and the walls with them are solved for small deflection: rough where a wall stretches as it bends, as a plate held all round and pushed in does. large_deflection: true solves it with the parts turning as they bend (all as solids).`,
       );
     return r;
   } finally {
@@ -161,6 +186,7 @@ function merge(inp: StructuralInput, wall: boolean[], ks: number[], w: Structura
   const usedBySolid = (i: number) => inp.parts.some((p, k) => !wall[k] && p.material === i);
   const glued = [...(s.glued ?? []), ...(w.glued ?? [])];
   const notes = [...(w.shells?.notes ?? []), `the walls rest on the solid parts at ${rests} of their points, each following the solid there as one`];
+  const beamNotes = [...(w.beams?.notes ?? []), `the members rest on the solid parts at ${rests} of their nodes, each following the part there as one, fitted to where its section's end and its sides rest on the part`];
   return {
     ...s,
     label: inp.label,
@@ -190,5 +216,6 @@ function merge(inp: StructuralInput, wall: boolean[], ks: number[], w: Structura
     materials: inp.materials.map((_, i) => (usedBySolid(i) ? s.materials[i] : w.materials[i])),
     ...(glued.length ? { glued } : {}),
     ...(w.shells ? { shells: { ...w.shells, notes } } : {}),
+    ...(w.beams ? { beams: { ...w.beams, notes: beamNotes } } : {}),
   };
 }

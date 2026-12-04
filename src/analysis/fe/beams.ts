@@ -6,10 +6,18 @@
 //
 // Joints: a member whose end lies on another member's line (at its end: a corner; part way along: a tee) is joined
 // to it there; ends that land on another member's face are carried to its centre line.
+//
+// With solid parts (mixed.ts, beamSteps): the members are joined to the solids where they rest on them, each node
+// there following the solid as a rigid body fitted to its section's outline (crates/kerf-fe tet::walls). A member
+// pushed into a socket or through a bore gets nodes where it goes in and along the stretch it is in, so the part holds
+// it over that length; members pushed into one part (a connector) are joined through it, not to each other.
 
 import type { BeamSection } from "../../lang/frames";
 import { allowableStress, type MechMaterial } from "../materials";
 import { describeRegion, type RegionSpec } from "../spec";
+import type { ShellCore, WallSpot } from "./core";
+import type { WallAnswer, WallAsk } from "./shells";
+import { feCoreNow } from "./solver";
 import { FeaError, type BucklingResult, type PartField, type Progress, type SafetyAt, type StructuralInput, type StructuralResult } from "./structural";
 import type { V3 } from "./voxel";
 
@@ -477,10 +485,355 @@ function jacobi(A: Float64Array, n: number): { val: number[]; V: Float64Array } 
   return { val: [...Array(n).keys()].map((i) => a[i * n + i]), V };
 }
 
+// ---------------------------------------------------------------- with solid parts
+
+/**
+ * Points (u, v) across a member's section where it may rest on a solid part: its outline with the middles of its
+ * sides (16 round it where it is round), its bore's for a tube or box (a spigot pushed into it), and its middle where
+ * it is solid there (a member standing on a face).
+ */
+function footprintOf(s: BeamSection): [number, number][] {
+  const out: [number, number][] = [];
+  const ring = (r: number) => {
+    for (let i = 0; i < 16; i++) out.push([r * Math.cos((i * Math.PI) / 8), r * Math.sin((i * Math.PI) / 8)]);
+  };
+  const poly = (P: [number, number][]) =>
+    P.forEach((p, i) => {
+      const q = P[(i + 1) % P.length];
+      out.push(p, [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]);
+    });
+  const t = s.t ?? 0;
+  if (s.round) {
+    ring(s.w / 2);
+    if (s.kind === "tube" && t > 0 && 2 * t < s.w) ring(s.w / 2 - t);
+    else out.push([s.c[0], s.c[1]]);
+    return out;
+  }
+  poly(outline(s));
+  if (s.kind === "box" && t > 0 && 2 * t < Math.min(s.w, s.h)) {
+    const a = s.w / 2 - t,
+      b = s.h / 2 - t;
+    poly([
+      [-a, -b],
+      [a, -b],
+      [a, b],
+      [-a, b],
+    ]);
+  } else if (s.kind !== "angle") out.push([s.c[0], s.c[1]]);
+  return out;
+}
+
+/** The length round a section's outline, mm. */
+function perimeterOf(s: BeamSection): number {
+  if (s.round) return Math.PI * s.w;
+  const P = outline(s);
+  return P.reduce((t, p, i) => t + Math.hypot(P[(i + 1) % P.length][0] - p[0], P[(i + 1) % P.length][1] - p[1]), 0);
+}
+
+/** How many of a footprint's points (from footprintOf) are on its outline, the rest on its bore or in its middle. */
+const outerOf = (s: BeamSection) => (s.round ? 16 : 2 * outline(s).length);
+
+/**
+ * Stations from a to b: d0 apart at both ends, each step half as long again as the one before toward the middle, to
+ * dmax at most (64 stations at most, the middle then evenly).
+ */
+function graded(a: number, b: number, d0: number, dmax: number): number[] {
+  const lo = [a],
+    hi = [b];
+  let d = Math.max(1e-6, Math.min(d0, dmax));
+  while (hi[hi.length - 1] - lo[lo.length - 1] > 2 * d && lo.length + hi.length < 64) {
+    lo.push(lo[lo.length - 1] + d);
+    hi.push(hi[hi.length - 1] - d);
+    d = Math.min(dmax, 1.5 * d);
+  }
+  const x = lo[lo.length - 1],
+    y = hi[hi.length - 1];
+  const n = Math.max(1, Math.round((y - x) / d));
+  for (let i = 1; i < n; i++) lo.push(x + ((y - x) * i) / n);
+  return [...lo, ...hi.reverse()];
+}
+
+/** A section's material as rectangles (u0, v0, u1, v1) across the member: a box's four sides, an angle's two legs. */
+function rectsOf(s: BeamSection): [number, number, number, number][] {
+  const a = s.w / 2,
+    b = s.h / 2,
+    t = s.t ?? 0;
+  if (s.kind === "box" && t > 0 && 2 * t < Math.min(s.w, s.h))
+    return [
+      [-a, -b, a, -b + t],
+      [-a, b - t, a, b],
+      [-a, -b + t, -a + t, b - t],
+      [a - t, -b + t, a, b - t],
+    ];
+  if (s.kind === "angle" && t > 0 && t < Math.min(s.w, s.h))
+    return [
+      [-a, -b, a, -b + t],
+      [-a, -b + t, -a + t, b],
+    ];
+  return [[-a, -b, a, b]];
+}
+
+/**
+ * A member's section filled with points (u, v) about `step` apart (further where that would make more than `most`),
+ * and each one's weight: where the member's end stands on a solid's face, the force it brings spreads over them as
+ * the weights go. The points are closer than the solid's elements, so that they spread it as a pressure would, where a
+ * few points far apart would each press a dimple into the solid (a tube on a block: 32 points round its outline 2.3%
+ * softer than all solid, these 0.2%). Each weighs the area it stands for, more toward the section's edges as a bonded
+ * end carries its load (a stiff punch's pressure, 1/√(δ(2b − δ)) at δ from the nearest edge, b at most): spread as the
+ * member's stress is along it, a solid bar's end on a block came out 2.0% softer than all solid, this way 0.8%, most
+ * of that the beam's own (alone, held at its end, 0.6%).
+ */
+function sectionPoints(s: BeamSection, step: number, most: number): { pts: [number, number][]; w: number[] } {
+  const t = s.t ?? 0;
+  const ro = s.w / 2,
+    ri = s.round && s.kind === "tube" && t > 0 && 2 * t < s.w ? ro - t : 0;
+  const pts: [number, number][] = [],
+    w: number[] = [];
+  for (let tries = 0; tries < 4; tries++) {
+    pts.length = 0;
+    w.length = 0;
+    if (s.round) {
+      const nr = Math.max(1, Math.ceil((ro - ri) / step));
+      for (let i = 0; i < nr; i++) {
+        const r = ri + ((i + 0.5) * (ro - ri)) / nr;
+        const nt = Math.max(8, Math.ceil((2 * Math.PI * r) / step));
+        for (let k = 0; k < nt; k++) {
+          const a = (2 * Math.PI * (k + 0.5 * (i % 2))) / nt;
+          pts.push([r * Math.cos(a), r * Math.sin(a)]);
+          w.push((2 * Math.PI * r * (ro - ri)) / nr / nt);
+        }
+      }
+    } else
+      for (const [u0, v0, u1, v1] of rectsOf(s)) {
+        const nu = Math.max(1, Math.ceil((u1 - u0) / step)),
+          nv = Math.max(1, Math.ceil((v1 - v0) / step));
+        for (let i = 0; i < nu; i++)
+          for (let k = 0; k < nv; k++) {
+            pts.push([u0 + ((i + 0.5) * (u1 - u0)) / nu, v0 + ((k + 0.5) * (v1 - v0)) / nv]);
+            w.push(((u1 - u0) * (v1 - v0)) / (nu * nv));
+          }
+      }
+    if (pts.length <= most) break;
+    step *= 1.05 * Math.sqrt(pts.length / most);
+  }
+  // each point's distance from the section's nearest edge: its outline's or its bore's
+  const loops: [number, number][][] = s.round ? [] : [outline(s)];
+  if (!s.round && s.kind === "box" && t > 0 && 2 * t < Math.min(s.w, s.h)) {
+    const a = s.w / 2 - t,
+      b = s.h / 2 - t;
+    loops.push([
+      [-a, -b],
+      [a, -b],
+      [a, b],
+      [-a, b],
+    ]);
+  }
+  const edge = pts.map(([u, v]) => {
+    if (s.round) {
+      const r = Math.hypot(u, v);
+      return ri > 0 ? Math.min(ro - r, r - ri) : ro - r;
+    }
+    let d = Infinity;
+    for (const P of loops)
+      P.forEach((a, i) => {
+        const b = P[(i + 1) % P.length];
+        const dx = b[0] - a[0],
+          dy = b[1] - a[1];
+        const q = Math.max(0, Math.min(1, ((u - a[0]) * dx + (v - a[1]) * dy) / (dx * dx + dy * dy)));
+        d = Math.min(d, Math.hypot(u - a[0] - q * dx, v - a[1] - q * dy));
+      });
+    return d;
+  });
+  const b = edge.reduce((x, d) => Math.max(x, d), 0);
+  if (b > 0) edge.forEach((d, i) => (w[i] /= Math.sqrt(Math.max(1e-9, (d * (2 * b - d)) / (b * b)))));
+  return { pts, w };
+}
+
+/**
+ * Points over a member's sides for `len` mm along it (u, v, and how far along), its outline's and its bore's (a
+ * tube's or a box's), about `step` apart (further where that would make more than `most`), and the area each stands
+ * for (mm²): where the member is pushed into a socket, through a bore or onto a spigot, or lies along a face, the
+ * part holds it over its side as a pressure would (those of the points that rest on the part).
+ */
+function sidePoints(s: BeamSection, len: number, step: number, most: number): { pts: [number, number, number][]; w: number[] } {
+  const t = s.t ?? 0;
+  const rings: number[] = [];
+  const loops: [number, number][][] = [];
+  if (s.round) {
+    rings.push(s.w / 2);
+    if (s.kind === "tube" && t > 0 && 2 * t < s.w) rings.push(s.w / 2 - t);
+  } else {
+    loops.push(outline(s));
+    if (s.kind === "box" && t > 0 && 2 * t < Math.min(s.w, s.h)) {
+      const a = s.w / 2 - t,
+        b = s.h / 2 - t;
+      loops.push([
+        [-a, -b],
+        [a, -b],
+        [a, b],
+        [-a, b],
+      ]);
+    }
+  }
+  const pts: [number, number, number][] = [],
+    w: number[] = [];
+  for (let tries = 0; tries < 4; tries++) {
+    pts.length = 0;
+    w.length = 0;
+    const nx = Math.max(1, Math.ceil(len / step));
+    const put = (u: number, v: number, dl: number) => {
+      for (let j = 0; j < nx; j++) {
+        pts.push([u, v, ((j + 0.5) * len) / nx]);
+        w.push((dl * len) / nx);
+      }
+    };
+    for (const r of rings) {
+      const nt = Math.max(8, Math.ceil((2 * Math.PI * r) / step));
+      for (let k = 0; k < nt; k++) put(r * Math.cos((2 * Math.PI * k) / nt), r * Math.sin((2 * Math.PI * k) / nt), (2 * Math.PI * r) / nt);
+    }
+    for (const P of loops)
+      P.forEach((p, i) => {
+        const q = P[(i + 1) % P.length];
+        const L = Math.hypot(q[0] - p[0], q[1] - p[1]);
+        const n = Math.max(1, Math.ceil(L / step));
+        for (let k = 0; k < n; k++) put(p[0] + ((k + 0.5) * (q[0] - p[0])) / n, p[1] + ((k + 0.5) * (q[1] - p[1])) / n, L / n);
+      });
+    if (pts.length <= most) break;
+    step *= 1.05 * Math.sqrt(pts.length / most);
+  }
+  return { pts, w };
+}
+
+/**
+ * Where each member runs into the solid parts: the stretches along it (mm from a, within its material) where its
+ * section rests on a solid's side, pushed into a socket or through a bore, onto a spigot, lying along a face or
+ * inside a part; and which of its ends are in one (2 a member: its outline or its bore held all round there). Each
+ * point is asked where it rests (WallAsk probe) with its way along the member, so a member that only stops against a
+ * face rests there at its end alone. `near` says which stations are worth asking about (near a solid at all).
+ */
+function* runsInSolids(mems: Mem[], near: (m: Mem, s: number) => boolean): Generator<WallAsk, { runs: [number, number][][]; inserted: Uint8Array; hOf: number[] }, WallAnswer> {
+  const nm = mems.length;
+  const runs: [number, number][][] = mems.map(() => []);
+  const inserted = new Uint8Array(2 * nm);
+  const hOf = mems.map(() => Infinity);
+  const foot = mems.map((m) => footprintOf(m.sec));
+  /** each (member, s) asked about: 1 where it rests on a solid's side, 2 where held all round there as well */
+  function* rests(list: [number, number][]): Generator<WallAsk, Uint8Array | null, WallAnswer> {
+    const P: number[] = [],
+      W: number[] = [];
+    for (const [mi, s] of list) {
+      const m = mems[mi];
+      const c = add(m.a, scale(m.d, s));
+      for (const [pu, pv] of foot[mi]) {
+        for (let k = 0; k < 3; k++) P.push(c[k] + pu * m.u[k] + pv * m.v[k]);
+        W.push(m.d[0], m.d[1], m.d[2]);
+      }
+    }
+    if (!P.length) return new Uint8Array(0);
+    const got = yield { t: "probe", pts: Float64Array.from(P), ways: Float64Array.from(W) };
+    if (!("seats" in got)) throw new Error("the mixed study answered where the members rest with something else");
+    const r = got.seats;
+    if (!r) return null;
+    const hs = got.h ?? [];
+    const out = new Uint8Array(list.length);
+    let o = 0;
+    list.forEach(([mi], i) => {
+      const d = mems[mi].d;
+      const outer = outerOf(mems[mi].sec);
+      let onOuter = 0,
+        onInner = 0;
+      for (let k = 0; k < foot[mi].length; k++, o++) {
+        if (r[5 * o] < 0) continue;
+        hOf[mi] = Math.min(hOf[mi], hs[r[5 * o]] ?? Infinity);
+        const n: V3 = [r[5 * o + 2], r[5 * o + 3], r[5 * o + 4]];
+        // on a face along the member (a bore's, a spigot's, a face it lies on), or inside a part
+        if (Math.abs(dot(n, d)) >= 0.5 && len(n) > 0) continue;
+        if (k < outer) onOuter++;
+        else onInner++;
+      }
+      const inner = foot[mi].length - outer;
+      out[i] = onOuter + onInner === 0 ? 0 : 2 * onOuter >= outer || (inner > 1 && 2 * onInner >= inner) ? 2 : 1;
+    });
+    return out;
+  }
+  // each member sampled along its material, then the edges of the stretches it rests over found finer (twice, an
+  // eighth at a time)
+  const samples = mems.map((m) => {
+    const step = Math.min(5, Math.max(0.5, m.size / 4));
+    const n = Math.max(2, Math.ceil((m.s1 - m.s0) / step) + 1);
+    return Array.from({ length: n }, (_, i) => m.s0 + ((m.s1 - m.s0) * i) / (n - 1));
+  });
+  const asked: [number, number][] = [];
+  const at = samples.map((ss, mi) => ss.map((s) => (near(mems[mi], s) ? asked.push([mi, s]) - 1 : -1)));
+  if (!asked.length) return { runs, inserted, hOf };
+  const got = yield* rests(asked);
+  if (!got) return { runs, inserted, hOf };
+  const state = at.map((list) => list.map((i) => (i >= 0 ? got[i] : 0)));
+  interface Edge {
+    mi: number;
+    /** the sample it follows, and where it rests and where not, closer each time */
+    i: number;
+    lo: number;
+    hi: number;
+  }
+  const edges: Edge[] = [];
+  state.forEach((st, mi) => {
+    for (let i = 0; i + 1 < st.length; i++)
+      if (!st[i] !== !st[i + 1]) edges.push({ mi, i, lo: st[i] ? samples[mi][i] : samples[mi][i + 1], hi: st[i] ? samples[mi][i + 1] : samples[mi][i] });
+  });
+  for (let pass = 0; pass < 2 && edges.length; pass++) {
+    const list: [number, number][] = [];
+    for (const e of edges) for (let k = 1; k < 8; k++) list.push([e.mi, e.lo + ((e.hi - e.lo) * k) / 8]);
+    const r = yield* rests(list);
+    if (!r) break;
+    edges.forEach((e, j) => {
+      let k = 1;
+      while (k < 8 && r[7 * j + k - 1]) k++;
+      const lo = e.lo + ((e.hi - e.lo) * (k - 1)) / 8,
+        hi = e.lo + ((e.hi - e.lo) * k) / 8;
+      e.lo = lo;
+      e.hi = hi;
+    });
+  }
+  state.forEach((st, mi) => {
+    const ss = samples[mi];
+    const last = st.length - 1;
+    const edgeAt = new Map(edges.filter((e) => e.mi === mi).map((e) => [e.i, e.lo] as const));
+    let start = -1;
+    for (let i = 0; i <= last; i++) {
+      if (st[i] && start < 0) start = i;
+      if (start >= 0 && (i === last || !st[i + 1])) {
+        runs[mi].push([start === 0 ? ss[0] : (edgeAt.get(start - 1) ?? ss[start]), i === last ? ss[last] : (edgeAt.get(i) ?? ss[i])]);
+        start = -1;
+      }
+    }
+    // an end held all round (its outline or its bore) at it or a step in: pushed into a part
+    if (st[0] === 2 || (st.length > 2 && st[0] && st[1] === 2)) inserted[2 * mi] = 1;
+    if (st[last] === 2 || (st.length > 2 && st[last] && st[last - 1] === 2)) inserted[2 * mi + 1] = 1;
+  });
+  return { runs, inserted, hOf };
+}
+
 // ---------------------------------------------------------------- the solve
+
+/** A study's frame members solved with its solid parts (mixed.ts): which of the parts are members (the rest are solids). */
+export interface MemberMix {
+  mine: boolean[];
+}
 
 /** Analyse a frame whose parts are all beams (FeaPart.beam). */
 export function runBeams(inp: StructuralInput, progress: Progress = () => undefined): StructuralResult {
+  const r = beamSteps(inp, progress, { core: null }, null).next();
+  if (!r.done) throw new Error("the frame's study asked for the solids it is joined to, and it has none");
+  return r.value;
+}
+
+/**
+ * The study of the frame (runBeams). With `mix`, only the members it marks, as one side of a study with solid parts
+ * (as shellSteps is for walls): it asks where its members run into the solids, each load's share, and to be solved
+ * with the solids (WallAsk); regions that reach no member hold and load nothing here, and the rest is as alone.
+ */
+export function* beamSteps(inp: StructuralInput, progress: Progress, kept: { core: ShellCore | null }, mix: MemberMix | null): Generator<WallAsk, StructuralResult, WallAnswer> {
   const t0 = now();
   const warnings: string[] = [];
   const notes: string[] = [];
@@ -488,6 +841,7 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
   // ---- members ----
   const mems: Mem[] = [];
   for (let pi = 0; pi < inp.parts.length; pi++) {
+    if (mix && !mix.mine[pi]) continue;
     const p = inp.parts[pi];
     const bm = p.beam;
     if (!bm) throw new FeaError(`${p.name} is not a frame member, so it cannot be analysed as a beam. Analyse the frame on its own, or use elements: "solid".`);
@@ -539,6 +893,35 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
   if (!mems.length) throw new FeaError("Nothing to analyse: the frame has no members with a length.");
   const nm = mems.length;
 
+  // ---- mixed: where the members run into the solid parts ----
+  let runs: [number, number][][] = mems.map(() => []);
+  let inserted: Uint8Array = new Uint8Array(2 * nm);
+  // (the solids' element size where each member rests on them, the smallest)
+  let hOf: number[] = mems.map(() => Infinity);
+  // (only stations within a member's size of a solid part's box are asked about)
+  let near = (m: Mem, s: number) => false;
+  if (mix) {
+    const boxes: [V3, V3][] = [];
+    inp.parts.forEach((p, k) => {
+      if (mix.mine[k]) return;
+      const P = p.mesh.positions;
+      const lo: V3 = [Infinity, Infinity, Infinity],
+        hi: V3 = [-Infinity, -Infinity, -Infinity];
+      for (let i = 0; i < P.length; i += 3)
+        for (let a = 0; a < 3; a++) {
+          lo[a] = Math.min(lo[a], P[i + a]);
+          hi[a] = Math.max(hi[a], P[i + a]);
+        }
+      boxes.push([lo, hi]);
+    });
+    near = (m: Mem, s: number) => {
+      const c = add(m.a, scale(m.d, s));
+      const r = m.size + 1;
+      return boxes.some(([lo, hi]) => [0, 1, 2].every((a) => c[a] >= lo[a] - r && c[a] <= hi[a] + r));
+    };
+    ({ runs, inserted, hOf } = yield* runsInSolids(mems, near));
+  }
+
   // ---- joints: ends that lie on another member's line, at its end or part way along ----
   interface Pt {
     m: number;
@@ -560,6 +943,8 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
   };
   for (let q = 0; q < nm; q++)
     for (let e = 0; e < 2; e++) {
+      // (mixed: an end pushed into a solid part is held by the part, not joined to the members that meet it there)
+      if (inserted[2 * q + e]) continue;
       const P = e ? mems[q].b : mems[q].a;
       for (let mi = 0; mi < nm; mi++) {
         if (mi === q) continue;
@@ -569,15 +954,34 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
         if (s < -tol || s > m.L + tol) continue;
         const sc = Math.max(0, Math.min(m.L, s));
         if (len(sub(P, add(m.a, scale(m.d, sc)))) > tol) continue;
-        if (sc < tol) union(2 * q + e, 2 * mi);
-        else if (sc > m.L - tol) union(2 * q + e, 2 * mi + 1);
-        else {
+        if (sc < tol) {
+          if (!inserted[2 * mi]) union(2 * q + e, 2 * mi);
+        } else if (sc > m.L - tol) {
+          if (!inserted[2 * mi + 1]) union(2 * q + e, 2 * mi + 1);
+        } else {
           pts.push({ m: mi, s: sc, p: add(m.a, scale(m.d, sc)), tee: true });
           parent.push(pts.length - 1);
           union(2 * q + e, pts.length - 1);
         }
       }
     }
+  // mixed: a station where each member goes into a solid part, where it comes out, and along the stretch between, so
+  // the part holds it over that length: a solid's element apart at the stretch's ends, where the member hands most of
+  // its load to the part over a short way (a socket's mouth), each step half as long again toward the middle, to half
+  // the member's size (a tube 15 mm into a socket: one element there 2.8% stiffer than all solid, these 0.35%; half
+  // an element apart, 0.2%, but a stiff member's short elements then slow the solve: a 20 mm square bar, 63
+  // iterations at draft against 20)
+  runs.forEach((list, mi) => {
+    const m = mems[mi];
+    const eps = Math.max(0.01, 1e-4 * m.L);
+    for (const [ra, rb] of list) {
+      for (const sj of graded(ra, rb, Math.min(hOf[mi], m.size / 2), m.size / 2)) {
+        if (sj <= Math.max(0, m.s0) + eps || sj >= Math.min(m.L, m.s1) - eps) continue;
+        pts.push({ m: mi, s: sj, p: add(m.a, scale(m.d, sj)), tee: false });
+        parent.push(pts.length - 1);
+      }
+    }
+  });
   // stations along each member, close ones merged
   const stations: { s: number; pt: number }[][] = mems.map(() => []);
   pts.forEach((p, i) => stations[p.m].push({ s: p.s, pt: i }));
@@ -736,6 +1140,8 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
       }
     }
   };
+  // (mixed: a region that reaches no member holds and loads nothing here; it may reach the solids instead)
+  const none = (r: RegionSpec, dir?: V3): Sel => ({ nodes: [], w: [], area: 0, face: r.t === "face" || r.t === "extreme", ...(dir ? { dir } : {}) });
   const select = (r: RegionSpec): Sel => {
     let ms: number[];
     let picked: number[] = [];
@@ -743,7 +1149,10 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
     if (r.t === "face" || r.t === "extreme") {
       if (r.t === "face") {
         const idx = byName.get(r.part);
-        if (!idx) throw new FeaError(`face(${r.part}, …): "${r.part}" is not one of the analysed members (${[...new Set(mems.map((m) => m.group ?? m.name))].join(", ")}).`);
+        if (!idx) {
+          if (mix) return none(r, norm(r.dir));
+          throw new FeaError(`face(${r.part}, …): "${r.part}" is not one of the analysed members (${[...new Set(mems.map((m) => m.group ?? m.name))].join(", ")}).`);
+        }
         ms = idx;
       } else ms = allMems;
       dir = norm(r.dir);
@@ -755,17 +1164,29 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
         }
       let best = -Infinity;
       for (const [n, rr] of reach) best = Math.max(best, dot(nodePos[n], dir) + rr);
+      // (mixed: the extreme of all the parts, the solids too)
+      if (mix && r.t === "extreme")
+        inp.parts.forEach((p, k) => {
+          if (mix.mine[k]) return;
+          const P = p.mesh.positions;
+          for (let i = 0; i < P.length; i += 3) best = Math.max(best, P[i] * dir![0] + P[i + 1] * dir![1] + P[i + 2] * dir![2]);
+        });
       const tol = 1e-4 * scaleLen + 0.01;
       for (const [n, rr] of reach) if (dot(nodePos[n], dir) + rr >= best - tol) picked.push(n);
-    } else if (r.t === "tris") throw new FeaError(`${describeRegion(r)}: faces named by their triangles are for solids, not beams.`);
-    else {
+    } else if (r.t === "tris") {
+      if (mix) return none(r);
+      throw new FeaError(`${describeRegion(r)}: faces named by their triangles are for solids, not beams.`);
+    } else {
       ms = allMems;
       for (let n = 0; n < nn; n++) {
         const pad = Math.max(0, ...memOfNode[n].map((mi) => mems[mi].size / 2));
         if (inZone(r, nodePos[n], pad) && (!r.within || inZone(r.within, nodePos[n], pad))) picked.push(n);
       }
     }
-    if (!picked.length) throw new FeaError(`${describeRegion(r)} reaches no member's centre line, so it holds or loads nothing in the beams. Use face(member, dir) or a zone around a joint.`);
+    if (!picked.length) {
+      if (mix) return none(r, dir);
+      throw new FeaError(`${describeRegion(r)} reaches no member's centre line, so it holds or loads nothing in the beams. Use face(member, dir) or a zone around a joint.`);
+    }
     // weights: the length of member each node stands for, along the elements the region covers
     const set = new Set(picked);
     const w = new Map<number, number>(picked.map((n) => [n, 0]));
@@ -808,14 +1229,34 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
       for (let k = 0; k < 3; k++) F[6 * n + off + k] += (f[k] * sel.w[i]) / tw;
     });
   };
-  for (const ld of inp.loads) {
-    if (ld.t === "air") throw new FeaError(`air("${ld.analysis}") loads solid parts; it does not go on a frame analysed as beams yet. Analyse the parts as solids for the air's loads.`);
-    const sel = select(ld.region);
+  // mixed: each load's region on the members first, for the share of the load that lands on them (by area)
+  const loadSel = mix ? inp.loads.map((ld) => (ld.t === "air" ? null : select(ld.region))) : null;
+  let shares: number[] | null = null;
+  if (loadSel) {
+    const got = yield { t: "areas", loads: loadSel.map((sl) => sl?.area ?? 0) };
+    if (!("shares" in got)) throw new Error("the mixed study answered the members' areas with something else");
+    shares = got.shares;
+  }
+  for (let li = 0; li < inp.loads.length; li++) {
+    const ld = inp.loads[li];
+    if (ld.t === "air") {
+      if (mix) continue;
+      throw new FeaError(`air("${ld.analysis}") loads solid parts; it does not go on a frame analysed as beams yet. Analyse the parts as solids for the air's loads.`);
+    }
+    const sel = loadSel ? loadSel[li]! : select(ld.region);
+    // (mixed: a load that reaches no member is listed with nothing, so the list keeps to the solids', one to one)
+    if (mix && !sel.nodes.length) {
+      loadsOut.push({ kind: ld.t, region: describeRegion(ld.region), at: [0, 0, 0], vector: [0, 0, 0], magnitude: 0, area: 0, nodes: 0 });
+      continue;
+    }
+    /** this side's share of the load (all of it alone; a pressure's is its area here) */
+    const k = shares ? shares[li] : 1;
     const c = centroid(sel);
     if (ld.t === "force" || ld.t === "bearing") {
-      spread(sel, ld.f, 0);
-      if (ld.t === "force" && ld.from) spread(sel, cross(sub(ld.from, c), ld.f), 3);
-      loadsOut.push({ kind: ld.t, region: describeRegion(ld.region), at: ld.t === "force" && ld.from ? ld.from : c, vector: ld.f, magnitude: len(ld.f), area: sel.area, nodes: sel.nodes.length });
+      const fv = k === 1 ? ld.f : scale(ld.f, k);
+      spread(sel, fv, 0);
+      if (ld.t === "force" && ld.from) spread(sel, cross(sub(ld.from, c), fv), 3);
+      loadsOut.push({ kind: ld.t, region: describeRegion(ld.region), at: ld.t === "force" && ld.from ? ld.from : c, vector: fv, magnitude: len(fv), area: sel.area, nodes: sel.nodes.length });
     } else if (ld.t === "pressure") {
       if (!sel.dir) throw new FeaError(`pressure() on a frame analysed as beams needs face(member, dir), so it knows which way it presses; ${describeRegion(ld.region)} has no side.`);
       const f = scale(sel.dir, -ld.p * sel.area);
@@ -823,8 +1264,9 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
       loadsOut.push({ kind: "pressure", region: describeRegion(ld.region), at: c, vector: f, magnitude: len(f), area: sel.area, nodes: sel.nodes.length });
     } else if (ld.t === "torque") {
       const ax = norm(ld.axis);
-      spread(sel, scale(ax, ld.torque), 3);
-      loadsOut.push({ kind: "torque", region: describeRegion(ld.region), at: ld.at ?? c, vector: [0, 0, 0], magnitude: ld.torque, area: sel.area, nodes: sel.nodes.length, axis: ax });
+      const tq = k === 1 ? ld.torque : ld.torque * k;
+      spread(sel, scale(ax, tq), 3);
+      loadsOut.push({ kind: "torque", region: describeRegion(ld.region), at: ld.at ?? c, vector: [0, 0, 0], magnitude: tq, area: sel.area, nodes: sel.nodes.length, axis: ax });
     }
   }
   // the members' own weight (and what they carry) under gravity or an acceleration
@@ -863,6 +1305,7 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
     }
     for (const ms of inp.masses ?? []) {
       const sel = select(ms.region);
+      if (!sel.nodes.length) continue;
       const kg = ms.grams / 1000;
       spread(sel, scale(a, kg * G0), 0);
       mt += kg;
@@ -944,8 +1387,9 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
       }
   for (const s of springs) if (supOfNode[s.n] < 0) supOfNode[s.n] = s.sup;
 
-  // every member must reach a support through the joints
-  {
+  // every member must reach a support through the joints (mixed: or rest on a solid part that does, which the mixed
+  // study checks)
+  if (!mix) {
     const adj: number[][] = nodePos.map(() => []);
     for (const e of els) adj[e.n0].push(e.n1), adj[e.n1].push(e.n0);
     const seen = new Uint8Array(nn);
@@ -956,19 +1400,7 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
     if (loose.length) throw new FeaError(`${loose.slice(0, 4).join(", ")}${loose.length > 4 ? ` and ${loose.length - 4} more` : ""} ${loose.length > 1 ? "are" : "is"} not joined to anything held: ${loose.length > 1 ? "their" : "its"} ends do not meet the rest of the frame. Join ${loose.length > 1 ? "them" : "it"} to another member, or fix it too.`);
   }
 
-  // ---- equations, in RCM node order ----
-  const adj: number[][] = nodePos.map(() => []);
-  for (const e of els) {
-    adj[e.n0].push(e.n1);
-    adj[e.n1].push(e.n0);
-  }
-  const order = rcm(nn, adj);
-  const eq = new Int32Array(6 * nn).fill(-1);
-  let neq = 0;
-  for (const n of order) for (let k = 0; k < 6; k++) if (!isFixed[6 * n + k]) eq[6 * n + k] = neq++;
-  if (!neq) throw new FeaError("Every joint of the frame is held, so nothing can bend.");
-  const top = new Int32Array(neq);
-  for (let j = 0; j < neq; j++) top[j] = j;
+  // ---- the equations ----
   const dofsOf = (e: Elem) => {
     const d = new Int32Array(12);
     for (let k = 0; k < 6; k++) {
@@ -977,73 +1409,220 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
     }
     return d;
   };
-  for (const e of els) {
-    const d = dofsOf(e);
-    let lo = Infinity;
-    for (const g of d) if (eq[g] >= 0) lo = Math.min(lo, eq[g]);
-    for (const g of d) if (eq[g] >= 0) top[eq[g]] = Math.min(top[eq[g]], lo);
-  }
-  // a node's own 6 DOFs couple through springs and oblique holds
-  for (let n = 0; n < nn; n++) {
-    let lo = Infinity;
-    for (let k = 0; k < 6; k++) if (eq[6 * n + k] >= 0) lo = Math.min(lo, eq[6 * n + k]);
-    for (let k = 0; k < 6; k++) if (eq[6 * n + k] >= 0) top[eq[6 * n + k]] = Math.min(top[eq[6 * n + k]], lo);
-  }
-  const K = new Skyline(neq, top);
-  const rhs = new Float64Array(neq);
-  for (let g = 0; g < 6 * nn; g++) if (eq[g] >= 0) rhs[eq[g]] += F[g];
   const kWorld: Float64Array[] = [];
-  for (const e of els) {
-    const kw = toWorld(localK(mems[e.m], e.L), e);
-    kWorld.push(kw);
-    const d = dofsOf(e);
-    for (let i = 0; i < 12; i++) {
-      const gi = eq[d[i]];
-      if (gi < 0) continue;
-      for (let j = 0; j < 12; j++) {
-        const v = kw[12 * i + j];
-        if (v === 0) continue;
-        const gj = eq[d[j]];
-        if (gj < 0) rhs[gi] -= v * fixedVal[d[j]];
-        else if (gj >= gi) K.add(gi, gj, v);
-      }
-    }
-  }
-  let maxDiag = 0;
-  for (let j = 0; j < neq; j++) maxDiag = Math.max(maxDiag, K.a[K.diag[j]]);
-  const addBlock = (dof0: number, M: number[], val: V3 | null) => {
-    for (let i = 0; i < 3; i++) {
-      const gi = eq[dof0 + i];
-      if (gi < 0) continue;
-      if (val) rhs[gi] += val[i];
-      for (let j = 0; j < 3; j++) {
-        const gj = eq[dof0 + j];
-        if (gj >= gi && M[3 * i + j] !== 0) K.add(gi, gj, M[3 * i + j]);
-      }
-    }
-  };
-  const outer = (n: V3, k: number) => [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => k * n[i] * n[j]));
-  const kPen = 1e6 * maxDiag;
-  for (const p of penalties) addBlock(p.dof0, outer(p.n, kPen), scale(p.n, kPen * p.val));
-  for (const s of springs) addBlock(6 * s.n, s.dir ? outer(s.dir, s.k) : [s.k, 0, 0, 0, s.k, 0, 0, 0, s.k], null);
-  const tSetup = now();
-  progress("Beams: solving", 0.3);
-  const factored = K.factor();
-  if (factored >= 0) {
-    let g = 0;
-    while (g < 6 * nn && eq[g] !== factored) g++;
+  let U = new Float64Array(0);
+  let neq = 0;
+  /** alone: each freedom's equation (−1: held), the profile's tops, and the factored matrix, which buckling takes too */
+  let eqA = new Int32Array(0);
+  let topA = new Int32Array(0);
+  let KA: Skyline | null = null;
+  let tSetup = 0,
+    tSolve = 0;
+  /** mixed: the solid part each node rests on (its place in the input; −1: none) */
+  let on: Int32Array | null = null;
+  const notHeld = (g: number) => {
     const n = Math.floor(g / 6),
       k = g % 6;
     const names = [...new Set(memOfNode[n].map((mi) => mems[mi].name))].join(" and ");
-    throw new FeaError(
-      `The frame is not held enough: it can ${k < 3 ? `move along ${AXIS[k]}` : `turn about ${AXIS[k - 3]}`} at ${names || "a joint"} without bending anything. Hold it more firmly (fix: rather than a roller), or brace it.`,
-    );
+    return `The frame is not held enough: it can ${k < 3 ? `move along ${AXIS[k]}` : `turn about ${AXIS[k - 3]}`} at ${names || "a joint"} without bending anything. Hold it more firmly (fix: rather than a roller), or brace it.`;
+  };
+  if (!mix) {
+    // in RCM node order
+    const adj: number[][] = nodePos.map(() => []);
+    for (const e of els) {
+      adj[e.n0].push(e.n1);
+      adj[e.n1].push(e.n0);
+    }
+    const order = rcm(nn, adj);
+    const eq = new Int32Array(6 * nn).fill(-1);
+    for (const n of order) for (let k = 0; k < 6; k++) if (!isFixed[6 * n + k]) eq[6 * n + k] = neq++;
+    if (!neq) throw new FeaError("Every joint of the frame is held, so nothing can bend.");
+    const top = new Int32Array(neq);
+    for (let j = 0; j < neq; j++) top[j] = j;
+    for (const e of els) {
+      const d = dofsOf(e);
+      let lo = Infinity;
+      for (const g of d) if (eq[g] >= 0) lo = Math.min(lo, eq[g]);
+      for (const g of d) if (eq[g] >= 0) top[eq[g]] = Math.min(top[eq[g]], lo);
+    }
+    // a node's own 6 DOFs couple through springs and oblique holds
+    for (let n = 0; n < nn; n++) {
+      let lo = Infinity;
+      for (let k = 0; k < 6; k++) if (eq[6 * n + k] >= 0) lo = Math.min(lo, eq[6 * n + k]);
+      for (let k = 0; k < 6; k++) if (eq[6 * n + k] >= 0) top[eq[6 * n + k]] = Math.min(top[eq[6 * n + k]], lo);
+    }
+    const K = new Skyline(neq, top);
+    const rhs = new Float64Array(neq);
+    for (let g = 0; g < 6 * nn; g++) if (eq[g] >= 0) rhs[eq[g]] += F[g];
+    for (const e of els) {
+      const kw = toWorld(localK(mems[e.m], e.L), e);
+      kWorld.push(kw);
+      const d = dofsOf(e);
+      for (let i = 0; i < 12; i++) {
+        const gi = eq[d[i]];
+        if (gi < 0) continue;
+        for (let j = 0; j < 12; j++) {
+          const v = kw[12 * i + j];
+          if (v === 0) continue;
+          const gj = eq[d[j]];
+          if (gj < 0) rhs[gi] -= v * fixedVal[d[j]];
+          else if (gj >= gi) K.add(gi, gj, v);
+        }
+      }
+    }
+    let maxDiag = 0;
+    for (let j = 0; j < neq; j++) maxDiag = Math.max(maxDiag, K.a[K.diag[j]]);
+    const addBlock = (dof0: number, M: number[], val: V3 | null) => {
+      for (let i = 0; i < 3; i++) {
+        const gi = eq[dof0 + i];
+        if (gi < 0) continue;
+        if (val) rhs[gi] += val[i];
+        for (let j = 0; j < 3; j++) {
+          const gj = eq[dof0 + j];
+          if (gj >= gi && M[3 * i + j] !== 0) K.add(gi, gj, M[3 * i + j]);
+        }
+      }
+    };
+    const outer = (n: V3, k: number) => [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => k * n[i] * n[j]));
+    const kPen = 1e6 * maxDiag;
+    for (const p of penalties) addBlock(p.dof0, outer(p.n, kPen), scale(p.n, kPen * p.val));
+    for (const s of springs) addBlock(6 * s.n, s.dir ? outer(s.dir, s.k) : [s.k, 0, 0, 0, s.k, 0, 0, 0, s.k], null);
+    tSetup = now();
+    progress("Beams: solving", 0.3);
+    const factored = K.factor();
+    if (factored >= 0) {
+      let g = 0;
+      while (g < 6 * nn && eq[g] !== factored) g++;
+      throw new FeaError(notHeld(g));
+    }
+    const x = Float64Array.from(rhs);
+    K.solve(x);
+    U = new Float64Array(6 * nn);
+    for (let g = 0; g < 6 * nn; g++) U[g] = eq[g] >= 0 ? x[eq[g]] : fixedVal[g];
+    tSolve = now();
+    eqA = eq;
+    topA = top;
+    KA = K;
+  } else {
+    // with the solid parts: the members (bars, their end links in) in the finite element core, their oblique holds
+    // and springs as entries, and where each node may rest on the solids: its sections' footprints there
+    const fe = feCoreNow();
+    if (!fe) throw new Error("the frame members of a study with solid parts are solved in the finite element core");
+    const diag = new Float64Array(6 * nn);
+    for (const e of els) {
+      const kw = toWorld(localK(mems[e.m], e.L), e);
+      kWorld.push(kw);
+      const d = dofsOf(e);
+      for (let i = 0; i < 12; i++) diag[d[i]] += kw[13 * i];
+    }
+    let maxDiag = 0;
+    for (let g = 0; g < 6 * nn; g++)
+      if (!isFixed[g]) {
+        maxDiag = Math.max(maxDiag, diag[g]);
+        neq++;
+      }
+    const rhs = Float64Array.from(F);
+    const entIdx: number[] = [],
+      entVal: number[] = [];
+    // (the core adds an entry off the diagonal of a node's block on both sides of it)
+    const addBlock3 = (n: number, kind: number, M: number[], val: V3 | null) => {
+      for (let i = 0; i < 3; i++) {
+        const gi = 6 * n + 3 * kind + i;
+        if (isFixed[gi]) continue;
+        if (val) rhs[gi] += val[i];
+        for (let j = 0; j < 3; j++) {
+          const gj = 6 * n + 3 * kind + j;
+          if (isFixed[gj] || M[3 * i + j] === 0) continue;
+          entIdx.push(n, 3 * kind + i, n, 3 * kind + j);
+          entVal.push(i === j ? M[3 * i + j] : M[3 * i + j] / 2);
+        }
+      }
+    };
+    const outer = (n: V3, k: number) => [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => k * n[i] * n[j]));
+    const kPen = 1e6 * maxDiag;
+    for (const p of penalties) addBlock3(Math.floor(p.dof0 / 6), (p.dof0 % 6) / 3, outer(p.n, kPen), scale(p.n, kPen * p.val));
+    for (const s of springs) addBlock3(s.n, 0, s.dir ? outer(s.dir, s.k) : [s.k, 0, 0, 0, s.k, 0, 0, 0, s.k], null);
+    const kb = new Float64Array(144 * ne);
+    kWorld.forEach((kw, ei) => kb.set(kw, 144 * ei));
+    const pos = new Float64Array(3 * nn);
+    nodePos.forEach((p, n) => pos.set(p, 3 * n));
+    kept.core = fe.shells(pos, new Uint32Array(0), null, new Float64Array(0), new Uint32Array(0), { nodes: Uint32Array.from(els.flatMap((e) => [e.n0, e.n1])), k: kb });
+    const sc = kept.core;
+    if (!sc) throw new Error("the finite element core cannot model frame members");
+    // where each node may rest on the solids: its members' sides from it to their elements' middles where they run in
+    // a solid (pushed into a socket, through a bore, onto a spigot, along a face), and a member's section at its end
+    // (standing on a face), filled with points closer than the solid's elements, each weighed by the area it stands for
+    const spots: WallSpot[] = [];
+    const elsOf: number[][] = nodePos.map(() => []);
+    els.forEach((e, ei) => {
+      elsOf[e.n0].push(ei);
+      elsOf[e.n1].push(ei);
+    });
+    const MOST = 2000;
+    for (let n = 0; n < nn; n++) {
+      const P: V3[] = [],
+        W: number[] = [];
+      for (const ei of elsOf[n]) {
+        const e = els[ei],
+          m = mems[e.m];
+        if (!(hOf[e.m] < Infinity)) continue;
+        const step = 0.25 * hOf[e.m];
+        const eps = Math.max(0.01, 1e-4 * m.L);
+        const c = e.n0 === n ? e.p0 : e.p1;
+        const sc = dot(sub(c, m.a), m.d),
+          sm = (sc + dot(sub(e.n0 === n ? e.p1 : e.p0, m.a), m.d)) / 2;
+        if ((Math.abs(sc - m.s0) <= eps || Math.abs(sc - m.s1) <= eps) && near(m, sc)) {
+          const { pts, w } = sectionPoints(m.sec, step, MOST);
+          pts.forEach(([pu, pv], i) => {
+            P.push(add(c, add(scale(m.u, pu), scale(m.v, pv))));
+            W.push(w[i]);
+          });
+        }
+        for (const [ra, rb] of runs[e.m]) {
+          const a = Math.max(Math.min(sc, sm), ra),
+            b = Math.min(Math.max(sc, sm), rb);
+          if (b - a <= eps) continue;
+          const { pts, w } = sidePoints(m.sec, b - a, step, MOST);
+          const o = add(m.a, scale(m.d, a));
+          pts.forEach(([pu, pv, x], i) => {
+            P.push(add(o, add(scale(m.d, x), add(scale(m.u, pu), scale(m.v, pv)))));
+            W.push(w[i]);
+          });
+        }
+      }
+      if (P.length) spots.push({ node: n, pts: P, w: W });
+    }
+    const partOf = Int32Array.from(memOfNode.map((ms) => mems[ms[0] ?? 0].part));
+    const links: number[] = [];
+    for (const ms of memOfNode) for (let i = 1; i < ms.length; i++) if (mems[ms[i]].part !== mems[ms[0]].part) links.push(mems[ms[0]].part, mems[ms[i]].part);
+    const heldParts = new Set<number>();
+    for (let n = 0; n < nn; n++) if (supOfNode[n] >= 0) for (const mi of memOfNode[n]) heldParts.add(mems[mi].part);
+    const f = new Float64Array(6 * nn);
+    for (let g = 0; g < 6 * nn; g++) if (!isFixed[g]) f[g] = rhs[g];
+    tSetup = now();
+    progress("Beams: solving with the solid parts", 0.3);
+    const got = yield {
+      t: "solve",
+      sc,
+      pos,
+      isFixed,
+      fixedVal,
+      f,
+      idx: Uint32Array.from(entIdx),
+      val: Float64Array.from(entVal),
+      spots,
+      notHeld,
+      partOf,
+      links,
+      held: [...heldParts],
+      supports: supportSel.map((sel) => sel.nodes.length),
+    };
+    if (!("U" in got)) throw new Error("the mixed study answered the members' solve with something else");
+    U = Float64Array.from(got.U);
+    on = got.on;
+    for (let g = 0; g < 6 * nn; g++) if (isFixed[g]) U[g] = fixedVal[g];
+    tSolve = now();
   }
-  const x = Float64Array.from(rhs);
-  K.solve(x);
-  const U = new Float64Array(6 * nn);
-  for (let g = 0; g < 6 * nn; g++) U[g] = eq[g] >= 0 ? x[eq[g]] : fixedVal[g];
-  const tSolve = now();
   progress("Beams: stresses", 0.6);
 
   // ---- element forces, internal forces at the nodes, reactions ----
@@ -1093,7 +1672,7 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
   let resid = 0,
     fmax = 0;
   const held = new Uint8Array(nn);
-  for (let n = 0; n < nn; n++) if (holds[n][0].length || holds[n][1].length) held[n] = 1;
+  for (let n = 0; n < nn; n++) if (holds[n][0].length || holds[n][1].length || (on && on[n] >= 0)) held[n] = 1;
   for (let g = 0; g < 6 * nn; g++) {
     fmax = Math.max(fmax, Math.abs(F[g]));
     if (!held[Math.floor(g / 6)]) resid = Math.max(resid, Math.abs(Fint[g] + Fspring[g] - F[g]));
@@ -1242,6 +1821,11 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
   };
   const tmp = new Float64Array(3);
   const partsOut: PartField[] = inp.parts.map((p, pi) => {
+    // (mixed: a solid part's field is the solids' study's)
+    if (mix && !mix.mine[pi]) {
+      const none = new Float32Array(0);
+      return { id: p.id, name: p.name, positions: none, normals: null, indices: new Uint32Array(0), disp: none, stress: none, strain: none, safety: none };
+    }
     const mi = memOfPart.get(pi);
     const P = p.mesh.positions;
     const nv = P.length / 3;
@@ -1311,7 +1895,11 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
   let beamBuckling: BeamResult["buckling"];
   const pushed = memberOut.some((m) => m.axial < -1e-6 * Math.max(1, ...memberOut.map((x) => Math.abs(x.axial))));
   const loaded = inp.loads.length > 0 || !!inp.accel;
-  if (pushed && loaded) {
+  // (mixed: buckling with the solids is not solved here; a study with buckling solves them all as solids)
+  if (pushed && loaded && !mix) {
+    const eq = eqA,
+      top = topA,
+      K = KA!;
     progress("Beams: buckling", 0.75);
     const tb = now();
     const want = Math.max(1, inp.buckling?.modes ?? 1);
@@ -1480,6 +2068,28 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
   if (mems.some((m) => m.sec.kind === "angle")) notes.push("angles are taken at their centroid and principal axes, so loads off their centroid twist them less than in reality");
   notes.push(...secs);
   if (residual > 1e-6) warnings.push(`The beam solve left a residual of ${residual.toExponential(1)}; the frame may be close to moving freely somewhere.`);
+  // mixed: where the members rest on the solid parts, each pair with the area joined: a member along a part (pushed
+  // into it, through it, or lying along it) over its outline's length where an element rests on the part at both
+  // ends, one that stands on a part over its section
+  const glued: { parts: [string, string]; area: number }[] = [];
+  if (on) {
+    const got = new Map<string, { parts: [string, string]; area: number }>();
+    const put = (solid: number, part: number, area: number) => {
+      const key = `${solid} ${part}`;
+      const g = got.get(key) ?? { parts: [inp.parts[solid].name, inp.parts[part].name] as [string, string], area: 0 };
+      g.area += area;
+      got.set(key, g);
+    };
+    const along = new Uint8Array(nn);
+    for (const e of els) {
+      if (on[e.n0] < 0 || on[e.n0] !== on[e.n1]) continue;
+      const m = mems[e.m];
+      put(on[e.n0], m.part, perimeterOf(m.sec) * e.L);
+      along[e.n0] = along[e.n1] = 1;
+    }
+    for (let n = 0; n < nn; n++) if (on[n] >= 0 && !along[n]) for (const mi of new Set(memOfNode[n])) put(on[n], mems[mi].part, mems[mi].sec.A);
+    glued.push(...got.values());
+  }
 
   const hAvg = els.reduce((t, e) => t + e.L, 0) / ne;
   const materials = inp.materials.map((m: MechMaterial, i) => ({ name: m.name, E: m.E, yield: m.yield, allowable: allow[i].value, basis: allow[i].basis, layerFactor: m.layerFactor, assumed: !!m.assumed }));
@@ -1508,6 +2118,7 @@ export function runBeams(inp: StructuralInput, progress: Progress = () => undefi
     warnings,
     materials,
     ...(buckling ? { buckling } : {}),
+    ...(glued.length ? { glued } : {}),
     beams: { members: memberOut, elements: ne, nodes: nn, joints, ...(beamBuckling ? { buckling: beamBuckling } : {}), notes },
   };
 }

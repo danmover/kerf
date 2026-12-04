@@ -480,16 +480,19 @@ export interface SolidMix {
 
 /**
  * What the solids' side of a mixed study asks (joinedSteps): each load's region's area on the solids, for its share of
- * the load; to join the walls to the model before it is held (the model, its parts' places in the input, those a
- * support holds, and how many nodes each support holds); and, solved, for the walls' movement while the model is
- * still there.
+ * the load (with the model, meshed and joined, which frame members ask where they rest on); to join the walls to the
+ * model before it is held (the model, its parts' places in the input, those a support holds, and how many nodes each
+ * support holds); and, solved, for the walls' movement while the model is still there.
  */
 export type SolidAsk =
-  | { t: "areas"; loads: number[] }
+  | { t: "areas"; loads: number[]; j: JoinedTets }
   | { t: "hold"; j: JoinedTets; parts: number[]; held: number[]; supports: number[] }
   | { t: "solved"; j: JoinedTets; u: Float64Array; turn: number };
-/** The answers: each load's share on the solids; the points where the walls rest on them (3 numbers a point); nothing. */
-export type SolidAnswer = { shares: number[] } | { rests: Float64Array } | null;
+/**
+ * The answers: each load's share on the solids; the points where the walls or frame members rest on them (3 numbers a
+ * point; for members, their sections' outlines where they rest); nothing.
+ */
+export type SolidAnswer = { shares: number[] } | { rests: Float64Array; by?: "walls" | "members" } | null;
 
 /**
  * The study of the solid parts (runJoined). With `mix`, only the parts it marks, as one side of a study with walls: it
@@ -676,7 +679,7 @@ function* solveJoined(
   const loadSel = inp.loads.map((ld) => (ld.t === "air" ? null : select(ld.region)));
   let shares: number[] | null = null;
   if (mix) {
-    const got = yield { t: "areas", loads: loadSel.map((sl) => sl?.area ?? 0) };
+    const got = yield { t: "areas", loads: loadSel.map((sl) => sl?.area ?? 0), j };
     if (!got || !("shares" in got)) throw new Error("the mixed study answered the solids' areas with something else");
     shares = got.shares;
   }
@@ -762,12 +765,14 @@ function* solveJoined(
   progress("Setting up the solve", 0.1);
   // mixed: the walls joined to the solids before they are held
   let rests: Float64Array | null = null;
+  let restBy: "walls" | "members" = "walls";
   if (mix) {
     const heldParts = new Set<number>();
     for (const sel of supportSel) for (const n of sel.held.keys()) heldParts.add(ks[pieceOf(n).k]);
     const got = yield { t: "hold", j, parts: ks, held: [...heldParts], supports: supportSel.map((sel) => sel.held.size) };
     if (!got || !("rests" in got)) throw new Error("the mixed study answered the solids' hold with something else");
     rests = got.rests;
+    restBy = got.by ?? "walls";
   }
   j.hold(held);
   const glue = j.held();
@@ -964,7 +969,11 @@ function* solveJoined(
   const warnings: string[] = [];
   if (stats.residual > tol * 10) warnings.push(`The solve stopped at a residual of ${stats.residual.toExponential(1)}, short of the ${tol.toExponential(0)} asked for: the answers are rough.`);
   if (atRest)
-    warnings.push(`The lowest safety factor in ${pieceOf(spot).part.name} is next to where a wall rests on it: the wall's edge is joined to it as a strip that moves as one, so the stresses right there are rough.`);
+    warnings.push(
+      restBy === "members"
+        ? `The lowest safety factor in ${pieceOf(spot).part.name} is next to where a frame member rests on it: the member's section is joined to it as a piece that moves as one, so the stresses right there are rough.`
+        : `The lowest safety factor in ${pieceOf(spot).part.name} is next to where a wall rests on it: the wall's edge is joined to it as a strip that moves as one, so the stresses right there are rough.`,
+    );
   const missed = pieces.reduce((s, p) => s + p.m.info.missedCorners, 0);
   if (missed > 0) warnings.push(`${missed} of the parts' corners could not be kept sharp in the mesh without flattening an element; stresses right at them are rough.`);
   const tEnd = now();

@@ -492,6 +492,18 @@ export function wallSide(m: SurfaceMesh, bvh: TriBVH, size: number, tHint?: numb
     pW[m.patch[t]] += area[t];
   });
   const tOut = tris.map((t) => (pW[m.patch[t]] > 0 ? pSum[m.patch[t]] / pW[m.patch[t]] : tWall));
+  // and its walls must hold most of its material: a solid lump they do not reach (a block with a tube grown out of
+  // it, its tube's faces over half its surface) would be left out of the sheet
+  let vol = 0,
+    vWall = 0;
+  for (let t = 0; t < nt; t++) {
+    const a = 3 * m.T[3 * t];
+    const nn = triNormal(m.P, m.T, t);
+    vol += (m.P[a] * nn[0] + m.P[a + 1] * nn[1] + m.P[a + 2] * nn[2]) / 6;
+  }
+  tris.forEach((t, i) => (vWall += area[t] * tOut[i]));
+  if (Math.abs(vol) > 0 && vWall < 0.7 * Math.abs(vol))
+    return { why: `its walls hold only ${Math.round((100 * vWall) / Math.abs(vol))}% of its material; the rest is solid, which one sheet cannot stand for` };
   return { tris, t: tOut, area: keptArea, total };
 }
 

@@ -449,6 +449,28 @@ fn fit_rows(parts: &[&Tet10], seats: &[(Seat, f64)], x: V) -> [Row; 6] {
     r
 }
 
+/// Where each point (3 a point) would rest on the parts, as a member's footprint point does: 5 numbers a point, the
+/// part (its place in parts; −1: none), how far it is from where it rests (mm; 0 inside a part), and the outward
+/// normal of the face it rests on (0 inside a part). Of faces as near (at an edge), the one whose normal lies most
+/// along the point's `way` (3 a point; empty: none). A frame member's side finds where it runs into a part with it,
+/// its way along the member, so a member that stops against a face is not taken as running along the face's side.
+pub fn probe(parts: &[&Tet10], first: &[usize], h: &[f64], pts: &[f64], ways: &[f64]) -> Vec<f64> {
+    let finder = Finder::new(parts, first, h);
+    let mut out = Vec::with_capacity(5 * (pts.len() / 3));
+    for (i, p) in pts.chunks_exact(3).enumerate() {
+        let way = (ways.len() >= 3 * i + 3).then(|| [ways[3 * i], ways[3 * i + 1], ways[3 * i + 2]]);
+        match finder.seat([p[0], p[1], p[2]], way, None) {
+            Some(s) => {
+                out.push(s.part as f64);
+                out.push(s.gap);
+                out.extend_from_slice(&s.m.unwrap_or([0.0; 3]));
+            }
+            None => out.extend_from_slice(&[-1.0, 0.0, 0.0, 0.0, 0.0]),
+        }
+    }
+    out
+}
+
 /// Thin walls and frame members joined to solids: the walls' model (held and factored with what follows held), the
 /// rows of what follows, and the walls' own loads' share.
 pub struct Walls {

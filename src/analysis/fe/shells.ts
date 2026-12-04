@@ -249,12 +249,14 @@ export interface WallMix {
 }
 
 /**
- * What the walls' side of a mixed study asks (shellSteps): each load's region's area on the walls, for its share of
- * the load; then to be solved with the solids, given the walls' model (not held), their own supports, loads and
- * entries (as ShellCore.hold takes them), where each node may rest on a solid, what to say of a wall freedom nothing
- * holds, and which parts hold which.
+ * What the walls' side of a mixed study asks (shellSteps, and the frame members' side, beams.ts beamSteps, alike):
+ * where points would rest on the solids (members only: points 3 a point, and the way along the member each looks
+ * from); each load's region's area on the walls, for its share of the load; then to be solved with the solids, given
+ * the walls' model (not held), their own supports, loads and entries (as ShellCore.hold takes them), where each node
+ * may rest on a solid, what to say of a wall freedom nothing holds, and which parts hold which.
  */
 export type WallAsk =
+  | { t: "probe"; pts: Float64Array; ways: Float64Array }
   | { t: "areas"; loads: number[] }
   | {
       t: "solve";
@@ -273,8 +275,12 @@ export type WallAsk =
       held: number[];
       supports: number[];
     };
-/** The answers: each load's share on the walls; the walls' movement (6 a node) and the part each node rests on (−1: none). */
-export type WallAnswer = { shares: number[] } | { U: Float64Array; on: Int32Array };
+/**
+ * The answers: where the points would rest (5 numbers a point, as JoinedTets.probe gives them; null: not known), with
+ * the solid parts' element sizes (mm, in the probe's order of parts); each load's share on the walls; the walls'
+ * movement (6 a node) and the part each node rests on (−1: none).
+ */
+export type WallAnswer = { seats: Float64Array | null; h?: number[] } | { shares: number[] } | { U: Float64Array; on: Int32Array };
 
 function shellStudy(inp: StructuralInput, progress: Progress, kept: { core: ShellCore | null }): StructuralResult {
   const r = shellSteps(inp, progress, kept, null).next();

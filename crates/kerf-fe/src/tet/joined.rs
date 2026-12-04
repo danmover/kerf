@@ -1418,6 +1418,12 @@ impl Joined {
         Ok(())
     }
 
+    /// Where each point (3 a point) would rest on the parts, as a member's footprint point does, of faces as near the
+    /// one most along its way (walls::probe).
+    pub fn probe(&self, parts: &[&Tet10], pts: &[f64], ways: &[f64]) -> Vec<f64> {
+        super::walls::probe(parts, &self.first, &self.h, pts, ways)
+    }
+
     /// The walls joined to the parts.
     pub fn walls(&self) -> Option<&Walls> {
         self.walls.as_ref()

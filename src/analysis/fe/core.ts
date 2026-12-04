@@ -60,6 +60,7 @@ interface Exports {
   tet_join_wall_rests?(h: number, out: number): number;
   tet_join_wall_moves?(h: number, u: number, out: number): number;
   tet_join_unwalls?(h: number): number;
+  tet_join_probe?(h: number, pts: number, ways: number, n: number, out: number): number;
   shell_new(head: number, pos: number, tris: number, dirs: number, secs: number, links: number): number;
   shell_new_bars?(head: number, pos: number, tris: number, dirs: number, secs: number, links: number, bars: number, kb: number): number;
   shell_info(h: number, out: number): number;
@@ -1074,6 +1075,28 @@ export class JoinedTets {
 
   /** The walls joined (attachWalls), or null. */
   lent: ShellCore | null = null;
+
+  /**
+   * Where each point (3 a point) would rest on the parts, as a member's footprint point does (attachWalls), of faces
+   * as near (at an edge) the one whose normal lies most along the point's way (3 a point, or null): 5 numbers a
+   * point, the part (its place in parts; −1: none), how far it is from where it rests (mm), and the outward normal of
+   * the face it rests on (0 inside a part). Null where the core cannot say.
+   */
+  probe(pts: Float64Array, ways: Float64Array | null): Float64Array | null {
+    this.live();
+    const x = this.core.x;
+    if (!x.tet_join_probe) return null;
+    const n = pts.length / 3;
+    if (!n) return new Float64Array(0);
+    const at = this.core.put(pts);
+    const aw = this.core.put(ways);
+    try {
+      return this.f64(5 * n, (o) => x.tet_join_probe!(this.handle, at, aw, n, o));
+    } finally {
+      this.core.free(at, pts);
+      this.core.free(aw, ways);
+    }
+  }
 
   /** The wall nodes that rest on the parts: the node, the part (its place in parts), how far the point it follows is from where it rests (mm), and whether it rests inside the part rather than on its face. */
   wallRests(): { node: number; part: number; gap: number; inside: boolean }[] {

@@ -406,8 +406,10 @@ export function structuralInput(
   // a frame on its own is analysed as beams through its joints, unless asked for solids or for what beams cannot follow
   const beamsCan = !spec.modal && !spec.drop && !temps && !spec.fatigue && !spec.topology && !spec.touching && !spec.preload && !spec.large;
   const notBeam = parts.find((p) => !p.beam);
-  if (spec.elements === "beams" && notBeam)
-    return { error: `elements: "beams" analyses frame members, and ${notBeam.label} is not one. Analyse the frame on its own, or use elements: "solid" to analyse it with the other parts.` };
+  const someBeam = parts.some((p) => p.beam);
+  // (with other parts too, the members are beams and the other parts solids, in one model)
+  if (spec.elements === "beams" && !someBeam)
+    return { error: `elements: "beams" analyses frame members, and ${notBeam?.label ?? "the part"} is not one. Leave elements: out, or use elements: "solid".` };
   const beams = spec.elements === "beams" || (spec.elements === undefined && !notBeam && beamsCan);
   // a carbon layup is a laminate under its outer surface and a sheet() part a sheet of its thickness: both are analysed as shells
   // when everything analysed is one, unless asked for solids or for what shells cannot follow (the same list as beams)
@@ -431,6 +433,9 @@ export function structuralInput(
   };
   const wallOf = (p: EvalPart): ShellPart | undefined => shellOf(p) ?? thinOf(p);
   const shellsAuto = pick && parts.some((p) => wallOf(p));
+  // left to pick, a frame's members with other parts: the members as beams and the other parts as solids, in one
+  // model (not yet with walls as well: then the members are solids with the other parts)
+  const membersAuto = pick && someBeam && !shellsAuto;
   const shells = spec.elements === "shells" || shellsAuto;
   // a layup's own plies (layup:): the stacks for it, laid from the outside in, then the zones' plies inside them
   const plied = new Map<string, ShellPlies>();
@@ -529,7 +534,7 @@ export function structuralInput(
     const headH = fi?.head && ts ? headDims(fi.head as HeadType, ts)?.h : undefined;
     const bolt = fi && fi.head !== "set" ? { headTop: fi.headTop, outward: fi.outward, size: fi.size, headD: fi.headD, ...(headH !== undefined ? { headH } : {}), ...(fi.grade ? { grade: fi.grade } : {}) } : undefined;
     const threads = p.libKind === "nut" || p.libKind === "standoff" ? ("nut" as const) : p.libKind === "insert" ? ("insert" as const) : undefined;
-    const beam = beams && p.beam ? { a: p.beam.a, b: p.beam.b, u: p.beam.u, v: p.beam.v, section: p.beam.section, ...(p.beam.span ? { span: p.beam.span } : {}) } : undefined;
+    const beam = (beams || membersAuto) && p.beam ? { a: p.beam.a, b: p.beam.b, u: p.beam.u, v: p.beam.v, section: p.beam.section, ...(p.beam.span ? { span: p.beam.span } : {}) } : undefined;
     const sh = shells ? wallOf(p) : undefined;
     const plies = plied.get(p.name);
     const shell = sh && plies ? { ...sh, plies } : sh;
@@ -601,7 +606,7 @@ export function structuralInput(
     ...(spec.buckling ? { buckling: { modes: spec.buckling.modes } } : {}),
     ...(spec.converge ? { converge: true } : {}),
     ...(spec.large !== undefined ? { large: spec.large } : {}),
-    ...(beams ? { elements: "beams" as const } : {}),
+    ...(beams || membersAuto ? { elements: "beams" as const, ...(membersAuto ? { elementsAuto: true } : {}) } : {}),
     ...(shells ? { elements: "shells" as const, ...(shellsAuto ? { elementsAuto: true } : {}) } : {}),
     ...(layupWarning ? { inputWarnings: [layupWarning] } : {}),
     ...(spec.topology ? { topology: spec.topology } : {}),

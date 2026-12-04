@@ -1,16 +1,24 @@
-// Strength studies of thin walls with solid parts in one model (src/analysis/fe/mixed.ts on
-// crates/kerf-fe/src/tet/walls.rs): the walls as shells in the middle of their material, the solid parts in
-// tetrahedra, each wall following the solid where it rests on it. A plate carried on from a block's end face and a rib
-// standing on a block bend as the same parts all solid do, in a few iterations where all solid takes tens; the load
-// goes on whichever side its region reaches, a support holds whichever it reaches, and every part must be held; and
-// where the solids cannot be solved in tetrahedra the study is solved all as solids, saying why.
+// Strength studies of thin walls or frame members with solid parts in one model (src/analysis/fe/mixed.ts on
+// crates/kerf-fe/src/tet/walls.rs): the walls as shells in the middle of their material, the members as beams, the
+// solid parts in tetrahedra, each wall or member following the solid where it rests on it. A plate carried on from a
+// block's end face and a rib standing on a block bend as the same parts all solid do, in a few iterations where all
+// solid takes tens; the load goes on whichever side its region reaches, a support holds whichever it reaches, and every
+// part must be held; and where the solids cannot be solved in tetrahedra the study is solved all as solids, saying
+// why. A tube standing on a block and a square bar pushed into a socket in one bend as the same in one piece all solid.
 
 import { readFileSync } from "node:fs";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FeCore, joinedLive, tetModelsLive } from "../src/analysis/fe/core";
+import { findPatches, TriBVH, wallSide, weld } from "../src/analysis/fe/shellMesh";
+import { thinByShape } from "../src/analysis/fe/shells";
 import { useFeCore } from "../src/analysis/fe/solver";
 import { runStructural, useTetMesh, type StructuralInput, type StructuralResult } from "../src/analysis/fe/structural";
 import { mechMaterial } from "../src/analysis/materials";
+import { structuralInput } from "../src/analysis/runtime";
+import type { StructuralSpec } from "../src/analysis/spec";
+import { buildPart, meshShape } from "../src/kernel/build";
+import { evaluate } from "../src/lang/evaluator";
+import { initKernel } from "./helpers/kernel";
 
 const mod = new WebAssembly.Module(readFileSync(new URL("../src/geom/kerf_geom.wasm", import.meta.url)));
 
@@ -159,5 +167,120 @@ describe("thin walls with solid parts in one model", { timeout: 120_000 }, () =>
     const l = run({ ...study(layup, carriedOver), elementsAuto: true }, false);
     expect(l.warnings.some((w) => /plate was solved as solid carbon with the other parts \(solid parts are solved in tetrahedra only in the analysis workers\)/.test(w))).toBe(true);
     expect(() => run(study(carried, carriedOver), false)).toThrow(/The walls could not be solved with the solid parts here/);
+  });
+});
+
+describe("frame members with solid parts in one model", { timeout: 300_000 }, () => {
+  beforeAll(initKernel);
+
+  /** a design's parts as the app builds them (their shapes built and meshed), and its study's input, changed by `over` */
+  function built(src: string, over: (spec: StructuralSpec, P: Float32Array, T: Uint32Array) => StructuralSpec = (s) => s) {
+    const m = evaluate(src);
+    expect(m.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const spec = m.analyses[0] as StructuralSpec;
+    const parts = m.parts.filter((p) => spec.parts.includes(p.name) || (p.beam && spec.parts.includes(p.beam.frame)));
+    const meshes = new Map(parts.map((p) => [p.hash, meshShape(buildPart(p.recipe), "preview")]));
+    const first = meshes.get(parts[0].hash)!;
+    const prep = structuralInput(over(spec, first.positions, first.indices), parts, false, new Map(), (h) => meshes.get(h));
+    if (!prep?.input) throw new Error(prep?.error ?? "no input");
+    return { input: prep.input, first };
+  }
+  /** a member standing on a 60 × 60 × 30 steel block (or pushed into it), 200 mm up, pushed 100 N sideways at its top */
+  const onBlock = (profile: string, from: number, cut = "") =>
+    built(`design "post"
+frame post {
+  profile: "${profile}"
+  material: "Steel"
+  path: [(0, 0, ${from}), (0, 0, 200)]
+}
+part base {
+  material: "Steel"
+  body box(60, 60, 30, at: (0, 0, -30))
+  ${cut}
+}
+analysis "Pushed" {
+  parts: [post, base]
+  fix: face(base, -Z)
+  load: force(face(post, +Z), (100N, 0, 0))
+}
+`).input;
+  /** the same in one piece, all solid: the block with the member grown out of it, pushed over the member's top */
+  const onePiece = (grow: string) =>
+    built(
+      `design "post"
+part base {
+  material: "Steel"
+  body box(60, 60, 30, at: (0, 0, -30))
+  ${grow}
+}
+analysis "Pushed" {
+  parts: [base]
+  fix: face(base, -Z)
+  load: force(face(base, +Z), (100N, 0, 0))
+  elements: "solid"
+}
+`,
+      (spec, P, T) => {
+        const tris: number[] = [];
+        for (let t = 0; t < T.length / 3; t++) if ([0, 1, 2].every((k) => P[3 * T[3 * t + k] + 2] > 199.999)) tris.push(t);
+        return { ...spec, loads: [{ ...spec.loads[0], region: { t: "tris", part: "base", tris } }] } as StructuralSpec;
+      },
+    );
+  /** how far the member's top moves sideways */
+  const top = (r: StructuralResult, pi: number) => moveAt(r, pi, (p) => Math.abs(p[2] - 200) < 1e-3)[0];
+  const TUBE_GROWN = "add tube(od: 20, id: 16, h: 200, at: (0, 0, 0), dir: Z) as post";
+
+  it("bends a tube standing on a block as the two do in one piece all solid, picked by itself, in a few iterations", () => {
+    const inp = onBlock("tube 20x2", 0);
+    // left to pick: the member a beam, the block a solid
+    expect(inp.elements).toBe("beams");
+    expect(inp.elementsAuto).toBe(true);
+    expect(inp.parts.map((p) => [p.name, !!p.beam])).toEqual([
+      ["post_1", true],
+      ["base", false],
+    ]);
+    const m = run(inp);
+    const s = run(onePiece(TUBE_GROWN).input);
+    // within 1% (0.16% measured; its end resting on 32 points round its outline was 2.3% softer)
+    expect(Math.abs(top(m, 0) / top(s, 0) - 1)).toBeLessThan(0.01);
+    expect(m.solve.iterations).toBeLessThan(s.solve.iterations / 2);
+    expect(m.mesh.tets?.order).toBe(2);
+    expect(m.beams?.members).toHaveLength(1);
+    // joined over the tube's section, π (10² − 8²)
+    expect(m.glued).toEqual([{ parts: ["base", "post_1"], area: expect.closeTo(36 * Math.PI, 6) }]);
+    expect(m.supports[0].reaction[0]).toBeCloseTo(-100, 4);
+    expect(m.equilibrium).toBeLessThan(1e-5);
+    expect(m.parts.every((p) => p.disp.length === p.positions.length)).toBe(true);
+    expect(m.warnings.some((w) => /next to where a frame member rests on it/.test(w))).toBe(true);
+    expect(tetModelsLive()).toBe(0);
+    expect(joinedLive()).toBe(0);
+    // where the solids cannot be solved in tetrahedra here: all as solids
+    const v = run(inp, false);
+    expect(v.beams).toBeUndefined();
+    expect(v.supports[0].reaction[0]).toBeCloseTo(-100, 3);
+  });
+
+  it("bends a square bar pushed 15 mm into a socket as the two do in one piece all solid", () => {
+    const m = run(onBlock("bar 20x20", -15, "cut box(20, 20, 15.01, at: (0, 0, -15)) as socket"));
+    const s = run(onePiece("add box(20, 20, 200, at: (0, 0, 0)) as post").input);
+    // within 1% (0.68% measured, 0.6% of it the beam's own: alone, held at its end, against the bar all solid)
+    expect(Math.abs(top(m, 0) / top(s, 0) - 1)).toBeLessThan(0.01);
+    expect(m.solve.iterations).toBeLessThan(30);
+    // held by the socket's sides along it, at stations closest at its mouth and its bottom
+    const rests = Number(/rest on the solid parts at (\d+) of their nodes/.exec(m.beams?.notes.join(" ") ?? "")?.[1]);
+    expect(rests).toBeGreaterThanOrEqual(4);
+    expect(m.glued?.[0].parts).toEqual(["base", "post_1"]);
+    expect(m.glued?.[0].area).toBeGreaterThan(0.9 * 80 * 15);
+    expect(m.supports[0].reaction[0]).toBeCloseTo(-100, 4);
+  });
+
+  it("does not take a block with a tube grown out of it for one thin wall", () => {
+    // its tube's faces are most of its surface, so it looks thin by its shape; its walls hold a fifth of its material
+    const { first } = onePiece(TUBE_GROWN);
+    expect(thinByShape(first.positions, first.indices)).toBe(true);
+    const sm = weld(first.positions, first.indices, 1e-6);
+    findPatches(sm, 30);
+    const side = wallSide(sm, new TriBVH(sm.P, sm.T), 245);
+    expect("why" in side && side.why).toMatch(/its walls hold only 1\d% of its material/);
   });
 });
