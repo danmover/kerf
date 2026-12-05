@@ -43,6 +43,29 @@ const WITHIN: u64 = 50_000;
 const OFF_MIN: u64 = 50_000;
 const OFF_MAX: u64 = 1_000_000;
 
+/// Counts of how the pool has done, for a look at where a solve's time goes: the jobs handed out, the times its threads
+/// stopped waiting awake (one seen late), and the times a thread went to sleep until the next job.
+static JOBS: AtomicU64 = AtomicU64::new(0);
+static OFFS: AtomicU64 = AtomicU64::new(0);
+static SLEEPS: AtomicU64 = AtomicU64::new(0);
+
+/// The counts above so far.
+pub fn counts() -> [u64; 3] {
+    [JOBS.load(Relaxed), OFFS.load(Relaxed), SLEEPS.load(Relaxed)]
+}
+
+/// Seconds since the first call, where there is a clock to read (not in WebAssembly without WASI's, where reading the
+/// time fails).
+pub fn seconds() -> Option<f64> {
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    return None;
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        Some(EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64())
+    }
+}
+
 /// How many checks between readings of the clock while waiting awake: in WebAssembly a reading is a call out to the
 /// page (a microsecond or so) and a check a few nanoseconds, so tens of microseconds apart; elsewhere a check waits a
 /// while for the core (x86's pause) and the clock is cheap.
@@ -205,6 +228,7 @@ impl Pool {
             sh.spin.store(SPIN_MAX, Relaxed);
         }
         sh.dispatched.store(now, Relaxed);
+        JOBS.fetch_add(1, Relaxed);
         // SAFETY: no thread runs a job now (the last one's left reached 0), so none reads it
         unsafe { *sh.job.get() = Some(job) };
         sh.left.store(self.threads.len(), SeqCst);
@@ -241,6 +265,7 @@ fn worker(sh: Arc<Shared>, i: usize) {
         if !awake {
             let mut g = lock(&sh.lock);
             sh.sleepers.fetch_add(1, SeqCst);
+            SLEEPS.fetch_add(1, Relaxed);
             while sh.round.load(SeqCst) == seen && !sh.stop.load(SeqCst) {
                 g = sh.go.wait(g).unwrap_or_else(|e| e.into_inner());
             }
@@ -260,6 +285,7 @@ fn worker(sh: Arc<Shared>, i: usize) {
                 sh.off_for.store(off, Relaxed);
                 sh.off_until.store(now + off, Relaxed);
                 sh.spin.store(0, Relaxed);
+                OFFS.fetch_add(1, Relaxed);
             }
         }
         // SAFETY: set before the round was bumped, and kept until every thread is done with it

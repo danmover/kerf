@@ -138,6 +138,15 @@ impl Flow {
     /// Solve the temperatures for the flow as it is (to `tol` of the first residual, at most `max` iterations), into
     /// t. The surroundings' cells are put at the ambient temperature first; an inflow's cells keep theirs.
     pub fn solve_heat(&mut self, heat: &mut Heat, tol: f64, max: usize) {
+        let t0 = self.clock();
+        self.heat_on(heat, tol, max);
+        let t1 = self.clock();
+        if let Some(s) = self.stage_secs.as_mut() {
+            s[3] += t1 - t0;
+        }
+    }
+
+    fn heat_on(&mut self, heat: &mut Heat, tol: f64, max: usize) {
         let n = self.n;
         let cs = [1, n[0], n[0] * n[1]];
         let h = self.h;

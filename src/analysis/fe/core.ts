@@ -74,6 +74,7 @@ interface Exports {
   flow_heat?(h: number, head: number, kc: number, q: number, rad: number): number;
   flow_heat_solve?(h: number, rounds: number, tol: number, max: number, relax: number, out: number): number;
   flow_heat_balance?(h: number, out: number): number;
+  flow_stage_times?(h: number, on: number, out: number): number;
   flow_drop?(h: number): void;
   tet_large_peak?(h: number, u: number, out: number): number;
   tet_mass_apply?(h: number, rho: number, x: number, y: number): number;

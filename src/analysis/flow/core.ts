@@ -270,6 +270,23 @@ export class CoreFlow implements FlowFields {
   }
 
   /** Gives the core's memory for this flow back. */
+  /**
+   * Where the core's time goes: from now on, timing its stages from nothing (on true), no longer (false), or as it is
+   * (undefined); then the seconds so far in the momentum, the pressure correction, the turbulence and the heat, and
+   * its threads' counts (jobs, times they stopped waiting awake for jobs, sleeps). Null where the core has no clock.
+   */
+  stageTimes(on?: boolean): number[] | null {
+    const x = this.core.x;
+    if (!x.flow_stage_times || this.handle < 0) return null;
+    const out = x.kerf_alloc(8 * 7);
+    try {
+      if (!x.flow_stage_times(this.handle, on === undefined ? 2 : on ? 1 : 0, out)) return null;
+      return Array.from(new Float64Array(x.memory.buffer, out, 7));
+    } finally {
+      x.kerf_free(out, 8 * 7);
+    }
+  }
+
   drop() {
     if (this.handle < 0) return;
     this.core.x.flow_drop!(this.handle);

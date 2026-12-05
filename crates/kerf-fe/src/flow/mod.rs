@@ -270,6 +270,9 @@ pub struct Flow {
     pub imbalance: f64,
     /// the pressure solves' iterations in all
     pub p_iterations: usize,
+    /// when set (and there is a clock: pool::seconds), the seconds each stage has taken since: the momentum (with the
+    /// edges' viscosity), the pressure correction, the turbulence, and the heat (solve_heat)
+    pub stage_secs: Option<[f64; 4]>,
     co: Coefs,
     pc: Pressure,
     cw: sst::Cellwise,
@@ -342,6 +345,7 @@ impl Flow {
             iterations: 0,
             imbalance: 0.0,
             p_iterations: 0,
+            stage_secs: None,
             co,
             pc: Pressure::default(),
             cw: sst::Cellwise::default(),
@@ -419,16 +423,34 @@ impl Flow {
     /// the mass imbalance before the correction, kg/s.
     pub fn iterate(&mut self) -> f64 {
         self.iterations += 1;
+        let t0 = self.clock();
         self.edge_viscosity();
         for a in 0..3 {
             self.momentum(a);
         }
+        let t1 = self.clock();
         let imb = self.correct();
+        let t2 = self.clock();
         self.update_pushes();
         if self.turbulence == Turbulence::Sst && (self.iterations - 1) % self.turbulence_every.max(1) == 0 {
             self.turbulence_step();
         }
+        let t3 = self.clock();
+        if let Some(s) = self.stage_secs.as_mut() {
+            s[0] += t1 - t0;
+            s[1] += t2 - t1;
+            s[2] += t3 - t2;
+        }
         imb
+    }
+
+    /// The clock's seconds while the stages are timed (stage_secs), else nothing.
+    fn clock(&self) -> f64 {
+        if self.stage_secs.is_some() {
+            crate::pool::seconds().unwrap_or(0.0)
+        } else {
+            0.0
+        }
     }
 
     /// The viscosity on every edge (Flow::edges), for the shear across the faces either side of it: the four cells

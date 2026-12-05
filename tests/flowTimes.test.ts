@@ -4,14 +4,18 @@
 // TypeScript solver the app uses where the core can't load. Each runs twice: the first time includes the compiling a
 // browser does on a first study. Off unless FLOW_TIMES is set, to a file the times are written to (or 1):
 //   FLOW_TIMES=flow-times.txt npx vitest run tests/flowTimes.test.ts
-// FLOW_H=<mm> sets another cell size, FLOW_RUNS=core (or ts) leaves the other solver out.
+// FLOW_H=<mm> sets another cell size, FLOW_RUNS=core (or ts) leaves the other solver out. Each line ends with where the
+// time went, from the study's progress: starting the core's threads, the grid and its setting up, the iterations (with
+// the heat along the way), the final temperatures, and the results; on the core, then its own stages' times and its
+// threads' counts (CoreFlow.stageTimes).
 
 import { writeFileSync } from "node:fs";
 import { availableParallelism, cpus } from "node:os";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import type { FeCore } from "../src/analysis/fe/core";
+import { CoreFlow } from "../src/analysis/flow/core";
 import { solveFlow } from "../src/analysis/flow/solve";
-import type { FlowBody, FlowInput } from "../src/analysis/flow/types";
+import type { FlowBody, FlowInput, FlowProgress } from "../src/analysis/flow/types";
 import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
 
 const OUT = process.env.FLOW_TIMES;
@@ -68,6 +72,52 @@ function fanCooledBox(h: number): FlowInput {
   };
 }
 
+/** Where a study's time went (s), from its progress: the iterations' own time per iteration from the first to the last
+ *  progress, the time before the first counted as starting and setting up less those iterations', the time after
+ *  the last until the final temperatures began counted with the iterations. */
+function phases(t0: number, t1: number, at: Map<string, number>, its: [number, number][], iterations: number): string {
+  const s = (ms: number) => (ms / 1000).toFixed(2);
+  const grid = at.get("Building the grid") ?? t0;
+  const temps = at.get("Solving the temperatures");
+  const results = at.get("Gathering the results") ?? t1;
+  if (its.length < 2) return `threads ${s(grid - t0)} s, the rest ${s(t1 - grid)} s`;
+  const [i0, ta] = its[0];
+  const [i1, tb] = its[its.length - 1];
+  const each = (tb - ta) / (i1 - i0);
+  const setup = ta - grid - i0 * each;
+  const loop = (temps ?? results) - (ta - i0 * each);
+  return (
+    `threads ${s(grid - t0)} s, grid and setup ${s(setup)} s, ${iterations} iterations ${s(loop)} s (${each.toFixed(1)} ms each), ` +
+    `final temperatures ${temps === undefined ? "-" : s(results - temps)} s, results ${s(t1 - results)} s`
+  );
+}
+
+// the core's own stage times: timed from a study's first iteration, read as its flow is dropped
+let stages: { from: number[]; to: number[] } | null = null;
+const iterate = CoreFlow.prototype.iterate;
+const drop = CoreFlow.prototype.drop;
+CoreFlow.prototype.iterate = function (this: CoreFlow) {
+  if (this.iterations === 0) {
+    const from = this.stageTimes(true);
+    stages = from ? { from, to: from } : null;
+  }
+  return iterate.call(this);
+};
+CoreFlow.prototype.drop = function (this: CoreFlow) {
+  const to = stages && this.stageTimes();
+  if (stages && to) stages.to = to;
+  drop.call(this);
+};
+
+/** The core's stages' seconds and its threads' counts over a study (stages above). */
+function coreStages(): string {
+  if (!stages) return "";
+  const { from, to } = stages;
+  const s = (i: number) => to[i].toFixed(2);
+  const d = (i: number) => (to[i] - from[i]).toLocaleString("en");
+  return `; in the core: momentum ${s(0)} s, pressure ${s(1)} s, turbulence ${s(2)} s, heat ${s(3)} s; ${d(4)} jobs, ${d(5)} stops waiting awake, ${d(6)} sleeps`;
+}
+
 beforeAll(() => (OUT && RUNS.includes("core") ? startHelpers(THREADS - 1) : undefined));
 afterAll(() => (OUT && RUNS.includes("core") ? stopHelpers() : undefined));
 
@@ -80,15 +130,26 @@ it.skipIf(!OUT)("times a cooling study as the app runs it", { timeout: 3_600_000
     for (const run of [1, 2]) {
       const name = `fan-cooled box, ${h} mm cells, ${on === "core" ? `core, ${THREADS} threads` : "TypeScript"}, run ${run}`;
       let core: FeCore | null = null;
+      stages = null;
       const t0 = performance.now();
+      // when each stage began, and the iterations' progress (every fifth): [iteration, time]
+      const at = new Map<string, number>();
+      const its: [number, number][] = [];
+      const progress = (p: FlowProgress) => {
+        const t = performance.now();
+        if (p.iteration !== undefined) its.push([p.iteration, t]);
+        else if (!at.has(p.stage)) at.set(p.stage, t);
+      };
       try {
         core = on === "core" ? threadedCore(THREADS) : null;
-        const r = solveFlow(fanCooledBox(h), undefined, undefined, core);
-        const s = (performance.now() - t0) / 1000;
+        const r = solveFlow(fanCooledBox(h), progress, undefined, core);
+        const t1 = performance.now();
+        const s = (t1 - t0) / 1000;
         const temps = r.parts.filter((p) => ["chip1", "chip2", "chip3", "cpu"].includes(p.id)).map((p) => `${p.id} ${p.max.toFixed(1)}`);
         lines.push(
           `${name}: ${s.toFixed(2)} s; ${r.cells.toLocaleString("en")} cells, ${r.fluidCells.toLocaleString("en")} of air, ${r.iterations} iterations` +
-            `${r.converged ? "" : " (not settled)"}; fan ${(r.fans[0].flow * 1000).toFixed(3)} L/s; hottest °C: ${temps.join(", ")}; heat balance ${(r.balance * 100).toFixed(2)}%`,
+            `${r.converged ? "" : " (not settled)"}; fan ${(r.fans[0].flow * 1000).toFixed(3)} L/s; hottest °C: ${temps.join(", ")}; heat balance ${(r.balance * 100).toFixed(2)}%` +
+            `; ${phases(t0, t1, at, its, r.iterations)}${coreStages()}`,
         );
       } catch (e) {
         failed.push(name);

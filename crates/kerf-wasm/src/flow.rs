@@ -175,6 +175,34 @@ pub unsafe extern "C" fn flow_iterate(handle: u32, n: u32, out: *mut f64) -> u32
     .unwrap_or(0)
 }
 
+/// Times the flow's stages (Flow::stage_secs) from now on, from nothing (`on` 1), or no longer (0), or leaves them as
+/// they are (2); `out` (when not null) gets the seconds so far: the momentum, the pressure correction, the turbulence
+/// and the heat; then the thread pool's counts (pool::counts: jobs, its threads stopping waiting awake, sleeps).
+/// Returns 1 where there is a clock to time them by, or 0 (no such flow, or no clock).
+///
+/// # Safety
+/// `out` is null or has room for 7 numbers.
+#[no_mangle]
+pub unsafe extern "C" fn flow_stage_times(handle: u32, on: u32, out: *mut f64) -> u32 {
+    with_flow(handle, |m| {
+        let f = &mut m.flow;
+        match on {
+            0 => f.stage_secs = None,
+            1 => f.stage_secs = Some([0.0; 4]),
+            _ => {}
+        }
+        if !out.is_null() {
+            let o = std::slice::from_raw_parts_mut(out, 7);
+            o[..4].copy_from_slice(&f.stage_secs.unwrap_or_default());
+            for (v, c) in o[4..].iter_mut().zip(kerf_fe::pool::counts()) {
+                *v = c as f64;
+            }
+        }
+        kerf_fe::pool::seconds().is_some() as u32
+    })
+    .unwrap_or(0)
+}
+
 /// A field: 0, 1, 2 the face velocities on that axis (m/s), 3 the pressure (Pa), 4 the eddy viscosity (m²/s), 5 the
 /// temperature (°C), 6 k (m²/s²), 7 ω (1/s); one number a face or a cell.
 fn field(f: &mut Flow, what: u32) -> Option<&mut Vec<f64>> {
