@@ -120,16 +120,16 @@ pub(crate) fn layers(m: usize, per: usize, f: &(dyn Fn(usize) + Sync)) {
     }
 }
 
-/// Gauss-Seidel sweeps of the equations of a grid of dimensions d (the faces of an axis, or the cells), solving those
-/// whose `mask` is `want`: x = fin((b + each neighbour's a·x) · ap), the neighbours of coefficients 2k and 2k + 1 at
-/// +st[k] and −st[k]. A sweep goes a z layer at a time in two turns, the even layers and then the odd, each layer in
-/// order on a thread of its own: a layer's neighbours either side are of the other turn, so it sees them as that turn
-/// left them whichever thread does it and when (the same answers on any number of threads), and each sweep reads the
-/// equations once (sweeping by colours of a checkerboard reads them twice, and memory is what a sweep waits on).
-fn sweep_layers<F: Fn(f64) -> f64 + Sync>(co: &Coefs, d: [usize; 3], st: [usize; 3], mask: &[u8], want: u8, x: &mut [f64], sweeps: usize, fin: &F) {
-    let xo = Out(x.as_mut_ptr());
+/// Gauss-Seidel sweeps of N independent sets of equations on one grid of dimensions d (the faces of an axis, or the
+/// cells), solving those whose `mask` is `want`: x = fin(e, (b + each neighbour's a·x) · ap) for set e, the neighbours of
+/// coefficients 2k and 2k + 1 at +st[k] and −st[k]. A sweep goes a z layer at a time in two turns, the even layers and
+/// then the odd, each layer in order on a thread of its own: a layer's neighbours either side are of the other turn, so
+/// it sees them as that turn left them whichever thread does it and when (the same answers on any number of threads),
+/// and each sweep reads the equations once (sweeping by colours of a checkerboard reads them twice, and memory is what
+/// a sweep waits on). Sets swept together (k and ω) share the reading of the mask and the threads' turns.
+fn sweep_layers<F: Fn(usize, f64) -> f64 + Sync, const N: usize>(cos: [&Coefs; N], d: [usize; 3], st: [usize; 3], mask: &[u8], want: u8, xs: [&mut [f64]; N], sweeps: usize, fin: &F) {
+    let xo = xs.map(|x| Out(x.as_mut_ptr()));
     let per = d[0] * d[1];
-    let (b, ap) = (&co.b, &co.ap);
     // the neighbours along the row last: the one just before is the only one this sweep has only now moved, so the
     // others' terms are summed while it is still being worked out
     let row = (0..3).find(|&k| st[k] == 1).unwrap_or(2);
@@ -138,26 +138,30 @@ fn sweep_layers<F: Fn(f64) -> f64 + Sync>(co: &Coefs, d: [usize; 3], st: [usize;
         1 => [0, 2, 1],
         _ => [0, 1, 2],
     };
-    let pair = |k: usize| (&co.a[2 * k], &co.a[2 * k + 1], st[k]);
-    let ((a0, b0, s0), (a1, b1, s1), (a2, b2, s2)) = (pair(k0), pair(k1), pair(k2));
+    let (s0, s1, s2) = (st[k0], st[k1], st[k2]);
+    let sets = cos.map(|co| (&co.b, &co.ap, [&co.a[2 * k0], &co.a[2 * k0 + 1], &co.a[2 * k1], &co.a[2 * k1 + 1], &co.a[2 * k2], &co.a[2 * k2 + 1]]));
     for _ in 0..sweeps {
         for turn in 0..2 {
             layers((d[2] + 1 - turn) / 2, per, &|q| {
                 let kz = 2 * q + turn;
                 for f in kz * per..(kz + 1) * per {
                     if mask[f] == want {
-                        // SAFETY: a layer's own entries are written only here; the layers either side, of the other
-                        // turn, are only read
-                        unsafe {
-                            let at = |g: usize| *xo.at().add(g);
-                            let s = b[f]
-                                + a0[f] as f64 * at(f + s0)
-                                + b0[f] as f64 * at(f - s0)
-                                + a1[f] as f64 * at(f + s1)
-                                + b1[f] as f64 * at(f - s1)
-                                + a2[f] as f64 * at(f + s2)
-                                + b2[f] as f64 * at(f - s2);
-                            *xo.at().add(f) = fin(s * ap[f]);
+                        for e in 0..N {
+                            let (b, ap, [a0, b0, a1, b1, a2, b2]) = sets[e];
+                            let xo = xo[e];
+                            // SAFETY: a layer's own entries are written only here; the layers either side, of the other
+                            // turn, are only read
+                            unsafe {
+                                let at = |g: usize| *xo.at().add(g);
+                                let s = b[f]
+                                    + a0[f] as f64 * at(f + s0)
+                                    + b0[f] as f64 * at(f - s0)
+                                    + a1[f] as f64 * at(f + s1)
+                                    + b1[f] as f64 * at(f - s1)
+                                    + a2[f] as f64 * at(f + s2)
+                                    + b2[f] as f64 * at(f - s2);
+                                *xo.at().add(f) = fin(e, s * ap[f]);
+                            }
                         }
                     }
                 }
@@ -274,6 +278,8 @@ pub struct Flow {
     /// edges' viscosity), the pressure correction, the turbulence, and the heat (solve_heat)
     pub stage_secs: Option<[f64; 4]>,
     co: Coefs,
+    /// ω's equations, assembled and swept alongside k's (made at the first turbulence step)
+    co_w: Coefs,
     pc: Pressure,
     cw: sst::Cellwise,
 }
@@ -347,6 +353,7 @@ impl Flow {
             p_iterations: 0,
             stage_secs: None,
             co,
+            co_w: Coefs::default(),
             pc: Pressure::default(),
             cw: sst::Cellwise::default(),
         };
@@ -790,7 +797,7 @@ impl Flow {
                 }
             }
         }
-        sweep_layers(&co, fd, st6, held, FREE, &mut self.u[a], self.sweeps, &|v| v);
+        sweep_layers([&co], fd, st6, held, FREE, [&mut self.u[a]], self.sweeps, &|_, v| v);
         self.co = co;
         self.tie[a] = ta;
     }

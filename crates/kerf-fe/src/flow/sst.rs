@@ -88,8 +88,6 @@ pub(super) struct Cellwise {
     /// in a cell next to a wall: the k made there (m²/s³), and ω (1/s); nothing elsewhere
     pwall: Vec<f64>,
     wwall: Vec<f64>,
-    /// the velocity at each cell's centre
-    vc: Vec<[f64; 3]>,
 }
 
 impl Flow {
@@ -149,8 +147,7 @@ impl Flow {
     pub(super) fn turbulence_step(&mut self) {
         let mut cw = std::mem::take(&mut self.cw);
         self.cellwise(&mut cw);
-        self.transport(true, &cw);
-        self.transport(false, &cw);
+        self.transport(&cw);
         self.update_nut(&cw.s2, &cw.f2);
         self.cw = cw;
     }
@@ -168,7 +165,6 @@ impl Flow {
                 cd: vec![0.0; cells],
                 pwall: vec![0.0; cells],
                 wwall: vec![0.0; cells],
-                vc: vec![[0.0; 3]; cells],
             };
         }
         let cs = [1, n[0], n[0] * n[1]];
@@ -177,18 +173,11 @@ impl Flow {
         let steps = [1, fdn[1][0], fdn[2][0] * fdn[2][1]];
         let (kind, u, k, w, wall) = (&self.kind, &self.u, &self.k, &self.w, &self.wall);
         let wall_area = &self.wall_area;
-        // the velocity at every cell's centre
-        let mut vc = std::mem::take(&mut cw.vc);
-        par::chunks(&mut vc, &|o, ch| {
-            for (q, v) in ch.iter_mut().enumerate() {
-                let c = o + q;
-                let x = [c % n[0], (c / n[0]) % n[1], c / (n[0] * n[1])];
-                for a in 0..3 {
-                    let f = x[0] + fdn[a][0] * (x[1] + fdn[a][1] * x[2]);
-                    v[a] = 0.5 * (u[a][f] + u[a][f + steps[a]]);
-                }
-            }
-        });
+        // the steps between the faces on each axis along each axis, and the velocity along axis m at the centre of the
+        // cell whose face below on that axis is f (worked out where wanted: kept for every cell, it was more memory to
+        // write and read again than sums to do)
+        let fst = fdn.map(|d| [1, d[0], d[0] * d[1]]);
+        let centre = |m: usize, f: usize| 0.5 * (u[m][f] + u[m][f + steps[m]]);
         let outs = [Out(cw.s2.as_mut_ptr()), Out(cw.f1.as_mut_ptr()), Out(cw.f2.as_mut_ptr()), Out(cw.cd.as_mut_ptr()), Out(cw.pwall.as_mut_ptr()), Out(cw.wwall.as_mut_ptr())];
         layers(n[2], n[0] * n[1], &|kz| {
             for j in 0..n[1] {
@@ -198,7 +187,9 @@ impl Flow {
                         continue;
                     }
                     let x = [i, j, kz];
-                    let v = vc[c];
+                    // the cell's faces below on each axis, and its velocity
+                    let fb = [0, 1, 2].map(|a| x[0] + fdn[a][0] * (x[1] + fdn[a][1] * x[2]));
+                    let v = [centre(0, fb[0]), centre(1, fb[1]), centre(2, fb[2])];
                     // per wall beside the cell: the gradient over the speed along it (the law of the wall), and the
                     // k made and ω there
                     let mut wf = [[0.0f64; 2]; 3];
@@ -211,7 +202,7 @@ impl Flow {
                             let upar = ((0..3).filter(|&m| m != b).map(|m| v[m] * v[m]).sum::<f64>()).sqrt();
                             let y = 0.5 * h;
                             wf[b][side] = if upar > 1e-12 { walls::wall_gradient(upar, y, nu) / upar } else { 1.0 / y };
-                            let fw = x[0] + fdn[b][0] * (x[1] + fdn[b][1] * x[2]) + side * steps[b];
+                            let fw = fb[b] + side * steps[b];
                             pw += wall_area[b][fw] * walls::wall_production(upar, y, nu);
                             aw += wall_area[b][fw];
                         }
@@ -227,8 +218,7 @@ impl Flow {
                     // its law, a symmetry plane as a mirror, the surroundings and inflows left out)
                     let mut gr = [[0.0f64; 3]; 3];
                     for b in 0..3 {
-                        let f = x[0] + fdn[b][0] * (x[1] + fdn[b][1] * x[2]);
-                        gr[b][b] = (u[b][f + steps[b]] - u[b][f]) / h;
+                        gr[b][b] = (u[b][fb[b] + steps[b]] - u[b][fb[b]]) / h;
                     }
                     for b in 0..3 {
                         for m in 0..3 {
@@ -239,7 +229,8 @@ impl Flow {
                             for (side, nb, sg) in [(0usize, c - cs[b], -1.0f64), (1, c + cs[b], 1.0)] {
                                 match kind[nb] {
                                     FLUID => {
-                                        s += sg * (vc[nb][m] - v[m]) / h;
+                                        let fm = if side == 1 { fb[m] + fst[m][b] } else { fb[m] - fst[m][b] };
+                                        s += sg * (centre(m, fm) - v[m]) / h;
                                         cnt += 1.0;
                                     }
                                     SOLID => {
@@ -292,53 +283,56 @@ impl Flow {
                 }
             }
         });
-        cw.vc = vc;
     }
 
-    /// Assemble k's (is_k) or ω's equations over the air cells, relaxed, and sweep them.
-    pub(super) fn transport(&mut self, is_k: bool, cw: &Cellwise) {
-        let mut co = std::mem::take(&mut self.co);
+    /// Assemble k's and ω's equations over the air cells, relaxed, and sweep them: both in one pass over the cells (ω's
+    /// equations take nothing from k's solve, so solved together they come out as solved one after the other, and the
+    /// cells' flows, kinds and blending are read once for both).
+    pub(super) fn transport(&mut self, cw: &Cellwise) {
+        let mut cok = std::mem::take(&mut self.co);
+        let mut cow = std::mem::take(&mut self.co_w);
         let n = self.n;
+        let cells = self.kind.len();
+        if cow.b.len() != cells {
+            cow = Coefs { ap: vec![0.0; cells], a: std::array::from_fn(|_| vec![0.0; cells]), b: vec![0.0; cells] };
+        }
         let cs = [1, n[0], n[0] * n[1]];
         let (h, nu) = (self.h, self.nu);
         let (area, vol) = (h * h, h * h * h);
         let fdn = [faces_on(n, 0), faces_on(n, 1), faces_on(n, 2)];
         let steps = [1, fdn[1][0], fdn[2][0] * fdn[2][1]];
         let (kind, u, held, nut, k, w) = (&self.kind, &self.u, &self.held, &self.nut, &self.k, &self.w);
-        let phi: &[f64] = if is_k { k } else { w };
-        let sig = if is_k { SIGMA_K } else { SIGMA_W };
+        // (each of the two: k's first, then ω's)
+        let phi: [&[f64]; 2] = [k, w];
+        let sig = [SIGMA_K, SIGMA_W];
         let (by_relax, tvd) = (1.0 / self.relax_k, self.tvd_turbulence);
         let ah = area / h;
-        let apo = Out(co.ap.as_mut_ptr());
-        let bo = Out(co.b.as_mut_ptr());
-        let ao: [Out<f32>; 6] = std::array::from_fn(|s| Out(co.a[s].as_mut_ptr()));
+        let apo = [Out(cok.ap.as_mut_ptr()), Out(cow.ap.as_mut_ptr())];
+        let bo = [Out(cok.b.as_mut_ptr()), Out(cow.b.as_mut_ptr())];
+        let ao: [[Out<f32>; 6]; 2] = [std::array::from_fn(|s| Out(cok.a[s].as_mut_ptr())), std::array::from_fn(|s| Out(cow.a[s].as_mut_ptr()))];
         layers(n[2], n[0] * n[1], &|kz| {
             for j in 0..n[1] {
                 for i in 0..n[0] {
                     let c = i + n[0] * (j + n[1] * kz);
                     // SAFETY: cell c is this layer's own
-                    let put = |ap: f64, c6: [f64; 6], b: f64| unsafe {
-                        *apo.at().add(c) = ap;
+                    let put = |e: usize, ap: f64, c6: [f64; 6], b: f64| unsafe {
+                        *apo[e].at().add(c) = ap;
                         for s in 0..6 {
-                            *ao[s].at().add(c) = c6[s] as f32;
+                            *ao[e][s].at().add(c) = c6[s] as f32;
                         }
-                        *bo.at().add(c) = b;
+                        *bo[e].at().add(c) = b;
                     };
                     if kind[c] != FLUID {
-                        put(1.0, [0.0; 6], phi[c]);
-                        continue;
-                    }
-                    if !is_k && cw.wwall[c] > 0.0 {
-                        // next to a wall: ω from the law of the wall
-                        put(1.0, [0.0; 6], cw.wwall[c]);
+                        put(0, 1.0, [0.0; 6], k[c]);
+                        put(1, 1.0, [0.0; 6], w[c]);
                         continue;
                     }
                     let x = [i, j, kz];
                     let f1 = cw.f1[c];
-                    let sg_c = f1 * sig[0] + (1.0 - f1) * sig[1];
-                    let pc = phi[c];
-                    let mut c6 = [0.0; 6];
-                    let (mut ap, mut net, mut src) = (0.0, 0.0, 0.0);
+                    let sg_c = sig.map(|sg| f1 * sg[0] + (1.0 - f1) * sg[1]);
+                    let pc = [k[c], w[c]];
+                    let mut c6 = [[0.0; 6]; 2];
+                    let (mut ap, mut net, mut src) = ([0.0; 2], 0.0, [0.0; 2]);
                     for b in 0..3 {
                         let f0 = x[0] + fdn[b][0] * (x[1] + fdn[b][1] * x[2]);
                         for (side, sg) in [(0usize, -1.0f64), (1, 1.0)] {
@@ -352,10 +346,12 @@ impl Flow {
                                     net += fl;
                                     if kind[nb] == FLUID {
                                         let f1f = 0.5 * (f1 + cw.f1[nb]);
-                                        let sgf = f1f * sig[0] + (1.0 - f1f) * sig[1];
-                                        let gam = nu + sgf * 0.5 * (nut[c] + nut[nb]);
-                                        c6[slot] = gam * ah + (-fl).max(0.0);
-                                        ap += c6[slot];
+                                        for e in 0..2 {
+                                            let sgf = f1f * sig[e][0] + (1.0 - f1f) * sig[e][1];
+                                            let gam = nu + sgf * 0.5 * (nut[c] + nut[nb]);
+                                            c6[e][slot] = gam * ah + (-fl).max(0.0);
+                                            ap[e] += c6[e][slot];
+                                        }
                                         if tvd {
                                             let far = |by: isize| -> Option<usize> {
                                                 let y = x[b] as isize + by;
@@ -366,66 +362,79 @@ impl Flow {
                                                 (kind[q] == FLUID).then_some(q)
                                             };
                                             let si = sg as isize;
-                                            let inc = if fl > 0.0 {
-                                                far(-si).map_or(0.0, |q| limited(pc - phi[q], phi[nb] - pc))
-                                            } else {
-                                                far(2 * si).map_or(0.0, |q| limited(phi[nb] - phi[q], pc - phi[nb]))
-                                            };
-                                            src -= fl * inc;
+                                            for e in 0..2 {
+                                                let (ph, pc) = (phi[e], pc[e]);
+                                                let inc = if fl > 0.0 {
+                                                    far(-si).map_or(0.0, |q| limited(pc - ph[q], ph[nb] - pc))
+                                                } else {
+                                                    far(2 * si).map_or(0.0, |q| limited(ph[nb] - ph[q], pc - ph[nb]))
+                                                };
+                                                src[e] -= fl * inc;
+                                            }
                                         }
                                     } else {
                                         // the surroundings: drawn in with theirs, or left into them
-                                        c6[slot] = (-fl).max(0.0);
-                                        ap += c6[slot];
+                                        for e in 0..2 {
+                                            c6[e][slot] = (-fl).max(0.0);
+                                            ap[e] += c6[e][slot];
+                                        }
                                     }
                                 }
                                 SET => {
                                     // an inflow's plane, half a cell away, at its own
                                     net += fl;
-                                    let gam = nu + sg_c * nut[c];
-                                    c6[slot] = 2.0 * gam * ah + (-fl).max(0.0);
-                                    ap += c6[slot];
+                                    for e in 0..2 {
+                                        let gam = nu + sg_c[e] * nut[c];
+                                        c6[e][slot] = 2.0 * gam * ah + (-fl).max(0.0);
+                                        ap[e] += c6[e][slot];
+                                    }
                                 }
                                 _ => {}
                             }
                         }
                     }
-                    ap += net.max(0.0);
+                    for a in &mut ap {
+                        *a += net.max(0.0);
+                    }
                     let (kc, wc) = (k[c].max(K_MIN), w[c].max(W_MIN));
                     let s2 = cw.s2[c];
-                    if is_k {
-                        // (next to a wall, the law of the wall's, or the shear's where that is more: a cell beside
-                        // a wall may sit in a shear layer)
-                        let pk = (nut[c] * s2).min(C1 * 0.09 * kc * wc).max(cw.pwall[c]);
-                        src += pk * vol;
-                        ap += 0.09 * wc * vol;
+                    // k: (next to a wall, the law of the wall's, or the shear's where that is more: a cell beside a
+                    // wall may sit in a shear layer)
+                    let pk = (nut[c] * s2).min(C1 * 0.09 * kc * wc).max(cw.pwall[c]);
+                    src[0] += pk * vol;
+                    ap[0] += 0.09 * wc * vol;
+                    // ω
+                    let alpha = f1 * ALPHA[0] + (1.0 - f1) * ALPHA[1];
+                    let beta = f1 * BETA[0] + (1.0 - f1) * BETA[1];
+                    let s2w = s2.min(C1 * 0.09 * wc * (A1 * wc).max(cw.f2[c] * s2.sqrt()) / A1);
+                    src[1] += (alpha * s2w + beta * wc * wc) * vol;
+                    ap[1] += 2.0 * beta * wc * vol;
+                    let cd = (1.0 - f1) * cw.cd[c];
+                    if cd > 0.0 {
+                        src[1] += cd * vol;
                     } else {
-                        let alpha = f1 * ALPHA[0] + (1.0 - f1) * ALPHA[1];
-                        let beta = f1 * BETA[0] + (1.0 - f1) * BETA[1];
-                        let s2w = s2.min(C1 * 0.09 * wc * (A1 * wc).max(cw.f2[c] * s2.sqrt()) / A1);
-                        src += (alpha * s2w + beta * wc * wc) * vol;
-                        ap += 2.0 * beta * wc * vol;
-                        let cd = (1.0 - f1) * cw.cd[c];
-                        if cd > 0.0 {
-                            src += cd * vol;
-                        } else {
-                            ap += -cd / wc * vol;
+                        ap[1] += -cd / wc * vol;
+                    }
+                    for e in 0..2 {
+                        if e == 1 && cw.wwall[c] > 0.0 {
+                            // next to a wall: ω from the law of the wall
+                            put(1, 1.0, [0.0; 6], cw.wwall[c]);
+                            continue;
                         }
+                        let apr = ap[e] * by_relax;
+                        let mut src = src[e] + (apr - ap[e]) * pc[e];
+                        // (what the coefficients' single precision rounds off: see Coefs)
+                        for s in 0..6 {
+                            let q = if s % 2 == 0 { c + cs[s / 2] } else { c - cs[s / 2] };
+                            src += (c6[e][s] - c6[e][s] as f32 as f64) * phi[e][q];
+                        }
+                        put(e, 1.0 / apr, c6[e], src);
                     }
-                    let apr = ap * by_relax;
-                    src += (apr - ap) * pc;
-                    // (what the coefficients' single precision rounds off: see Coefs)
-                    for s in 0..6 {
-                        let q = if s % 2 == 0 { c + cs[s / 2] } else { c - cs[s / 2] };
-                        src += (c6[s] - c6[s] as f32 as f64) * phi[q];
-                    }
-                    put(1.0 / apr, c6, src);
                 }
             }
         });
-        let floor = if is_k { K_MIN } else { W_MIN };
-        let x = if is_k { &mut self.k } else { &mut self.w };
-        sweep_layers(&co, n, cs, &self.kind, FLUID, x, self.sweeps, &|v| v.max(floor));
-        self.co = co;
+        sweep_layers([&cok, &cow], n, cs, &self.kind, FLUID, [&mut self.k, &mut self.w], self.sweeps, &|e, v| v.max(if e == 0 { K_MIN } else { W_MIN }));
+        self.co = cok;
+        self.co_w = cow;
     }
 }
