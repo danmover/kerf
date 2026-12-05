@@ -837,6 +837,11 @@ function* solveJoined(
   const bPre = new Float64Array(3 * nn);
   let uPre: Float64Array | null = null;
   let boltIterations = 0;
+  // (only the bolts load the parts: the answer is the bolts tightened, solved on to the accuracy asked; what touches
+  // as they settled, with no rounds again, and how many rounds that took)
+  const onlyBolts = bolts.length > 0 && !mix && !moved && f.every((v) => v === 0);
+  let boltRounds = 1,
+    boltSettled = true;
   const stiffnessOf = new Map<TetBolt, NonNullable<BoltResult["stiffness"]>>();
   if (bolts.length) {
     let settledB = false;
@@ -845,7 +850,10 @@ function* solveJoined(
       shrinkBolts(pieces, bolts, bPre);
       for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : bPre[i];
       let r = solveFrom(uPre, touchOn ? Math.max(tol, TOUCH_ROUGH) : Math.max(tol, BOLT_TOL), `Tightening the bolts${round ? ` (round ${round + 1})` : ""}`, 0.1, 0.05);
-      if (touchOn && r.stats.residual <= UNRELIABLE_RESIDUAL) r = settleTouch(j, touch, held, b, r.u, r.stats, Math.max(tol, BOLT_TOL), solveFrom, tighten, magnitude(b));
+      if (touchOn && r.stats.residual <= UNRELIABLE_RESIDUAL) {
+        const t = settleTouch(j, touch, held, b, r.u, r.stats, Math.max(tol, onlyBolts ? BOLT_TOL : TOUCH_ROUGH), solveFrom, tighten, magnitude(b));
+        [r, boltRounds, boltSettled] = [t, t.rounds, t.settled];
+      }
       boltIterations += r.stats.iterations;
       if (!(r.stats.residual <= UNRELIABLE_RESIDUAL)) return none(`tightening the bolts did not converge (${r.stats.residual.toExponential(1)})`);
       uPre = r.u;
@@ -966,10 +974,10 @@ function* solveJoined(
     x0 = uPre.slice();
     for (let i = 0; i < x0.length; i++) if (held[i]) x0[i] = uSet[i];
   }
-  let { u, stats } = touchOn ? solveFrom(x0, Math.max(tol, TOUCH_ROUGH), "Solving where the parts touch (round 1)", 0.15, 0.75 / TOUCH_ROUNDS) : solveFrom(x0, tol, "Solving", 0.15, 0.75);
-  let touchRounds = 1;
-  let touchSettled = true;
-  if (touchOn && stats.residual <= UNRELIABLE_RESIDUAL) {
+  let { u, stats } = touchOn && !onlyBolts ? solveFrom(x0, Math.max(tol, TOUCH_ROUGH), "Solving where the parts touch (round 1)", 0.15, 0.75 / TOUCH_ROUNDS) : solveFrom(x0, tol, "Solving", 0.15, 0.75);
+  let touchRounds = onlyBolts ? boltRounds : 1;
+  let touchSettled = onlyBolts ? boltSettled : true;
+  if (touchOn && !onlyBolts && stats.residual <= UNRELIABLE_RESIDUAL) {
     const r = settleTouch(j, touch, held, b, u, stats, tol, solveFrom, progress, magnitude(b));
     ({ u, stats } = r);
     touchRounds = r.rounds;
@@ -1305,7 +1313,11 @@ function* solveJoined(
 const BOLT_ROUNDS = 12;
 /** a bolt carries the tension it is tightened to within this share */
 const BOLT_MATCH = 2e-3;
-/** the accuracy of the solves tightening them (their tensions are read off them) */
+/**
+ * the accuracy of the solves tightening them where only they load the parts (their tensions are read off them, and the
+ * answer is theirs solved on); with loads after, a contact round's (TOUCH_ROUGH), which reads a tension within a few
+ * hundred-thousandths of this one's (VDI 2230's M10 joint) in a dozen fewer steps
+ */
 const BOLT_TOL = 1e-5;
 
 /** The sum of the loads' sizes, node by node (3 numbers a node). */

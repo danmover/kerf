@@ -212,6 +212,14 @@ fn stuck_blocks_move_as_glued() {
 /// The upper block (5 mm tall) pressed with p and its top pushed across by `push` mm: the contact rounds till its
 /// states settle; the force across that holds the top, the press, and per node what it read.
 fn pushed(push: f64, mu: f64, p: f64) -> (f64, f64, Vec<f64>, Vec<u8>, Joined, usize) {
+    pushed_as(push, mu, p, None).0
+}
+
+/// As pushed, each round's hold keeping the preconditioner's corners' model while no more than `lag` of the contact
+/// nodes have changed (None: as hold() keeps it), each round's solve rough (to a thousandth) and the last one to the
+/// end; with the movements, and how many rounds' solves ran on a corners' model kept.
+#[allow(clippy::type_complexity)]
+fn pushed_as(push: f64, mu: f64, p: f64, lag: Option<f64>) -> ((f64, f64, Vec<f64>, Vec<u8>, Joined, usize), Vec<f64>, usize) {
     let (a, b) = blocks(5.0, 70000.0, 0.33, 200000.0, 0.29);
     let ts = [&a.t, &b.t];
     let o = a.t.nodes();
@@ -237,14 +245,32 @@ fn pushed(push: f64, mu: f64, p: f64) -> (f64, f64, Vec<f64>, Vec<u8>, Joined, u
     j.contacts(&ts, &[(0, 1, mu, true)], 1e-9);
     let mut u = x0.clone();
     let mut rounds = 0;
+    let mut kept = 0;
     loop {
         rounds += 1;
-        u = solve(&mut j, &ts, &held, &f, &u).0;
+        match lag {
+            None => u = solve(&mut j, &ts, &held, &f, &u).0,
+            Some(l) => {
+                j.hold_lagging(&ts, held.clone(), l);
+                j.start(&ts, &f, &u, 1e-3, 4000);
+                while j.step(&ts, 20) {}
+                u = j.state().unwrap().3;
+                kept += (j.drift() > 0.0) as usize;
+            }
+        }
         let r = j.contact_read(&ts, &u, &f);
         let (changed, moved) = j.contact_update(&r, 1e-10, 1e-6 * p, 70000.0);
         if (changed == 0 && moved < 1e-9) || rounds == 80 {
             break;
         }
+    }
+    if lag.is_some() {
+        j.hold_lagging(&ts, held.clone(), lag.unwrap());
+        j.start(&ts, &f, &u, 1e-12, 4000);
+        while j.step(&ts, 20) {}
+        let (it, res, ok, uu) = j.state().unwrap();
+        assert!(ok, "{it} iterations, residual {res}");
+        u = uu;
     }
     let r = j.contact_read(&ts, &u, &f);
     let mut ku = vec![0.0; 3 * n];
@@ -253,7 +279,7 @@ fn pushed(push: f64, mu: f64, p: f64) -> (f64, f64, Vec<f64>, Vec<u8>, Joined, u
     let across: f64 = top.iter().map(|&v| ku[3 * v] - fb[3 * v]).sum();
     let pressing: f64 = (0..j.contact.len()).map(|ci| r[8 * ci]).sum();
     let states = j.contact_states().to_vec();
-    (across, pressing, r, states, j, rounds)
+    ((across, pressing, r, states, j, rounds), u, kept)
 }
 
 /// Checks the nodes keep to the rules: stuck ones within their friction (a hundredth past it where they flicked to
@@ -306,6 +332,24 @@ fn nudged_block_holds_at_its_middle() {
     assert!(rounds < 30, "{rounds} rounds");
     assert!(across > 0.0 && across < mu * p * 100.0, "across {across}");
     assert!((pressing - p * 100.0).abs() < 1e-6 * p * 100.0, "pressing {pressing}");
+}
+
+#[test]
+fn contact_rounds_keep_the_corners_model() {
+    // the nudged block's rounds with the preconditioner's corners' model kept while few nodes change, and made afresh
+    // at every round: the same states, and movements to a ten-thousandth of the most (the sliding nodes' friction is
+    // read off each round's rough solve, which the preconditioner takes a slightly other way), with the model kept in
+    // most rounds
+    let (mu, p) = (0.2, 10.0);
+    let ((_, _, _, kept_states, _, kept_rounds), uk, kept) = pushed_as(3e-4, mu, p, Some(1.0));
+    let ((_, _, _, fresh_states, _, fresh_rounds), uf, fresh) = pushed_as(3e-4, mu, p, Some(0.0));
+    println!("nudged, rounds kept {kept} of {kept_rounds}, afresh {fresh} of {fresh_rounds}");
+    assert_eq!(fresh, 0);
+    assert!(kept + 2 >= kept_rounds && kept > 0, "{kept} of {kept_rounds}");
+    assert_eq!(kept_states, fresh_states);
+    let most = uf.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let off = uk.iter().zip(&uf).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+    assert!(off < 1e-4 * most, "{off} of {most}");
 }
 
 #[test]

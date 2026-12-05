@@ -1213,6 +1213,54 @@ impl Mids {
     }
 }
 
+/// Each part's stiffness on its corners alone (linear tetrahedra) over the unknowns no support holds, and those
+/// unknowns' places among its corners' (3 a corner): the corners' model's pieces, the same while the supports are.
+type Blocks = (Vec<Csr>, Vec<Vec<u32>>);
+
+fn corner_blocks(parts: &[&Tet10], first: &[usize], supports: &[bool]) -> Blocks {
+    let mut blocks = Vec::with_capacity(parts.len());
+    let mut own: Vec<Vec<u32>> = Vec::with_capacity(parts.len());
+    for (k, t) in parts.iter().enumerate() {
+        let c = t.corners;
+        let mut dk = vec![u32::MAX; 3 * c];
+        let mut back = Vec::new();
+        for l in 0..3 * c {
+            if !supports[3 * first[k] + l] {
+                dk[l] = back.len() as u32;
+                back.push(l as u32);
+            }
+        }
+        blocks.push(linear_stiffness(t, &dk, back.len()));
+        own.push(back);
+    }
+    (blocks, own)
+}
+
+/// 1 over the diagonal the smoothing scales by (0 where held): each part's (and the walls' joined to them), a tied
+/// unknown's added to each it follows by the square of its weight (the product's own diagonal less the cross terms
+/// between tied nodes, enough for the smoothing's scale); frame members' ends left out when the smoothing takes them
+/// whole (`members` false: Grip).
+fn smoothing_dinv(parts: &[&Tet10], first: &[usize], walls: Option<&Walls>, ties: &Ties, held: &[bool], members: bool) -> Vec<f64> {
+    let n2 = held.len();
+    let mut d = vec![0.0; n2];
+    for (k, t) in parts.iter().enumerate() {
+        d[3 * first[k]..3 * first[k + 1]].copy_from_slice(&t.diagonal());
+    }
+    if let Some(w) = walls {
+        for (a, b) in d.iter_mut().zip(w.diagonal(n2, members)) {
+            *a += b;
+        }
+    }
+    for i in 0..ties.len() {
+        let s = ties.dof[i] as usize;
+        let (to, w) = ties.row(i);
+        for (&j, &wj) in to.iter().zip(w) {
+            d[j as usize] += wj * wj * d[s];
+        }
+    }
+    (0..n2).map(|i| if held[i] || d[i] <= 0.0 { 0.0 } else { 1.0 / d[i] }).collect()
+}
+
 /// The preconditioner for parts tied together: as solve::Multigrid's, over all their unknowns.
 struct JoinedMg {
     dinv: Vec<f64>,
@@ -1236,30 +1284,9 @@ struct JoinedMg {
 
 impl JoinedMg {
     #[allow(clippy::too_many_arguments)]
-    fn new(parts: &[&Tet10], first: &[usize], cfirst: &[usize], op: &dyn Fn(&[f64], &mut [f64]), ties: &Ties, cties: Ties, supports: &[bool], held: &[bool], degree: usize, walls: Option<&Walls>, float: Option<(&[u32], usize)>) -> JoinedMg {
+    fn new(parts: &[&Tet10], first: &[usize], cfirst: &[usize], op: &dyn Fn(&[f64], &mut [f64]), ties: &Ties, cties: Ties, blocks: &Blocks, held: &[bool], degree: usize, walls: Option<&Walls>, float: Option<(&[u32], usize)>) -> JoinedMg {
         let n2 = held.len();
-        // the diagonal: each part's (and the walls' joined to them), a tied unknown's added to each it follows by the
-        // square of its weight (the product's own diagonal less the cross terms between tied nodes, enough for the
-        // smoothing's scale); frame members' ends left out when the smoothing takes them whole (Grip)
-        let dinv_of = |members: bool| {
-            let mut d = vec![0.0; n2];
-            for (k, t) in parts.iter().enumerate() {
-                d[3 * first[k]..3 * first[k + 1]].copy_from_slice(&t.diagonal());
-            }
-            if let Some(w) = walls {
-                for (a, b) in d.iter_mut().zip(w.diagonal(n2, members)) {
-                    *a += b;
-                }
-            }
-            for i in 0..ties.len() {
-                let s = ties.dof[i] as usize;
-                let (to, w) = ties.row(i);
-                for (&j, &wj) in to.iter().zip(w) {
-                    d[j as usize] += wj * wj * d[s];
-                }
-            }
-            (0..n2).map(|i| if held[i] || d[i] <= 0.0 { 0.0 } else { 1.0 / d[i] }).collect::<Vec<f64>>()
-        };
+        let dinv_of = |members: bool| smoothing_dinv(parts, first, walls, ties, held, members);
         let dinv = dinv_of(true);
         let tp = top(op, &dinv, Some(held), 12);
         // far above the parts' own (2 or 3): frame members' ends gripping them, taken whole where few enough
@@ -1283,29 +1310,16 @@ impl JoinedMg {
         }
         let mut dof1 = vec![u32::MAX; 3 * nc];
         let mut free1 = Vec::new();
-        // per part: its corner unknowns' numbers in its own model (MAX: held by a support), and back
-        let mut blocks = Vec::with_capacity(parts.len());
-        let mut own: Vec<Vec<u32>> = Vec::with_capacity(parts.len());
         for (k, t) in parts.iter().enumerate() {
-            let c = t.corners;
-            let mut dk = vec![u32::MAX; 3 * c];
-            let mut back = Vec::new();
-            for l in 0..3 * c {
-                let q = 3 * first[k] + l;
-                if !supports[q] {
-                    dk[l] = back.len() as u32;
-                    back.push(l as u32);
-                }
+            for l in 0..3 * t.corners {
                 let jc = 3 * cfirst[k] + l;
-                if !held[q] && ctied[jc] == u32::MAX {
+                if !held[3 * first[k] + l] && ctied[jc] == u32::MAX {
                     dof1[jc] = free1.len() as u32;
                     free1.push(jc as u32);
                 }
             }
-            blocks.push(linear_stiffness(t, &dk, back.len()));
-            own.push(back);
         }
-        let a1 = fold(&blocks, &own, cfirst, &dof1, &free1, &cties, &ctied);
+        let a1 = fold(&blocks.0, &blocks.1, cfirst, &dof1, &free1, &cties, &ctied);
         // walls lying on the parts: their stiffness where they lie, on the corners' model too
         let a1 = match walls.filter(|w| !w.rows.is_empty()) {
             Some(w) => plus(&a1, skin(w, parts, first, cfirst, &dof1, &cties, &ctied)),
@@ -1914,6 +1928,22 @@ const TURN: f64 = 0.987_688_340_595_137_7;
 /// a sliding node's friction turning back by more than this (radians, about 3°) after turning the other way the round
 /// before, twice running, swings (contact_update)
 const SWING: f64 = 0.05;
+/// A hold in a round of settling the contacts keeps the preconditioner's corners' model while no more than this share
+/// of the contact nodes are held otherwise than it was made for (drift), its smoothing's diagonal and span made anew:
+/// the solve is preconditioned as well as before but for the nodes changed, which the smoothing takes, and the
+/// corners' model (most of a hold's time: the VDI 2230 joint's 161,000 elements, 0.9 s against 0.2) is not made again
+/// for a few nodes. Any corners' model keeps the preconditioner symmetric and positive (its coarse correction is
+/// Pᵀ·A₁⁻¹·P for a positive A₁, between smoothings that converge). That joint's rounds, kept so to a quarter changed:
+/// two or three steps more a round, the model made a third as often.
+const LAG: f64 = 0.25;
+/// A solve to a tolerance below TIGHT (more than a contact round's rough one), many steps each a little longer for a
+/// corners' model made for other contacts, is made with one made afresh where more than LAG_TIGHT of the contact
+/// nodes have changed since it was made (kept so to 15%, the joint's last solves took 12 and 15 steps, not 8 and 9).
+const TIGHT: f64 = 1e-4;
+const LAG_TIGHT: f64 = 0.1;
+/// the cosine past which a sliding node's way, held across, has turned from the way the corners' model holds it
+/// across (about 10°: drift)
+const WAY_TURN: f64 = 0.985;
 
 /// A node of a part where it touches another it may press on, slide on and lift off (contact), rather than glued to
 /// it. Pressed, its gap stays closed (exactly: the node's movement along its normal tied to the other's, no springs);
@@ -1960,6 +1990,13 @@ pub struct Joined {
     held: Vec<bool>,
     ties: Ties,
     mg: Option<JoinedMg>,
+    /// the contact states the preconditioner's corners' model was made for, and the ways its sliding nodes were held
+    /// across (way()), and the corners' blocks with the supports they were made for
+    built: Vec<u8>,
+    built_ways: Vec<V>,
+    blocks: Option<(Vec<bool>, Blocks)>,
+    /// the contact nodes' states changed since the last hold (no solve till it holds again)
+    stale: bool,
     run: Option<Pcg>,
     full: RefCell<Vec<f64>>,
     /// thin walls and frame members joined to the parts (tet::walls)
@@ -2018,6 +2055,10 @@ impl Joined {
             held,
             ties: Ties::default(),
             mg: None,
+            built: Vec::new(),
+            built_ways: Vec::new(),
+            blocks: None,
+            stale: false,
             run: None,
             full: RefCell::new(Vec::new()),
             walls: None,
@@ -2257,6 +2298,40 @@ impl Joined {
     /// Holds the unknowns marked (3 a node over all the parts' nodes): the ties of each node's held directions let go
     /// (its support holds it), the rest made, and the preconditioner readied.
     pub fn hold(&mut self, parts: &[&Tet10], supports: Vec<bool>) {
+        self.hold_lagging(parts, supports, LAG);
+    }
+
+    /// The share of the contact nodes held otherwise than the preconditioner's corners' model was made for: in
+    /// another state, or sliding held to their friction's way where they were not or the other way round, or held
+    /// across a way turned by more than WAY_TURN (a low friction's sliding nodes turn their ways round after round).
+    pub(crate) fn drift(&self) -> f64 {
+        if self.built.len() != self.cstate.len() || self.built_ways.len() != self.cstate.len() || self.cstate.is_empty() {
+            return 0.0;
+        }
+        let moved = (0..self.cstate.len())
+            .filter(|&ci| {
+                let (a, b) = (self.built_ways[ci], self.way(ci));
+                let (la, lb) = (dot(a, a), dot(b, b));
+                self.built[ci] != self.cstate[ci] || (la > 0.0) != (lb > 0.0) || (la > 0.0 && dot(a, b).abs() < WAY_TURN)
+            })
+            .count();
+        moved as f64 / self.cstate.len() as f64
+    }
+
+    /// The way across which a sliding contact node held to its friction's way is held (unit; conditions()), else none
+    /// (0).
+    fn way(&self, ci: usize) -> V {
+        if self.cstate[ci] != SLIP || !self.clock[ci] {
+            return [0.0; 3];
+        }
+        let e = cross(self.contact[ci].n, [self.cfric[3 * ci], self.cfric[3 * ci + 1], self.cfric[3 * ci + 2]]);
+        let le = dot(e, e).sqrt();
+        if le > 0.0 { e.map(|x| x / le) } else { [0.0; 3] }
+    }
+
+    /// hold(), its corners' model kept while no more than `lag` of the contact nodes are in another state than it was
+    /// made for.
+    pub(crate) fn hold_lagging(&mut self, parts: &[&Tet10], supports: Vec<bool>, lag: f64) {
         assert_eq!(supports.len(), 3 * self.nodes());
         let n = supports.len();
         // which part each node is in, for the corners' numbering
@@ -2364,10 +2439,34 @@ impl Joined {
             }
         }
         self.ties = Ties::resolved(rows, n);
-        let cties = Ties::resolved(crows, 3 * self.cfirst[parts.len()]);
         let mut held = supports.clone();
         for &d in &self.ties.dof {
             held[d as usize] = true;
+        }
+        // a contact round's: few contact nodes in another state than when the corners' model was made, so it is kept
+        // (see LAG), and the smoothing's diagonal and span made anew
+        let keep = self.walls.is_none()
+            && !self.cstate.is_empty()
+            && self.built.len() == self.cstate.len()
+            && self.supports == supports
+            && self.mg.as_ref().is_some_and(|m| m.grip.is_none())
+            && self.drift() <= lag;
+        if keep {
+            let mg = self.mg.as_mut().unwrap();
+            mg.dinv = smoothing_dinv(parts, &self.first, None, &self.ties, &held, true);
+            // (the smoothing's span anew too: a few nodes changed can raise its top a few hundredths, past what
+            // Chebyshev's smoothing bears; never lowered, which costs nothing much)
+            let op = Op { parts, first: &self.first, ties: &self.ties, full: &self.full, walls: None, shift: false };
+            let t = top(&|x: &[f64], y: &mut [f64]| op.apply(x, y), &mg.dinv, Some(&held), 12);
+            mg.top = mg.top.max(t);
+            self.held = held;
+            self.run = None;
+            self.stale = false;
+            return;
+        }
+        let cties = Ties::resolved(crows, 3 * self.cfirst[parts.len()]);
+        if !self.blocks.as_ref().is_some_and(|(s, _)| *s == supports) {
+            self.blocks = Some((supports.clone(), corner_blocks(parts, &self.first, &supports)));
         }
         let op = Op { parts, first: &self.first, ties: &self.ties, full: &self.full, walls: self.walls.as_ref(), shift: false };
         let f = |x: &[f64], y: &mut [f64]| op.apply(x, y);
@@ -2412,7 +2511,10 @@ impl Joined {
             (of, groups as usize)
         });
         let fl = float.as_ref().map(|(of, g)| (of.as_slice(), *g));
-        self.mg = Some(JoinedMg::new(parts, &self.first, &self.cfirst, &f, &self.ties, cties, &supports, &held, 2, self.walls.as_ref(), fl));
+        self.mg = Some(JoinedMg::new(parts, &self.first, &self.cfirst, &f, &self.ties, cties, &self.blocks.as_ref().unwrap().1, &held, 2, self.walls.as_ref(), fl));
+        self.built = self.cstate.clone();
+        self.built_ways = (0..self.cstate.len()).map(|ci| self.way(ci)).collect();
+        self.stale = false;
         self.supports = supports;
         self.held = held;
         self.run = None;
@@ -2471,6 +2573,12 @@ impl Joined {
     /// Starts the solve of K·u = b on the free unknowns from x0 (the held ones' set values and a first guess at the
     /// rest), b's loads on tied nodes handed on.
     pub fn start(&mut self, parts: &[&Tet10], b: &[f64], x0: &[f64], tol: f64, max: usize) {
+        assert!(!self.stale, "hold() before start(), the contacts changed");
+        // a solve to more than a rough answer takes many steps, each a little more for a corners' model made for
+        // contacts since changed: made afresh first, where more have than LAG_TIGHT
+        if tol < TIGHT && self.drift() > LAG_TIGHT {
+            self.hold_lagging(parts, self.supports.clone(), 0.0);
+        }
         let mut b = self.fold(b);
         if !self.ties.c.is_empty() {
             // the pressed contacts' gaps closed: that movement's forces off the loads
@@ -2714,7 +2822,8 @@ impl Joined {
             self.cfric[3 * ci..3 * ci + 3].copy_from_slice(&fr);
         }
         if changed > 0 {
-            self.mg = None;
+            // (hold() again before solving; it may keep the corners' model, see LAG)
+            self.stale = true;
             self.run = None;
         }
         (changed, if most > 0.0 { moved / most } else { 0.0 })
@@ -2957,7 +3066,7 @@ impl Joined {
 
     /// The preconditioner's levels (unknowns on each).
     pub fn levels(&self) -> Vec<usize> {
-        self.mg.as_ref().map_or(Vec::new(), |m| {
+        self.mg.as_ref().filter(|_| !self.stale).map_or(Vec::new(), |m| {
             let mut l = vec![self.held.len()];
             l.extend(m.amg.sizes());
             l
