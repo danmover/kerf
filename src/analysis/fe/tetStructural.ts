@@ -13,7 +13,7 @@ import { allowableStress } from "../materials";
 import { describeRegion, UNRELIABLE_RESIDUAL, type BoltResult, type RegionSpec, type TouchingSpec, type TouchResult, type TouchSpec } from "../spec";
 import { tetBoltLayout, type TetBolt } from "./bolts";
 import type { ContactNodes, FeCore, JoinedTets, TetModel } from "./core";
-import { FeaError, LARGE_TURN, shareTorque, turnOf, type Band, type Located, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
+import { FeaError, LARGE_TURN, shareTorque, turnOf, type Band, type BucklingResult, type Located, type ModalResult, type ModeResult, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
 import type { ResultVolume } from "./volume";
 import type { V3 } from "./voxel";
 
@@ -44,7 +44,8 @@ export function tetCannot(inp: StructuralInput): string | null {
   if (inp.printed || inp.parts.some((p) => p.print)) return "a printed part";
   if (inp.parts.some((p) => p.beam || p.shell)) return "a frame member or wall";
   if (inp.thermal || inp.uniformTemp !== undefined) return "temperatures";
-  if (inp.modes || inp.buckling || inp.shake || inp.random) return "natural frequencies or buckling";
+  if (inp.shake || inp.random) return "shaking";
+  if ((inp.modes || inp.buckling) && inp.parts.length > 1) return "natural frequencies or buckling of an assembly";
   if (inp.drop) return "a drop";
   if (inp.fatigue) return "fatigue";
   if (inp.topology) return "topology optimisation";
@@ -105,17 +106,28 @@ export function runTet(inp: StructuralInput, core: FeCore, progress: Progress): 
   const h = inp.h !== undefined ? inp.h * LATTICE_PER_SIZE : Math.cbrt((12 * vol) / Math.min(inp.target * TETS_PER_TARGET, MAX_TETS));
   if ((12 * vol) / h ** 3 > MAX_TETS) return null;
   progress("Meshing the part in tetrahedra", 0.02);
-  // the smooth surface's normals at the triangles' corners, where the part brings them (the kernel's, from its faces)
-  const m = core.tet(Float64Array.from(P), Uint32Array.from(I), null, FACE_ANGLE, h, mat.E, mat.nu, part.normals ? Float64Array.from(part.normals) : null);
-  if (!m) return null;
-  try {
-    return solveOn(m, inp, t0, h, lo, hi, diag, progress);
-  } finally {
-    m.drop();
+  // natural frequencies and buckling on a coarser mesh of their own (eigenSpacing); a study of the frequencies alone
+  // (nothing loads it) needs no other, so it is meshed at that spacing (or, where that fails, at the study's)
+  const hE = inp.modes || inp.buckling ? eigenSpacing(h, vol, meshArea(P, I)) : h;
+  const alone = !!inp.modes && !inp.buckling && !inp.prestress && !inp.loads.length && !(inp.accel && Math.hypot(...inp.accel) > 0) && !inp.supports.some((s) => s.move);
+  for (const hm of alone && hE > h ? [hE, h] : [h]) {
+    // the smooth surface's normals at the triangles' corners, where the part brings them (the kernel's, from its faces)
+    const m = core.tet(Float64Array.from(P), Uint32Array.from(I), null, FACE_ANGLE, hm, mat.E, mat.nu, part.normals ? Float64Array.from(part.normals) : null);
+    if (!m) continue;
+    const also: TetModel[] = [];
+    try {
+      const r = solveOn(m, inp, t0, hm, lo, hi, diag, progress, hm === h ? hE : hm, also);
+      if (r) return r;
+    } finally {
+      m.drop();
+      also.forEach((a) => a.drop());
+    }
   }
+  return null;
 }
 
-function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3, hi: V3, diag: number, progress: Progress): StructuralResult | null {
+/** The study on the part's mesh m; hE: the eigen searches' lattice spacing; `also`: models made on the way, for the caller to give back. */
+function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3, hi: V3, diag: number, progress: Progress, hE: number, also: TetModel[]): StructuralResult | null {
   const info = m.info;
   const part = inp.parts[0];
   const mat = inp.materials[part.material];
@@ -261,15 +273,42 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   progress("Setting up the solve", 0.1);
   m.hold(held);
   const tSetup = now();
+  // ---------- natural frequencies, as the part is (under the loads: after the solve) ----------
+  const eigen = !!(inp.modes || inp.buckling);
+  if (eigen && !m.canEigen) return null;
+  const eigWarnings: string[] = [];
+  // their own mesh, coarser, held and loaded as the study is (eigenMesh), or where it cannot be, the study's
+  const em = eigen && hE > h * 1.05 ? eigenMesh(m, region, lo, hi, hE, mat, subSupports, subLoads, body, diag) : null;
+  if (em) also.push(em.m);
+  const ME = em?.m ?? m;
+  const XE = em?.X ?? X;
+  const posE = (n: number): V3 => [XE[3 * n], XE[3 * n + 1], XE[3 * n + 2]];
+  /** the elements' densities, t/mm³ (a g/cm³ is 1e-9 t/mm³), and the part's surface's vertices, for the shapes there */
+  const rho = eigen ? new Float64Array(ME.info.elements).fill(mat.density * 1e-9) : null;
+  const surfacePts = eigen ? Float64Array.from(part.mesh.positions) : null;
+  const massOf = inp.modes ? ME.massAlong(rho!) : null;
+  let modal: ModalResult | undefined;
+  let unloaded: TetModes | null = null;
+  /** the shapes shown on the part: the modes', or the buckled shapes where the study buckles (as the voxels show them) */
+  let shown: Float32Array[] = [];
+  if (inp.modes) {
+    unloaded = tetModes(ME, rho!, massOf!, inp.modes, posE, surfacePts!, progress, 0.12, inp.prestress ? 0.2 : 0.28, eigWarnings);
+    modal = unloaded.modal;
+    shown = unloaded.surface;
+  }
   const b = new Float64Array(3 * nn);
   for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : f[i];
   const tol = inp.tol ?? 1e-6;
+  // (with an eigen search, the solve has less of the bar)
+  const [s0, s1] = eigen ? [0.42, 0.3] : [0.15, 0.75];
   const { u, stats } = m.solve(b, moved ? uSet : null, {
     tol,
     maxIter: 1000,
-    onIter: (it, rel) => progress("Solving", 0.15 + 0.75 * Math.min(1, Math.log(rel) / Math.log(tol)), { iter: it, residual: rel }),
+    onIter: (it, rel) => progress("Solving", s0 + s1 * Math.min(1, Math.log(rel) / Math.log(tol)), { iter: it, residual: rel }),
   });
   const tSolve = now();
+  /** nothing loads the part (a study of its natural frequencies alone): its stresses are nothing, and have no band */
+  const still = !moved && !b.some((v) => v !== 0);
   if (!(stats.residual <= UNRELIABLE_RESIDUAL)) return null;
   // a part that turns more than a degree may want large deflection: the voxel solve checks and solves it so
   if (inp.large !== false && m.turn(u) > TURN_LOOK) return null;
@@ -292,7 +331,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const appliedMag = Math.hypot(...applied) || 1;
   const equilibrium = Math.hypot(applied[0] + reaction[0], applied[1] + reaction[1], applied[2] + reaction[2]) / appliedMag;
   // ---------- stresses, and onto the part's surface, the probes and the inside ----------
-  progress("Stresses", 0.92);
+  progress("Stresses", eigen ? 0.74 : 0.92);
   const allow = allowableStress(mat, inp.cycles);
   const hooke: Hooke = { E: mat.E, nu: mat.nu, G: mat.E / (2 * (1 + mat.nu)) };
   // the core's sampling at all of them in one pass: the part's surface's vertices, the probes, then a grid through it
@@ -334,6 +373,36 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     const o = 10 * (nv + k);
     return samples[o] ? { stress: Array.from(samples.subarray(o + 4, o + 10)), disp: [samples[o + 1], samples[o + 2], samples[o + 3]] as V3 } : null;
   });
+  // ---------- buckling, and the natural frequencies under the loads ----------
+  let buckling: BucklingResult | undefined;
+  /** the movements of the loads on the eigen searches' mesh: the study's, or its own solve's */
+  let uE: Float64Array | null = em ? null : u;
+  const loadedE = () => {
+    if (uE || !em) return uE!;
+    const bE = em.f.map((v, i) => (em.held[i] ? 0 : v));
+    const r = em.m.solve(bE, em.x0.some((v) => v !== 0) ? em.x0 : null, { tol: Math.min(tol, 1e-8), maxIter: 1000 });
+    uE = r.u;
+    return uE;
+  };
+  if (inp.buckling && !still) {
+    // factors past a hundred times the load that first yields the part are not looked for (it yields long before)
+    const most = Math.max(10, BUCKLE_PAST_YIELD * (vm[iS] > 0 ? allow.value / vm[iS] : 1e6));
+    const bk = tetBuckling(ME, loadedE(), inp.buckling.modes, most, posE, surfacePts!, progress, 0.76, inp.prestress ? 0.12 : 0.17, eigWarnings);
+    buckling = bk.buckling;
+    if (bk.surface.length) shown = bk.surface;
+  } else if (inp.buckling) {
+    buckling = { factors: [], peaks: [], reversed: null, iterations: 0, converged: true, ms: 0 };
+    eigWarnings.push("Nothing buckles: the part has no loads.");
+  }
+  if (inp.prestress && unloaded && !still) {
+    const loaded = tetModes(ME, rho!, massOf!, inp.modes!, posE, surfacePts!, progress, 0.88, 0.05, eigWarnings, { u: loadedE(), start: unloaded.shapes, was: unloaded.modal });
+    modal = loaded.modal;
+    shown = loaded.surface;
+  }
+  if (em) {
+    if (modal) modal.elements = em.m.info.elements;
+    if (buckling) buckling.elements = em.m.info.elements;
+  }
   // ---------- the bands: the deciding peak and the probes looked at again with finer elements round them ----------
   progress("Checking the peak's accuracy", 0.95);
   const tBands = now();
@@ -342,9 +411,9 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const look: Look = { m, u, h, diag, bcAt, part, P, E: mat.E, nu: mat.nu, allow: allow.value, hooke, tol, supports: subSupports, loads: subLoads, body };
   // the peak that decides: the lowest safety factor, or where that sits at a support or load, the lowest a short way off
   const spot = nearBC[iF] ? iFA : iF;
-  const peak = spot >= 0 && inp.band !== false ? settle(look, pos(spot), [vm[spot]], false) : null;
+  const peak = spot >= 0 && inp.band !== false && !still ? settle(look, pos(spot), [vm[spot]], false) : null;
   probes?.forEach((pr, k) => {
-    if (!pr || inp.band === false) return;
+    if (!pr || inp.band === false || still) return;
     const s = settle(look, probeAt[k], pr.stress, true);
     if (s) probes[k] = { stress: s.last, disp: pr.disp, band: s.band };
   });
@@ -359,14 +428,15 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   if (peak && !peak.band.singular) ranges.stress[1] = Math.max(ranges.stress[1], peak.last[0]);
   // the movements' band: the share by which the solve's strain energy is off (Zienkiewicz and Zhu's estimate over the
   // whole mesh), which is about the share by which its movements are
-  const energy = inp.band !== false ? m.energyError(u) : null;
+  const energy = inp.band !== false && !still ? m.energyError(u) : null;
   const dispBand: Band | undefined = energy && energy.energy > 0 ? { rel: Math.max(DISP_FLOOR, DISP_SAFETY * (energy.error / energy.energy)), rounds: [dMax] } : undefined;
   const msBands = now() - tBands;
   // the fields inside, for a section through the result: each sample from the element it is in, or from the nearest
   // within a couple of elements, which carries them a little way past the surface so the cut face blends cleanly up to it
   const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...insideFields(samples, 10 * (nv + probeAt.length), nGrid, allow.value, hooke) };
-  const warnings: string[] = [];
+  const warnings: string[] = [...eigWarnings];
   if (stats.residual > tol * 10) warnings.push(`The solve stopped at a residual of ${stats.residual.toExponential(1)}, short of the ${tol.toExponential(0)} asked for: the answers are rough.`);
+  if (shown.length) parts[0].modes = shown;
   if (info.missedCorners > 0) warnings.push(`${info.missedCorners} of the part's corners could not be kept sharp in the mesh without flattening an element; stresses right at them are rough.`);
   const freeDofs = countFree(held);
   const tEnd = now();
@@ -418,7 +488,234 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
       const a = allowableStress(mm, inp.cycles);
       return { name: mm.name, E: mm.E, yield: mm.yield, allowable: a.value, basis: a.basis, layerFactor: mm.layerFactor, assumed: !!mm.assumed };
     }),
+    ...(modal ? { modal } : {}),
+    ...(buckling ? { buckling } : {}),
   };
+}
+
+// ---------- natural frequencies and buckling (step 5.7) ----------
+// Both are eigen searches in the core (eigen.rs: a block conjugate-gradient search preconditioned by the static
+// solve's multigrid): the frequencies K·φ = ω²·M·φ with the consistent mass of the quadratic elements (and under the
+// loads, K + K_G of their stresses), the buckling loads K_G·φ = θ·K·φ for its most negative θ, a load factor −1/θ.
+
+/**
+ * The eigen searches' lattice is this much coarser than the study's (a quarter of the elements): quadratic elements'
+ * frequencies and buckling loads converge as the fourth power of their size, far faster than stresses (the NAFEMS FV32
+ * membrane's within 0.05% at either), so the study's own mesh would cost four times as much for nothing seen.
+ */
+const EIG_COARSER = Math.cbrt(4);
+
+/**
+ * The eigen searches' lattice spacing for a study meshed at h: EIG_COARSER times it, but no more than half the part's
+ * thickness (twice its volume over its area: a plate's thickness, half a square bar's side), so a thin wall keeps the
+ * two quadratic elements across it that its bending needs (and never finer than the study's own).
+ */
+function eigenSpacing(h: number, vol: number, area: number): number {
+  const thick = area > 0 ? (2 * vol) / area : Infinity;
+  return Math.max(h, Math.min(h * EIG_COARSER, thick / 2));
+}
+
+/** A closed surface's area. */
+function meshArea(P: ArrayLike<number>, I: ArrayLike<number>): number {
+  let a = 0;
+  for (let t = 0; t < I.length; t += 3) {
+    const [i, j, k] = [3 * I[t], 3 * I[t + 1], 3 * I[t + 2]];
+    const u = [P[j] - P[i], P[j + 1] - P[i + 1], P[j + 2] - P[i + 2]];
+    const v = [P[k] - P[i], P[k + 1] - P[i + 1], P[k + 2] - P[i + 2]];
+    a += 0.5 * Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]);
+  }
+  return a;
+}
+
+/** The eigen searches' own mesh, held and loaded as the study is: its nodes, the unknowns held and their values, and the loads. */
+interface EigenMesh {
+  m: TetModel;
+  X: Float64Array;
+  held: Uint8Array;
+  x0: Float64Array;
+  f: Float64Array;
+}
+
+/**
+ * The part meshed again whole at the spacing hE for the eigen searches (TetModel.sub of a box round all of it), its
+ * supports and loads put on it as a look puts them, and held; null where that mesh comes out wrong (open, or off the
+ * part's volume) or a support or load reaches none of it: the study's own mesh does then.
+ */
+function eigenMesh(m: TetModel, region: RegionCtx, lo: V3, hi: V3, hE: number, mat: { E: number; nu: number }, supports: SubSupport[], loads: SubLoad[], body: V3 | null, diag: number): EigenMesh | null {
+  const pad = hE + 0.01 * diag;
+  const em = m.sub([lo[0] - pad, lo[1] - pad, lo[2] - pad], [hi[0] + pad, hi[1] + pad, hi[2] + pad], hE, mat.E, mat.nu);
+  if (!em) return null;
+  let kept = false;
+  try {
+    const info = em.info;
+    if (info.openEdges > 0 || Math.abs(info.volume - m.info.volume) > 0.02 * m.info.volume) return null;
+    const X = em.nodes();
+    const F = em.faces();
+    const nn = info.nodes;
+    const nf = info.faces;
+    const { fArea, fNorm, fMid } = faceGeometry(X, F, nf);
+    const ctx: RegionCtx = { part: region.part, P: region.P, h: hE, pad: 0.25 * hE + 1e-6 * diag, X, F, nf, fArea, fNorm, fMid };
+    const held = new Uint8Array(3 * nn);
+    const x0 = new Float64Array(3 * nn);
+    const { f, reached } = boundaryOn(ctx, em, supports, loads, body, held, x0);
+    if (!reached) return null;
+    em.hold(held);
+    kept = true;
+    return { m: em, X, held, x0, f };
+  } finally {
+    if (!kept) em.drop();
+  }
+}
+
+/** the eigen searches' residual: a tenth of a percent of a shape's (its value θ is about as close as its square) */
+const EIG_TOL = 1e-3;
+const EIG_STEPS = 200;
+/**
+ * buckling factors up to this many times the load at which the part first yields are looked for: past that it yields
+ * long before it could buckle (and a search that finds none below it ends after a dozen steps)
+ */
+const BUCKLE_PAST_YIELD = 100;
+
+const fmt = (n: number, d = 2) => String(Math.round(n * 10 ** d) / 10 ** d);
+
+/** Shapes at the surface's vertices (xyz), each scaled so its largest movement is 1 (nothing where one is not found). */
+function unitShapes(at: Float64Array[]): Float32Array[] {
+  return at.map((v) => {
+    let mx = 0;
+    for (let i = 0; i < v.length; i += 3) {
+      const a = Math.hypot(v[i], v[i + 1], v[i + 2]);
+      if (a > mx) mx = a;
+    }
+    const sc = mx > 0 ? 1 / mx : 0;
+    const out = new Float32Array(v.length);
+    for (let i = 0; i < v.length; i++) out[i] = Number.isFinite(v[i]) ? v[i] * sc : 0;
+    return out;
+  });
+}
+
+/** The node that moves most in a shape (3 a node), and how far. */
+function peakOf(v: Float64Array): { n: number; value: number } {
+  let n = 0,
+    value = 0;
+  for (let i = 0; i < v.length; i += 3) {
+    const a = Math.hypot(v[i], v[i + 1], v[i + 2]);
+    if (a > value) {
+      value = a;
+      n = i / 3;
+    }
+  }
+  return { n, value };
+}
+
+function dotN(a: Float64Array, b: Float64Array): number {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+  return s;
+}
+
+/** A frequency search's answer: the result, the shapes (mass-normal, 3 a node), and the shapes on the part's surface. */
+interface TetModes {
+  modal: ModalResult;
+  shapes: Float64Array[];
+  surface: Float32Array[];
+}
+
+/**
+ * The k lowest natural frequencies of the part as held: unloaded, or under the loads whose solve left the movements
+ * under.u (from the unloaded shapes, each loaded mode with the unloaded one it grew from, the likest by mass), each
+ * mode's participation along x, y and z (φᵀ·M·r) and share of the moving mass, its peak, and its shape on the surface.
+ */
+function tetModes(
+  m: TetModel,
+  rho: Float64Array,
+  mass: { mr: Float64Array[]; along: V3 },
+  wanted: number,
+  pos: (n: number) => V3,
+  surface: Float64Array,
+  progress: Progress,
+  at: number,
+  span: number,
+  warnings: string[],
+  under?: { u: Float64Array; start: Float64Array[]; was: ModalResult },
+): TetModes {
+  const what = under ? "Finding natural frequencies under the loads" : "Finding natural frequencies";
+  progress(what, at);
+  const t0 = now();
+  const k = Math.max(1, Math.min(12, Math.round(wanted)));
+  const sol = m.modes(rho, k, {
+    under: under?.u,
+    start: under?.start,
+    tol: EIG_TOL,
+    maxIter: EIG_STEPS,
+    at: surface,
+    onIter: (it, res) => progress(what, at + span * Math.min(1, Math.max(0, Math.log(res) / Math.log(EIG_TOL))), { iter: it, residual: res }),
+  });
+  const modes: ModeResult[] = sol.theta.map((th, j) => {
+    const phi = sol.shapes[j];
+    const gamma = [0, 1, 2].map((d) => dotN(phi, mass.mr[d])) as V3;
+    const pk = peakOf(phi);
+    return {
+      freq: Math.sqrt(Math.max(th, 0)) / (2 * Math.PI),
+      share: gamma.map((g, d) => (mass.along[d] > 0 ? (g * g) / mass.along[d] : 0)) as V3,
+      gamma,
+      peak: { value: pk.value, at: pos(pk.n) },
+    };
+  });
+  if (!sol.converged) warnings.push(`The frequency solver stopped at a residual of ${sol.residual.toExponential(1)}; frequencies may be off by a few percent.`);
+  // (the moving mass in grams, as the voxels give it)
+  const modal: ModalResult = { modes, mass: ((mass.along[0] + mass.along[1] + mass.along[2]) * 1e6) / 3, iterations: sol.iterations, residual: sol.residual, converged: sol.converged, ms: now() - t0 };
+  if (under) {
+    // each loaded mode with the unloaded one it grew from: the likest by mass, |φᵀ·M·ψ| (both mass-normal)
+    modal.unloaded = sol.shapes.map((phi) => {
+      const mp = m.massApply(rho, phi);
+      let best = 0,
+        bestDot = -1;
+      under.start.forEach((psi, j) => {
+        const d = Math.abs(dotN(mp, psi));
+        if (d > bestDot) {
+          bestDot = d;
+          best = j;
+        }
+      });
+      return under.was.modes[best]?.freq ?? 0;
+    });
+    modal.ms += under.was.ms;
+    modal.buckles = sol.theta.some((th) => th < 0);
+    if (modal.buckles) warnings.push("Under these loads a mode has no stiffness left: the loads would buckle the parts. Check buckling (buckling: in an analysis of its own) and lighten the loads or stiffen the parts.");
+  }
+  return { modal, shapes: sol.shapes, surface: unitShapes(sol.at ?? []) };
+}
+
+/**
+ * The lowest buckling load factors of the loads whose solve left the movements u, up to `most` (none past it is looked
+ * for), each one's peak and shape on the part's surface; where none buckles, the lowest with the loads reversed.
+ */
+function tetBuckling(m: TetModel, u: Float64Array, wanted: number, most: number, pos: (n: number) => V3, surface: Float64Array, progress: Progress, at: number, span: number, warnings: string[]): { buckling: BucklingResult; surface: Float32Array[] } {
+  const what = "Finding buckling loads";
+  progress(what, at);
+  const t0 = now();
+  const k = Math.max(1, Math.min(6, Math.round(wanted)));
+  const report = (from: number, to: number) => (it: number, res: number) => progress(what, at + span * (from + (to - from) * Math.min(1, Math.max(0, Math.log(res) / Math.log(EIG_TOL)))), { iter: it, residual: res });
+  const sol = m.buckling(u, k, most, { tol: EIG_TOL, maxIter: EIG_STEPS, at: surface, onIter: report(0, 0.8) });
+  // θ = −1/factor, lowest first: the factors from the lowest up
+  const keep = sol.theta.map((th, j) => ({ th, j })).filter((q) => q.th < -1 / most);
+  const factors = keep.map((q) => -1 / q.th);
+  let reversed: number | null = null;
+  let iterations = sol.iterations;
+  if (!factors.length) {
+    const rev = m.buckling(u, 1, most, { reversed: true, tol: EIG_TOL, maxIter: EIG_STEPS, onIter: report(0.8, 1) });
+    iterations += rev.iterations;
+    if (rev.theta[0] < -1 / most) reversed = -1 / rev.theta[0];
+  }
+  const buckling: BucklingResult = { factors, peaks: keep.map((q) => pos(peakOf(sol.shapes[q.j]).n)), reversed, iterations, converged: sol.converged, ms: now() - t0 };
+  if (!sol.converged) warnings.push(`The buckling solver stopped after ${sol.iterations} rounds before the factors settled; treat them as rough.`);
+  if (!factors.length)
+    warnings.push(
+      reversed !== null
+        ? `Nothing buckles under these loads (up to ${fmt(most, 0)}× them); with the loads reversed it would buckle at ${fmt(reversed, 2)}× them.`
+        : `Nothing buckles under these loads, up to ${fmt(most, 0)}× them (${BUCKLE_PAST_YIELD}× the load that first yields the part), nor with them reversed: they stretch the parts rather than press them.`,
+    );
+  return { buckling, surface: unitShapes(keep.map((q) => sol.at![q.j])) };
 }
 
 // ---------- several parts, glued where they touch ----------
@@ -2626,28 +2923,7 @@ function lookAt(L: Look, parent: TetModel, pu: Float64Array, c: V3, R: number, h
       }
     }
     for (let i = 0; i < x0.length; i++) if (!Number.isFinite(x0[i])) x0[i] = 0;
-    const bc: number[] = [];
-    for (const s of L.supports) {
-      const sel = selectRegion(ctx, s.region);
-      for (const n of sel.held.keys()) {
-        bc.push(n);
-        for (const k of s.comps) {
-          held[3 * n + k] = 1;
-          x0[3 * n + k] = s.value[k];
-        }
-      }
-    }
-    const f = new Float64Array(3 * nn);
-    for (const ld of L.loads) {
-      const sel = selectRegion(ctx, ld.region);
-      if (!sel.nodes.length) continue;
-      for (const k of sel.faces) for (let q = 0; q < 6; q++) bc.push(F[8 * k + q]);
-      sel.nodes.forEach((n, s) => {
-        const t = ld.field?.([X[3 * n], X[3 * n + 1], X[3 * n + 2]], [sel.av[3 * s], sel.av[3 * s + 1], sel.av[3 * s + 2]]);
-        for (let d = 0; d < 3; d++) f[3 * n + d] += t ? t[d] * sel.w[s] : ld.traction ? ld.traction[d] * sel.w[s] : -ld.p! * sel.av[3 * s + d];
-      });
-    }
-    if (L.body) bodyForce(X, sm.elements(), info.elements, L.body, 1, f);
+    const { f, bc } = boundaryOn(ctx, sm, L.supports, L.loads, L.body, held, x0);
     sm.hold(held);
     const b = new Float64Array(3 * nn);
     for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : f[i];
@@ -2673,6 +2949,43 @@ function lookAt(L: Look, parent: TetModel, pu: Float64Array, c: V3, R: number, h
   } finally {
     if (!kept) sm.drop();
   }
+}
+
+/**
+ * The study's supports and loads on a mesh of the part made afresh (a look's, or the eigen searches'): the unknowns the
+ * supports hold marked in `held` and their values put in x0, and the loads on the nodes and the nodes on supports and
+ * loads given back.
+ */
+function boundaryOn(ctx: RegionCtx, sm: TetModel, supports: SubSupport[], loads: SubLoad[], body: V3 | null, held: Uint8Array, x0: Float64Array): { f: Float64Array; bc: number[]; reached: boolean } {
+  const { X, F } = ctx;
+  const bc: number[] = [];
+  let reached = true;
+  for (const s of supports) {
+    const sel = selectRegion(ctx, s.region);
+    if (!sel.held.size) reached = false;
+    for (const n of sel.held.keys()) {
+      bc.push(n);
+      for (const k of s.comps) {
+        held[3 * n + k] = 1;
+        x0[3 * n + k] = s.value[k];
+      }
+    }
+  }
+  const f = new Float64Array(3 * sm.info.nodes);
+  for (const ld of loads) {
+    const sel = selectRegion(ctx, ld.region);
+    if (!sel.nodes.length) {
+      reached = false;
+      continue;
+    }
+    for (const k of sel.faces) for (let q = 0; q < 6; q++) bc.push(F[8 * k + q]);
+    sel.nodes.forEach((n, s) => {
+      const t = ld.field?.([X[3 * n], X[3 * n + 1], X[3 * n + 2]], [sel.av[3 * s], sel.av[3 * s + 1], sel.av[3 * s + 2]]);
+      for (let d = 0; d < 3; d++) f[3 * n + d] += t ? t[d] * sel.w[s] : ld.traction ? ld.traction[d] * sel.w[s] : -ld.p! * sel.av[3 * s + d];
+    });
+  }
+  if (body) bodyForce(X, sm.elements(), sm.info.elements, body, 1, f);
+  return { f, bc, reached };
 }
 
 /** The node of the highest stress within r of c along every axis and not near a support or load (its own, or the study's), the first of the highest; or -1. */

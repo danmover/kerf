@@ -3,6 +3,7 @@
 
 pub mod after;
 pub mod amg;
+pub mod eigen;
 pub mod error;
 pub mod features;
 pub mod fx;
@@ -18,6 +19,8 @@ pub mod walls;
 
 #[cfg(test)]
 mod contact_tests;
+#[cfg(test)]
+mod eigen_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

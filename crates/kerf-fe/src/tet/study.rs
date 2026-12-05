@@ -5,6 +5,7 @@
 //! and stress at any points (the part's own surface vertices, probes).
 
 use super::after::{self, NodeFields};
+use super::eigen::{mass_solve, Lobpcg};
 use super::error;
 use super::smooth;
 use super::fx::FxMap;
@@ -36,6 +37,8 @@ pub struct Model {
     pub held: Vec<bool>,
     mg: Option<Multigrid>,
     run: Option<Pcg>,
+    /// a search for natural frequencies or buckling loads (modes_start, buckle_start)
+    eig: Option<EigRun>,
     find: Option<Locator>,
     /// the nodal stresses of the last after() (stress_rows reads them)
     last: Vec<[f64; 6]>,
@@ -144,6 +147,54 @@ pub fn faces_by_angle(s: &Surface, angle: f64) -> Vec<u32> {
         count += 1;
     }
     face
+}
+
+/// What an eigen search (Lobpcg) is of: the natural frequencies (K·φ = ω²·M·φ, M of the elements' densities, t/mm³;
+/// with the stresses of a solve, under its loads: K + K_G), or the buckling loads of a solve's loads (K_G·φ = θ·K·φ,
+/// a load factor −1/θ where θ < 0).
+enum Eig {
+    Modes { rho: Vec<f64>, under: Option<Geo> },
+    Buckle { g: Geo },
+}
+
+/// Meshes of up to this many elements keep their geometric stiffness element by element (180 bytes each).
+const GEO_KEEP: usize = 600_000;
+
+/// A solve's loads' geometric stiffness: kept element by element (Tet10::geometric_blocks), or where the mesh is too
+/// big for that, its elements' corner stresses, from which it is worked out each time.
+enum Geo {
+    Blocks(Vec<[f32; 45]>),
+    Stresses(Vec<[[f64; 6]; 4]>),
+}
+
+impl Geo {
+    fn of(t: &Tet10, sig: Vec<[[f64; 6]; 4]>) -> Geo {
+        if t.el.len() <= GEO_KEEP {
+            Geo::Blocks(t.geometric_blocks(&sig))
+        } else {
+            Geo::Stresses(sig)
+        }
+    }
+
+    fn apply(&self, t: &Tet10, x: &[f64], y: &mut [f64]) {
+        match self {
+            Geo::Blocks(g) => t.geometric_apply_blocks(g, x, y),
+            Geo::Stresses(s) => t.geometric_apply(s, x, y),
+        }
+    }
+}
+
+struct EigRun {
+    what: Eig,
+    l: Lobpcg,
+}
+
+/// The fewest steps a buckling search takes before it may end finding no load factor up to the largest asked about.
+pub const BUCKLE_STEPS: usize = 12;
+
+/// The block an eigen search takes for k pairs: a few more, which speed the last of those (as the voxels' modes do).
+pub fn eig_block(k: usize) -> usize {
+    k + 4.min(2.max(k.div_ceil(2)))
 }
 
 impl Model {
@@ -273,7 +324,7 @@ impl Model {
         let volume = t.vol.iter().sum();
         let nn = t.nodes();
         let surface_volume = s.volume();
-        Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume, volume, held: vec![false; 3 * nn], mg: None, run: None, find: None, last: Vec::new(), surf: s, sface, orig, normals })
+        Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume, volume, held: vec![false; 3 * nn], mg: None, run: None, eig: None, find: None, last: Vec::new(), surf: s, sface, orig, normals })
     }
 
     /// Holds the unknowns marked (3 a node) and readies the preconditioner for them: Chebyshev smoothing of degree two
@@ -320,6 +371,113 @@ impl Model {
             l.extend(m.amg.sizes());
             l
         })
+    }
+
+    /// Starts the search for the k lowest natural frequencies of the part held as hold() holds it (its held unknowns
+    /// do not move), its elements' densities rho (t/mm³); with `under` (corner_stresses of a solve), under that
+    /// solve's loads. From the shapes given, the rest random; to a residual of tol, in at most max steps.
+    pub fn modes_start(&mut self, rho: Vec<f64>, under: Option<Vec<[[f64; 6]; 4]>>, k: usize, start: &[Vec<f64>], tol: f64, max: usize) {
+        assert_eq!(rho.len(), self.t.el.len());
+        let what = Eig::Modes { rho, under: under.map(|s| Geo::of(&self.t, s)) };
+        self.eig_begin(what, k, start, tol, max);
+    }
+
+    /// Starts the search for the k lowest buckling load factors of the loads whose solve left the movements u (held
+    /// as hold() holds it): K_G of its stresses, K_G·φ = θ·K·φ for the smallest θ, each a load factor −1/θ where θ < 0
+    /// (the loads as given; θ > 0 are the loads reversed, which this never looks for), up to the factor `most`: past
+    /// it θ crowds towards nothing, and a search that finds none below −1/most in BUCKLE_STEPS steps ends there. With
+    /// `reversed`, of the loads reversed (K_G's sign turned).
+    #[allow(clippy::too_many_arguments)]
+    pub fn buckle_start(&mut self, u: &[f64], reversed: bool, k: usize, start: &[Vec<f64>], tol: f64, max: usize, most: f64) {
+        let mut sig = self.t.corner_stresses(u);
+        if reversed {
+            sig.iter_mut().for_each(|e| e.iter_mut().for_each(|c| c.iter_mut().for_each(|v| *v = -*v)));
+        }
+        self.eig_begin(Eig::Buckle { g: Geo::of(&self.t, sig) }, k, start, tol, max);
+        let l = &mut self.eig.as_mut().unwrap().l;
+        l.below = Some(-1.0 / most);
+        l.min_steps = BUCKLE_STEPS;
+    }
+
+    fn eig_begin(&mut self, what: Eig, k: usize, start: &[Vec<f64>], tol: f64, max: usize) {
+        let (t, held) = (&self.t, &self.held);
+        let mg = self.mg.as_mut().expect("hold() before an eigen search");
+        let n = 3 * t.nodes();
+        let mut p = |r: &[f64], z: &mut [f64]| mg.apply(t, held, r, z);
+        let l = {
+            let (mut a, mut b) = eig_ops(t, &what);
+            Lobpcg::start(n, k, eig_block(k), start, &mut a, &mut b, &mut p, held, tol, max, matches!(what, Eig::Buckle { .. }))
+        };
+        self.eig = Some(EigRun { what, l });
+    }
+
+    /// Up to n steps of the eigen search; false once it is over.
+    pub fn eig_step(&mut self, n: usize) -> bool {
+        let (t, held) = (&self.t, &self.held);
+        let (Some(mg), Some(run)) = (self.mg.as_mut(), self.eig.as_mut()) else { return false };
+        let EigRun { what, l } = run;
+        let mut p = |r: &[f64], z: &mut [f64]| mg.apply(t, held, r, z);
+        let (mut a, mut b) = eig_ops(t, what);
+        for _ in 0..n {
+            if !l.step(&mut a, &mut b, &mut p, held) {
+                return false;
+            }
+        }
+        !(l.converged() || l.broke || l.it >= l.max)
+    }
+
+    /// The eigen search so far: its steps, the largest residual of the pairs wanted, whether they are all within its
+    /// tolerance, and their values θ (ω² in 1/s² for the frequencies, with K in N/mm and M in t; −1/λ for buckling).
+    pub fn eig_state(&self) -> Option<(usize, f64, bool, Vec<f64>)> {
+        self.eig.as_ref().map(|r| {
+            let l = &r.l;
+            let worst = l.res[..l.k].iter().cloned().fold(0.0, f64::max);
+            (l.it, worst, l.converged() && !l.broke, l.theta[..l.k].to_vec())
+        })
+    }
+
+    /// The eigen search's j-th vector (B-normal: φᵀ·M·φ = 1 for the frequencies, φᵀ·K·φ = 1 for buckling).
+    pub fn eig_vector(&self, j: usize) -> Option<Vec<f64>> {
+        self.eig.as_ref().filter(|r| j < r.l.k).map(|r| r.l.vector(j))
+    }
+
+    /// Ends the eigen search (its vectors' memory back).
+    pub fn eig_drop(&mut self) {
+        self.eig = None;
+    }
+
+    /// The eigen search's shapes of the pairs wanted at the points pts (3 numbers each): disp_many of them.
+    pub fn eig_at(&mut self, pts: &[f64]) -> Option<Vec<f64>> {
+        let run = self.eig.take()?;
+        let us: Vec<&[f64]> = (0..run.l.k).map(|j| run.l.column(j)).collect();
+        let out = self.disp_many(pts, &us);
+        drop(us);
+        self.eig = Some(run);
+        Some(out)
+    }
+
+    /// y = M·x for elements of densities rho (t/mm³).
+    pub fn mass_apply(&self, rho: &[f64], x: &[f64], y: &mut [f64]) {
+        self.t.mass_apply(rho, x, y);
+    }
+
+    /// What shaking the supports along x, y and z puts on the part held as hold() holds it, and the mass that moves
+    /// with them: M·r for r the unit movement along each (3 vectors of 3 a node, one after another: a mode's
+    /// participation φᵀ·M·r), and the moving mass along each, t, bᵀ·M_ff⁻¹·b of b = M·r over the free unknowns,
+    /// which is what every mode's effective mass along it adds up to (all of the mass, less what the supports hold).
+    pub fn mass_along(&self, rho: &[f64]) -> (Vec<f64>, [f64; 3]) {
+        let n = 3 * self.t.nodes();
+        let dg = self.t.mass_diagonal(rho);
+        let mut mr = vec![0.0; 3 * n];
+        let mut along = [0.0; 3];
+        for d in 0..3 {
+            let r: Vec<f64> = (0..n).map(|i| if i % 3 == d { 1.0 } else { 0.0 }).collect();
+            let b = &mut mr[d * n..(d + 1) * n];
+            self.t.mass_apply(rho, &r, b);
+            let mut m = |x: &[f64], y: &mut [f64]| self.t.mass_apply(rho, x, y);
+            along[d] = mass_solve(&mut m, &dg, &self.held, b, 1e-6, 500).1;
+        }
+        (mr, along)
     }
 
     /// The element a point is in, or the one it is least outside of nearby, and the point's barycentric coordinates in
@@ -388,6 +546,35 @@ impl Model {
         out
     }
 
+    /// disp_at for several movement fields at once (3 a node each), the points located once, on the threads: a field's
+    /// movements at all the points after another's (3 numbers a point; NaN for a point far from the mesh).
+    pub fn disp_many(&mut self, pts: &[f64], us: &[&[f64]]) -> Vec<f64> {
+        if self.find.is_none() {
+            self.find = Some(Locator::new(&self.t, self.h));
+        }
+        let np = pts.len() / 3;
+        let mut out = vec![f64::NAN; 3 * np * us.len()];
+        let (t, find) = (&self.t, self.find.as_ref().unwrap());
+        let oo = Out(out.as_mut_ptr());
+        par::ranges(np, 512, &|a, b| {
+            // the element the last point was in: the next is often in it too (see Locator::locate_near)
+            let mut last = usize::MAX;
+            for i in a..b {
+                let Some((k, l)) = find.locate_near(t, [pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]], last) else { continue };
+                last = k;
+                let (n, q) = (shapes(l), &t.el[k]);
+                for (f, u) in us.iter().enumerate() {
+                    for d in 0..3 {
+                        let v: f64 = (0..10).map(|j| n[j] * u[3 * q[j] as usize + d]).sum();
+                        // SAFETY: point i's numbers in each field are its own
+                        unsafe { *oo.at().add(3 * (f * np + i) + d) = v };
+                    }
+                }
+            }
+        });
+        out
+    }
+
     /// sample() at many points (3 numbers each), on the threads, into out (10 numbers a point: 1 where found in an
     /// element, 1 and how far outside it where only near one (along the normal of the face it is furthest past), else
     /// 0 and zeros; the movement; the stress). Where an assembly's parts each find a point, the page takes the one it is
@@ -439,6 +626,30 @@ fn interpolate(t: &Tet10, k: usize, l: [f64; 4], u: &[f64], ns: &[[f64; 6]]) -> 
 }
 
 /// Elements by the boxes of a grid they overlap, to find the one a point is in.
+/// The eigen search's A and B: K (+ K_G under loads) and M for the frequencies; K_G and K for buckling.
+#[allow(clippy::type_complexity)]
+fn eig_ops<'a>(t: &'a Tet10, what: &'a Eig) -> (Box<dyn FnMut(&[f64], &mut [f64]) + 'a>, Box<dyn FnMut(&[f64], &mut [f64]) + 'a>) {
+    match what {
+        Eig::Modes { rho, under } => {
+            let mut z = Vec::new();
+            let a = move |x: &[f64], y: &mut [f64]| {
+                t.apply(x, y);
+                if let Some(g) = under {
+                    z.resize(x.len(), 0.0);
+                    g.apply(t, x, &mut z);
+                    par::chunks(y, &|o, c| {
+                        for (i, v) in c.iter_mut().enumerate() {
+                            *v += z[o + i];
+                        }
+                    });
+                }
+            };
+            (Box::new(a), Box::new(move |x: &[f64], y: &mut [f64]| t.mass_apply(rho, x, y)))
+        }
+        Eig::Buckle { g } => (Box::new(move |x: &[f64], y: &mut [f64]| g.apply(t, x, y)), Box::new(move |x: &[f64], y: &mut [f64]| t.apply(x, y))),
+    }
+}
+
 pub(crate) struct Locator {
     lo: [f64; 3],
     cell: f64,

@@ -91,6 +91,8 @@ function solve(over: Partial<StructuralInput> & Pick<StructuralInput, "parts">):
   return runStructural({ label: "verification", materials: [NAFEMS_STEEL], supports: [], loads: [], target: elementTarget, printed: false, buildDir: [0, 0, 1], safety: 2, ...over });
 }
 const size = (r: StructuralResult) => `${r.mesh.elements.toLocaleString("en")} elements`;
+/** a study's size, and where its buckling loads or frequencies were found on a coarser mesh of their own, that one's */
+const eigSize = (r: StructuralResult, what: string, of?: { elements?: number }) => (of?.elements ? `${size(r)}; ${what} on ${of.elements.toLocaleString("en")}` : size(r));
 function probe(r: StructuralResult, i = 0) {
   const p = r.probes?.[i];
   if (!p) throw new Error(`probe ${i + 1} is off the parts`);
@@ -408,7 +410,7 @@ export const CASES: VerifyCase[] = [
         loads: [{ t: "force", region: sideOf("col", [0, 0, 1]), f: [0, 0, -1000] }],
         buckling: { modes: 1 },
       });
-      return { values: [r.buckling!.factors[0]], size: size(r) };
+      return { values: [r.buckling!.factors[0]], size: eigSize(r, "buckling", r.buckling) };
     },
   },
   {
@@ -437,7 +439,7 @@ export const CASES: VerifyCase[] = [
         ],
         buckling: { modes: 1 },
       });
-      return { values: [r.buckling!.factors[0]], size: size(r) };
+      return { values: [r.buckling!.factors[0]], size: eigSize(r, "buckling", r.buckling) };
     },
   },
   {
@@ -562,7 +564,7 @@ export const CASES: VerifyCase[] = [
         ],
         modes: 6,
       });
-      return { values: r.modal!.modes.map((m) => m.freq), size: size(r) };
+      return { values: r.modal!.modes.map((m) => m.freq), size: eigSize(r, "frequencies", r.modal) };
     },
   },
   {

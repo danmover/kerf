@@ -44,6 +44,15 @@ interface Exports {
   tet_sub(h: number, head: number): number;
   tet_disp_at(h: number, u: number, points: number, n: number, out: number): number;
   tet_drop(h: number): void;
+  tet_modes_start?(h: number, rho: number, under: number, k: number, start: number, ns: number, tol: number, max: number): number;
+  tet_buckle_start?(h: number, u: number, reversed: number, k: number, start: number, ns: number, tol: number, max: number, most: number): number;
+  tet_eig_step?(h: number, n: number): number;
+  tet_eig_state?(h: number, out: number, room: number): number;
+  tet_eig_vector?(h: number, j: number, out: number): number;
+  tet_eig_drop?(h: number): void;
+  tet_eig_at?(h: number, points: number, n: number, out: number): number;
+  tet_mass_along?(h: number, rho: number, mr: number, along: number): number;
+  tet_mass_apply?(h: number, rho: number, x: number, y: number): number;
   tet_shrink?(h: number, head: number): number;
   tet_shrink_load?(h: number, out: number): number;
   tet_section?(h: number, u: number, head: number, out: number): number;
@@ -636,6 +645,35 @@ export interface TetAfter {
  * then the middles of the edges) and boundary faces, the unknowns it holds, its solve stepped an iteration at a
  * time, and its stresses and samples. Vectors are 3 numbers a node unless said.
  */
+/** An eigen search's settings: the shapes to start from (the rest random), its tolerance and steps, and each step's report. */
+export interface EigenOpts {
+  start?: Float64Array[];
+  tol?: number;
+  maxIter?: number;
+  onIter?: (it: number, res: number) => void;
+  /** points (3 numbers each) to read the shapes at too, located once for all of them */
+  at?: Float64Array;
+}
+
+/** An eigen search's answer: the values θ of the pairs wanted (lowest first), their shapes (3 a node), and how it went. */
+export interface EigenSolve {
+  theta: number[];
+  shapes: Float64Array[];
+  iterations: number;
+  residual: number;
+  converged: boolean;
+  /** the shapes at the points asked for (3 numbers a point; NaN far from the mesh) */
+  at?: Float64Array[];
+}
+
+/** Shapes one after another in one array, for the core (null for none). */
+function shapesIn(start: Float64Array[] | undefined, n: number): Float64Array | null {
+  if (!start?.length) return null;
+  const all = new Float64Array(start.length * n);
+  start.forEach((v, j) => all.set(v.subarray(0, n), j * n));
+  return all;
+}
+
 let tetsLive = 0;
 /** How many tetrahedral models are not given back yet (for the tests: none once a run has ended). */
 export const tetModelsLive = () => tetsLive;
@@ -893,6 +931,125 @@ export class TetModel {
       return handle < 0 ? null : new TetModel(this.core, handle);
     } finally {
       this.core.free(ph, head);
+    }
+  }
+
+  /** Whether the core can find natural frequencies and buckling loads (modes, buckling, massAlong). */
+  get canEigen(): boolean {
+    const x = this.core.x;
+    return !!x.tet_modes_start && !!x.tet_buckle_start && !!x.tet_eig_step && !!x.tet_eig_state && !!x.tet_eig_vector && !!x.tet_eig_drop && !!x.tet_mass_along && !!x.tet_mass_apply && !!x.tet_eig_at;
+  }
+
+  /** M·x for elements of densities rho (t/mm³, one an element). */
+  massApply(rho: Float64Array, v: Float64Array): Float64Array {
+    this.live();
+    const [pr, pv] = [this.core.put(rho), this.core.put(v)];
+    try {
+      return this.f64(v.length, (at) => this.core.x.tet_mass_apply!(this.handle, pr, pv, at));
+    } finally {
+      this.core.free(pr, rho);
+      this.core.free(pv, v);
+    }
+  }
+
+  /**
+   * The k lowest natural frequencies of the part held as hold() holds it, its elements' densities rho (t/mm³, one an
+   * element): θ = ω² (1/s², K in N/mm and M in t) and the shapes, mass-normal (φᵀ·M·φ = 1). With `under`, the
+   * movements of a solve whose loads they are found under (their stresses' geometric stiffness added: a θ below
+   * nothing is a mode the loads leave no stiffness in). From the shapes `start`, the rest random, to a residual of tol.
+   */
+  modes(rho: Float64Array, k: number, opts: EigenOpts & { under?: Float64Array | null } = {}): EigenSolve {
+    this.live();
+    const x = this.core.x;
+    const st = shapesIn(opts.start, 3 * this.info.nodes);
+    const [pr, pu, ps] = [this.core.put(rho), this.core.put(opts.under ?? null), this.core.put(st)];
+    try {
+      return this.eigen(() => x.tet_modes_start!(this.handle, pr, pu, k, ps, opts.start?.length ?? 0, opts.tol ?? 1e-3, opts.maxIter ?? 200), k, opts);
+    } finally {
+      this.core.free(pr, rho);
+      this.core.free(pu, opts.under ?? null);
+      this.core.free(ps, st);
+    }
+  }
+
+  /**
+   * The k lowest buckling load factors of the loads whose solve left the movements u, as θ = −1/factor (a θ of nothing
+   * or more buckles under no load as given), and the shapes (φᵀ·K·φ = 1), up to the factor `most` (none past it is
+   * looked for: a search that finds none ends after a few steps). With `reversed`, of the loads reversed.
+   */
+  buckling(u: Float64Array, k: number, most: number, opts: EigenOpts & { reversed?: boolean } = {}): EigenSolve {
+    this.live();
+    const x = this.core.x;
+    const st = shapesIn(opts.start, 3 * this.info.nodes);
+    const [pu, ps] = [this.core.put(u), this.core.put(st)];
+    try {
+      return this.eigen(() => x.tet_buckle_start!(this.handle, pu, opts.reversed ? 1 : 0, k, ps, opts.start?.length ?? 0, opts.tol ?? 1e-3, opts.maxIter ?? 200, most), k, opts);
+    } finally {
+      this.core.free(pu, u);
+      this.core.free(ps, st);
+    }
+  }
+
+  /** Runs an eigen search begun by `begin` a step at a time, reporting each, and gives back its values and shapes. */
+  private eigen(begin: () => number, k: number, opts: EigenOpts): EigenSolve {
+    const x = this.core.x;
+    const room = 3 + k;
+    const out = x.kerf_alloc(8 * room);
+    try {
+      if (!begin()) throw new Error("the tetrahedral model has no supports set (hold) or is gone");
+      const state = () => {
+        x.tet_eig_state!(this.handle, out, room);
+        const o = new Float64Array(x.memory.buffer, out, room);
+        return { it: o[0], res: o[1], converged: o[2] === 1, theta: Array.from(o.subarray(3, room)) };
+      };
+      let seen = 0;
+      for (;;) {
+        const more = x.tet_eig_step!(this.handle, 1);
+        const s = state();
+        if (s.it > seen) {
+          seen = s.it;
+          opts.onIter?.(s.it, s.res);
+        }
+        if (!more) break;
+      }
+      const s = state();
+      const shapes = s.theta.map((_, j) => this.f64(3 * this.info.nodes, (at) => x.tet_eig_vector!(this.handle, j, at)));
+      const res: EigenSolve = { theta: s.theta, shapes, iterations: s.it, residual: s.res, converged: s.converged };
+      const np = (opts.at?.length ?? 0) / 3;
+      if (opts.at && np) {
+        const pp = this.core.put(opts.at);
+        try {
+          const all = this.f64(3 * np * k, (o) => x.tet_eig_at!(this.handle, pp, np, o));
+          res.at = s.theta.map((_, j) => all.subarray(3 * np * j, 3 * np * (j + 1)));
+        } finally {
+          this.core.free(pp, opts.at);
+        }
+      }
+      return res;
+    } finally {
+      x.kerf_free(out, 8 * room);
+      x.tet_eig_drop!(this.handle);
+    }
+  }
+
+  /**
+   * What shaking the supports puts on the part held as hold() holds it, and the mass that moves with them: M·r for r
+   * the unit movement along x, y and z (a mode's participation along each is φᵀ·M·r), and the moving mass along each,
+   * t: what every mode's effective mass along it adds up to (all of the mass but what the supports hold).
+   */
+  massAlong(rho: Float64Array): { mr: [Float64Array, Float64Array, Float64Array]; along: V3 } {
+    this.live();
+    const x = this.core.x;
+    const n = 3 * this.info.nodes;
+    const pr = this.core.put(rho);
+    const pa = x.kerf_alloc(24);
+    try {
+      const all = this.f64(3 * n, (at) => x.tet_mass_along!(this.handle, pr, at, pa));
+      const a = new Float64Array(x.memory.buffer, pa, 3);
+      return { mr: [all.subarray(0, n), all.subarray(n, 2 * n), all.subarray(2 * n)], along: [a[0], a[1], a[2]] };
+    } finally {
+      this.core.free(pr, rho);
+      x.kerf_free(pa, 24);
     }
   }
 

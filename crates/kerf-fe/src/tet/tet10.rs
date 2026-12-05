@@ -25,6 +25,34 @@ const GA: f64 = 0.585_410_196_624_968_5;
 const GB: f64 = 0.138_196_601_125_010_5;
 pub const GAUSS: [[f64; 4]; 4] = [[GA, GB, GB, GB], [GB, GA, GB, GB], [GB, GB, GA, GB], [GB, GB, GB, GA]];
 
+/// The five-point rule exact for cubics (Keast's; its middle point's weight below nothing): each point's barycentric
+/// coordinates and its share of the volume.
+const C6: f64 = 1.0 / 6.0;
+const CUBIC: [([f64; 4], f64); 5] = [
+    ([0.25, 0.25, 0.25, 0.25], -0.8),
+    ([0.5, C6, C6, C6], 0.45),
+    ([C6, 0.5, C6, C6], 0.45),
+    ([C6, C6, 0.5, C6], 0.45),
+    ([C6, C6, C6, 0.5], 0.45),
+];
+
+/// A straight element's consistent mass, ∫NᵢNⱼ dV over V/420 (corners, then the middles of edges 01, 12, 02, 03, 13,
+/// 23): a corner with itself 6, with another corner 1, with the middle of an edge it ends −4 and of one it does not −6;
+/// a middle with itself 32, with one of an edge it shares a corner with 16, with that of the opposite edge 8. Each
+/// row sums to the shape's own integral: −1/20 a corner, 1/5 a middle.
+pub const MASS: [[f64; 10]; 10] = [
+    [6.0, 1.0, 1.0, 1.0, -4.0, -6.0, -4.0, -4.0, -6.0, -6.0],
+    [1.0, 6.0, 1.0, 1.0, -4.0, -4.0, -6.0, -6.0, -4.0, -6.0],
+    [1.0, 1.0, 6.0, 1.0, -6.0, -4.0, -4.0, -6.0, -6.0, -4.0],
+    [1.0, 1.0, 1.0, 6.0, -6.0, -6.0, -6.0, -4.0, -4.0, -4.0],
+    [-4.0, -4.0, -6.0, -6.0, 32.0, 16.0, 16.0, 16.0, 16.0, 8.0],
+    [-6.0, -4.0, -4.0, -6.0, 16.0, 32.0, 16.0, 8.0, 16.0, 16.0],
+    [-4.0, -6.0, -4.0, -6.0, 16.0, 16.0, 32.0, 16.0, 8.0, 16.0],
+    [-4.0, -6.0, -6.0, -4.0, 16.0, 8.0, 16.0, 32.0, 16.0, 16.0],
+    [-6.0, -4.0, -6.0, -4.0, 16.0, 16.0, 8.0, 16.0, 32.0, 16.0],
+    [-6.0, -6.0, -4.0, -4.0, 8.0, 16.0, 16.0, 16.0, 16.0, 32.0],
+];
+
 /// A mesh of quadratic tetrahedra.
 pub struct Tet10 {
     /// node positions: the corner mesh's nodes first, then the edges' middles
@@ -348,6 +376,199 @@ impl Tet10 {
             }
         });
         dg
+    }
+
+    /// y = M·x (3 numbers a node, every element): the consistent mass of elements of density rho (t/mm³, one an
+    /// element), ∫ρ·NᵢNⱼ dV, which for a straight element is ρV/420 times MASS on each axis.
+    pub fn mass_apply(&self, rho: &[f64], x: &[f64], y: &mut [f64]) {
+        par::chunks(y, &|_, c| c.fill(0.0));
+        let yo = Out(y.as_mut_ptr());
+        self.each_slab(&|k| {
+            let q = &self.el[k];
+            let mut xe = [[0.0; 3]; 10];
+            for n in 0..10 {
+                let b = 3 * q[n] as usize;
+                xe[n] = [x[b], x[b + 1], x[b + 2]];
+            }
+            let w = rho[k] * self.vol[k] / 420.0;
+            for i in 0..10 {
+                let mut f = [0.0; 3];
+                for j in 0..10 {
+                    let c = MASS[i][j];
+                    f[0] += c * xe[j][0];
+                    f[1] += c * xe[j][1];
+                    f[2] += c * xe[j][2];
+                }
+                let b = 3 * q[i] as usize;
+                // SAFETY: inside y; no other element run at once has this node (each_slab)
+                unsafe {
+                    *yo.at().add(b) += w * f[0];
+                    *yo.at().add(b + 1) += w * f[1];
+                    *yo.at().add(b + 2) += w * f[2];
+                }
+            }
+        });
+    }
+
+    /// M's diagonal for elements of densities rho (t/mm³), 3 a node: 6/420 of an element's mass at each of its
+    /// corners, 32/420 at each of its middles.
+    pub fn mass_diagonal(&self, rho: &[f64]) -> Vec<f64> {
+        let mut d = vec![0.0; 3 * self.nodes()];
+        for (k, q) in self.el.iter().enumerate() {
+            let w = rho[k] * self.vol[k] / 420.0;
+            for (i, &v) in q.iter().enumerate() {
+                let c = MASS[i][i] * w;
+                let b = 3 * v as usize;
+                d[b] += c;
+                d[b + 1] += c;
+                d[b + 2] += c;
+            }
+        }
+        d
+    }
+
+    /// Each element's stress at its four corners (xx, yy, zz, xy, yz, zx), from the movements u less the misfit: a
+    /// straight element's stress is linear, σ = Σ λ_m·σ_m, so these four give it everywhere in it.
+    pub fn corner_stresses(&self, u: &[f64]) -> Vec<[[f64; 6]; 4]> {
+        let mut out = vec![[[0.0; 6]; 4]; self.el.len()];
+        let corners: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        par::chunks(&mut out, &|o, c| {
+            for (i, v) in c.iter_mut().enumerate() {
+                for m in 0..4 {
+                    v[m] = self.stress_at(o + i, corners[m], u);
+                }
+            }
+        });
+        out
+    }
+
+    /// y = K_G·x (3 numbers a node, every element): the geometric stiffness of the stresses sig (corner_stresses),
+    /// ∫ ∇Nᵢ·σ·∇Nⱼ dV on each axis: what the stress the loads leave adds to the stiffness of a movement x on top of
+    /// them (compression takes from it, tension adds). The integrand is cubic (σ, ∇Nᵢ and ∇Nⱼ linear), which the
+    /// five-point rule sums exactly.
+    pub fn geometric_apply(&self, sig: &[[[f64; 6]; 4]], x: &[f64], y: &mut [f64]) {
+        par::chunks(y, &|_, c| c.fill(0.0));
+        let yo = Out(y.as_mut_ptr());
+        self.each_slab(&|k| {
+            let q = &self.el[k];
+            let mut xe = [[0.0; 3]; 10];
+            for n in 0..10 {
+                let b = 3 * q[n] as usize;
+                xe[n] = [x[b], x[b + 1], x[b + 2]];
+            }
+            let s = &sig[k];
+            let mut f = [[0.0; 3]; 10];
+            for &(l, wt) in &CUBIC {
+                let d = shape_grads(&self.grad[k], l);
+                let mut sl = [0.0; 6];
+                for m in 0..4 {
+                    for c in 0..6 {
+                        sl[c] += l[m] * s[m][c];
+                    }
+                }
+                // ∇ of each axis's movement, then the stress times it
+                let mut gx = [[0.0; 3]; 3];
+                for n in 0..10 {
+                    for a in 0..3 {
+                        for j in 0..3 {
+                            gx[a][j] += xe[n][a] * d[n][j];
+                        }
+                    }
+                }
+                let sg = [sym_dot(&sl, &gx[0]), sym_dot(&sl, &gx[1]), sym_dot(&sl, &gx[2])];
+                let w = wt * self.vol[k];
+                for n in 0..10 {
+                    for a in 0..3 {
+                        f[n][a] += w * (d[n][0] * sg[a][0] + d[n][1] * sg[a][1] + d[n][2] * sg[a][2]);
+                    }
+                }
+            }
+            for n in 0..10 {
+                let b = 3 * q[n] as usize;
+                // SAFETY: as in mass_apply
+                unsafe {
+                    *yo.at().add(b) += f[n][0];
+                    *yo.at().add(b + 1) += f[n][1];
+                    *yo.at().add(b + 2) += f[n][2];
+                }
+            }
+        });
+    }
+
+    /// Each element's geometric stiffness for its corner stresses sig (corner_stresses): one 10 × 10 matrix G for
+    /// all three axes, ∫ ∇N_n·σ·∇N_m dV by the rule exact for cubics, kept as its 45 entries off the diagonal (the
+    /// upper triangle row by row, in 4-byte numbers): its rows add up to nothing (the shapes' gradients do), so the
+    /// diagonal is the rest of its row, and geometric_apply_blocks works on the differences of the movements, which
+    /// keeps a part moving bodily free of K_G exactly however the entries round. Kept, it makes K_G·x for a fifth of
+    /// what working it out each time costs.
+    pub fn geometric_blocks(&self, sig: &[[[f64; 6]; 4]]) -> Vec<[f32; 45]> {
+        let mut out = vec![[0.0f32; 45]; self.el.len()];
+        par::chunks(&mut out, &|o, c| {
+            for (i, g) in c.iter_mut().enumerate() {
+                let k = o + i;
+                let s = &sig[k];
+                let mut a = [0.0f64; 45];
+                for &(l, wt) in &CUBIC {
+                    let d = shape_grads(&self.grad[k], l);
+                    let mut sl = [0.0; 6];
+                    for m in 0..4 {
+                        for c in 0..6 {
+                            sl[c] += l[m] * s[m][c];
+                        }
+                    }
+                    let w = wt * self.vol[k];
+                    let sd: [[f64; 3]; 10] = std::array::from_fn(|m| sym_dot(&sl, &d[m]));
+                    let mut p = 0;
+                    for n in 0..10 {
+                        for m in n + 1..10 {
+                            a[p] += w * (d[n][0] * sd[m][0] + d[n][1] * sd[m][1] + d[n][2] * sd[m][2]);
+                            p += 1;
+                        }
+                    }
+                }
+                for p in 0..45 {
+                    g[p] = a[p] as f32;
+                }
+            }
+        });
+        out
+    }
+
+    /// y = K_G·x from the elements' geometric_blocks: G·x_e = Σ_m G_nm·(x_m − x_n) at each node n of each.
+    pub fn geometric_apply_blocks(&self, g: &[[f32; 45]], x: &[f64], y: &mut [f64]) {
+        par::chunks(y, &|_, c| c.fill(0.0));
+        let yo = Out(y.as_mut_ptr());
+        self.each_slab(&|k| {
+            let q = &self.el[k];
+            let mut xe = [[0.0; 3]; 10];
+            for n in 0..10 {
+                let b = 3 * q[n] as usize;
+                xe[n] = [x[b], x[b + 1], x[b + 2]];
+            }
+            let a = &g[k];
+            let mut f = [[0.0; 3]; 10];
+            let mut p = 0;
+            for n in 0..10 {
+                for m in n + 1..10 {
+                    let v = a[p] as f64;
+                    p += 1;
+                    for c in 0..3 {
+                        let d = v * (xe[m][c] - xe[n][c]);
+                        f[n][c] += d;
+                        f[m][c] -= d;
+                    }
+                }
+            }
+            for n in 0..10 {
+                let b = 3 * q[n] as usize;
+                // SAFETY: as in mass_apply
+                unsafe {
+                    *yo.at().add(b) += f[n][0];
+                    *yo.at().add(b + 1) += f[n][1];
+                    *yo.at().add(b + 2) += f[n][2];
+                }
+            }
+        });
     }
 
     /// Each element's stress (xx, yy, zz, xy, yz, zx) at barycentric point l: from the movements u, less the misfit.

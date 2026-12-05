@@ -429,6 +429,160 @@ pub unsafe extern "C" fn tet_energy_error(handle: u32, u: *const f64, out: *mut 
     .unwrap_or(0)
 }
 
+/// ns shapes of n numbers each, one after another (none where p is null).
+///
+/// # Safety
+/// p (when not null) has ns × n numbers.
+unsafe fn shapes_at(p: *const f64, ns: u32, n: usize) -> Vec<Vec<f64>> {
+    if p.is_null() || ns == 0 {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts(p, ns as usize * n).chunks(n).map(|c| c.to_vec()).collect()
+}
+
+/// Starts the search for the k lowest natural frequencies of the part held as tet_hold holds it (Model::modes_start):
+/// `rho` its elements' densities (t/mm³, one an element); `under` null, or the movements of a solve (3 a node) whose
+/// loads they are found under (their stresses' geometric stiffness added); `start` ns shapes to start from (3 × nodes
+/// numbers each, one after another; the rest random); to a residual of tol in at most max steps. Returns 1 (0: no such
+/// model, or no tet_hold yet).
+///
+/// # Safety
+/// As said (`under` and `start` may be null).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tet_modes_start(handle: u32, rho: *const f64, under: *const f64, k: u32, start: *const f64, ns: u32, tol: f64, max: u32) -> u32 {
+    with_tet(handle, |m| {
+        if m.levels().is_empty() {
+            return 0;
+        }
+        let n = 3 * m.t.nodes();
+        let rho = std::slice::from_raw_parts(rho, m.t.el.len()).to_vec();
+        let under = if under.is_null() { None } else { Some(m.t.corner_stresses(std::slice::from_raw_parts(under, n))) };
+        let st = shapes_at(start, ns, n);
+        m.modes_start(rho, under, k as usize, &st, tol, max as usize);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Starts the search for the k lowest buckling load factors of the loads whose solve left the movements u (3 a node;
+/// Model::buckle_start), held as tet_hold holds it: of the loads reversed where `reversed` is 1; up to the factor
+/// `most` (one found by none past it); from ns shapes `start` as tet_modes_start. Returns 1 (0: no such model, or no
+/// tet_hold yet).
+///
+/// # Safety
+/// u is 3 × nodes numbers, start (when not null) ns × 3 × nodes.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tet_buckle_start(handle: u32, u: *const f64, reversed: u32, k: u32, start: *const f64, ns: u32, tol: f64, max: u32, most: f64) -> u32 {
+    with_tet(handle, |m| {
+        if m.levels().is_empty() {
+            return 0;
+        }
+        let n = 3 * m.t.nodes();
+        let st = shapes_at(start, ns, n);
+        m.buckle_start(std::slice::from_raw_parts(u, n), reversed != 0, k as usize, &st, tol, max as usize, most);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Up to n steps of the eigen search; 1 while it has more to do, 0 once it is over.
+#[no_mangle]
+pub extern "C" fn tet_eig_step(handle: u32, n: u32) -> u32 {
+    with_tet(handle, |m| m.eig_step(n as usize) as u32).unwrap_or(0)
+}
+
+/// The eigen search so far into `out` (3 + k numbers, at most `room`: its steps, the largest residual of the pairs
+/// wanted, 1 if they are all within its tolerance, then their values θ: ω² (1/s²) for the frequencies, −1/factor for
+/// buckling). Returns k (0: no search).
+///
+/// # Safety
+/// out has room for `room` numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_eig_state(handle: u32, out: *mut f64, room: u32) -> u32 {
+    with_tet(handle, |m| {
+        let Some((it, res, ok, th)) = m.eig_state() else { return 0 };
+        let o = std::slice::from_raw_parts_mut(out, room as usize);
+        let head = [it as f64, res, ok as u32 as f64];
+        for (i, v) in head.iter().chain(th.iter()).enumerate().take(o.len()) {
+            o[i] = *v;
+        }
+        th.len() as u32
+    })
+    .unwrap_or(0)
+}
+
+/// The eigen search's j-th shape into `out` (3 a node; φᵀ·M·φ = 1 for the frequencies, φᵀ·K·φ = 1 for buckling).
+/// Returns 1 (0: no such shape).
+///
+/// # Safety
+/// out has room for 3 × nodes numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_eig_vector(handle: u32, j: u32, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let Some(v) = m.eig_vector(j as usize) else { return 0 };
+        std::slice::from_raw_parts_mut(out, v.len()).copy_from_slice(&v);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The eigen search's shapes of the pairs wanted at n points (3 numbers each), the points located once (Model::eig_at):
+/// into `out` one shape's movements at all the points after another's (3 numbers a point; NaN far from the mesh).
+/// Returns how many shapes (0: no search).
+///
+/// # Safety
+/// points has 3 n numbers, out room for 3 n × the pairs wanted.
+#[no_mangle]
+pub unsafe extern "C" fn tet_eig_at(handle: u32, points: *const f64, n: usize, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let Some(v) = m.eig_at(std::slice::from_raw_parts(points, 3 * n)) else { return 0 };
+        std::slice::from_raw_parts_mut(out, v.len()).copy_from_slice(&v);
+        (v.len() / (3 * n).max(1)) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Ends the eigen search (its vectors' memory back).
+#[no_mangle]
+pub extern "C" fn tet_eig_drop(handle: u32) {
+    with_tet(handle, |m| m.eig_drop());
+}
+
+/// What shaking the supports puts on the part held as tet_hold holds it, and the mass that moves with them
+/// (Model::mass_along): into `mr` M·r for r the unit movement along x, y and z (3 vectors of 3 a node, one after
+/// another), into `along` the moving mass along each (t). rho: the elements' densities (t/mm³, one an element).
+/// Returns 1 (0: no such model).
+///
+/// # Safety
+/// rho has a number an element, mr room for 9 × nodes, along for 3.
+#[no_mangle]
+pub unsafe extern "C" fn tet_mass_along(handle: u32, rho: *const f64, mr: *mut f64, along: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let rho = std::slice::from_raw_parts(rho, m.t.el.len());
+        let (v, a) = m.mass_along(rho);
+        std::slice::from_raw_parts_mut(mr, v.len()).copy_from_slice(&v);
+        std::slice::from_raw_parts_mut(along, 3).copy_from_slice(&a);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// y = M·x (3 a node) for elements of densities rho (t/mm³, one an element). Returns 1 (0: no such model).
+///
+/// # Safety
+/// rho has a number an element, x and y 3 × nodes each.
+#[no_mangle]
+pub unsafe extern "C" fn tet_mass_apply(handle: u32, rho: *const f64, x: *const f64, y: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let n = 3 * m.t.nodes();
+        m.mass_apply(std::slice::from_raw_parts(rho, m.t.el.len()), std::slice::from_raw_parts(x, n), std::slice::from_raw_parts_mut(y, n));
+        1
+    })
+    .unwrap_or(0)
+}
+
 #[no_mangle]
 pub extern "C" fn tet_drop(handle: u32) {
     TETS.with(|all| {

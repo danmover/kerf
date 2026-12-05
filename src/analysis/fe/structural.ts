@@ -351,6 +351,8 @@ export interface BucklingResult {
   iterations: number;
   converged: boolean;
   ms: number;
+  /** the elements they were found on, where that was a mesh of their own (coarser than the study's: tetStructural.ts) */
+  elements?: number;
 }
 
 export interface ModeResult {
@@ -376,6 +378,8 @@ export interface ModalResult {
   residual: number;
   converged: boolean;
   ms: number;
+  /** the elements they were found on, where that was a mesh of their own (coarser than the study's: tetStructural.ts) */
+  elements?: number;
 }
 
 export interface DropResult {
@@ -828,7 +832,16 @@ function mixedStudy(inp: StructuralInput, progress: Progress, fell: string[]): S
   while (cur.parts.some(thin)) {
     const alone = cur.parts.every(thin);
     // (parts that touch as contacts, and tightened bolts, are solved in tetrahedra with solid parts only)
-    const cannot = alone ? null : cur.touching ? "touching parts" : cur.preload?.length ? "tightened bolts" : tetCannot({ ...cur, elements: undefined, elementsAuto: undefined, parts: cur.parts.filter((p) => !thin(p)) });
+    // (and natural frequencies and buckling, in tetrahedra for solid parts alone so far)
+    const cannot = alone
+      ? null
+      : cur.touching
+        ? "touching parts"
+        : cur.preload?.length
+          ? "tightened bolts"
+          : cur.modes || cur.buckling || cur.shake || cur.random
+            ? "natural frequencies or buckling"
+            : tetCannot({ ...cur, elements: undefined, elementsAuto: undefined, parts: cur.parts.filter((p) => !thin(p)) });
     const core = (alone || tetMesh) && !cannot ? feCoreNow() : null;
     if (!core) {
       why = cannot ? `${cannot} needs the parts solved alike` : !alone && !tetMesh ? "solid parts are solved in tetrahedra only in the analysis workers" : "the finite element core is not running here";
