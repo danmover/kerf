@@ -98,8 +98,8 @@ function solveOn(input: FlowInput, g: Grid, flow: CoreFlow | FlowSolver, onProgr
   let residual = 0;
   let converged = !moving;
   const history: number[][] = [];
-  // the heat solved along the way every 8 iterations; on the core, half as often (to every 32) while it barely moves,
-  // or while the fans' push outweighs warm air's rising
+  // the heat solved along the way every 8 iterations; on the core, half as often while it barely moves (to every 32),
+  // or while the fans' push outweighs warm air's rising (to every 64)
   let heatEvery = 8;
   let nextHeat = 8;
   // a typical speed through the pushes (half a fan's free flow, or a set flow, through its area), m/s
@@ -127,7 +127,7 @@ function solveOn(input: FlowInput, g: Grid, flow: CoreFlow | FlowSolver, onProgr
           // Richardson's number, gβΔT·L/U²: under a tenth the push outweighs warm air's rising (forced convection),
           // and the flow hardly depends on the temperatures (the final ones are solved on the flow it settles to)
           const forced = (9.81 * fl.beta * rise * L) / Math.max(pushSpeed, 1e-6) ** 2 < 0.1;
-          heatEvery = forced || st.moved < 0.01 * rise ? Math.min(32, 2 * heatEvery) : st.moved > 0.05 * rise ? 8 : heatEvery;
+          heatEvery = forced ? Math.min(64, 2 * heatEvery) : st.moved < 0.01 * rise ? Math.min(32, 2 * heatEvery) : st.moved > 0.05 * rise ? 8 : heatEvery;
         } else {
           heat.solve(flow, { tol: 1e-5, maxIter: 40, radiation: true });
           for (let c = 0; c < N; c++) flow.T[c] += 0.8 * (heat.T[c] - flow.T[c]);
