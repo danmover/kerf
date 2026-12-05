@@ -15,6 +15,7 @@ import { electricMaterial } from "../electricMaterials";
 import { RESOLUTION_TARGET, type RegionSpec } from "../spec";
 import { MechSystem } from "../../sim/mech/system";
 import { FRAME, type MechModel } from "../../sim/mech/model";
+import { backwardStep, DUCT, gnielinski, heatedDuct, STEP } from "./flowCases";
 import { alongPath, ball, domeMesh, hollowBall, quarterBall, quarterEllipse, rod, roofMesh, stripPlate, turned, type Shape, type V2 } from "./shapes";
 
 export type VerifySolver = "stress" | "shells" | "contact" | "buckling" | "modes" | "heat" | "flow" | "airflow" | "motion";
@@ -1135,22 +1136,22 @@ export const CASES: VerifyCase[] = [
     title: "Backward-facing step",
     solver: "flow",
     source: "Driver and Seegmiller (1985), as kept by NASA's Turbulence Modeling Resource",
-    setup: "Turbulent flow over a step down at a step-height Reynolds number of 36,000. Read: where the flow joins the wall again, in step heights.",
-    quantities: [{ name: "reattachment", unit: "step heights", reference: 6.26 }],
+    setup: `Turbulent air at ${STEP.speed} m/s over a step down ${STEP.H * 1000} mm high (a step-height Reynolds number of 36,000), the channel 8 steps high before it and 9 after, between symmetry planes, its top frictionless. The air comes in ${STEP.before} steps before the step with a turbulent boundary layer on the floor (Coles' profile at a momentum thickness Reynolds number of ${STEP.reTheta.toLocaleString("en")}, as measured 4 steps before the step) and leaves ${STEP.after} steps after it; ${STEP.cells} cells to the step's height. Read: where the flow joins the floor again behind the step, in step heights.`,
+    quantities: [{ name: "reattachment", unit: "step heights", reference: STEP.reattaches }],
     plan: 0.1,
     target: 0.05,
-    pending: { stage: "5.9", why: "k-ω SST turbulence on a grid cut to the walls." },
+    run: backwardStep,
   },
   {
     id: "heated-duct",
     title: "Heated duct",
     solver: "flow",
-    source: "Incropera et al., Fundamentals of Heat and Mass Transfer: Dittus–Boelter, Nu = 0.023 Re^0.8 Pr^0.4",
-    setup: "Fully developed turbulent air flow heated in a round duct at Re 50,000, Pr 0.7. Read: the Nusselt number.",
-    quantities: [{ name: "Nusselt number", unit: "", reference: 0.023 * 50000 ** 0.8 * 0.7 ** 0.4 }],
+    source: "Gnielinski (1976), as in Incropera et al., Fundamentals of Heat and Mass Transfer: Nu = (f/8)(Re − 1000)Pr / (1 + 12.7√(f/8)(Pr^⅔ − 1)), f Petukhov's (within about 10% of measurements, where Dittus–Boelter's is within about 25%)",
+    setup: `Fully developed turbulent air flow in a round duct ${DUCT.cells} cells across, heated evenly through its wall (whose faces to the air count at the circle's true area), at Re ${DUCT.re.toLocaleString("en")} on its hydraulic diameter and Pr ${DUCT.pr}. The air's speed, turbulence and temperature come in as they leave ${DUCT.by} diameters downstream, so it stands for a long duct. Read: the Nusselt number two diameters in.`,
+    quantities: [{ name: "Nusselt number", unit: "", reference: gnielinski(DUCT.re, DUCT.pr) }],
     plan: 0.1,
     target: 0.05,
-    pending: { stage: "5.9", why: "k-ω SST turbulence with heat carried at the walls." },
+    run: heatedDuct,
   },
   {
     id: "sphere-drag",

@@ -216,6 +216,20 @@
       "size": "169,722 elements",
       "seconds": 9.7
     },
+    "backward-step": {
+      "values": [
+        6.074897412406274
+      ],
+      "size": "89,600 cells of air, 1,231 iterations",
+      "seconds": 71.2
+    },
+    "heated-duct": {
+      "values": [
+        108.08943762912203
+      ],
+      "size": "19,968 cells of air, 711 iterations, 17 heat solves",
+      "seconds": 8
+    },
     "pendulum": {
       "values": [
         1.4302565472984734,

@@ -18,6 +18,13 @@ const OUTSIDE_FILM = 10;
 const PRESSURE = 3;
 const EDDY = 4;
 const TEMPERATURE = 5;
+/** the turbulence's k (m²/s²) and ω (1/s), one a cell */
+export const TURB_K = 6;
+export const OMEGA = 7;
+
+/** the core's own kinds of cell beyond grid.ts's: a frictionless wall (a symmetry plane), and air set coming in */
+export const SLIP = 3;
+export const INLET = 4;
 
 /** Whether the core has the cooling flow (a module built before it does not). */
 export function hasCoreFlow(core: FeCore | null): core is FeCore {
