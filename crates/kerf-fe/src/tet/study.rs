@@ -13,6 +13,7 @@ use super::large::{LargeRun, LargeState};
 use crate::path::PathModel;
 
 use super::features::{snap, SnapReport};
+use super::heat::{Heat, HeatSolve, Warm};
 use super::solve::{Multigrid, Pcg};
 use super::stuff::{dihedrals, stuff, stuff_in, NONE};
 use super::surface::Surface;
@@ -55,6 +56,9 @@ pub struct Model {
     drawn: Option<Vec<[f64; 3]>>,
     /// a search for natural frequencies or buckling loads (modes_start, buckle_start)
     eig: Option<EigRun>,
+    /// heat through the part (heat.rs): the problem set (heat_set), and a warm-up under way (warm_begin)
+    pub heat: Option<Heat>,
+    pub warm: Option<Warm>,
     find: Option<Locator>,
     /// the nodal stresses of the last after() (stress_rows reads them)
     last: Vec<[f64; 6]>,
@@ -354,7 +358,7 @@ impl Model {
         let volume = t.vol.iter().sum();
         let nn = t.nodes();
         let surface_volume = s.volume() + smooth::bulge(&s, &normals);
-        Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume, volume, held: vec![false; 3 * nn], mg: None, run: None, large: None, run_large: false, bent: None, path: None, drawn: None, eig: None, find: None, last: Vec::new(), surf: s, sface, orig, normals })
+        Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume, volume, held: vec![false; 3 * nn], mg: None, run: None, large: None, run_large: false, bent: None, path: None, drawn: None, eig: None, heat: None, warm: None, find: None, last: Vec::new(), surf: s, sface, orig, normals })
     }
 
     /// Holds the unknowns marked (3 a node) and readies the preconditioner for them: Chebyshev smoothing of degree two
@@ -706,6 +710,72 @@ impl Model {
             }
         });
         out
+    }
+
+    /// A field of one number a node (temperatures) at each point (3 numbers each), through the quadratic shapes of the
+    /// element it is in (or is least outside of nearby), on the threads; NaN for a point far from the mesh.
+    pub fn scalar_at(&mut self, pts: &[f64], v: &[f64]) -> Vec<f64> {
+        if self.find.is_none() {
+            self.find = Some(Locator::new(&self.t, self.h));
+        }
+        let np = pts.len() / 3;
+        let mut out = vec![f64::NAN; np];
+        let (t, find) = (&self.t, self.find.as_ref().unwrap());
+        let oo = Out(out.as_mut_ptr());
+        par::ranges(np, 512, &|a, b| {
+            let mut last = usize::MAX;
+            for i in a..b {
+                let Some((k, l)) = find.locate_near(t, [pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]], last) else { continue };
+                last = k;
+                let (n, q) = (shapes(l), &t.el[k]);
+                let x: f64 = (0..10).map(|j| n[j] * v[q[j] as usize]).sum();
+                // SAFETY: point i's own number
+                unsafe { *oo.at().add(i) = x };
+            }
+        });
+        out
+    }
+
+    /// Sets the heat problem (heat.rs): the part's conductivity (W/(mm·K)), heat capacity (J/(mm³·K)) and heat made
+    /// (W/mm³); per boundary face its film (W/(mm²·K)) and the film's air (°C), emissivity and heat let in (W/mm²); the
+    /// surroundings' temperature for radiation (°C); per node the temperature it is held at (NaN: free).
+    #[allow(clippy::too_many_arguments)]
+    pub fn heat_set(&mut self, k: f64, rc: f64, q: f64, h: Vec<f64>, ta: Vec<f64>, eps: Vec<f64>, flux: Vec<f64>, amb: f64, fixed: Vec<f64>) {
+        let ne = self.t.el.len();
+        self.heat = Some(Heat::new(&self.t, vec![k; ne], vec![rc; ne], vec![q; ne], h, ta, eps, flux, Vec::new(), amb, fixed));
+        self.warm = None;
+    }
+
+    /// The steady temperatures from `start` (heat_set first; None before).
+    pub fn heat_steady(&mut self, start: &[f64], tol: f64, max: usize) -> Option<HeatSolve> {
+        let heat = self.heat.as_mut()?;
+        Some(heat.steady(&self.t, start, tol, max))
+    }
+
+    /// Starts a warm-up of `end` seconds from `start` °C, its steps' error kept to rtol of how far the temperatures have
+    /// moved, its steps landing on the moments `stops` (heat_set first; false before).
+    pub fn warm_begin(&mut self, end: f64, start: f64, rtol: f64, stops: Vec<f64>) -> bool {
+        let Some(heat) = self.heat.as_ref() else { return false };
+        let mut w = heat.warm_begin(&self.t, end, start, rtol);
+        w.stops = stops;
+        self.warm = Some(w);
+        true
+    }
+
+    /// Up to n steps of the warm-up; false once it has reached its end (or there is none).
+    pub fn warm_step(&mut self, n: usize, tol: f64, max: usize) -> bool {
+        let (Some(heat), Some(w)) = (self.heat.as_mut(), self.warm.as_mut()) else { return false };
+        for _ in 0..n {
+            if !heat.warm_step(&self.t, w, tol, max) {
+                return false;
+            }
+        }
+        !w.done()
+    }
+
+    /// Where the heat goes at the temperatures temps: made, into films, out by radiation, into the held nodes (W).
+    pub fn heat_balance(&self, temps: &[f64]) -> Option<[f64; 4]> {
+        Some(self.heat.as_ref()?.balance(&self.t, temps))
     }
 
     /// sample() at many points (3 numbers each), on the threads, into out (10 numbers a point: 1 where found in an

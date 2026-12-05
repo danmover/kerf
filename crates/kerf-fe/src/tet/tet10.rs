@@ -12,7 +12,7 @@ use crate::pool::Out;
 pub const EDGES: [(usize, usize); 6] = [(0, 1), (1, 2), (0, 2), (0, 3), (1, 3), (2, 3)];
 
 /// Per corner: its three edges' middle nodes, each with the edge's other end.
-const CORNER_EDGES: [[(usize, usize); 3]; 4] = [[(4, 1), (6, 2), (7, 3)], [(4, 0), (5, 2), (8, 3)], [(5, 1), (6, 0), (9, 3)], [(7, 0), (8, 1), (9, 2)]];
+pub const CORNER_EDGES: [[(usize, usize); 3]; 4] = [[(4, 1), (6, 2), (7, 3)], [(4, 0), (5, 2), (8, 3)], [(5, 1), (6, 0), (9, 3)], [(7, 0), (8, 1), (9, 2)]];
 
 /// A stress (xx, yy, zz, xy, yz, zx) times a vector.
 #[inline]

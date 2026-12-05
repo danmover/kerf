@@ -1460,7 +1460,7 @@ function AccuracyBox({ spec, r, run }: { spec: StructuralSpec; r: StructuralResu
         </h4>
         <div className="an-note">
           <span className="dim">
-            Solved once with {fmtNum(r.mesh.h, 2)} mm elements. Check accuracy solves it again with smaller elements and shows how far each answer moves, so you know which numbers to trust.
+            Solved once with {r.mesh.tets ? `quadratic tetrahedra about ${fmtNum(r.mesh.tets.size, 2)} mm` : `${fmtNum(r.mesh.h, 2)} mm elements`}. Check accuracy solves it again with smaller elements and shows how far each answer moves, so you know which numbers to trust.
           </span>
         </div>
       </div>
@@ -1841,9 +1841,9 @@ function HeatSetup({ spec, r }: { spec: StructuralSpec; r?: StructuralResult }) 
 }
 
 function NotesBox({ spec, r }: { spec: StructuralSpec; r: StructuralResult }) {
-  const h = fmtNum(r.mesh.h, 2);
+  const grid = r.mesh.tets ? `quadratic tetrahedra about ${fmtNum(r.mesh.tets.size, 2)} mm on ${r.parts.length > 1 ? "the parts' own shapes" : "the part's own shape"}` : `a ${fmtNum(r.mesh.h, 2)} mm voxel grid`;
   const heat = spec.thermal
-    ? `${spec.thermal.time !== undefined ? "Heat conduction over time" : "Steady heat conduction"} on the same grid: heat flows through the parts where they touch and leaves their outer surfaces by convection and radiation. Film coefficients are typical values for the cooling named; real airflow, gaps and contact between parts change the answer, so leave margin and measure a prototype.`
+    ? `${spec.thermal.time !== undefined ? "Heat conduction over time" : "Steady heat conduction"} on the same ${r.mesh.tets ? "mesh" : "grid"}: heat flows through the parts where they touch and leaves their outer surfaces by convection and radiation. Film coefficients are typical values for the cooling named; real airflow, gaps and contact between parts change the answer, so leave margin and measure a prototype.`
     : "";
   return (
     <div className="an-box">
@@ -1880,13 +1880,13 @@ function NotesBox({ spec, r }: { spec: StructuralSpec; r: StructuralResult }) {
               ) : null}
             </>
           ) : r.heatOnly ? (
-            `Temperatures on a ${h} mm voxel grid. ${heat}`
+            `Temperatures on ${grid}. ${heat}`
           ) : (
             <>
-              {r.large?.converged ? `Elastic analysis on a ${h} mm voxel grid with large deflection (parts turn as they bend; strains small)` : `Linear elastic analysis on a ${h} mm voxel grid: small deflections`}, {spec.touching ? "contact only where touching: says (other touching parts glued)" : "no contact"} or creep
+              {r.large?.converged ? `Elastic analysis on ${grid} with large deflection (parts turn as they bend; strains small)` : `Linear elastic analysis on ${grid}: small deflections`}, {spec.touching ? "contact only where touching: says (other touching parts glued)" : "no contact"} or creep
               {r.buckling ? "; buckling assumes a perfect shape, so real parts buckle somewhat sooner" : ", and buckling only when buckling: is set"}. {heat}
               {spec.thermal || spec.uniformTemp !== undefined ? " Hot plastics are softened and weakened at their temperature. " : ""}
-              Peaks are smoothed at sharp corners and fillets smaller than a cell. Use it to compare designs and find weak spots; test a printed part before relying on it{spec.safety < 2 ? ", especially with a safety target under 2" : ""}.
+              Peaks are smoothed at sharp corners and fillets smaller than {r.mesh.tets ? "an element" : "a cell"}. Use it to compare designs and find weak spots; test a printed part before relying on it{spec.safety < 2 ? ", especially with a safety target under 2" : ""}.
             </>
           )}
         </span>

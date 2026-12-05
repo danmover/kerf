@@ -3,8 +3,9 @@
 // and corners kept sharp), the supports and loads go on the mesh's boundary faces (which lie on the part's faces, so
 // a load on a face covers all of it), the core solves, and the results are sampled back onto the part's surface. An
 // assembly's parts are each meshed so and solved as one, glued where they touch (runJoined, step 5.5). The voxel solve
-// (structural.ts) still takes what this does not cover yet: printed parts, heat, natural frequencies, buckling,
-// pins, springs, fatigue, large deflection; tetCannot says which. Parts that touch as contacts (touching:) are solved
+// (structural.ts) still takes what this does not cover yet: printed parts, thermal stress (a part's temperatures
+// alone are on tetrahedra: tetHeat.ts), touching parts' natural frequencies or buckling, pins, springs, fatigue,
+// large deflection; tetCannot says which. Parts that touch as contacts (touching:) are solved
 // here too, exactly on the meshes where they touch (settleTouch), and so are tightened bolts (preload:), each one's
 // free length made shorter than its grip (shrinkBolts) before the loads.
 
@@ -26,13 +27,13 @@ export const TETS_PER_TARGET = 5;
  * tetrahedra as TETS_PER_TARGET to a voxel (about twelve to a cube of the spacing), so an element size costs about what
  * it did with voxels and an accuracy check's smaller size refines the lattice by as much.
  */
-const LATTICE_PER_SIZE = Math.cbrt(12 / TETS_PER_TARGET);
+export const LATTICE_PER_SIZE = Math.cbrt(12 / TETS_PER_TARGET);
 /** samples of the fields inside, for a section through the result (as many as structural.ts gives at most) */
 const INTERIOR_SAMPLES = 200_000;
 /** the solid's faces where none are given: neighbouring triangles meeting at more than this, degrees, are on two faces */
-const FACE_ANGLE = 30;
+export const FACE_ANGLE = 30;
 /** a part this many tetrahedra or more is not meshed this way (memory) */
-const MAX_TETS = 2_500_000;
+export const MAX_TETS = 2_500_000;
 /** past this turn (1°) the small-deflection answer may not do: the voxel solve checks it with a large-deflection step */
 export const TURN_LOOK = Math.PI / 180;
 /** steps of a mixed study's solve before it may be let go as on course to need more than its 1,000 */
@@ -66,7 +67,7 @@ export function tetCannot(inp: StructuralInput): string | null {
  * on it holds, those of the faces facing its way whose positions are in its zones (as the voxels take a zone, node by
  * node, so a thin zone holds a thin band), with each one's normal for the markers.
  */
-interface Sel {
+export interface Sel {
   faces: number[];
   held: Map<number, V3>;
   nodes: number[];
@@ -595,7 +596,7 @@ function vibAllowable(c: SnCurve, mat: { yield: number }, cycles: number): { val
 }
 
 /** A closed surface's area. */
-function meshArea(P: ArrayLike<number>, I: ArrayLike<number>): number {
+export function meshArea(P: ArrayLike<number>, I: ArrayLike<number>): number {
   let a = 0;
   for (let t = 0; t < I.length; t += 3) {
     const [i, j, k] = [3 * I[t], 3 * I[t + 1], 3 * I[t + 2]];
@@ -3138,7 +3139,7 @@ function lookJoined(L: JLook, parents: LookPart[], c: V3, R: number, scale: numb
 // that takes much of the loop), and the numbers come out the same either way.
 
 /** Each boundary face's area, outward normal and middle (from its corners; faces() gives 8 numbers a face). */
-function faceGeometry(X: Float64Array, F: Uint32Array, nf: number) {
+export function faceGeometry(X: Float64Array, F: Uint32Array, nf: number) {
   const fArea = new Float64Array(nf);
   const fNorm = new Float64Array(3 * nf);
   const fMid = new Float64Array(3 * nf);
@@ -3168,7 +3169,7 @@ function faceGeometry(X: Float64Array, F: Uint32Array, nf: number) {
  * an assembly all the parts' they are over), the lattice's spacing, a pad for zones, a mesh's nodes and boundary faces,
  * and in an assembly the faces to pass over (those lying on another part, inside it).
  */
-interface RegionCtx {
+export interface RegionCtx {
   part: StructuralInput["parts"][number];
   P: ArrayLike<number>;
   h: number;
@@ -3186,7 +3187,7 @@ interface RegionCtx {
 const CUT = 4294967295;
 
 /** The boundary faces and nodes a region picks out, with each node's share of the area (for a uniform traction). */
-function selectRegion(ctx: RegionCtx, r: RegionSpec): Sel {
+export function selectRegion(ctx: RegionCtx, r: RegionSpec): Sel {
   const { part, P, h, pad, X, F, nf, fArea, fNorm, fMid, skip } = ctx;
   const pos = (n: number): V3 => [X[3 * n], X[3 * n + 1], X[3 * n + 2]];
   let dir: V3 = [0, 0, 1];
@@ -3624,7 +3625,7 @@ function hotCandidates(F: Uint32Array, nf: number, vm: Float32Array, least: numb
 }
 
 /** The grid's points into pts from o on, x fastest. */
-function gridPoints(pts: Float64Array, o: number, grid: { origin: V3; step: V3; n: [number, number, number] }) {
+export function gridPoints(pts: Float64Array, o: number, grid: { origin: V3; step: V3; n: [number, number, number] }) {
   const [ox, oy, oz] = grid.origin;
   const [sx, sy, sz] = grid.step;
   for (let k = 0; k < grid.n[2]; k++)
@@ -3704,7 +3705,7 @@ function countFree(held: Uint8Array): number {
 }
 
 /** A regular grid over the part's box for the fields inside: about INTERIOR_SAMPLES samples, none closer than a third of the lattice's spacing. */
-function interiorGrid(lo: V3, hi: V3, h: number): { origin: V3; step: V3; n: [number, number, number] } {
+export function interiorGrid(lo: V3, hi: V3, h: number): { origin: V3; step: V3; n: [number, number, number] } {
   const ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
   const s = Math.max(Math.cbrt((ext[0] * ext[1] * ext[2]) / INTERIOR_SAMPLES), h / 3);
   const n = ext.map((e) => Math.max(2, Math.round(e / s) + 1)) as [number, number, number];
@@ -3847,7 +3848,7 @@ function inZone(z: Extract<RegionSpec, { t: "sphere" | "box" | "cyl" }>, p: V3, 
 }
 
 /** The signed volume a closed triangle surface holds. */
-function surfaceVolume(P: ArrayLike<number>, I: ArrayLike<number>): number {
+export function surfaceVolume(P: ArrayLike<number>, I: ArrayLike<number>): number {
   let v = 0;
   for (let t = 0; t + 2 < I.length; t += 3) {
     const a = 3 * I[t],
@@ -3858,7 +3859,7 @@ function surfaceVolume(P: ArrayLike<number>, I: ArrayLike<number>): number {
   return v / 6;
 }
 
-function tetVolume(X: Float64Array, a: number, b: number, c: number, d: number): number {
+export function tetVolume(X: Float64Array, a: number, b: number, c: number, d: number): number {
   const ux = X[3 * b] - X[3 * a],
     uy = X[3 * b + 1] - X[3 * a + 1],
     uz = X[3 * b + 2] - X[3 * a + 2];

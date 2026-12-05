@@ -247,6 +247,22 @@ function oberstShare(e: number, h: number): number {
 /** the Oberst beam: a steel strip and the damping layer along its top (their loss factors) */
 const OBERST = { L: 300, w: 20, h1: 4, h2: 8, E2: 7000, loss: 0.4 };
 
+/** the moments the bar cooling over time is read at, as Fourier numbers αt/L² */
+const WARM_FO = [0.1, 0.3, 1];
+/**
+ * How far the sealed end of a slab has gone from its start towards the temperature its other face is held at, at
+ * Fourier number αt/L²: 1 − Σ 4(−1)ⁿ/((2n+1)π)·exp(−((2n+1)π/2)²·Fo).
+ */
+function sealedEnd(fo: number): number {
+  let s = 0;
+  for (let n = 0; n < 200; n++) {
+    const term = ((4 * (n % 2 ? -1 : 1)) / ((2 * n + 1) * Math.PI)) * Math.exp(-((((2 * n + 1) * Math.PI) / 2) ** 2) * fo);
+    s += term;
+    if (Math.abs(term) < 1e-16) break;
+  }
+  return 1 - s;
+}
+
 function heat(over: Partial<ThermalInput>): ThermalInput {
   return { heat: [], fixed: [], cooling: 0, coolingText: "none", films: [], ambient: 20, ...over };
 }
@@ -853,6 +869,35 @@ export const CASES: VerifyCase[] = [
         thermal: heat({ emissivity: 0.9, coolingText: "radiation only", heat: [{ part: "block", watts: 10, label: "chip" }] }),
       });
       return { values: [r.thermal!.maxTemp.value - 20], size: size(r) };
+    },
+  },
+  {
+    id: "heat-warm-up",
+    title: "A bar cooling over time",
+    solver: "heat",
+    source: "Carslaw and Jaeger, Conduction of Heat in Solids (1959), §3.3: a slab with one face held and the other sealed, the exact series",
+    setup:
+      "An aluminium bar 100 × 10 × 10 mm at 100 °C, one end held at 20 °C from the start, its other faces sealed. Read: how far its sealed end has cooled, as a share of the way from 100 °C to 20 °C, at Fourier numbers αt/L² of 0.1, 0.3 and 1 (each a warm-up of its own, read at its end).",
+    quantities: WARM_FO.map((fo) => ({ name: `cooled at Fo ${fo}`, unit: "", reference: sealedEnd(fo) })),
+    plan: 0.01,
+    target: 0.01,
+    run: () => {
+      const tm = thermalMaterial("Aluminum 6061");
+      // mm²/s: W/(mm·K) over J/(mm³·K)
+      const alpha = tm.k / 1000 / ((tm.density / 1000) * tm.cp);
+      let elements = 0;
+      const values = WARM_FO.map((fo) => {
+        const r = solve({
+          parts: [{ id: "bar", name: "bar", mesh: gridBox([0, 0, 0], [100, 10, 10], [20, 4, 4]), material: 0 }],
+          materials: [mechMaterial("Aluminum 6061")],
+          thermalMaterials: [tm],
+          thermal: heat({ fixed: [{ region: sideOf("bar", [-1, 0, 0]), temp: 20 }], time: (fo * 100 * 100) / alpha, start: 100 }),
+        });
+        elements = r.mesh.elements;
+        // (the sealed end is the hottest point)
+        return (100 - r.thermal!.maxTemp.value) / 80;
+      });
+      return { values, size: `${elements.toLocaleString("en")} elements` };
     },
   },
   {

@@ -110,6 +110,13 @@ export function thermalMaterial(name: string | undefined, component = false): Th
   return rec ? fromRecord(rec) : COMPONENT_THERMAL;
 }
 
+/** The temperature a part may reach: the analysis's max_temp:, or its material's long-use limit (°C), and why. */
+export function tempLimit(tm: ThermalMaterial, maxTemp: number | undefined): { limit: number; why: string } {
+  if (maxTemp !== undefined) return { limit: maxTemp, why: "the analysis's max_temp:" };
+  if (tm.name === COMPONENT_THERMAL.name) return { limit: tm.maxC, why: "a typical rating for electronics" };
+  return { limit: tm.maxC, why: tm.softens ? `${tm.name} softens past it` : `${tm.name}'s long-use limit` };
+}
+
 /**
  * Strength left at a temperature, as a share of the room-temperature value. Plastics fall away steadily from room
  * temperature to about half at their long-use limit (maxC, near the heat deflection temperature) and are soft past

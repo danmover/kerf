@@ -6,6 +6,7 @@ pub mod amg;
 pub mod eigen;
 pub mod error;
 pub mod features;
+pub mod heat;
 pub mod fx;
 pub mod joined;
 pub mod large;
@@ -22,6 +23,8 @@ pub mod walls;
 mod contact_tests;
 #[cfg(test)]
 mod eigen_tests;
+#[cfg(test)]
+mod heat_tests;
 #[cfg(test)]
 mod large_tests;
 #[cfg(test)]

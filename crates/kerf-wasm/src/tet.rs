@@ -746,6 +746,119 @@ pub extern "C" fn tet_drop(handle: u32) {
     });
 }
 
+// ---------- heat (kerf_fe::tet::heat) ----------
+
+/// Sets the part's heat problem. `head` holds 4 numbers: conductivity (W/(mm·K)), heat capacity (J/(mm³·K)), heat made
+/// (W/mm³) and the surroundings' temperature for radiation (°C); `faces` 4 a boundary face (film, W/(mm²·K); the film's
+/// air, °C; emissivity; heat let in, W/mm²); `fixed` one a node (the temperature it is held at, °C, or NaN: free).
+/// Returns 1 (0: no such model).
+///
+/// # Safety
+/// head has 4 numbers, faces 4 × boundary faces, fixed one a node.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heat_set(handle: u32, head: *const f64, faces: *const f64, fixed: *const f64) -> u32 {
+    with_tet(handle, |m| {
+        let h = std::slice::from_raw_parts(head, 4);
+        let nf = m.t.faces.len();
+        let f = std::slice::from_raw_parts(faces, 4 * nf);
+        let col = |c: usize| -> Vec<f64> { (0..nf).map(|i| f[4 * i + c]).collect() };
+        let fixed = std::slice::from_raw_parts(fixed, m.t.nodes()).to_vec();
+        m.heat_set(h[0], h[1], h[2], col(0), col(1), col(2), col(3), h[3], fixed);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The steady temperatures (one a node, °C) from `start` (one a node), into `temps`; into `info` (4 numbers): conjugate
+/// gradient iterations, the last relative residual, Newton's passes and whether it converged (1). Returns 1 (0: no such
+/// model or no heat problem set).
+///
+/// # Safety
+/// start and temps one number a node, info room for 4.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heat_steady(handle: u32, start: *const f64, tol: f64, max: u32, temps: *mut f64, info: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let n = m.t.nodes();
+        let Some(s) = m.heat_steady(std::slice::from_raw_parts(start, n), tol, max as usize) else { return 0 };
+        std::slice::from_raw_parts_mut(temps, n).copy_from_slice(&s.temps);
+        std::slice::from_raw_parts_mut(info, 4).copy_from_slice(&[s.iterations as f64, s.residual, s.newtons as f64, s.converged as u32 as f64]);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Where the heat goes at the temperatures `temps` (one a node), into `out` (4 numbers, W): made, into the films, out
+/// by radiation, into the held nodes. Returns 1 (0: no such model or no heat problem set).
+///
+/// # Safety
+/// temps one number a node, out room for 4.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heat_balance(handle: u32, temps: *const f64, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let Some(b) = m.heat_balance(std::slice::from_raw_parts(temps, m.t.nodes())) else { return 0 };
+        std::slice::from_raw_parts_mut(out, 4).copy_from_slice(&b);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Starts a warm-up of `end` seconds from `start` °C, each step's error kept to rtol of how far the temperatures have
+/// moved, its steps landing on the `n` moments `stops` (s, in order). Returns 1 (0: no such model or no heat problem).
+///
+/// # Safety
+/// stops has n numbers (may be null when n is 0).
+#[no_mangle]
+pub unsafe extern "C" fn tet_warm_begin(handle: u32, end: f64, start: f64, rtol: f64, stops: *const f64, n: u32) -> u32 {
+    with_tet(handle, |m| {
+        let s = if n > 0 && !stops.is_null() { std::slice::from_raw_parts(stops, n as usize).to_vec() } else { Vec::new() };
+        m.warm_begin(end, start, rtol, s) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Up to n steps of the warm-up, each solve to tol of its load at most (and a thousandth of its first residual) in at
+/// most max iterations. Returns 1 while it has further to go, 0 once it has reached its end.
+#[no_mangle]
+pub extern "C" fn tet_warm_step(handle: u32, n: u32, tol: f64, max: u32) -> u32 {
+    with_tet(handle, |m| m.warm_step(n as usize, tol, max as usize) as u32).unwrap_or(0)
+}
+
+/// The warm-up's state into `out` (6 numbers): the time reached (s), steps taken, steps taken again shorter, conjugate
+/// gradient iterations, the worst relative residual, and whether it is done (1); and where `temps` is not null the
+/// temperatures reached (one a node). Returns 1 (0: none under way).
+///
+/// # Safety
+/// out room for 6; temps null or room for one number a node.
+#[no_mangle]
+pub unsafe extern "C" fn tet_warm_state(handle: u32, out: *mut f64, temps: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let Some(w) = m.warm.as_ref() else { return 0 };
+        std::slice::from_raw_parts_mut(out, 6).copy_from_slice(&[w.t, w.steps as f64, w.rejected as f64, w.iterations as f64, w.residual, w.done() as u32 as f64]);
+        if !temps.is_null() {
+            let x = w.temps();
+            std::slice::from_raw_parts_mut(temps, x.len()).copy_from_slice(x);
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// A field of one number a node (`v`: temperatures) at n points (3 numbers each), through the quadratic shapes of the
+/// element each is in, into out (NaN for a point far from the mesh). Returns 1 (0: no such model).
+///
+/// # Safety
+/// v one number a node, points 3 n, out room for n.
+#[no_mangle]
+pub unsafe extern "C" fn tet_scalar_at(handle: u32, v: *const f64, points: *const f64, n: usize, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let v = std::slice::from_raw_parts(v, m.t.nodes());
+        let x = m.scalar_at(std::slice::from_raw_parts(points, 3 * n), v);
+        std::slice::from_raw_parts_mut(out, n).copy_from_slice(&x);
+        1
+    })
+    .unwrap_or(0)
+}
+
 // ---------- parts glued where they touch (kerf_fe::tet::joined) ----------
 
 use kerf_fe::tet::joined::Joined;

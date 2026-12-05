@@ -7,6 +7,7 @@ import { CORNERS, constitutive, principal, principalPeak, vonMises, elementMatri
 import { infillStiffness, infillStrength, layerStiffness, type InfillPattern } from "../../mfg/infill";
 import { applyK, applyKAt, buildHierarchy, coarseningPlan, coreStress, dropHierarchy, feCoreFailed, feCoreNow, makeLevel, pcg, restiffen, withFeModels, withFine, type Hierarchy, type NodeSprings } from "./solver";
 import { runJoined, runTet, tetCannot } from "./tetStructural";
+import { runTetHeat, tetHeatCannot } from "./tetHeat";
 import { AXES, frictionStress, holdLoose, OPEN, OPEN_E, SLIP_G, STICK, touchLayer, touchResults, touchStates, type TouchLayer } from "./touching";
 import { boltLayout, boltStress, type BoltInfo, type BoltWant } from "./bolts";
 import { jacobiEigen } from "./dense";
@@ -22,7 +23,7 @@ import { isoSurface, optimise, profileLoops, smoothSurface, surfaceStats, Topolo
 import { lowestModes } from "./modal";
 import { describeRegion, MIN_ELEMENT_SIZE, UNRELIABLE_RESIDUAL } from "../spec";
 import { allowableStress, type MechMaterial } from "../materials";
-import { COMPONENT_THERMAL, strengthAt, type ThermalMaterial } from "../thermalMaterials";
+import { strengthAt, tempLimit, type ThermalMaterial } from "../thermalMaterials";
 import { activeNodes, heatBalance, solveSteady, solveTransient, type HeatGrid, type HeatSolve, type ThermalInput } from "./thermal";
 import { bucklingModes, geometricStiffness } from "./buckling";
 import { corotate, elementFrame, internalForce, largeEffect, maxTurn, solveLarge, turnVoigt } from "./large";
@@ -865,10 +866,12 @@ export function useTetMesh(on: boolean) {
 
 /** The study in tetrahedra, or null to solve it in voxels: they do not cover it, there is no core, or it did not do. */
 function tetStudy(inp: StructuralInput, progress: Progress): StructuralResult | null {
-  const core = tetMesh && !tetCannot(inp) ? feCoreNow() : null;
+  // (a heat study with nothing holding the parts: temperatures alone, tetHeat.ts)
+  const heat = !!inp.thermal && !inp.supports.length;
+  const core = tetMesh && !(heat ? tetHeatCannot(inp) : tetCannot(inp)) ? feCoreNow() : null;
   if (!core) return null;
   try {
-    return inp.parts.length > 1 ? runJoined(inp, core, progress) : runTet(inp, core, progress);
+    return heat ? runTetHeat(inp, core, progress) : inp.parts.length > 1 ? runJoined(inp, core, progress) : runTet(inp, core, progress);
   } catch (e) {
     // the voxels then say what is wrong with the set-up, in their own words; a core that stopped (out of its memory,
     // most likely) is no use for the rest of the run, so the TypeScript solves it, as it did before there was a core
@@ -4126,9 +4129,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
 
   /** The temperature limit of a part: the analysis's max_temp:, or its material's long-use limit. */
   function limitOf(tm: ThermalMaterial, maxTemp: number | undefined): { limit: number; why: string } {
-    if (maxTemp !== undefined) return { limit: maxTemp, why: "the analysis's max_temp:" };
-    if (tm.name === COMPONENT_THERMAL.name) return { limit: tm.maxC, why: "a typical rating for electronics" };
-    return { limit: tm.maxC, why: tm.softens ? `${tm.name} softens past it` : `${tm.name}'s long-use limit` };
+    return tempLimit(tm, maxTemp);
   }
 
   /** Per part, the hottest point, the mean and the limit; overall the hottest and coolest points and the hottest surface spots. */

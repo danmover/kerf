@@ -65,6 +65,13 @@ interface Exports {
   tet_shrink_load?(h: number, out: number): number;
   tet_section?(h: number, u: number, head: number, out: number): number;
   tet_energy?(h: number, u: number): number;
+  tet_heat_set?(h: number, head: number, faces: number, fixed: number): number;
+  tet_heat_steady?(h: number, start: number, tol: number, max: number, temps: number, info: number): number;
+  tet_heat_balance?(h: number, temps: number, out: number): number;
+  tet_warm_begin?(h: number, end: number, start: number, rtol: number, stops: number, n: number): number;
+  tet_warm_step?(h: number, n: number, tol: number, max: number): number;
+  tet_warm_state?(h: number, out: number, temps: number): number;
+  tet_scalar_at?(h: number, v: number, points: number, n: number, out: number): number;
   tet_join?(handles: number, n: number): number;
   tet_join_info(h: number, out: number): number;
   tet_join_pairs(h: number, out: number): number;
@@ -1015,6 +1022,95 @@ export class TetModel {
   get canLarge(): boolean {
     const x = this.core.x;
     return !!x.tet_imperfect && !!x.tet_large_begin && !!x.tet_large_step && !!x.tet_large_state && !!x.tet_large_drop && !!x.tet_large_peak;
+  }
+
+  /** Whether the core can solve heat through the part (heatSet, heatSteady, warmBegin...). */
+  get canHeat(): boolean {
+    const x = this.core.x;
+    return !!x.tet_heat_set && !!x.tet_heat_steady && !!x.tet_heat_balance && !!x.tet_warm_begin && !!x.tet_warm_step && !!x.tet_warm_state && !!x.tet_scalar_at;
+  }
+
+  /**
+   * Sets the part's heat problem: its conductivity (W/(mm·K)), heat capacity (J/(mm³·K)) and heat made (W/mm³), the
+   * surroundings' temperature for radiation (°C); per boundary face (4 numbers each) its film (W/(mm²·K)), the film's
+   * air (°C), emissivity and heat let in (W/mm²); per node the temperature it is held at (°C, NaN where free).
+   */
+  heatSet(k: number, rc: number, q: number, amb: number, faces: Float64Array, fixed: Float64Array) {
+    this.live();
+    const head = Float64Array.of(k, rc, q, amb);
+    const [ph, pf, px] = [this.core.put(head), this.core.put(faces), this.core.put(fixed)];
+    try {
+      if (!this.core.x.tet_heat_set!(this.handle, ph, pf, px)) throw new Error("the finite element core no longer holds this model");
+    } finally {
+      this.core.free(ph, head);
+      this.core.free(pf, faces);
+      this.core.free(px, fixed);
+    }
+  }
+
+  /** The steady temperatures (one a node, °C) from start, Newton's method on radiation, each solve to tol. */
+  heatSteady(start: Float64Array, tol: number, max: number): { temps: Float64Array; iterations: number; residual: number; newtons: number; converged: boolean } {
+    this.live();
+    const n = this.info.nodes;
+    const ps = this.core.put(start);
+    try {
+      const o = this.f64(n + 4, (at) => this.core.x.tet_heat_steady!(this.handle, ps, tol, max, at, at + 8 * n));
+      return { temps: o.subarray(0, n), iterations: o[n], residual: o[n + 1], newtons: o[n + 2], converged: o[n + 3] === 1 };
+    } finally {
+      this.core.free(ps, start);
+    }
+  }
+
+  /** Where the heat goes at these temperatures, W: made, into the films, out by radiation, into the held nodes. */
+  heatBalance(temps: Float64Array): { made: number; film: number; radiation: number; held: number } {
+    this.live();
+    const pt = this.core.put(temps);
+    try {
+      const o = this.f64(4, (at) => this.core.x.tet_heat_balance!(this.handle, pt, at));
+      return { made: o[0], film: o[1], radiation: o[2], held: o[3] };
+    } finally {
+      this.core.free(pt, temps);
+    }
+  }
+
+  /** Starts a warm-up of `end` seconds from `start` °C, each step's error kept to rtol of how far the temperatures have moved, its steps landing on the moments `stops` (s). */
+  warmBegin(end: number, start: number, rtol: number, stops: number[] = []) {
+    this.live();
+    const st = Float64Array.from(stops);
+    const ps = this.core.put(st);
+    try {
+      if (!this.core.x.tet_warm_begin!(this.handle, end, start, rtol, ps, st.length)) throw new Error("the finite element core no longer holds this model");
+    } finally {
+      this.core.free(ps, st);
+    }
+  }
+
+  /** Up to n steps of the warm-up; false once it has reached its end. */
+  warmStep(n: number, tol: number, max: number): boolean {
+    this.live();
+    return this.core.x.tet_warm_step!(this.handle, n, tol, max) === 1;
+  }
+
+  /** The warm-up so far: the time reached (s), steps taken and taken again, iterations, the worst residual, whether done, and with temps the temperatures reached (one a node). */
+  warmState(temps: boolean): { t: number; steps: number; rejected: number; iterations: number; residual: number; done: boolean; temps: Float64Array | null } {
+    this.live();
+    const n = temps ? this.info.nodes : 0;
+    const o = this.f64(6 + n, (at) => this.core.x.tet_warm_state!(this.handle, at, temps ? at + 48 : 0));
+    return { t: o[0], steps: o[1], rejected: o[2], iterations: o[3], residual: o[4], done: o[5] === 1, temps: temps ? o.subarray(6) : null };
+  }
+
+  /** A field of one number a node (temperatures) at each point (3 numbers each), through the element it is in (NaN far off). */
+  scalarAt(v: Float64Array, points: Float64Array): Float64Array {
+    this.live();
+    const n = points.length / 3;
+    if (!n) return new Float64Array(0);
+    const [pv, pp] = [this.core.put(v), this.core.put(points)];
+    try {
+      return this.f64(n, (o) => this.core.x.tet_scalar_at!(this.handle, pv, pp, n, o));
+    } finally {
+      this.core.free(pv, v);
+      this.core.free(pp, points);
+    }
   }
 
   /** The largest von Mises stress at any element's corners under the movements u (3 a node), as a large-deflection path's points give it (MPa), and where. */

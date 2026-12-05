@@ -147,25 +147,34 @@
     },
     "heat-bar": {
       "values": [
-        29.940119760565786
+        29.94011976052051
       ],
-      "size": "28,224 elements",
-      "seconds": 0.5
+      "size": "9,472 elements",
+      "seconds": 0.2
     },
     "heat-fin": {
       "values": [
-        3.7769658546554186,
-        26.74334716796875
+        3.7977481862064617,
+        26.743045806884766
       ],
-      "size": "28,224 elements",
-      "seconds": 0.5
+      "size": "9,472 elements",
+      "seconds": 0.1
     },
     "heat-radiation": {
       "values": [
-        253.18134261213578
+        253.18143380537322
       ],
-      "size": "29,791 elements",
-      "seconds": 1.2
+      "size": "8,065 elements",
+      "seconds": 0.2
+    },
+    "heat-warm-up": {
+      "values": [
+        0.050643126921219486,
+        0.39358219781197334,
+        0.8904841784834296
+      ],
+      "size": "9,472 elements",
+      "seconds": 2.1
     },
     "pendulum": {
       "values": [
