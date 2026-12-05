@@ -138,9 +138,9 @@ part frame {
   ringing: 3000
 }`);
     expect(s.parts).toEqual(["frame"]);
+    // (no damping: given: each mode's own, from its materials)
     expect(s.modal).toEqual({
       modes: 6,
-      damping: 0.02,
       ringing: 3000,
       excite: [
         { lo: 25, hi: 25, label: "fan" },

@@ -26,6 +26,8 @@ export interface MechMaterial {
   elongation: number;
   /** strength between FDM layers as a fraction of in-plane strength */
   layerFactor: number;
+  /** loss factor η (library/materialDb): what it damps a vibration by; none where not given */
+  loss?: number;
   /** usually made by FDM printing */
   printedByDefault: boolean;
   /** properties are estimates for an unknown name */
@@ -34,7 +36,7 @@ export interface MechMaterial {
 }
 
 export const MECH: Record<string, MechMaterial> = Object.fromEntries(
-  MATERIAL_DB.map((m) => [m.name, { name: m.grade, E: m.mech.E, nu: m.mech.nu, density: m.density, yield: m.mech.yield, uts: m.mech.uts, fatigue: m.mech.fatigue, elongation: m.mech.elongation, layerFactor: m.mech.layerFactor, printedByDefault: !!m.printed, ...(m.mech.note ? { note: m.mech.note } : {}) }]),
+  MATERIAL_DB.map((m) => [m.name, { name: m.grade, E: m.mech.E, nu: m.mech.nu, density: m.density, yield: m.mech.yield, uts: m.mech.uts, fatigue: m.mech.fatigue, elongation: m.mech.elongation, layerFactor: m.mech.layerFactor, loss: m.mech.loss, printedByDefault: !!m.printed, ...(m.mech.note ? { note: m.mech.note } : {}) }]),
 );
 
 const ALIASES: Record<string, string> = {

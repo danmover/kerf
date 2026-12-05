@@ -988,7 +988,7 @@ export function buildAnalysis(label: string, props: AnalysisItem[], flags: Analy
           modes: modesN ?? (shaking ? 12 : 6),
           ...(prestressed ? { prestressed: true } : {}),
           excite,
-          damping: damping ?? 0.02,
+          ...(damping !== undefined ? { damping } : {}),
           ringing,
           ...(shake ? { shake } : {}),
           ...(random ? { random } : {}),

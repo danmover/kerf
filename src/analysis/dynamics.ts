@@ -39,10 +39,26 @@ export interface ResonanceHit {
   status: Verdict;
 }
 
+/** A mode's damping, a share of critical: its own (as given, or from its materials), else the study's or 2 %. */
+export const dampingOf = (spec: StructuralSpec, m: ModeResult) => m.damping ?? spec.modal?.damping ?? 0.02;
+
+const pcDamp = (x: number) => `${fmtNum(x * 100, x < 0.1 ? 1 : 0)} %`;
+
+/** The modes' dampings in words: one for them all, or the range their materials give them, and where it comes from. */
+export function dampingWords(spec: StructuralSpec, r: StructuralResult): string {
+  const ms = r.modal?.modes ?? [];
+  if (!ms.length) return "";
+  const zs = ms.map((m) => dampingOf(spec, m));
+  const lo = Math.min(...zs),
+    hi = Math.max(...zs);
+  const span = pcDamp(hi) !== pcDamp(lo) ? `${pcDamp(lo)} to ${pcDamp(hi)} of critical, mode by mode` : `${pcDamp(lo)} of critical${ms.length > 1 ? " in every mode" : ""}`;
+  if (r.modal?.dampedBy === "materials") return `Damped ${span}: 2 % for the joints and supports, plus half each material's loss factor by the share of the mode's strain energy it holds.`;
+  return `Damped ${span}${r.modal?.dampedBy === "given" ? ", as given" : ""}.`;
+}
+
 /** Modes that the excitations land on or near. Inside the band ±10 % is a fail; within a factor √2 a warning. */
 export function resonances(spec: StructuralSpec, r: StructuralResult): ResonanceHit[] {
   const ms = r.modal?.modes ?? [];
-  const zeta = spec.modal?.damping ?? 0.02;
   const out: ResonanceHit[] = [];
   for (const src of spec.modal?.excite ?? []) {
     ms.forEach((m, index) => {
@@ -52,7 +68,7 @@ export function resonances(spec: StructuralSpec, r: StructuralResult): Resonance
       let status: Verdict = "pass";
       if (m.freq >= src.lo * 0.9 && m.freq <= src.hi * 1.1) status = "fail";
       else if (m.freq >= src.lo / Math.SQRT2 && m.freq <= src.hi * Math.SQRT2) status = "warn";
-      if (status !== "pass") out.push({ source: src, mode: m, index, at, gain: amplification(ratio, zeta), status });
+      if (status !== "pass") out.push({ source: src, mode: m, index, at, gain: amplification(ratio, dampingOf(spec, m)), status });
     });
   }
   return out;
@@ -91,7 +107,7 @@ export function vibrationText(spec: StructuralSpec, r: StructuralResult): { titl
     return ` (${hz(u)} unloaded, ${Math.abs(pc) < 0.05 ? "the same" : `${pc > 0 ? "+" : "−"}${fmtNum(Math.abs(pc), Math.abs(pc) < 10 ? 1 : 0)} %`})`;
   };
   const list = m.modes.map((md, i) => `${i + 1}) ${hz(md.freq)}${was(i)}, ${modeWords(md)}`).join("; ");
-  let detail = `Moving mass ${fmtNum(m.mass, 0)} g.`;
+  let detail = `Moving mass ${fmtNum(m.mass, 0)} g. ${dampingWords(spec, r)}`;
   if (m.unloaded) detail += m.buckles ? " Under the loads a mode is left with no stiffness: they would buckle the parts (check buckling)." : " The frequencies are under the loads: their tension stiffens the parts and compression softens them.";
   const hits = resonances(spec, r);
   const ex = spec.modal?.excite ?? [];
@@ -176,6 +192,9 @@ export function shakingText(spec: StructuralSpec, r: StructuralResult, note = ""
   const v = r.vibration;
   if (!v) return null;
   const pc = (x: number) => `${fmtNum(x * 100, x < 0.1 ? 1 : 0)} %`;
+  // (each mode's own damping where the materials give them: the range, and the one that answers most)
+  const zs = v.dampings ?? [];
+  const damp = zs.length && pc(Math.min(...zs)) !== pc(Math.max(...zs)) ? `${pc(Math.min(...zs))} to ${pc(Math.max(...zs))} by mode (${pc(v.damping)} in the one that answers most)` : pc(v.damping);
   const ms = r.modal?.modes ?? [];
   const inBand = ms.map((m, i) => ({ m, i })).filter(({ m }) => m.freq >= v.lo && m.freq <= v.hi);
   const bandModes = inBand.length ? ` Modes inside the band: ${inBand.map(({ m, i }) => `${i + 1} (${hz(m.freq)})`).join(", ")}.` : " No mode lies inside the band, so it answers well away from resonance.";
@@ -191,8 +210,8 @@ export function shakingText(spec: StructuralSpec, r: StructuralResult, note = ""
     const near = nearestMode(r, at);
     const nearText = near && Math.abs(Math.log(near.mode.freq / at)) < 0.15 ? ` (mode ${near.index + 1}, ${hz(near.mode.freq)})` : "";
     detail = v.dir
-      ? `Swept from ${hz(v.lo)} to ${hz(v.hi)} with the supports shaken at ${fmtNum(v.level, 2)} g (peak) along ${along(v.dir)}, damping ${pc(v.damping)}.`
-      : `Swept from ${hz(v.lo)} to ${hz(v.hi)} with the loads going up and down at their full size, damping ${pc(v.damping)}.`;
+      ? `Swept from ${hz(v.lo)} to ${hz(v.hi)} with the supports shaken at ${fmtNum(v.level, 2)} g (peak) along ${along(v.dir)}, damping ${damp}.`
+      : `Swept from ${hz(v.lo)} to ${hz(v.hi)} with the loads going up and down at their full size, damping ${damp}.`;
     detail += bandModes;
     detail += ` The worst is at ${hz(at)}${nearText}, where it moves ${fmtNum(Math.min(v.gain ?? 1, 999), (v.gain ?? 1) < 10 ? 1 : 0)} times as far as the same ${v.dir ? "acceleration" : "loads"} held still.`;
     detail += ` There the peak stress is ${fmtNum(r.maxStress.value, 1)} MPa (von Mises) near ${p3(r.maxStress.at)} and the largest movement ${fmtNum(r.maxDisp.value, r.maxDisp.value < 0.1 ? 4 : 3)} mm; the lowest safety factor is ${sfText(sfv.value)} ${judged}.`;
@@ -203,7 +222,7 @@ export function shakingText(spec: StructuralSpec, r: StructuralResult, note = ""
     title = `Shaking: ${spec.label}: worst at ${hz(at)}`;
   } else {
     const rms = v.rms!;
-    detail = `Shaken at random along ${along(v.dir ?? [0, 0, 1])} with ${spec.modal?.random?.label ?? `${hz(v.lo)}–${hz(v.hi)}`} (${fmtNum(v.level, 2)} g rms overall), damping ${pc(v.damping)}.`;
+    detail = `Shaken at random along ${along(v.dir ?? [0, 0, 1])} with ${spec.modal?.random?.label ?? `${hz(v.lo)}–${hz(v.hi)}`} (${fmtNum(v.level, 2)} g rms overall), damping ${damp}.`;
     detail += bandModes;
     detail += ` RMS (1σ): it moves up to ${fmtNum(rms.disp, rms.disp < 0.1 ? 4 : 3)} mm, and the stress reaches ${fmtNum(rms.stress, 1)} MPa (von Mises) near ${p3(rms.at)}.`;
     detail += ` The stresses shown are 3σ, which it stays below 99.7 % of the time: peak ${fmtNum(r.maxStress.value, 1)} MPa near ${p3(r.maxStress.at)}, lowest safety factor ${sfText(sfv.value)} ${judged}.`;

@@ -31,7 +31,7 @@ import type { PlyFailure } from "./laminate";
 import { runShells, ShellFallback, type ShellPart, type ShellResult } from "./shells";
 import { mixedWhy, runMixed, runThin } from "./mixed";
 import { FINISHES, criticalStress, cyclesAt, damageOf, damageShares, peakScale, snCurve, strengthAt as snStrengthAt, type FatigueInput, type Finish, type LoadCycle, type MeanStress, type SnCurve } from "./fatigue";
-import { shakeResponse, type ShakeAnswer } from "./vibration";
+import { JOINT_DAMPING, dampModes, shakeResponse, type ShakeAnswer } from "./vibration";
 
 export class FeaError extends Error {}
 
@@ -160,7 +160,10 @@ export interface StructuralInput {
   shake?: { lo: number; hi: number; accel?: number; dir?: V3 };
   /** random shaking of the supports along dir: base acceleration spectrum points (Hz, g²/Hz); needs modes */
   random?: { points: [number, number][]; dir: V3 };
-  /** damping ratio of the modes when shaken (default 0.02) */
+  /**
+   * the modes' damping ratio, a share of critical, for every mode; unset: each mode's own, the joints' and supports'
+   * 2 % plus what its materials lose (vibration.ts modeDampings)
+   */
   damping?: number;
   /** how long it is shaken, s: the stresses are judged for that many cycles (unset: 10⁷, running for good) */
   duration?: number;
@@ -177,7 +180,9 @@ export interface VibrationResult {
   level: number;
   lo: number;
   hi: number;
+  /** the damping of the mode that answers most (a share of critical), and each mode's where they differ */
   damping: number;
+  dampings?: number[];
   /** modes used, the highest one's frequency, and the share of the mass they move along the shaking */
   modes: number;
   topFreq: number;
@@ -364,6 +369,11 @@ export interface ModeResult {
   gamma: V3;
   /** the largest-moving point and its shape amplitude (M-normalised shape, mm per √t) */
   peak: Located;
+  /**
+   * its damping, a share of critical: as given (damping:), or the joints' and supports' 2 % plus half of each
+   * material's loss factor by the share of the mode's strain energy it holds (vibration.ts modeDampings)
+   */
+  damping?: number;
 }
 
 export interface ModalResult {
@@ -374,6 +384,8 @@ export interface ModalResult {
   buckles?: boolean;
   /** moving mass (the held freedoms' none), g: the mean over X, Y and Z */
   mass: number;
+  /** where the modes' dampings come from: damping: as given, or the materials' loss factors */
+  dampedBy?: "given" | "materials";
   iterations: number;
   residual: number;
   converged: boolean;
@@ -2162,6 +2174,41 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
     if (!sol.converged) warnings.push(`The frequency solver stopped at a residual of ${sol.residual.toExponential(1)}; frequencies may be off by a few percent.`);
     const was = modal;
     modal = { modes, mass: ((mtot[0] + mtot[1] + mtot[2]) * 1e6) / 3, iterations: sol.iterations, residual: sol.residual, converged: sol.converged, ms: now() - tm };
+    // each mode's damping: the joints' and supports', and what each material loses by the strain energy it holds
+    // there (each element's, uₑᵀ·Kₑ·uₑ at its stiffness), where the materials' loss factors differ
+    const losses = inp.materials.map((mm) => mm.loss ?? 0);
+    const used: number[] = [];
+    for (let e = 0; e < ne; e++) if (active[e] && !used.includes(matOf(e))) used.push(matOf(e));
+    const differ = used.some((mi) => losses[mi] !== losses[used[0]]);
+    const ue = new Float64Array(24);
+    const energy = sol.shapes.map((phi) => {
+      const out = new Array<number>(inp.materials.length).fill(0);
+      if (!differ) {
+        out[used[0] ?? 0] = 1;
+        return out;
+      }
+      for (let e = 0; e < ne; e++) {
+        if (!active[e]) continue;
+        const n0 = elemNode0(e);
+        for (let a = 0; a < 8; a++) {
+          const d = 3 * (n0 + off[a]);
+          ue[3 * a] = phi[d];
+          ue[3 * a + 1] = phi[d + 1];
+          ue[3 * a + 2] = phi[d + 2];
+        }
+        const K = emOf(e).K;
+        let w = 0;
+        for (let r = 0; r < 24; r++) {
+          let t = 0;
+          const o = 24 * r;
+          for (let c = 0; c < 24; c++) t += K[o + c] * ue[c];
+          w += ue[r] * t;
+        }
+        out[matOf(e)] += inp.materials[matOf(e)].E * kfac[e] * kPrint[e] * w;
+      }
+      return out;
+    });
+    dampModes(modal, inp.damping, energy, losses);
     if (under && was) {
       // the loaded modes in the order of the unloaded ones they grew from (each shape's nearest, by mass-weighted overlap)
       modal.unloaded = sol.shapes.map((phi) => {
@@ -2605,7 +2652,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
         ...(inp.shake && inp.shake.accel === undefined ? { force: fs } : {}),
         progress: (fr) => progress("Shaking it", 0.88 + 0.04 * fr),
       },
-      { shake: inp.shake, random: inp.random, damping: inp.damping, duration: inp.duration },
+      { shake: inp.shake, random: inp.random, damping: modal.modes.map((md) => md.damping ?? inp.damping ?? JOINT_DAMPING), duration: inp.duration },
       warnings,
     );
     u = vib.u;

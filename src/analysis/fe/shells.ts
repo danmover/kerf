@@ -20,6 +20,7 @@ import { findPatches, ontoSmooth, remesh, sizeField, subSurface, TriBVH, wallSid
 import { failureStrength, fibreField, laminate, newPlyCheck, plyCheck, PLY_FAILURES, qBar, type FibreField, type FibreRule, type Laminate, type PlyFailure, type PlyMaterial } from "./laminate";
 import { FeaError, type Band, type BucklingResult, type ModalResult, type ModeResult, type PartField, type Progress, type SafetyAt, type StructuralInput, type StructuralResult } from "./structural";
 import { bandOf, NearSet, singular } from "./tetStructural";
+import { dampModes } from "./vibration";
 import type { V3 } from "./voxel";
 
 const G0 = 9.80665;
@@ -2471,6 +2472,33 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
     if (!res.converged || mus.length < want) warnings.push(`The frequency search stopped short (${mus.length} of ${want} modes settled); the frequencies may be off by a few percent.`);
     // (the moving mass in grams, as the solids give it)
     modal = { modes, mass: ((along[0] + along[1] + along[2]) * 1e6) / 3, iterations: res.iterations, residual, converged: res.converged && mus.length === want, ms: now() - tm };
+    // each mode's damping: the joints' and supports', and what each material loses by the strain energy its
+    // triangles hold there (uₑᵀ·Kₑ·uₑ, their stiffness made here where the core holds it), where the losses differ
+    const losses = inp.materials.map((mm) => mm.loss ?? 0);
+    const matOf = (e: ShellEl) => inp.parts[e.part].material;
+    const differ = inp.damping === undefined && els.some((e) => losses[matOf(e)] !== losses[matOf(els[0])]);
+    const Ks = differ ? els.map((e) => (sc ? toWorld18(shellLocalK(e.fr.xy, { E: mats[e.part].E, nu: mats[e.part].nu, z0: -e.t, z1: 0, ...(e.lam ? { abd: e.lam.L } : {}) }).K, e.fr.R) : e.Kw)) : [];
+    const ue = new Float64Array(18);
+    const energy = shapes.map((phi) => {
+      const out = new Array<number>(inp.materials.length).fill(0);
+      if (!differ) {
+        out[els.length ? matOf(els[0]) : 0] = 1;
+        return out;
+      }
+      els.forEach((e, ei) => {
+        for (let a = 0; a < 3; a++) for (let k = 0; k < 6; k++) ue[6 * a + k] = phi[6 * e.n[a] + k];
+        const K = Ks[ei];
+        let w = 0;
+        for (let r = 0; r < 18; r++) {
+          let t = 0;
+          for (let c = 0; c < 18; c++) t += K[18 * r + c] * ue[c];
+          w += ue[r] * t;
+        }
+        out[matOf(e)] += w;
+      });
+      return out;
+    });
+    dampModes(modal, inp.damping, energy, losses);
     // each shape on the parts' surfaces, the largest movement over all the parts 1
     partsOut.forEach((pf, pi) => {
       const sp = spots[pi];

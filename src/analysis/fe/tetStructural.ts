@@ -15,7 +15,7 @@ import { tetBoltLayout, type TetBolt } from "./bolts";
 import type { ContactNodes, EigenOpts, EigenSolve, FeCore, JoinedEigenSolve, JoinedTets, TetModel } from "./core";
 import { cyclesAt, snCurve, strengthAt as snStrengthAt, type SnCurve } from "./fatigue";
 import { FeaError, LARGE_TURN, shareTorque, turnOf, vibrationOf, type Band, type BucklingResult, type Located, type ModalResult, type ModeResult, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
-import { shakeResponse, type ShakeAnswer } from "./vibration";
+import { JOINT_DAMPING, dampModes, shakeResponse, type ShakeAnswer } from "./vibration";
 import type { ResultVolume } from "./volume";
 import type { V3 } from "./voxel";
 
@@ -296,6 +296,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   if (inp.modes) {
     unloaded = tetModes(target!, rho!, massOf!, inp.modes, posE, progress, 0.12, inp.prestress ? 0.2 : 0.28, eigWarnings);
     modal = unloaded.modal;
+    dampTetModes(modal, unloaded.shapes, inp.damping, null, [{ part, m }], inp.materials);
     shown = unloaded.surface[0];
   }
   const b = new Float64Array(3 * nn);
@@ -335,7 +336,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
         ...(inp.shake && inp.shake.accel === undefined ? { force: b } : {}),
         progress: (fr) => progress("Shaking it", 0.74 + 0.1 * fr),
       },
-      { shake: inp.shake, random: inp.random, damping: inp.damping, duration: inp.duration },
+      { shake: inp.shake, random: inp.random, damping: unloaded.modal.modes.map((md) => md.damping ?? inp.damping ?? JOINT_DAMPING), duration: inp.duration },
       eigWarnings,
     );
   }
@@ -431,6 +432,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   if (inp.prestress && unloaded && !still) {
     const loaded = tetModes(target!, rho!, massOf!, inp.modes!, posE, progress, 0.88, 0.05, eigWarnings, { u: loadedE(), start: unloaded.shapes, was: unloaded.modal });
     modal = loaded.modal;
+    dampTetModes(modal, loaded.shapes, inp.damping, null, [{ part, m }], inp.materials);
     shown = loaded.surface[0];
   }
   if (em) {
@@ -762,6 +764,37 @@ function dotN(a: Float64Array, b: Float64Array): number {
   let s = 0;
   for (let i = 0; i < a.length; i++) s += a[i] * b[i];
   return s;
+}
+
+/**
+ * Each mode's damping (dampModes): as given, or the joints' and supports' plus what each glued part's material loses by
+ * the share of the mode's strain energy that part holds (TetModel.energy, part by part on the model searched); where the
+ * parts' materials lose alike, no energies are needed. A core without the energies shares them by the parts' volumes.
+ */
+function dampTetModes(modal: ModalResult, shapes: Float64Array[], given: number | undefined, J: JoinedTets | null, pieces: { part: { material: number }; m: TetModel }[], materials: { loss?: number }[]) {
+  const losses = materials.map((mm) => mm.loss ?? 0);
+  const matOf = (q: number) => pieces[q].part.material;
+  if (given !== undefined || !J || pieces.every((_, q) => losses[matOf(q)] === losses[matOf(0)])) {
+    const only = new Array<number>(materials.length).fill(0);
+    only[pieces.length ? matOf(0) : 0] = 1;
+    dampModes(modal, given, shapes.map(() => only), losses);
+    return;
+  }
+  const bulk = (q: number) => J.parts[q].info.volume;
+  const energy = shapes.map((phi) => {
+    const out = new Array<number>(materials.length).fill(0);
+    for (let q = 0; q < J.parts.length; q++) {
+      let e: number;
+      try {
+        e = J.parts[q].energy(phi.subarray(3 * J.first[q], 3 * J.first[q + 1]));
+      } catch {
+        e = bulk(q);
+      }
+      out[matOf(q)] += e;
+    }
+    return out;
+  });
+  dampModes(modal, given, energy, losses);
 }
 
 /** A frequency search's answer: the result, the shapes (mass-normal, 3 a node), and each part's on its surface. */
@@ -1337,6 +1370,7 @@ function* solveJoined(
   if (inp.modes) {
     unloaded = tetModes(target!, rho!, massOf!, inp.modes, posE, progress, 0.12, inp.prestress ? 0.2 : 0.28, eigWarnings);
     modal = unloaded.modal;
+    dampTetModes(modal, unloaded.shapes, inp.damping, JE, pieces, inp.materials);
     shown = unloaded.surface;
   }
   const b = new Float64Array(3 * nn);
@@ -1544,7 +1578,7 @@ function* solveJoined(
         ...(inp.shake && inp.shake.accel === undefined ? { force: b } : {}),
         progress: (fr) => progress("Shaking it", 0.74 + 0.1 * fr),
       },
-      { shake: inp.shake, random: inp.random, damping: inp.damping, duration: inp.duration },
+      { shake: inp.shake, random: inp.random, damping: unloaded.modal.modes.map((md) => md.damping ?? inp.damping ?? JOINT_DAMPING), duration: inp.duration },
       eigWarnings,
     );
   }
@@ -1711,6 +1745,7 @@ function* solveJoined(
   if (inp.prestress && unloaded && !still) {
     const loaded = tetModes(target!, rho!, massOf!, inp.modes!, posE, progress, 0.88, 0.05, eigWarnings, { u: loadedE(), start: unloaded.shapes, was: unloaded.modal });
     modal = loaded.modal;
+    dampTetModes(modal, loaded.shapes, inp.damping, JE, pieces, inp.materials);
     shown = loaded.surface;
   }
   if (ej) {

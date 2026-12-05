@@ -13,6 +13,44 @@
 /** mm/s² in one g */
 export const G_MM = 9806.65;
 
+/**
+ * What the joints and supports damp every mode by, a share of critical: bolted, glued and clamped parts lose about
+ * this much besides what their materials do (the 2 % that bolted frames are usually taken at).
+ */
+export const JOINT_DAMPING = 0.02;
+
+/**
+ * Each mode's damping, a share of critical: `given` for every mode where it is; else the joints' and supports' 2 %
+ * plus half each material's loss factor times the share of the mode's strain energy it holds (`energy[j][m]`, mode j's
+ * in material m): the modal strain energy method (Johnson and Kienholz, AIAA Journal 20, 1982).
+ */
+export function modeDampings(given: number | undefined, energy: number[][], loss: number[]): number[] {
+  return energy.map((e) => {
+    if (given !== undefined) return given;
+    let all = 0,
+      lost = 0;
+    e.forEach((x, m) => {
+      all += x;
+      lost += x * (loss[m] ?? 0);
+    });
+    return JOINT_DAMPING + (all > 0 ? lost / (2 * all) : 0);
+  });
+}
+
+/** Sets each mode's damping on a modal result (modeDampings), and where it came from. */
+export function dampModes(modal: { modes: { damping?: number }[]; dampedBy?: "given" | "materials" }, given: number | undefined, energy: number[][], loss: number[]) {
+  const z = modeDampings(given, energy, loss);
+  modal.modes.forEach((m, j) => (m.damping = z[j] ?? z[z.length - 1] ?? JOINT_DAMPING));
+  modal.dampedBy = given !== undefined ? "given" : "materials";
+}
+
+/** A damping for every one of k modes: one for all, or each its own (a mode past the list takes the last). */
+export function dampingsOf(d: number | number[] | undefined, k: number): number[] {
+  if (Array.isArray(d) && d.length) return Array.from({ length: k }, (_, j) => d[Math.min(j, d.length - 1)]);
+  const z = typeof d === "number" ? d : JOINT_DAMPING;
+  return new Array(k).fill(z);
+}
+
 /** Standard base acceleration spectra (Hz, g²/Hz). */
 export const PSD_PRESETS: Record<string, { label: string; points: [number, number][] }> = {
   // electronics screening (the US Navy's NAVMAT P-9492): 20–2000 Hz, 6.06 g rms
@@ -75,12 +113,13 @@ export function grms(pts: [number, number][]): number {
  * Frequencies (Hz) to sum a response over: evenly spaced on a log scale over [lo, hi], and close together around each
  * mode inside it (a mode's peak is about 2ζ·f wide).
  */
-export function responseGrid(lo: number, hi: number, modes: number[], zeta: number, base = 400): number[] {
+export function responseGrid(lo: number, hi: number, modes: number[], zeta: number | number[], base = 400): number[] {
   const out: number[] = [];
   const r = Math.log(hi / lo);
   for (let i = 0; i <= base; i++) out.push(lo * Math.exp((r * i) / base));
-  const z = Math.max(zeta, 1e-3);
-  for (const fm of modes) {
+  const zs = dampingsOf(zeta, modes.length);
+  for (const [j, fm] of modes.entries()) {
+    const z = Math.max(zs[j], 1e-3);
     if (fm < lo * 0.5 || fm > hi * 2) continue;
     for (let t = -24; t <= 24; t += 0.25) {
       const f = fm * (1 + z * t);
@@ -105,8 +144,9 @@ export function modeGain(wj: number, w: number, zeta: number): [number, number] 
  * The modes' response covariance to base random shaking with spectrum pts (g²/Hz) along the direction their Γ are
  * taken for: R (k × k, mm²·t... in modal units) and R2, the same weighted by (2πf)² (velocity), for zero crossings.
  */
-export function modalCovariance(w: number[], gam: number[], zeta: number, pts: [number, number][]): { R: Float64Array; R2: Float64Array; grid: number } {
+export function modalCovariance(w: number[], gam: number[], zeta: number | number[], pts: [number, number][]): { R: Float64Array; R2: Float64Array; grid: number } {
   const k = w.length;
+  const zs = dampingsOf(zeta, k);
   const R = new Float64Array(k * k);
   const R2 = new Float64Array(k * k);
   if (!pts.length || !k) return { R, R2, grid: 0 };
@@ -121,7 +161,7 @@ export function modalCovariance(w: number[], gam: number[], zeta: number, pts: [
     const om = 2 * Math.PI * f;
     const s = psdAt(pts, f) * S2;
     for (let j = 0; j < k; j++) {
-      const [a, b] = modeGain(w[j], om, zeta);
+      const [a, b] = modeGain(w[j], om, zs[j]);
       hr[j] = a * gam[j];
       hi2[j] = b * gam[j];
     }
@@ -247,7 +287,8 @@ export interface ShakeModel {
 export interface ShakeAsk {
   shake?: { lo: number; hi: number; accel?: number; dir?: V3 };
   random?: { points: [number, number][]; dir: V3 };
-  damping?: number;
+  /** a share of critical: one for every mode, or each mode's own (modeDampings) */
+  damping?: number | number[];
   duration?: number;
 }
 
@@ -261,7 +302,9 @@ export interface ShakeAnswer {
   level: number;
   lo: number;
   hi: number;
+  /** the damping of the mode that answered most (a share of critical), and each mode's where they differ */
   damping: number;
+  dampings?: number[];
   modes: number;
   topFreq: number;
   massShare: number;
@@ -290,7 +333,9 @@ const unit = (v: V3): V3 => {
 
 export function shakeResponse(m: ShakeModel, ask: ShakeAsk, warnings: string[]): ShakeAnswer {
   const nn = m.nn;
-  const zeta = ask.damping ?? 0.02;
+  const zeta = dampingsOf(ask.damping, m.shapes.length);
+  /** the dampings as the answer gives them: each mode's where they differ */
+  const zetaOut = (lead: number) => ({ damping: zeta[Math.min(lead, zeta.length - 1)] ?? JOINT_DAMPING, ...(zeta.some((z) => z !== zeta[0]) ? { dampings: zeta.slice() } : {}) });
   // as many modes as their stresses fit in memory
   let k = m.shapes.length;
   const fit = Math.max(1, Math.floor(KEEP / (6 * nn)));
@@ -365,7 +410,7 @@ export function shakeResponse(m: ShakeModel, ask: ShakeAsk, warnings: string[]):
       qi = new Float64Array(k);
     const at = (f: number) => {
       for (let j = 0; j < k; j++) {
-        const [a, b] = modeGain(w[j], 2 * Math.PI * f, zeta);
+        const [a, b] = modeGain(w[j], 2 * Math.PI * f, zeta[j]);
         qr[j] = P[j] * a;
         qi[j] = P[j] * b;
       }
@@ -533,6 +578,9 @@ export function shakeResponse(m: ShakeModel, ask: ShakeAsk, warnings: string[]):
       slow += x * x;
     }
     const gain = slow > 0 ? Math.sqrt(best / slow) : 1;
+    // (the mode that answers most at the worst frequency: the damping that sets the peak)
+    let lead = 0;
+    for (let j = 1; j < k; j++) if (Math.hypot(qr[j], qi[j]) > Math.hypot(qr[lead], qi[lead])) lead = j;
     const vmWorst = Math.sqrt(Math.max(vmForm(S, 6 * worstN, S, 6 * worstN), 0));
     const cycles = ask.duration ? Math.max(1, worstF * ask.duration) : 1e7;
     const n0 = m.cyclesAt(worstN, vmWorst);
@@ -545,7 +593,7 @@ export function shakeResponse(m: ShakeModel, ask: ShakeAsk, warnings: string[]):
       level: base ? sh.accel! : 1,
       lo: sh.lo,
       hi: sh.hi,
-      damping: zeta,
+      ...zetaOut(lead),
       modes: k,
       topFreq,
       massShare,
@@ -567,6 +615,9 @@ export function shakeResponse(m: ShakeModel, ask: ShakeAsk, warnings: string[]):
   if (hi > topFreq * 1.05 && k === m.shapes.length) warnings.push(`The modes found reach only ${fmtHz(topFreq)}, below the top of the spectrum (${fmtHz(hi)}), so the shaking above that is answered without the modes up there.`);
   warnings.push(...missingMass(massShare, topFreq, hi, m.shapes.length));
   const { R, R2 } = modalCovariance(w, gam, zeta, pts);
+  // (the mode that answers most: the largest share of the movement's variance)
+  let leadMode = 0;
+  for (let j = 1; j < k; j++) if (R[j * k + j] > R[leadMode * k + leadMode]) leadMode = j;
   // R = V Λ Vᵀ: the response is the sum of k independent shapes Σⱼ √λₘ Vⱼₘ φⱼ, so RMS values add as squares
   const { val, vec } = symEigen(R, k);
   const coef: number[][] = [];
@@ -676,7 +727,7 @@ export function shakeResponse(m: ShakeModel, ask: ShakeAsk, warnings: string[]):
     level: grms(pts),
     lo,
     hi,
-    damping: zeta,
+    ...zetaOut(leadMode),
     modes: k,
     topFreq,
     massShare,

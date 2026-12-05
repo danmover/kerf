@@ -7,6 +7,7 @@
 
 import { runStructural, type FeaPart, type StructuralInput, type StructuralResult } from "../fe/structural";
 import type { ThermalInput } from "../fe/thermal";
+import { JOINT_DAMPING } from "../fe/vibration";
 import type { V3 } from "../fe/voxel";
 import { mechMaterial, type MechMaterial } from "../materials";
 import { thermalMaterial } from "../thermalMaterials";
@@ -210,6 +211,18 @@ function vdiJoint(dW: number, dh: number, lK: number, DA: number, E: number): nu
   const dP = (2 * Math.log(((dW + dh) * (reach - dh)) / ((dW - dh) * (reach + dh)))) / (E * Math.PI * dh * tan);
   return 1 / dP;
 }
+
+/**
+ * Oberst's free layer: the share of a beam's bending strain energy that a layer bonded along one face holds, so the
+ * beam's loss factor over the layer's where the beam itself loses none; e = E₂/E₁, h = h₂/h₁ (Oberst and Frankenfeld,
+ * Acustica 2, 1952; ASTM E756).
+ */
+function oberstShare(e: number, h: number): number {
+  return (e * h * (3 + 6 * h + 4 * h * h + 2 * e * h ** 3 + e * e * h ** 4)) / ((1 + e * h) * (1 + 4 * e * h + 6 * e * h * h + 4 * e * h ** 3 + e * e * h ** 4));
+}
+
+/** the Oberst beam: a steel strip and the damping layer along its top (their loss factors) */
+const OBERST = { L: 300, w: 20, h1: 4, h2: 8, E2: 7000, loss: 0.4 };
 
 function heat(over: Partial<ThermalInput>): ThermalInput {
   return { heat: [], fixed: [], cooling: 0, coolingText: "none", films: [], ambient: 20, ...over };
@@ -671,6 +684,39 @@ export const CASES: VerifyCase[] = [
       const mid = nearestVertex(r, [L / 2, b / 2, 0]);
       const bottom = nearestVertex(r, [L / 2, 0, b / 2]);
       return { values: [Math.hypot(d[3 * mid], d[3 * mid + 1], d[3 * mid + 2]), r.parts[0].stress[bottom], r.vibration!.at!], size: size(r) };
+    },
+  },
+  {
+    id: "oberst-beam",
+    title: "Oberst beam: a damping layer's share of the loss",
+    solver: "modes",
+    source: "Oberst and Frankenfeld, Acustica 2 (1952), as ASTM E756 uses it: the free layer's share of the bending energy",
+    setup:
+      "A steel strip 300 × 20 × 4 mm held at one end, with a layer 8 mm thick bonded along its top of a damping plastic thirty times less stiff, loss factor 0.4 (the steel's taken as none), each mode damped as its materials lose. Read: the beam's own loss factor in its first two bending modes, the layer's share of their bending (the second a little lower: the soft layer shears, which Oberst's beam leaves out).",
+    quantities: [1, 2].map((i) => ({ name: `loss factor, bending ${i}`, unit: "", reference: OBERST.loss * oberstShare(OBERST.E2 / 210000, OBERST.h2 / OBERST.h1) })),
+    // (the plan names no band for damping: our own)
+    plan: 0.03,
+    target: 0.02,
+    run: () => {
+      const { L, w, h1, h2, E2, loss } = OBERST;
+      const top = h1 + h2;
+      const r = solve({
+        parts: [
+          { id: "strip", name: "strip", mesh: gridBox([0, 0, 0], [L, w, h1], [30, 4, 2]), material: 0 },
+          { id: "layer", name: "layer", mesh: gridBox([0, 0, h1], [L, w, top], [30, 4, 2]), material: 1 },
+        ],
+        materials: [
+          { ...NAFEMS_STEEL, loss: 0 },
+          { ...NAFEMS_STEEL, name: "damping layer", E: E2, density: 1.4, loss },
+        ],
+        supports: [{ region: sideOf("strip", [-1, 0, 0]) }, { region: sideOf("layer", [-1, 0, 0]) }],
+        modes: 3,
+      });
+      // each bending mode's loss factor (they swing along Z; the sideways one between them along Y), twice what its
+      // materials damp it by
+      const bends = r.modal!.modes.filter((m) => m.share[2] > Math.max(m.share[0], m.share[1]));
+      if (bends.length < 2) throw new Error("the second bending mode was not found");
+      return { values: bends.slice(0, 2).map((m) => 2 * (m.damping! - JOINT_DAMPING)), size: eigSize(r, "frequencies", r.modal) };
     },
   },
   {

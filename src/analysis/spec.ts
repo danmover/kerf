@@ -167,8 +167,11 @@ export interface ModalSpec {
   /** find them under the loads (pre-stressed modal): the loads' stress stiffens (tension) or softens (compression) the parts */
   prestressed?: boolean;
   excite: Excitation[];
-  /** damping ratio (0.02: bolted frames and printed parts) */
-  damping: number;
+  /**
+   * damping ratio, a share of critical, for every mode; unset: each mode's own, 2 % for the joints and supports plus
+   * what its materials lose (their loss factors, by the share of its strain energy each holds)
+   */
+  damping?: number;
   /** printer moves: acceleration in mm/s² that sets the frame ringing after each move */
   ringing?: number;
   /** a sine sweep answered from the modes */

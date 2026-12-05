@@ -26,7 +26,7 @@ import type { DrivetrainResult } from "../analysis/drivetrain";
 import { safetyColor, safetyT } from "../analysis/colormap";
 import { FIELD_INFO, autoDeform, fieldFor, resultFields, shownMode } from "./ResultsLayer";
 import { accuracyText, amps, bucklingText, bucklingVerdict, degC, density, duration, ohms, temperatureText, temperatureVerdict, volts, watts } from "../analysis/thermalSummary";
-import { dropVerdict, lifeWords, modeWords, resonances, shakingText, shakingVerdict, vibrationText, vibrationVerdict } from "../analysis/dynamics";
+import { dampingOf, dropVerdict, lifeWords, modeWords, resonances, shakingText, shakingVerdict, vibrationText, vibrationVerdict } from "../analysis/dynamics";
 import { psdAt } from "../analysis/fe/vibration";
 import { Menu, MenuItem, Segmented } from "./common";
 import { Icon, StatusIcon } from "./icons";
@@ -512,6 +512,9 @@ function ModesBox({ spec, r }: { spec: StructuralSpec; r: StructuralResult }) {
   const hits = resonances(spec, r);
   const text = vibrationText(spec, r);
   const status = vibrationVerdict(spec, r);
+  // (each mode's damping, where its materials make them differ)
+  const zs = r.modal!.modes.map((m) => fmtNum(dampingOf(spec, m) * 100, 1));
+  const byMode = zs.some((z) => z !== zs[0]);
   return (
     <div className="an-box" style={{ marginBottom: 12 }}>
       <div className="row" style={{ gap: 8, marginBottom: 8 }}>
@@ -544,6 +547,11 @@ function ModesBox({ spec, r }: { spec: StructuralSpec; r: StructuralResult }) {
                   </td>
                 )}
                 <td>{modeWords(m)}</td>
+                {byMode && (
+                  <td className="mono dim" title="Its damping, a share of critical: 2 % for the joints and supports, plus what its materials lose as it bends them">
+                    {fmtNum(dampingOf(spec, m) * 100, 1)} % damped
+                  </td>
+                )}
                 <td className={hit ? hit.status : "dim"}>{hit ? `${hit.source.label}: ${hit.status === "fail" ? "resonates" : "close"}` : ""}</td>
               </tr>
             );
@@ -577,7 +585,7 @@ function ShakingBox({ spec, r }: { spec: StructuralSpec; r: StructuralResult }) 
         <StatusIcon status={status} />
         <b>{v.kind === "sine" ? "Sine sweep" : "Random shaking"}</b>
         <span className="dim mono">
-          {what} · damping {pc(v.damping)}
+          {what} · damping {v.dampings && pc(Math.min(...v.dampings)) !== pc(Math.max(...v.dampings)) ? `${pc(Math.min(...v.dampings))}–${pc(Math.max(...v.dampings))}` : pc(v.damping)}
         </span>
       </div>
       <div className="an-grid" style={{ marginBottom: 8 }}>

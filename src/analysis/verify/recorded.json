@@ -121,6 +121,14 @@
       "size": "156,131 elements",
       "seconds": 13.9
     },
+    "oberst-beam": {
+      "values": [
+        0.2499493509853105,
+        0.2485948578961932
+      ],
+      "size": "84,259 elements",
+      "seconds": 17.4
+    },
     "heat-bar": {
       "values": [
         29.940119760565786

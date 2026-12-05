@@ -657,9 +657,9 @@ analysis "Frame shake" {
   excite: [spin(1500rpm, name: "drill"), spin(600rpm, to: 3000rpm), band(20Hz, 60Hz, name: "road"), 50Hz]   // what shakes it
   ringing: accel                               // printers and gantries: X/Y move acceleration in mm/s²; checks ringing after each move
   modes: 6                                     // how many frequencies (default 6, up to 12)
-  damping: 0.02                                // fraction of critical damping (default 0.02)
+  damping: 0.02                                // fraction of critical damping for every mode (default: each mode's own, 2 % for the joints and supports plus what its materials lose)
 }
-A mode that moves 5 % or more of the mass fails when a running speed or band covers it (±10 %) and warns within a factor of √2; ringing over 0.02 mm warns. The result names where each mode moves most: stiffen there (a brace, gusset, deeper section) or move the speed.
+Without damping: each mode is damped 2 % of critical for the joints and supports plus half each material's loss factor by the share of the mode's bending it takes (steel and aluminium add almost nothing, PLA and PETG 1 %, nylon 2 %, TPU 5 %, rubbers 3.5 to 12.5 %), so a rubber or TPU part damps the modes that bend it. A mode that moves 5 % or more of the mass fails when a running speed or band covers it (±10 %) and warns within a factor of √2; ringing over 0.02 mm warns. The result names where each mode moves most: stiffen there (a brace, gusset, deeper section) or move the speed.
 Frequencies under load (pre-stressed modal): add prestressed with load:, gravity or accel:. The loads' stress is worked out first and its stiffness added: tension raises the frequencies (a tight string, a bolted plate), compression lowers them (a strut near buckling). Each mode lists its unloaded frequency too; a mode left with no stiffness means the loads would buckle it (check buckling in an analysis of its own).
 Shaking (how hard it answers, not just where it resonates) is answered from those modes: shake: is a sine sweep, random: random vibration from a spectrum. Both shake the supports, so they take no load:, gravity or accel: (a sine with no acceleration makes the analysis's loads go up and down instead):
 analysis "Shaker table" {
@@ -667,7 +667,7 @@ analysis "Shaker table" {
   fix: face(bracket, -Z)
   carries: mass(face(board, +Z), 80g)
   shake: sine(10Hz, 500Hz, 2g, Z)             // the supports shaken at 2 g (peak) along Z at every frequency in turn; sine(20Hz, 200Hz) with load: makes the loads go up and down
-  damping: 0.02                                // fraction of critical damping (2 %: bolted and printed parts, 5 %: rubber mounts)
+  damping: 0.05                                // fraction of critical damping for every mode (5 %: rubber mounts); leave it out to take each mode's from its materials
 }
 analysis "Truck ride" {
   fix: face(case, -Z)
