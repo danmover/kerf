@@ -122,6 +122,13 @@ pub extern "C" fn flow_start(handle: u32, speed: f64, intensity: f64, ratio: f64
     with_flow(handle, |m| m.flow.start_turbulence(speed, intensity, ratio, amb_intensity, amb_ratio)).is_some() as u32
 }
 
+/// How many outer iterations go between updates of the turbulence (Flow::turbulence_every, at least 1). Returns 1, or
+/// 0 for no such flow.
+#[no_mangle]
+pub extern "C" fn flow_turbulence_every(handle: u32, n: u32) -> u32 {
+    with_flow(handle, |m| m.flow.turbulence_every = n.max(1) as usize).is_some() as u32
+}
+
 /// A fully developed inflow for a straight duct whose air comes in through inflow cells along axis `axis`
 /// (Flow::recycle_inflow): each inflow face's speed and cell's turbulence copied from `by` cells downstream, the flow in
 /// kept as it was. Returns 1, or 0 for no such flow.

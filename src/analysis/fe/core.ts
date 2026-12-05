@@ -65,6 +65,7 @@ interface Exports {
   flow_start?(h: number, speed: number, intensity: number, ratio: number, ambIntensity: number, ambRatio: number): number;
   flow_recycle?(h: number, axis: number, by: number): number;
   flow_recycle_heat?(h: number, axis: number, by: number, bulk: number): number;
+  flow_turbulence_every?(h: number, n: number): number;
   flow_project?(h: number, tol: number): number;
   flow_iterate?(h: number, n: number, out: number): number;
   flow_len?(h: number, what: number): number;

@@ -162,6 +162,11 @@ export class CoreFlow implements FlowFields {
     this.core.x.flow_start!(this.handle, t.speed, t.intensity, t.ratio, t.ambientIntensity, t.ambientRatio);
   }
 
+  /** How many iterations go between updates of the turbulence (the core's own choice is every second). */
+  turbulenceEvery(n: number) {
+    this.core.x.flow_turbulence_every!(this.handle, n);
+  }
+
   /**
    * A fully developed inflow for a straight duct whose air comes in along axis a: each inflow face's speed and cell's
    * turbulence copied from `by` cells downstream (the flow in kept as it was); with `bulk`, the inflow's temperatures

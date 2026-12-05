@@ -110,6 +110,9 @@ function solveOn(input: FlowInput, g: Grid, flow: CoreFlow | FlowSolver, onProgr
       // viscosity ten times the air's own; the surroundings' a hundredth, as much as the air's own
       const speed = Math.max(0.05, pushSpeed, buoyant ? Math.sqrt(9.81 * fl.beta * 10 * L) : 0);
       flow.start({ speed, intensity: 0.05, ratio: 10, ambientIntensity: 0.01, ambientRatio: 1 });
+      // air moved by its warmth alone settles sooner with its turbulence updated every iteration (a heated block in
+      // still air: 129 iterations against 181); pushed air, as soon with it updated every second, for less work
+      if (!flow.pushes.length) flow.turbulenceEvery(1);
     } else flow.updateTurbulence();
     for (it = 1; it <= maxIt; it++) {
       if (flow instanceof FlowSolver && it % 4 === 1) flow.updateTurbulence();

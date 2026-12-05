@@ -225,10 +225,10 @@
     },
     "heated-duct": {
       "values": [
-        108.08943762912203
+        108.0801724883912
       ],
-      "size": "19,968 cells of air, 711 iterations, 17 heat solves",
-      "seconds": 8
+      "size": "19,968 cells of air, 214 iterations, 17 heat solves",
+      "seconds": 4.2
     },
     "pendulum": {
       "values": [
