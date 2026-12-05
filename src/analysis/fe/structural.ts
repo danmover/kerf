@@ -372,7 +372,7 @@ export interface ModalResult {
   unloaded?: number[];
   /** pre-stressed: the loads leave a mode with no stiffness (they would buckle the parts) */
   buckles?: boolean;
-  /** moving mass, kg */
+  /** moving mass (the held freedoms' none), g: the mean over X, Y and Z */
   mass: number;
   iterations: number;
   residual: number;
@@ -890,7 +890,11 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   }
   if (inp.elements === "shells") {
     if (!inp.supports.length) throw new FeaError("The analysis has no supports. Add fix: to say how the part is held, for example fix: face(bracket, -Z).");
-    if (!inp.loads.length && !inp.accel && !inp.preload?.length && !inp.supports.some((s) => s.move)) throw new FeaError("The analysis has no loads. Add load: force(...), pressure(...) or torque(...), or gravity.");
+    if (!inp.loads.length && !inp.accel && !inp.preload?.length && !inp.modes && !inp.supports.some((s) => s.move)) throw new FeaError("The analysis has no loads. Add load: force(...), pressure(...) or torque(...), or gravity.");
+    if (inp.buckling && inp.modes) throw new FeaError("Check natural frequencies and buckling in separate analyses.");
+    // (walls find their natural frequencies unloaded and unshaken: under the loads or shaken, as solids)
+    if (inp.modes && (inp.prestress || inp.shake || inp.random))
+      throw new FeaError(`Thin walls as shells find their natural frequencies as they are; ${inp.prestress ? "the frequencies under the loads (prestressed:)" : "shaking"} needs solid elements. Use elements: "solid", or leave elements: out.`);
     // walls with solid parts: one model, the walls as shells joined to the solids in tetrahedra
     if (inp.parts.some((p) => !p.shell)) return mixedStudy(inp, progress, []);
     try {

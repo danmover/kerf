@@ -18,7 +18,7 @@ import { BlockSystem, factorBlocks, nodeLinks, type BlockMatrix } from "./sparse
 import { planeQ, shellFrame, shellLocalK, shellLocalKg, shellStrains, toLocal18, toWorld18, type ShellFrame, type ShellLocal } from "./shellElement";
 import { findPatches, ontoSmooth, remesh, sizeField, subSurface, TriBVH, wallSide, weld, type SurfaceMesh } from "./shellMesh";
 import { failureStrength, fibreField, laminate, newPlyCheck, plyCheck, PLY_FAILURES, qBar, type FibreField, type FibreRule, type Laminate, type PlyFailure, type PlyMaterial } from "./laminate";
-import { FeaError, type Band, type BucklingResult, type PartField, type Progress, type SafetyAt, type StructuralInput, type StructuralResult } from "./structural";
+import { FeaError, type Band, type BucklingResult, type ModalResult, type ModeResult, type PartField, type Progress, type SafetyAt, type StructuralInput, type StructuralResult } from "./structural";
 import { bandOf, NearSet, singular } from "./tetStructural";
 import type { V3 } from "./voxel";
 
@@ -2242,7 +2242,8 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
   // the deciding peak (the lowest safety, or where that sits at a support or load, the lowest a short way off) looked
   // at again with finer triangles round it; alone (with solids, the walls rest on them), and not in an accuracy check's
   // own runs
-  const bands = !mix && inp.band !== false;
+  // (natural frequencies alone have no loads, so no peak)
+  const bands = !mix && inp.band !== false && !(inp.modes && !inp.loads.length && !inp.accel && !inp.supports.some((s) => s.move));
   const spot = iF >= 0 && nearBC[iF] ? iFA : iF;
   let peak: { last: number; at: V3; band: Band } | null = null;
   if (bands && spot >= 0) {
@@ -2394,6 +2395,98 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
     }
   }
 
+  // ---- natural frequencies: K·φ = ω²·M·φ, from K⁻¹·M (the walls' factor), as buckling is ----
+  let modal: ModalResult | undefined;
+  if (inp.modes && !mix) {
+    progress("Shells: natural frequencies", 0.8);
+    const tm = now();
+    const mMul = wallMass(els, elMass, isFixed, (ei, a) => toMiddle(ei, a));
+    const want = Math.max(1, Math.min(12, Math.round(inp.modes)));
+    const res = subspace(
+      (x, y) => {
+        mMul(x, y);
+        for (let g = 0; g < y.length; g++) y[g] = -y[g];
+      },
+      solve,
+      6 * nn,
+      want,
+      Math.max(2 * want, want + 4),
+      MODE_STEPS,
+      MODE_TOL,
+    );
+    const mus = res.mus.filter((m) => m > 0).slice(0, want);
+    // the shapes M-normal (mm per √t), and how far each is from one: φ − ω²·K⁻¹·M·φ, against φ
+    const mx = new Float64Array(6 * nn);
+    const dotN = (a: Float64Array, b: Float64Array) => {
+      let s = 0;
+      for (let g = 0; g < a.length; g++) s += a[g] * b[g];
+      return s;
+    };
+    let residual = 0;
+    const shapes = mus.map((mu, j) => {
+      const x = Float64Array.from(res.X[j]);
+      mMul(x, mx);
+      const s = Math.sqrt(Math.max(dotN(x, mx), 1e-300));
+      for (let g = 0; g < x.length; g++) x[g] /= s;
+      for (let g = 0; g < mx.length; g++) mx[g] /= s * mu;
+      solve(mx);
+      let r = 0,
+        big = 0;
+      for (let g = 0; g < x.length; g++) {
+        r = Math.max(r, Math.abs(x[g] - mx[g]));
+        big = Math.max(big, Math.abs(x[g]));
+      }
+      residual = Math.max(residual, big > 0 ? r / big : 0);
+      return x;
+    });
+    // the mass that moves along x, y and z (the held freedoms' none), and each mode's share of it: (φᵀ·M·r)² over rᵀ·M·r
+    const along: V3 = [0, 0, 0];
+    const mr = [0, 1, 2].map((d) => {
+      const r = new Float64Array(6 * nn);
+      for (let n = 0; n < nn; n++) r[6 * n + d] = 1;
+      const out = new Float64Array(6 * nn);
+      mMul(r, out);
+      along[d] = dotN(r, out);
+      return out;
+    });
+    const modes: ModeResult[] = mus.map((mu, j) => {
+      const phi = shapes[j];
+      const gamma = [0, 1, 2].map((d) => dotN(phi, mr[d])) as V3;
+      let peak = 0,
+        at = 0;
+      for (let n = 0; n < nn; n++) {
+        const a = Math.hypot(phi[6 * n], phi[6 * n + 1], phi[6 * n + 2]);
+        if (a > peak) {
+          peak = a;
+          at = n;
+        }
+      }
+      return {
+        freq: Math.sqrt(1 / mu) / (2 * Math.PI),
+        share: gamma.map((g, d) => (along[d] > 0 ? (g * g) / along[d] : 0)) as V3,
+        gamma,
+        peak: { value: peak, at: posOf(at) },
+      };
+    });
+    if (!res.converged || mus.length < want) warnings.push(`The frequency search stopped short (${mus.length} of ${want} modes settled); the frequencies may be off by a few percent.`);
+    // (the moving mass in grams, as the solids give it)
+    modal = { modes, mass: ((along[0] + along[1] + along[2]) * 1e6) / 3, iterations: res.iterations, residual, converged: res.converged && mus.length === want, ms: now() - tm };
+    // each shape on the parts' surfaces, the largest movement over all the parts 1
+    partsOut.forEach((pf, pi) => {
+      const sp = spots[pi];
+      pf.modes = shapes.map((sh) => {
+        let big = 0;
+        for (let n = 0; n < nn; n++) big = Math.max(big, Math.hypot(sh[6 * n], sh[6 * n + 1], sh[6 * n + 2]));
+        const out = new Float32Array(3 * sp.length);
+        sp.forEach((x, v) => {
+          const u = moveAt(sh, x.verts, x.w, x.off);
+          for (let k = 0; k < 3; k++) out[3 * v + k] = big > 0 ? u[k] / big : 0;
+        });
+        return out;
+      });
+    });
+  }
+
   // ---- notes ----
   const lam = partOut.filter((p) => p.kind === "laminate");
   const sheets = partOut.filter((p) => p.kind !== "laminate");
@@ -2496,6 +2589,7 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
     warnings,
     materials,
     ...(buckling ? { buckling } : {}),
+    ...(modal ? { modal } : {}),
     ...(glued.length ? { glued } : {}),
     shells: { parts: partOut, elements: ne, nodes: nn, ties: ties.length, ...(shellBuckling ? { buckling: shellBuckling } : {}), notes },
   };
@@ -2753,6 +2847,72 @@ function wallSingular(v: number[]): boolean {
 
 /** the load factor a study's quick buckling check makes sure of before it looks for where the walls buckle */
 const BUCKLE_SCREEN = 10;
+
+/** The natural frequencies' search: at most this many rounds, settled when no wanted 1/ω² moves by more than this share in one. */
+const MODE_STEPS = 300;
+const MODE_TOL = 1e-7;
+
+/**
+ * The walls' mass (t) on movements x (6 a node) into y: each triangle's at the middle of its wall, behind the face it is
+ * laid on, a third at each corner, moving as the corner moves it there (u + θ × the way to it, `toMiddle`); and each
+ * corner's third of the triangle turning about the triangle's own axes in its plane (ρ·t³/12 a unit of area), none
+ * about its normal (a turn only the drilling stiffness holds). Held freedoms have none. Lumped rather than spread as
+ * the corners' movements spread over the triangle (consistent): the flat triangles bend a little too freely, and the
+ * lumped mass makes up for it, where the consistent one adds to it: a simply supported square plate's first six
+ * frequencies within 0.44% of Navier's at 600 triangles and 0.18% at 2,000 (consistent: 2.2% and 1.0%).
+ */
+function wallMass(els: ShellEl[], elMass: number[], isFixed: Uint8Array, toMiddle: (ei: number, a: number) => V3): (x: Float64Array, y: Float64Array) => void {
+  const ne = els.length;
+  const at = new Int32Array(3 * ne);
+  const off = new Float64Array(9 * ne);
+  const nrm = new Float64Array(3 * ne);
+  const m3 = new Float64Array(ne);
+  const j3 = new Float64Array(ne);
+  els.forEach((e, ei) => {
+    for (let a = 0; a < 3; a++) {
+      at[3 * ei + a] = 6 * e.n[a];
+      off.set(toMiddle(ei, a), 9 * ei + 3 * a);
+    }
+    nrm.set(e.nrm, 3 * ei);
+    m3[ei] = (elMass[ei] * 1e-3) / 3;
+    j3[ei] = (m3[ei] * e.t * e.t) / 12;
+  });
+  let xf = new Float64Array(0);
+  return (x, y) => {
+    if (xf.length !== x.length) xf = new Float64Array(x.length);
+    for (let g = 0; g < x.length; g++) xf[g] = isFixed[g] ? 0 : x[g];
+    y.fill(0);
+    for (let ei = 0; ei < ne; ei++) {
+      const m = m3[ei],
+        j = j3[ei],
+        nx = nrm[3 * ei],
+        ny = nrm[3 * ei + 1],
+        nz = nrm[3 * ei + 2];
+      for (let a = 0; a < 3; a++) {
+        const v = at[3 * ei + a],
+          o = 9 * ei + 3 * a;
+        const ox = off[o],
+          oy = off[o + 1],
+          oz = off[o + 2];
+        const tx = xf[v + 3],
+          ty = xf[v + 4],
+          tz = xf[v + 5];
+        // the middle's movement (u + θ × o) times the mass there, and its turn about the corner (o × f)
+        const fx = m * (xf[v] + ty * oz - tz * oy),
+          fy = m * (xf[v + 1] + tz * ox - tx * oz),
+          fz = m * (xf[v + 2] + tx * oy - ty * ox);
+        const tn = tx * nx + ty * ny + tz * nz;
+        y[v] += fx;
+        y[v + 1] += fy;
+        y[v + 2] += fz;
+        y[v + 3] += oy * fz - oz * fy + j * (tx - tn * nx);
+        y[v + 4] += oz * fx - ox * fz + j * (ty - tn * ny);
+        y[v + 5] += ox * fy - oy * fx + j * (tz - tn * nz);
+      }
+    }
+    for (let g = 0; g < y.length; g++) if (isFixed[g]) y[g] = 0;
+  };
+}
 
 /**
  * The few largest μ of K⁻¹(−Kg) by subspace iteration (1/μ are the lowest buckling factors), with K-orthonormal

@@ -355,14 +355,16 @@ function shellPlies(stacks: PliesSpec[], fibre: StructuralSpec["fibre"]): ShellP
 
 /** What an analysis asks for that thin-wall shells do not solve, in words. */
 function shellsCannot(spec: StructuralSpec): string {
-  if (spec.modal) return "modal: (vibration modes)";
+  if (spec.modal?.shake || spec.modal?.random) return "shaking (shake: or random:)";
+  if (spec.modal?.prestressed) return "frequencies under the loads (prestressed:)";
   if (spec.drop) return "drop:";
   if (spec.thermal || spec.uniformTemp !== undefined) return "heat";
   if (spec.fatigue) return "fatigue:";
   if (spec.topology) return "topology:";
   if (spec.touching) return "touching:";
   if (spec.preload) return "preload:";
-  return "large:";
+  if (spec.large) return "large:";
+  return "modal: with buckling:";
 }
 
 /** Library parts that join others (and stay glued to them under touching: "all"). */
@@ -405,6 +407,9 @@ export function structuralInput(
   const temps = !!th || spec.uniformTemp !== undefined;
   // a frame on its own is analysed as beams through its joints, unless asked for solids or for what beams cannot follow
   const beamsCan = !spec.modal && !spec.drop && !temps && !spec.fatigue && !spec.topology && !spec.touching && !spec.preload && !spec.large;
+  // and walls as shells, their natural frequencies too (as they are: not under the loads, not shaken)
+  const wallModes = !!spec.modal && !spec.modal.shake && !spec.modal.random && !spec.modal.prestressed && !spec.buckling && !spec.drop && !temps && !spec.fatigue && !spec.topology && !spec.touching && !spec.preload && !spec.large;
+  const shellsCan = beamsCan || wallModes;
   const notBeam = parts.find((p) => !p.beam);
   const someBeam = parts.some((p) => p.beam);
   // (with other parts too, the members are beams and the other parts solids, in one model)
@@ -425,17 +430,18 @@ export function structuralInput(
   // shell, with the other parts as solids in one model where they are not all walls; not where the solids follow
   // something better (air loads, seats pressed on, loose pins; a printed part's layers)
   const pick =
-    spec.elements === undefined && !beams && beamsCan && !spec.loads.some((l) => l.t === "air") && !spec.supports.some((s) => s.contact || (s.pin && !s.pin.tight));
+    spec.elements === undefined && !beams && shellsCan && !spec.loads.some((l) => l.t === "air") && !spec.supports.some((s) => s.contact || (s.pin && !s.pin.tight));
   const thinOf = (p: EvalPart): ShellPart | undefined => {
     if (!pick || p.fastener || p.beam || JOINING_KINDS.has(p.libKind ?? "") || printedPart(spec, p)) return undefined;
     const data = meshOf(p.hash);
     return data && thinByShape(data.positions, data.indices) ? { kind: "wall", byShape: true } : undefined;
   };
   const wallOf = (p: EvalPart): ShellPart | undefined => shellOf(p) ?? thinOf(p);
-  const shellsAuto = pick && parts.some((p) => wallOf(p));
+  // (natural frequencies: only where every part is a wall, as the solids find theirs alone)
+  const shellsAuto = pick && (wallModes ? parts.every((p) => wallOf(p)) : parts.some((p) => wallOf(p)));
   // left to pick, a frame's members with other parts: the members as beams, walls as shells and the other parts as
   // solids, in one model (with walls, not for buckling: the members' own buckling is solved alone or all as solids)
-  const membersAuto = pick && someBeam && !(shellsAuto && spec.buckling);
+  const membersAuto = pick && beamsCan && someBeam && !(shellsAuto && spec.buckling);
   const shells = spec.elements === "shells" || shellsAuto;
   // a layup's own plies (layup:): the stacks for it, laid from the outside in, then the zones' plies inside them
   const plied = new Map<string, ShellPlies>();
@@ -443,7 +449,7 @@ export function structuralInput(
     if (!shells)
       return {
         error: `layup: gives the plies of carbon layups analysed as shells, and ${
-          spec.elements === "solid" ? 'elements: "solid" models them as solid carbon: leave elements: out' : !beamsCan ? `${shellsCannot(spec)} needs solid elements: check the plies in an analysis without it` : `${parts.find((p) => !shellOf(p))?.label ?? "a part"} is not a thin wall, so the parts are solved as solids: analyse the layups on their own (or with other layups and sheet parts)`
+          spec.elements === "solid" ? 'elements: "solid" models them as solid carbon: leave elements: out' : !shellsCan ? `${shellsCannot(spec)} needs solid elements: check the plies in an analysis without it` : `${parts.find((p) => !shellOf(p))?.label ?? "a part"} is not a thin wall, so the parts are solved as solids: analyse the layups on their own (or with other layups and sheet parts)`
         }.`,
       };
     for (const l of spec.layup)
@@ -472,11 +478,11 @@ export function structuralInput(
   const solidLayups = shells ? [] : parts.filter((p) => p.process?.id === "carbon_layup");
   const layupWarning = solidLayups.length
     ? `${solidLayups.map((p) => p.label).join(", ")} ${solidLayups.length > 1 ? "are carbon layups" : "is a carbon layup"}, solved here as if solid carbon, which looks far stiffer and stronger than its ${fmtNum(laminateT(solidLayups[0]))} mm laminate: ${
-        spec.elements === "solid" ? "leave elements: out to analyse it as a laminate shell" : !beamsCan ? `${shellsCannot(spec)} needs solid elements, so check its strength in an analysis without it` : "analyse it on its own (or with other layups and sheet parts) to see it as a laminate shell"
+        spec.elements === "solid" ? "leave elements: out to analyse it as a laminate shell" : !shellsCan ? `${shellsCannot(spec)} needs solid elements, so check its strength in an analysis without it` : "analyse it on its own (or with other layups and sheet parts) to see it as a laminate shell"
       }.`
     : undefined;
-  if (spec.elements === "shells" && !beamsCan)
-    return { error: `elements: "shells" solves strength, stiffness and buckling of thin walls; ${shellsCannot(spec)} needs solid elements. Use elements: "solid", or leave elements: out.` };
+  if (spec.elements === "shells" && !shellsCan)
+    return { error: `elements: "shells" solves strength, stiffness, buckling and natural frequencies of thin walls; ${shellsCannot(spec)} needs solid elements. Use elements: "solid", or leave elements: out.` };
   const fea: FeaPart[] = [];
   const mats: MechMaterial[] = [];
   const thermalMats: ThermalMaterial[] = [];

@@ -1180,7 +1180,9 @@ export function buildAnalysis(label: string, props: AnalysisItem[], flags: Analy
         elemP.span,
       );
     if (elements === "beams" || elements === "shells") {
-      const other = modal ? modalName : drop ? "a drop" : thermalOn || uniformTemp !== undefined ? "temperatures" : fatigue ? "fatigue" : topology ? "topology optimisation" : touching ? "touching parts" : preload ? "tightened bolts" : large ? "large deflection" : null;
+      // (walls find their natural frequencies as shells, as they are: not shaken, not under the loads)
+      const modalOther = elements === "shells" && !shaking ? (prestressed ? "natural frequencies under the loads (prestressed)" : null) : modalName;
+      const other = modal && modalOther ? modalOther : drop ? "a drop" : thermalOn || uniformTemp !== undefined ? "temperatures" : fatigue ? "fatigue" : topology ? "topology optimisation" : touching ? "touching parts" : preload ? "tightened bolts" : large ? "large deflection" : null;
       if (other) fail(`elements: "${elements}" cannot follow ${other} yet; use elements: "solid" for it.`, elemP.span);
     }
   }
@@ -1198,7 +1200,7 @@ export function buildAnalysis(label: string, props: AnalysisItem[], flags: Analy
         );
     }
     if (elements === "solid" || elements === "beams") fail(`layup: gives the plies of carbon layups analysed as shells; elements: "${elements}" cannot follow them. Leave elements: out.`, layupP.span);
-    const other = modal ? modalName : drop ? "a drop" : thermalOn || uniformTemp !== undefined ? "temperatures" : fatigue ? "fatigue" : topology ? "topology optimisation" : touching ? "touching parts" : preload ? "tightened bolts" : large ? "large deflection" : null;
+    const other = shaking ? "shaking" : prestressed ? "natural frequencies under the loads (prestressed)" : drop ? "a drop" : thermalOn || uniformTemp !== undefined ? "temperatures" : fatigue ? "fatigue" : topology ? "topology optimisation" : touching ? "touching parts" : preload ? "tightened bolts" : large ? "large deflection" : null;
     if (other) fail(`layup: needs the layups analysed as shells, which cannot follow ${other} yet; check the plies in an analysis without it.`, layupP.span);
     if (layup.every((l) => l.zone)) fail('layup: has only zones\' plies, which go inside a stack: give the stack too, like layup: [plies("[0/±45/90]s"), plies("[0/90]", zone: zone(at: (0, 0, 0), r: 45))].', layupP.span);
   }

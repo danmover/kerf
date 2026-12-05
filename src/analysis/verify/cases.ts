@@ -595,6 +595,44 @@ export const CASES: VerifyCase[] = [
     },
   },
   {
+    id: "ss-plate-modes",
+    title: "Square plate's modes, simply supported",
+    solver: "modes",
+    source: "Leissa, Vibration of Plates (NASA SP-160, 1969), all edges simply supported: f = (π/2)·(m² + n²)/a²·√(D/ρt)",
+    setup:
+      "A steel plate 200 × 200 × 2 mm, simply supported all round (its edges kept from moving across it, two corners in its plane), free to vibrate. Read: its first six natural frequencies (as a thin wall), the modes of one and two half-waves each way and of one and three.",
+    quantities: [
+      [1, 1],
+      [1, 2],
+      [2, 1],
+      [2, 2],
+      [1, 3],
+      [3, 1],
+    ].map(([m, n]) => ({
+      name: `mode ${m},${n}`,
+      unit: "Hz",
+      reference: (Math.PI / 2) * ((m * m + n * n) / 200 ** 2) * Math.sqrt((210000 * 8) / (12 * (1 - 0.09)) / (7.85e-9 * 2)),
+    })),
+    plan: 0.01,
+    target: 0.005,
+    run: () => {
+      const a = 200,
+        t = 2;
+      const held = (dir: V3) => ({ region: sideOf("plate", dir), dir: [0, 0, 1] as V3 });
+      // (at corners, which the edges' holds keep from turning: held in the plate's plane on its face, they do not
+      // hold the bending too)
+      const pin = (at: V3, dir: V3) => ({ region: { t: "sphere", at, r: 4 } as RegionSpec, dir });
+      const r = solve({
+        parts: [{ id: "plate", name: "plate", mesh: quadBox([0, 0, 0], [a, a, t]), material: 0, shell: { kind: "sheet", t } }],
+        materials: [{ ...NAFEMS_STEEL, density: 7.85 }],
+        elements: "shells",
+        supports: [held([-1, 0, 0]), held([1, 0, 0]), held([0, -1, 0]), held([0, 1, 0]), pin([0, 0, t / 2], [1, 0, 0]), pin([0, 0, t / 2], [0, 1, 0]), pin([a, 0, t / 2], [0, 1, 0])],
+        modes: 6,
+      });
+      return { values: r.modal!.modes.map((m) => m.freq), size: size(r) };
+    },
+  },
+  {
     id: "heat-bar",
     title: "Heat along a bar",
     solver: "heat",

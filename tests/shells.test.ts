@@ -39,6 +39,35 @@ function boxMesh(lo: V3, hi: V3): Mesh {
   return { positions: new Float32Array(P), indices: new Uint32Array(T) };
 }
 
+/** A closed box surface with each face split into a grid (so results can be read across it), outward. */
+function gridBox(lo: V3, hi: V3, div: V3): Mesh {
+  const pos: number[] = [];
+  const idx: number[] = [];
+  for (let a = 0; a < 3; a++)
+    for (const side of [0, 1]) {
+      const u = (a + 1) % 3,
+        v = (a + 2) % 3;
+      const nu = div[u],
+        nv = div[v];
+      const base = pos.length / 3;
+      for (let j = 0; j <= nv; j++)
+        for (let i = 0; i <= nu; i++) {
+          const p = [0, 0, 0];
+          p[a] = side ? hi[a] : lo[a];
+          p[u] = lo[u] + ((hi[u] - lo[u]) * i) / nu;
+          p[v] = lo[v] + ((hi[v] - lo[v]) * j) / nv;
+          pos.push(...p);
+        }
+      for (let j = 0; j < nv; j++)
+        for (let i = 0; i < nu; i++) {
+          const q = base + i + (nu + 1) * j;
+          if (side) idx.push(q, q + 1, q + nu + 2, q, q + nu + 2, q + nu + 1);
+          else idx.push(q, q + nu + 2, q + 1, q, q + nu + 1, q + nu + 2);
+        }
+    }
+  return { positions: new Float32Array(pos), indices: new Uint32Array(idx) };
+}
+
 /** A closed cylinder (a rod) along z, n sides, outward. */
 function rodMesh(R: number, L: number, n: number): Mesh {
   const P: number[] = [0, 0, 0, 0, 0, L];
@@ -478,6 +507,68 @@ const textbook = () => {
     // one half-wave each way: the middle moves most
     expect(Math.hypot(r.buckling!.peaks[0][0] - a / 2, r.buckling!.peaks[0][1] - a / 2)).toBeLessThan(0.15 * a);
   });
+  it("a simply supported square plate vibrates at Navier's frequencies and in Navier's shapes", () => {
+    const a = 200,
+      t = 2;
+    const steel: MechMaterial = { ...STEEL, E: 210000, nu: 0.3, density: 7.85 };
+    const r = runStructural(
+      base({
+        parts: [part("plate", gridBox([0, 0, 0], [a, a, t], [20, 20, 1]), { kind: "sheet", t })],
+        materials: [steel],
+        supports: [
+          { region: { t: "face", part: "plate", dir: [-1, 0, 0] }, dir: [0, 0, 1] },
+          { region: { t: "face", part: "plate", dir: [1, 0, 0] }, dir: [0, 0, 1] },
+          { region: { t: "face", part: "plate", dir: [0, -1, 0] }, dir: [0, 0, 1] },
+          { region: { t: "face", part: "plate", dir: [0, 1, 0] }, dir: [0, 0, 1] },
+          // in its plane at corners, which the edges' holds keep from turning
+          { region: { t: "sphere", at: [0, 0, t / 2], r: 4 }, dir: [1, 0, 0] },
+          { region: { t: "sphere", at: [0, 0, t / 2], r: 4 }, dir: [0, 1, 0] },
+          { region: { t: "sphere", at: [a, 0, t / 2], r: 4 }, dir: [0, 1, 0] },
+        ],
+        modes: 4,
+        target: 8000,
+      }),
+    );
+    const m = r.modal!;
+    expect(m.converged).toBe(true);
+    expect(m.residual).toBeLessThan(1e-4);
+    // f = (π/2)·(m² + n²)/a²·√(D/ρt): one half-wave each way, one and two (twice: across either way), two and two
+    const D = (steel.E * t ** 3) / (12 * (1 - steel.nu ** 2));
+    const f = (i: number, j: number) => (Math.PI / 2) * ((i * i + j * j) / a ** 2) * Math.sqrt(D / (steel.density * 1e-9 * t));
+    [f(1, 1), f(1, 2), f(2, 1), f(2, 2)].forEach((x, i) => expect(rel(m.modes[i].freq, x), `mode ${i + 1}: ${m.modes[i].freq} Hz against ${x}`).toBeLessThan(0.005));
+    // the first moves 64/π⁴ of the plate's mass up and down (of the mass its edges' holds leave free to), the next
+    // two none, and none of them moves any along the plate
+    expect(m.modes[0].share[2]).toBeGreaterThan(64 / Math.PI ** 4);
+    expect(m.modes[0].share[2]).toBeLessThan(0.75);
+    for (const i of [1, 2]) expect(m.modes[i].share[2]).toBeLessThan(1e-3);
+    for (const md of m.modes) expect(Math.max(md.share[0], md.share[1])).toBeLessThan(1e-3);
+    // the moving mass (g): along the plate all of it, up and down all but the edges'
+    const plate = a * a * t * steel.density * 1e-3;
+    expect(m.mass).toBeLessThan(plate);
+    expect(m.mass).toBeGreaterThan(0.95 * plate);
+    // the first's peak in the middle, and each shape on the surface (its grid's vertices), its largest movement 1
+    expect(Math.hypot(m.modes[0].peak.at[0] - a / 2, m.modes[0].peak.at[1] - a / 2)).toBeLessThan(0.1 * a);
+    const shapes = r.parts[0].modes!;
+    expect(shapes.length).toBe(4);
+    const P = r.parts[0].positions;
+    shapes.forEach((sh, i) => {
+      let big = 0,
+        at = 0;
+      for (let v = 0; v < sh.length / 3; v++) {
+        const d = Math.hypot(sh[3 * v], sh[3 * v + 1], sh[3 * v + 2]);
+        if (d > big) [big, at] = [d, v];
+      }
+      expect(big, `mode ${i + 1}`).toBeGreaterThan(0.97);
+      expect(big, `mode ${i + 1}`).toBeLessThan(1.01);
+      // across the plate: the first's in the middle; the next two's half way from the middle to an edge
+      const [x, y] = [P[3 * at] - a / 2, P[3 * at + 1] - a / 2];
+      if (i === 0) expect(Math.hypot(x, y)).toBeLessThan(0.06 * a);
+      if (i === 1 || i === 2) expect(Math.abs(Math.hypot(x, y) - a / 4)).toBeLessThan(0.06 * a);
+    });
+    // natural frequencies alone: no loads, so no peak stress to look at again
+    expect(r.maxStress.band).toBeUndefined();
+    expect(r.minSafety.band).toBeUndefined();
+  });
   it("checks a pushed plate for buckling unasked: warns under 3× its loads, gives the factor up to 10×, and is quiet above", () => {
     const a = 200,
       t = 2;
@@ -650,6 +741,43 @@ analysis "Push" {
     expect(rel(w.stress, sigma)).toBeLessThan(0.15);
   });
 
+  it("finds a sheet strip's natural frequencies as its sheet: alone, and not shaken or with solid parts", () => {
+    const strip = `part strip {
+  material: "Aluminum 5052"
+  body sheet(rect(200, 10), t: 1)
+}
+`;
+    const block = `part block {
+  material: "Aluminum 6061"
+  body box(20, 20, 20)
+}
+`;
+    const ring = (extra: string, parts = "strip") => `design "s"
+${strip}${block}analysis "Ring" {
+  parts: [${parts}]
+  fix: face(strip, -X)
+  modes: 3
+${extra}}
+`;
+    const { spec, input } = prepare(ring(""));
+    expect(input.elements).toBe("shells");
+    expect(input.elementsAuto).toBe(true);
+    const r = runStructural(input);
+    expect(r.shells!.parts[0].kind).toBe("sheet");
+    // a cantilever 200 long, 10 wide and 1 thick: f = λ²/(2πL²)·√(EI/ρA), λ = 1.8751 and 4.6941, across its thickness
+    const al = mechMaterial("Aluminum 5052");
+    const beam = (lam: number) => ((lam * lam) / (2 * Math.PI * 200 ** 2)) * Math.sqrt((al.E * (10 / 12)) / (al.density * 1e-9 * 10));
+    const m = r.modal!;
+    expect(rel(m.modes[0].freq, beam(1.875104)), `${m.modes[0].freq} Hz`).toBeLessThan(0.03);
+    expect(rel(m.modes[1].freq, beam(4.694091)), `${m.modes[1].freq} Hz`).toBeLessThan(0.03);
+    expect(m.modes[0].share[2]).toBeGreaterThan(0.5);
+    expect(r.parts[0].modes?.length).toBe(3);
+    expect(structuralSummary(spec, { status: "done", result: r, resolution: "draft" })).toMatch(/first mode 2\d\.\d Hz|2\d\.\d Hz/);
+    // shaken, or with a solid part: all as solids (the solids find their frequencies alone so far)
+    expect(prepare(ring("  shake: sine(10Hz, 200Hz, 1g, Z)\n")).input.elements).toBeUndefined();
+    expect(prepare(ring("  fix: face(block, -Z)\n", "strip, block")).input.elements).toBeUndefined();
+  });
+
   it("bands a sheet bracket's peak tightly at the draft size, its edges where the sheet's are", () => {
     const { input } = prepare(`design "b"
 part bracket {
@@ -762,7 +890,11 @@ ${extra}}
         .diagnostics.filter((d) => d.severity === "error")
         .map((d) => d.message)
         .join(" ");
-    expect(errs('  elements: "shells"\n  modes: 3\n')).toMatch(/elements: "shells" cannot follow natural frequencies yet/);
+    // natural frequencies as they are; not shaken or under the loads, and not of frames as beams
+    expect(errs('  elements: "shells"\n  modes: 3\n')).toBe("");
+    expect(errs('  elements: "shells"\n  modes: 3\n  shake: sine(20Hz, 200Hz)\n')).toMatch(/elements: "shells" cannot follow shaking yet/);
+    expect(errs('  elements: "shells"\n  modes: 3\n  prestressed\n')).toMatch(/elements: "shells" cannot follow natural frequencies under the loads \(prestressed\) yet/);
+    expect(errs('  elements: "beams"\n  modes: 3\n')).toMatch(/elements: "beams" cannot follow natural frequencies yet/);
     expect(errs('  elements: "shell"\n')).toBe("");
     expect(errs('  elements: "plates"\n')).toMatch(/"shells" \(thin walls as their surface/);
   });
