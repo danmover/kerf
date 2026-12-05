@@ -145,3 +145,19 @@ export const COOLING: Record<string, { h: number; conv: number; text: string }> 
   water: { h: 800, conv: 800, text: "still water" },
   "flowing water": { h: 3000, conv: 3000, text: "water pumped past it" },
 };
+
+/**
+ * How heat crosses where two parts touch (joint()): the contact conductance across the joint, W/(m²·K) (∞: as one
+ * piece). From Incropera and DeWitt, Fundamentals of Heat and Mass Transfer, Tables 3.1 and 3.2: aluminium pressed on
+ * aluminium in air at moderate pressure about 3,600 (stainless steel far less), the gap filled with silicone oil about
+ * 19,000, a soft solder layer 70,000 to 400,000; a thermal pad 0.5 mm thick at 3 W/(m·K) gives 6,000 before its contacts.
+ */
+export const JOINTS: Record<string, { h: number; text: string }> = {
+  bonded: { h: Infinity, text: "bonded as one piece (welded, brazed or thinly glued)" },
+  solder: { h: 100000, text: "a soldered joint" },
+  paste: { h: 20000, text: "thermal paste between them" },
+  pad: { h: 5000, text: "a thermal pad between them" },
+  bolted: { h: 4000, text: "bare metal bolted firmly together" },
+  dry: { h: 2000, text: "bare surfaces pressed together in air" },
+  loose: { h: 500, text: "parts resting together lightly" },
+};

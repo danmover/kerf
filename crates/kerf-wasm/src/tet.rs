@@ -844,19 +844,213 @@ pub unsafe extern "C" fn tet_warm_state(handle: u32, out: *mut f64, temps: *mut 
 }
 
 /// A field of one number a node (`v`: temperatures) at n points (3 numbers each), through the quadratic shapes of the
-/// element each is in, into out (NaN for a point far from the mesh). Returns 1 (0: no such model).
+/// element each is in, into out (NaN for a point far from the mesh); where `outside` is not null, into it how far
+/// outside that element each point lies (the most its barycentric coordinates go below nothing: 0 inside, NaN where
+/// none was near); near: the rings of boxes round each point's own searched for its element (2; 1 for a grid through
+/// the part, which needs nothing further off). Returns 1 (0: no such model).
 ///
 /// # Safety
-/// v one number a node, points 3 n, out room for n.
+/// v one number a node, points 3 n, out room for n, outside null or room for n.
 #[no_mangle]
-pub unsafe extern "C" fn tet_scalar_at(handle: u32, v: *const f64, points: *const f64, n: usize, out: *mut f64) -> u32 {
+pub unsafe extern "C" fn tet_scalar_at(handle: u32, v: *const f64, points: *const f64, n: usize, out: *mut f64, outside: *mut f64, near: u32) -> u32 {
     with_tet(handle, |m| {
         let v = std::slice::from_raw_parts(v, m.t.nodes());
-        let x = m.scalar_at(std::slice::from_raw_parts(points, 3 * n), v);
+        let (x, off) = m.scalar_at_outside(std::slice::from_raw_parts(points, 3 * n), v, near as usize);
         std::slice::from_raw_parts_mut(out, n).copy_from_slice(&x);
+        if !outside.is_null() {
+            std::slice::from_raw_parts_mut(outside, n).copy_from_slice(&off);
+        }
         1
     })
     .unwrap_or(0)
+}
+
+// ---------- heat through parts that touch (kerf_fe::tet::heat_parts) ----------
+
+use kerf_fe::tet::heat_parts::HeatParts;
+
+thread_local! {
+    static HEATS: RefCell<Vec<Option<HeatParts>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_heats<T>(handle: u32, f: impl FnOnce(&mut HeatParts) -> T) -> Option<T> {
+    HEATS.with(|all| all.borrow_mut().get_mut(handle as usize).and_then(|m| m.as_mut()).map(f))
+}
+
+/// Parts meshed apart (n handles of tet_new) as one mesh for heat, heat passing where they touch as through one piece
+/// or, for the m pairs given (3 numbers each: the two parts' places among the handles and the contact conductance
+/// between them, W/(mm²·K)), through that conductance. The parts may be given back after. Returns a handle, or -1 for
+/// a handle that holds no model.
+///
+/// # Safety
+/// `handles` has n numbers, `pairs` 3 m (may be null when m is 0).
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_new(handles: *const u32, n: u32, pairs: *const f64, m: u32) -> i32 {
+    let hs = std::slice::from_raw_parts(handles, n as usize);
+    let pr: Vec<(u32, u32, f64)> = if m > 0 && !pairs.is_null() { std::slice::from_raw_parts(pairs, 3 * m as usize).chunks(3).map(|c| (c[0] as u32, c[1] as u32, c[2])).collect() } else { Vec::new() };
+    let hc = |a: u32, b: u32| pr.iter().find(|p| (p.0 == a && p.1 == b) || (p.0 == b && p.1 == a)).map_or(f64::INFINITY, |p| p.2);
+    let made = TETS.with(|ts| {
+        let ts = ts.borrow();
+        let models: Option<Vec<&Model>> = hs.iter().map(|&p| ts.get(p as usize).and_then(|m| m.as_ref())).collect();
+        models.map(|ms| {
+            let parts: Vec<&Tet10> = ms.iter().map(|m| &m.t).collect();
+            let h: Vec<f64> = ms.iter().map(|m| m.h).collect();
+            HeatParts::new(&parts, &h, &hc)
+        })
+    });
+    let Some(j) = made else { return -1 };
+    HEATS.with(|all| {
+        let mut all = all.borrow_mut();
+        match all.iter().position(|s| s.is_none()) {
+            Some(i) => {
+                all[i] = Some(j);
+                i as i32
+            }
+            None => {
+                all.push(Some(j));
+                all.len() as i32 - 1
+            }
+        }
+    })
+}
+
+/// What the parts are, into `out` (6 numbers): all their nodes, boundary faces and elements, the nodes that follow
+/// another part, the faces that pass heat through a contact conductance, and the pairs that touch. Returns 1 (0: no
+/// such model).
+///
+/// # Safety
+/// `out` has room for 6 numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_info(handle: u32, out: *mut f64) -> u32 {
+    with_heats(handle, |j| {
+        let o = std::slice::from_raw_parts_mut(out, 6);
+        o.copy_from_slice(&[j.nodes() as f64, j.t.faces.len() as f64, j.t.el.len() as f64, j.followers() as f64, j.faces.len() as f64, j.pairs.len() as f64]);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The pairs that touch into `out`, 4 numbers each: the part followed and the part that follows it (by their places
+/// among the handles), the nodes that touch, and the area of its faces whose corners all touch (mm²); then a byte a
+/// boundary face in turn into `buried`: 1 where it lies on another part. Returns 1.
+///
+/// # Safety
+/// `out` has room for 4 numbers a pair, `buried` one a face (tet_heats_info).
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_pairs(handle: u32, out: *mut f64, buried: *mut u8) -> u32 {
+    with_heats(handle, |j| {
+        let o = std::slice::from_raw_parts_mut(out, 4 * j.pairs.len());
+        for (i, p) in j.pairs.iter().enumerate() {
+            o[4 * i..4 * i + 4].copy_from_slice(&[p.to as f64, p.from as f64, p.nodes as f64, p.area]);
+        }
+        let b = std::slice::from_raw_parts_mut(buried, j.buried.len());
+        for (x, &v) in b.iter_mut().zip(&j.buried) {
+            *x = v as u8;
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Sets the heat problem. `head` holds the surroundings' temperature for radiation (°C); `mats` 3 numbers a part
+/// (conductivity, W/(mm·K); heat capacity, J/(mm³·K); heat made, W/mm³); `faces` 4 a boundary face in turn (film,
+/// W/(mm²·K); the film's air, °C; emissivity; heat let in, W/mm²); `fixed` one a node in turn (°C, or NaN: free).
+/// Returns 1 (0: no such model).
+///
+/// # Safety
+/// mats 3 a part, faces 4 a face, fixed one a node.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_set(handle: u32, amb: f64, mats: *const f64, faces: *const f64, fixed: *const f64) -> u32 {
+    with_heats(handle, |j| {
+        let np = j.first.len() - 1;
+        let m = std::slice::from_raw_parts(mats, 3 * np);
+        let nf = j.t.faces.len();
+        let f = std::slice::from_raw_parts(faces, 4 * nf);
+        let col = |c: usize| -> Vec<f64> { (0..nf).map(|i| f[4 * i + c]).collect() };
+        let mc = |c: usize| -> Vec<f64> { (0..np).map(|i| m[3 * i + c]).collect() };
+        let fixed = std::slice::from_raw_parts(fixed, j.nodes());
+        j.heat_set(&mc(0), &mc(1), &mc(2), col(0), col(1), col(2), col(3), amb, fixed);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The steady temperatures (one a node in turn, °C) from `start`, into `temps`; into `info` (4 numbers) as
+/// tet_heat_steady. Returns 1 (0: no such model or no heat problem set).
+///
+/// # Safety
+/// start and temps one number a node, info room for 4.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_steady(handle: u32, start: *const f64, tol: f64, max: u32, temps: *mut f64, info: *mut f64) -> u32 {
+    with_heats(handle, |j| {
+        let n = j.nodes();
+        let Some(s) = j.heat_steady(std::slice::from_raw_parts(start, n), tol, max as usize) else { return 0 };
+        std::slice::from_raw_parts_mut(temps, n).copy_from_slice(&s.temps);
+        std::slice::from_raw_parts_mut(info, 4).copy_from_slice(&[s.iterations as f64, s.residual, s.newtons as f64, s.converged as u32 as f64]);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Where the heat goes at `temps` (one a node in turn) into `out` (4 numbers, W) as tet_heat_balance. Returns 1.
+///
+/// # Safety
+/// temps one number a node, out room for 4.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_balance(handle: u32, temps: *const f64, out: *mut f64) -> u32 {
+    with_heats(handle, |j| {
+        let Some(b) = j.heat_balance(std::slice::from_raw_parts(temps, j.nodes())) else { return 0 };
+        std::slice::from_raw_parts_mut(out, 4).copy_from_slice(&b);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Starts a warm-up as tet_warm_begin. Returns 1 (0: no such model or no heat problem).
+///
+/// # Safety
+/// stops has n numbers (may be null when n is 0).
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_warm_begin(handle: u32, end: f64, start: f64, rtol: f64, stops: *const f64, n: u32) -> u32 {
+    with_heats(handle, |j| {
+        let s = if n > 0 && !stops.is_null() { std::slice::from_raw_parts(stops, n as usize).to_vec() } else { Vec::new() };
+        j.warm_begin(end, start, rtol, s) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Up to n steps of the warm-up as tet_warm_step. Returns 1 while it has further to go.
+#[no_mangle]
+pub extern "C" fn tet_heats_warm_step(handle: u32, n: u32, tol: f64, max: u32) -> u32 {
+    with_heats(handle, |j| j.warm_step(n as usize, tol, max as usize) as u32).unwrap_or(0)
+}
+
+/// The warm-up's state into `out` (6 numbers) as tet_warm_state, and where `temps` is not null the temperatures
+/// reached (one a node in turn). Returns 1 (0: none under way).
+///
+/// # Safety
+/// out room for 6; temps null or room for one number a node.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_warm_state(handle: u32, out: *mut f64, temps: *mut f64) -> u32 {
+    with_heats(handle, |j| {
+        let Some(w) = j.warm.as_ref() else { return 0 };
+        std::slice::from_raw_parts_mut(out, 6).copy_from_slice(&[w.t, w.steps as f64, w.rejected as f64, w.iterations as f64, w.residual, w.done() as u32 as f64]);
+        if !temps.is_null() {
+            let x = j.warm_temps().unwrap_or_default();
+            std::slice::from_raw_parts_mut(temps, x.len()).copy_from_slice(&x);
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn tet_heats_drop(handle: u32) {
+    HEATS.with(|all| {
+        if let Some(slot) = all.borrow_mut().get_mut(handle as usize) {
+            *slot = None;
+        }
+    });
 }
 
 // ---------- parts glued where they touch (kerf_fe::tet::joined) ----------

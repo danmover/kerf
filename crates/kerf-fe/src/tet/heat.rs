@@ -8,8 +8,11 @@
 //! one's on corner temperatures (each term's linear form: P1 conduction, capacity and face terms, as the quadratic
 //! elements hold every linear field exactly). Units: mm, W, °C (kelvin in radiation), J, s.
 
+use std::sync::Mutex;
+
 use super::amg::{chebyshev, top, Amg, Csr, Work, RATIO};
-use super::joined::face_shapes;
+use super::fx::FxMap;
+use super::joined::{face_shapes, HeatFace, Ties};
 use super::par;
 use super::solve::pcg;
 use super::tet10::{shape_grads, Tet10, CORNER_EDGES, EDGES, GAUSS, MASS};
@@ -57,6 +60,12 @@ const DEGREE: usize = 1;
 /// stays stable while each step is under about 1.6 times the last).
 const ORDER: usize = 3;
 const GROW: [f64; 4] = [2.0, 2.0, 2.0, 1.5];
+/// Each warm-up step's solve goes this far below the residual its first guess (the last steps carried on) leaves: its
+/// error then a small share of the step's own, which the step size is kept to. The first step, with nothing before it
+/// to carry on, goes FIRST_SOLVE below: its first guess is only the start, and what its solve misses stays in every
+/// later step (a sealed part keeps it to the end), and makes their errors look larger, so their steps shorter.
+const WARM_SOLVE: f64 = 1e-2;
+const FIRST_SOLVE: f64 = 1e-6;
 
 /// The heat problem on a mesh: what its elements, boundary faces and nodes have, and its solve's preconditioner.
 pub struct Heat {
@@ -98,6 +107,71 @@ pub struct Heat {
     pre: Option<Pre>,
     /// how many times the preconditioner was made
     pub made: usize,
+    /// parts that touch, in one mesh (joined()): what passes heat between them; per node, whether the solve leaves it
+    /// alone (held, or following others); and room to fill in the followers' temperatures for a product
+    join: Option<Joins>,
+    skip: Vec<bool>,
+    full: Mutex<Vec<f64>>,
+}
+
+/// What passes heat between parts that touch, meshed as one (Tet10::join; heat_parts.rs), over its nodes: the nodes
+/// whose temperatures follow others' (as a glued node's movement does: joined.rs), and the corners' likewise (the
+/// corners' model); and the faces that pass heat to the part they lie on through a contact conductance, a film between
+/// the two: ∫h_c·(T − T')·(v − v') dA over the face, T' the other part's temperature where it lies (each node's row),
+/// on the face's own consistent mass (and on the corners' model, its linear one through the other face's corners).
+pub struct Joins {
+    pub ties: Ties,
+    pub cties: Ties,
+    pub faces: Vec<HeatFace>,
+}
+
+impl Joins {
+    /// Adds the contact conductances' share of the operator on the temperatures u (every node's) into y.
+    fn contact(&self, t: &Tet10, area: &[f64], u: &[f64], y: &mut [f64]) {
+        for hf in &self.faces {
+            let f = hf.face as usize;
+            let q = &t.faces[f];
+            let mut d = [0.0; 6];
+            for i in 0..6 {
+                d[i] = u[q[i] as usize] - hf.rows[i].iter().map(|&(j, w)| w * u[j as usize]).sum::<f64>();
+            }
+            let c = hf.hc * area[f] / 180.0;
+            for i in 0..6 {
+                let r = c * (0..6).map(|j| FACE_MASS[i][j] * d[j]).sum::<f64>();
+                y[q[i] as usize] += r;
+                for &(j, w) in &hf.rows[i] {
+                    y[j as usize] -= w * r;
+                }
+            }
+        }
+    }
+
+    /// The contact conductances' share of the operator's diagonal, into d.
+    fn contact_diagonal(&self, t: &Tet10, area: &[f64], d: &mut [f64]) {
+        let mut on: FxMap<u32, [f64; 6]> = FxMap::default();
+        for hf in &self.faces {
+            let f = hf.face as usize;
+            let q = &t.faces[f];
+            let c = hf.hc * area[f] / 180.0;
+            on.clear();
+            for i in 0..6 {
+                d[q[i] as usize] += c * FACE_MASS[i][i];
+                for &(j, w) in &hf.rows[i] {
+                    on.entry(j).or_insert([0.0; 6])[i] += w;
+                }
+            }
+            // each node of the other part's: Σ M_ab·w_a·w_b over its weights in the face's rows
+            for (&j, wl) in on.iter() {
+                let mut s = 0.0;
+                for a in 0..6 {
+                    for b in 0..6 {
+                        s += FACE_MASS[a][b] * wl[a] * wl[b];
+                    }
+                }
+                d[j as usize] += c * s;
+            }
+        }
+    }
 }
 
 /// A steady solve's answer: the temperatures at the nodes (°C), and how the solve went.
@@ -253,7 +327,34 @@ impl Heat {
         let held: Vec<bool> = fixed.iter().map(|v| v.is_finite()).collect();
         let rd = if eps.iter().any(|&e| e > 0.0) { vec![[0.0; 7]; nf] } else { Vec::new() };
         let fsh = FACE7.map(|(l, _)| face_shapes(l));
-        Heat { k, rc, q, h, ta, eps, flux, g, area, fixed, held, ffirst, flist, fplace, rfirst, round, cfirst, fround, afirst, adj, fsh, rd, alpha: 0.0, pre: None, made: 0 }
+        let skip = held.clone();
+        Heat { k, rc, q, h, ta, eps, flux, g, area, fixed, held, ffirst, flist, fplace, rfirst, round, cfirst, fround, afirst, adj, fsh, rd, alpha: 0.0, pre: None, made: 0, join: None, skip, full: Mutex::new(Vec::new()) }
+    }
+
+    /// The heat problem of parts that touch, meshed as one (Tet10::join), passing heat between them as `j` says (no
+    /// node both held and following others).
+    pub fn joined(mut self, j: Joins) -> Heat {
+        for &d in &j.ties.dof {
+            self.skip[d as usize] = true;
+        }
+        self.join = Some(j);
+        self.pre = None;
+        self
+    }
+
+    /// The followers' temperatures in u filled in from those they follow (parts that touch; nothing otherwise).
+    pub fn spread(&self, u: &mut [f64]) {
+        if let Some(j) = &self.join {
+            j.ties.spread(u);
+        }
+    }
+
+    /// A load on every node handed from the followers to those they follow (the equations' own load; nothing to do
+    /// for one part).
+    fn fold(&self, b: &mut [f64]) {
+        if let Some(j) = &self.join {
+            j.ties.gather(b);
+        }
     }
 
     /// Whether any face radiates.
@@ -351,8 +452,22 @@ impl Heat {
         }
     }
 
-    /// y = A·x: conduction, the capacity at its weight (alpha), the films and the radiation's tangent, every node.
+    /// y = A·x: conduction, the capacity at its weight (alpha), the films and the radiation's tangent, every node. For
+    /// parts that touch, Tᵀ·A·T·x (T filling in the followers' temperatures), with the contact conductances: the
+    /// followers' entries of y nothing.
     pub fn apply(&self, t: &Tet10, x: &[f64], y: &mut [f64]) {
+        let Some(j) = &self.join else { return self.apply_own(t, x, y) };
+        let mut u = self.full.lock().unwrap_or_else(|e| e.into_inner());
+        u.resize(x.len(), 0.0);
+        par::chunks(&mut u, &|o, c| c.copy_from_slice(&x[o..o + c.len()]));
+        j.ties.spread(&mut u);
+        self.apply_own(t, &u, y);
+        j.contact(t, &self.area, &u, y);
+        j.ties.gather(y);
+    }
+
+    /// y = A·x over the mesh's own elements and faces.
+    fn apply_own(&self, t: &Tet10, x: &[f64], y: &mut [f64]) {
         par::chunks(y, &|_, c| c.fill(0.0));
         let yo = Out(y.as_mut_ptr());
         t.each_slab(&|k| {
@@ -390,6 +505,11 @@ impl Heat {
 
     /// The operator's diagonal (conduction's on the four-point rule, exact for it).
     pub fn diagonal(&self, t: &Tet10) -> Vec<f64> {
+        self.diagonal_with(t, self.alpha)
+    }
+
+    /// The operator's diagonal with the heat capacity weighed by alpha (0: none).
+    fn diagonal_with(&self, t: &Tet10, alpha: f64) -> Vec<f64> {
         let mut d = vec![0.0; t.nodes()];
         let dgo = Out(d.as_mut_ptr());
         t.each_slab(&|k| {
@@ -402,8 +522,8 @@ impl Heat {
                     de[n] += w * dot3(dn[n], dn[n]);
                 }
             }
-            if self.alpha > 0.0 {
-                let c = self.alpha * self.rc[k] * t.vol[k] / 420.0;
+            if alpha > 0.0 {
+                let c = alpha * self.rc[k] * t.vol[k] / 420.0;
                 for n in 0..10 {
                     de[n] += c * MASS[n][n];
                 }
@@ -427,6 +547,18 @@ impl Heat {
                 unsafe { *dgo.at().add(q[n] as usize) += de[n] };
             }
         });
+        // parts that touch: the contact conductances', and each follower's handed to those it follows by the square of
+        // its weight (as joined.rs's smoothing takes it)
+        if let Some(j) = &self.join {
+            j.contact_diagonal(t, &self.area, &mut d);
+            for i in 0..j.ties.len() {
+                let s = j.ties.dof[i] as usize;
+                let (to, w) = j.ties.row(i);
+                for (&a, &wa) in to.iter().zip(w) {
+                    d[a as usize] += wa * wa * d[s];
+                }
+            }
+        }
         d
     }
 
@@ -504,6 +636,45 @@ impl Heat {
     /// (h + the radiation tangent)·∫λᵢλⱼ dA, which is the quadratic matrix on temperatures linear over each element.
     fn coarse(&self, t: &Tet10, dof1: &[u32], n1: usize) -> Csr {
         let nc = t.corners;
+        let val = self.corner_values(t);
+        if let Some(j) = &self.join {
+            return self.coarse_joined(t, j, &val, dof1, n1);
+        }
+        // the free corners' rows, their free neighbours' entries
+        let mut ptr = vec![0u32; n1 + 1];
+        for v in 0..nc {
+            let r = dof1[v];
+            if r != u32::MAX {
+                ptr[r as usize + 1] = self.adj[self.afirst[v] as usize..self.afirst[v + 1] as usize].iter().filter(|&&w| dof1[w as usize] != u32::MAX).count() as u32;
+            }
+        }
+        for r in 0..n1 {
+            ptr[r + 1] += ptr[r];
+        }
+        let nnz = ptr[n1] as usize;
+        let mut col = vec![0u32; nnz];
+        let mut vals = vec![0.0; nnz];
+        for v in 0..nc {
+            let r = dof1[v];
+            if r == u32::MAX {
+                continue;
+            }
+            let mut o = ptr[r as usize] as usize;
+            for idx in self.afirst[v] as usize..self.afirst[v + 1] as usize {
+                let w = self.adj[idx] as usize;
+                if dof1[w] != u32::MAX {
+                    col[o] = dof1[w];
+                    vals[o] = val[idx];
+                    o += 1;
+                }
+            }
+        }
+        Csr { rows: n1, cols: n1, ptr, col, val: vals, run: Vec::new() }
+    }
+
+    /// The corner model's entries before any are held: per corner, along its neighbours (adj), each term's linear form.
+    fn corner_values(&self, t: &Tet10) -> Vec<f64> {
+        let nc = t.corners;
         let mut val = vec![0.0; self.adj.len()];
         {
             let vo = Out(val.as_mut_ptr());
@@ -544,52 +715,135 @@ impl Heat {
                 }
             });
         }
-        // the free corners' rows, their free neighbours' entries
-        let mut ptr = vec![0u32; n1 + 1];
-        for v in 0..nc {
-            let r = dof1[v];
-            if r != u32::MAX {
-                ptr[r as usize + 1] = self.adj[self.afirst[v] as usize..self.afirst[v + 1] as usize].iter().filter(|&&w| dof1[w as usize] != u32::MAX).count() as u32;
-            }
+        val
+    }
+
+    /// The corners' model for parts that touch: Tᵀ·A₁·T over the free corners (dof1: each corner's number among them,
+    /// or MAX: held, or following others), A₁ the corners' terms (val, along each corner's neighbours) with the contact
+    /// conductances' linear form, T taking each following corner from those it follows (cties).
+    fn coarse_joined(&self, t: &Tet10, j: &Joins, val: &[f64], dof1: &[u32], n1: usize) -> Csr {
+        let nc = t.corners;
+        let mut ctied = vec![u32::MAX; nc];
+        for i in 0..j.cties.len() {
+            ctied[j.cties.dof[i] as usize] = i as u32;
         }
-        for r in 0..n1 {
-            ptr[r + 1] += ptr[r];
-        }
-        let nnz = ptr[n1] as usize;
-        let mut col = vec![0u32; nnz];
-        let mut vals = vec![0.0; nnz];
-        for v in 0..nc {
-            let r = dof1[v];
-            if r == u32::MAX {
-                continue;
-            }
-            let mut o = ptr[r as usize] as usize;
-            for idx in self.afirst[v] as usize..self.afirst[v + 1] as usize {
-                let w = self.adj[idx] as usize;
-                if dof1[w] != u32::MAX {
-                    col[o] = dof1[w];
-                    vals[o] = val[idx];
-                    o += 1;
+        // the contact conductances' linear form, h_c·[I, −P]ᵀ·M₁·[I, −P] (M₁ the face's linear mass, A/12·(1 + δᵢⱼ)),
+        // by its rows' corners
+        let mut extra: FxMap<u32, Vec<(u32, f64)>> = FxMap::default();
+        for hf in &j.faces {
+            let f = hf.face as usize;
+            let fc = &t.faces[f];
+            let c = hf.hc * self.area[f] / 12.0;
+            let side: [Vec<(u32, f64)>; 3] = [0, 1, 2].map(|i| {
+                let mut r = vec![(fc[i], 1.0)];
+                r.extend(hf.rows1[i].iter().map(|&(l, w)| (l, -w)));
+                r
+            });
+            for a in 0..3 {
+                for b in 0..3 {
+                    let m = c * if a == b { 2.0 } else { 1.0 };
+                    for &(p, wp) in &side[a] {
+                        let row = extra.entry(p).or_default();
+                        for &(q, wq) in &side[b] {
+                            row.push((q, m * wp * wq));
+                        }
+                    }
                 }
+            }
+        }
+        // per corner, the corners that follow it and by how much
+        let mut inv: Vec<Vec<(u32, f64)>> = vec![Vec::new(); nc];
+        for i in 0..j.cties.len() {
+            let (to, w) = j.cties.row(i);
+            for (&l, &wl) in to.iter().zip(w) {
+                inv[l as usize].push((j.cties.dof[i], wl));
+            }
+        }
+        // a corner's column: itself where free, what it follows where it follows others, nothing where held
+        let expand = |m: u32, sc: f64, out: &mut Vec<(u32, f64)>| {
+            let ti = ctied[m as usize];
+            if ti == u32::MAX {
+                let q = dof1[m as usize];
+                if q != u32::MAX {
+                    out.push((q, sc));
+                }
+            } else {
+                let (to, w) = j.cties.row(ti as usize);
+                for (&l, &wl) in to.iter().zip(w) {
+                    let q = dof1[l as usize];
+                    if q != u32::MAX {
+                        out.push((q, sc * wl));
+                    }
+                }
+            }
+        };
+        let mut free1 = vec![0u32; n1];
+        for c in 0..nc {
+            if dof1[c] != u32::MAX {
+                free1[dof1[c] as usize] = c as u32;
+            }
+        }
+        // each free corner's row: its own terms and those of the corners that follow it (by their weights), each
+        // column taken through T
+        let mut rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n1];
+        par::chunks(&mut rows, &|o, chunk| {
+            let mut acc: Vec<(u32, f64)> = Vec::new();
+            for (i, row) in chunk.iter_mut().enumerate() {
+                let c = free1[o + i] as usize;
+                acc.clear();
+                for (cc, sc) in std::iter::once((c as u32, 1.0)).chain(inv[c].iter().copied()) {
+                    let cc = cc as usize;
+                    for idx in self.afirst[cc] as usize..self.afirst[cc + 1] as usize {
+                        expand(self.adj[idx], sc * val[idx], &mut acc);
+                    }
+                    if let Some(ex) = extra.get(&(cc as u32)) {
+                        for &(m, v) in ex {
+                            expand(m, sc * v, &mut acc);
+                        }
+                    }
+                }
+                acc.sort_unstable_by_key(|e| e.0);
+                row.clear();
+                for &(q, v) in &acc {
+                    match row.last_mut() {
+                        Some(l) if l.0 == q => l.1 += v,
+                        _ => row.push((q, v)),
+                    }
+                }
+            }
+        });
+        let mut ptr = vec![0u32; n1 + 1];
+        for r in 0..n1 {
+            ptr[r + 1] = ptr[r] + rows[r].len() as u32;
+        }
+        let mut col = Vec::with_capacity(ptr[n1] as usize);
+        let mut vals = Vec::with_capacity(ptr[n1] as usize);
+        for row in rows {
+            for (q, v) in row {
+                col.push(q);
+                vals.push(v);
             }
         }
         Csr { rows: n1, cols: n1, ptr, col, val: vals, run: Vec::new() }
     }
 
     /// The preconditioner, made again where the operator has moved far from the one it was made for: the capacity's
-    /// weight by more than twice, or its diagonal by a fifth (the radiation's tangent).
+    /// weight up by more than twice (shorter steps: its smoothing would not bear more) or down by more than four times
+    /// (longer steps: it is only a little weaker), or, where the parts radiate, the rest of its diagonal by a fifth (the
+    /// radiation's tangent).
     fn ready(&mut self, t: &Tet10) {
-        let dg = self.diagonal(t);
-        let d: f64 = dg.iter().zip(&self.held).filter(|(_, &h)| !h).map(|(v, _)| v).sum();
+        let rest = |me: &Heat| -> f64 { me.diagonal_with(t, 0.0).iter().zip(&me.skip).filter(|(_, &h)| !h).map(|(v, _)| v).sum() };
         let again = match &self.pre {
             None => true,
             Some(p) => {
                 let ratio = if p.alpha > 0.0 && self.alpha > 0.0 { self.alpha / p.alpha } else if p.alpha == self.alpha { 1.0 } else { f64::INFINITY };
-                !(0.5..=2.0).contains(&ratio) || (d - p.dsum).abs() > 0.2 * p.dsum
+                !(0.25..=2.0).contains(&ratio) || (self.radiates() && (rest(self) - p.rest).abs() > 0.2 * p.rest)
             }
         };
         if again {
-            self.pre = Some(Pre::new(t, self, &dg, d));
+            let dg = self.diagonal(t);
+            let r = if self.radiates() { rest(self) } else { 0.0 };
+            self.pre = Some(Pre::new(t, self, &dg, r));
             self.made += 1;
         }
     }
@@ -602,8 +856,9 @@ impl Heat {
         let me = &*self;
         let mut apply = |u: &[f64], y: &mut [f64]| me.apply(t, u, y);
         let mut m = |r: &[f64], z: &mut [f64]| pre.apply(t, me, r, z);
-        let out = pcg(&mut apply, &mut m, &me.held, b, x, tol, max);
+        let out = pcg(&mut apply, &mut m, &me.skip, b, x, tol, max);
         self.pre = Some(pre);
+        self.spread(x);
         out
     }
 
@@ -615,6 +870,7 @@ impl Heat {
         let nn = t.nodes();
         self.alpha = 0.0;
         let mut temps: Vec<f64> = (0..nn).map(|i| if self.held[i] { self.fixed[i] } else { start[i] }).collect();
+        self.spread(&mut temps);
         let mut b = vec![0.0; nn];
         let mut y = vec![0.0; nn];
         let (mut iterations, mut residual, mut newtons) = (0, 0.0, 0);
@@ -622,6 +878,7 @@ impl Heat {
         let mut settled = !self.radiates();
         for _ in 0..passes {
             self.linearise(t, &temps, &mut b);
+            self.fold(&mut b);
             let goal = if passes > 1 {
                 self.apply(t, &temps, &mut y);
                 let (mut r0, mut bn) = (0.0, 0.0);
@@ -662,7 +919,8 @@ impl Heat {
     /// overshoot where a temperature is set suddenly (a bar held at 100 °C from 20 °C dips 2.6 K below 20 °C beside its
     /// held end in the first steps; 0.001 K so).
     pub fn warm_begin(&self, t: &Tet10, end: f64, start: f64, rtol: f64) -> Warm {
-        let temps: Vec<f64> = (0..t.nodes()).map(|i| if self.held[i] { self.fixed[i] } else { start }).collect();
+        let mut temps: Vec<f64> = (0..t.nodes()).map(|i| if self.held[i] { self.fixed[i] } else { start }).collect();
+        self.spread(&mut temps);
         let scale = temps.iter().fold(0.0f64, |m, &v| m.max((v - start).abs()));
         let mut tau = 0.0;
         for k in 0..t.el.len() {
@@ -721,12 +979,14 @@ impl Heat {
             let np = (k + 1).min(h);
             let pred = extrapolate(&w.hist[h - np..], t0);
             let mut temps: Vec<f64> = (0..nn).map(|i| if self.held[i] { self.fixed[i] } else { pred[i] }).collect();
+            self.spread(&mut temps);
             let passes = if self.radiates() { 12 } else { 1 };
             for _ in 0..passes {
                 self.linearise(t, &temps, &mut b);
                 for i in 0..nn {
                     b[i] += cx[i];
                 }
+                self.fold(&mut b);
                 self.apply(t, &temps, &mut y);
                 let (mut r0, mut bn) = (0.0, 0.0);
                 for i in 0..nn {
@@ -735,7 +995,7 @@ impl Heat {
                         bn += b[i] * b[i];
                     }
                 }
-                let goal = if bn > 0.0 { (1e-3 * (r0 / bn).sqrt()).max(tol) } else { tol };
+                let goal = if bn > 0.0 { ((if h < 2 { FIRST_SOLVE } else { WARM_SOLVE }) * (r0 / bn).sqrt()).max(tol) } else { tol };
                 let mut x = temps.clone();
                 let (it, res) = self.solve(t, &b, &mut x, goal, max);
                 w.iterations += it;
@@ -876,15 +1136,17 @@ struct Pre {
     r1: Vec<f64>,
     x1: Vec<f64>,
     full: Vec<f64>,
-    /// the capacity's weight and the sum of the free nodes' diagonal it was made for
+    /// the capacity's weight it was made for, and (where the parts radiate) the sum of the free nodes' diagonal less
+    /// the capacity's
     alpha: f64,
-    dsum: f64,
+    rest: f64,
 }
 
 impl Pre {
-    fn new(t: &Tet10, heat: &Heat, d: &[f64], dsum: f64) -> Pre {
+    fn new(t: &Tet10, heat: &Heat, d: &[f64], rest: f64) -> Pre {
         let nn = t.nodes();
-        let held = &heat.held;
+        // (held, or following others)
+        let held = &heat.skip;
         let dinv: Vec<f64> = (0..nn).map(|i| if held[i] || d[i] <= 0.0 { 0.0 } else { 1.0 / d[i] }).collect();
         let a2 = |u: &[f64], y: &mut [f64]| heat.apply(t, u, y);
         let tp = top(&a2, &dinv, Some(held), 12);
@@ -909,12 +1171,12 @@ impl Pre {
         } else {
             None
         };
-        Pre { dinv, top: tp, corners: nc, mid_first, mid_list, free1, dof1, amg, work: Work::default(), res: vec![0.0; nn], r1: vec![0.0; n1], x1: vec![0.0; n1], full: vec![0.0; nc], alpha: heat.alpha, dsum }
+        Pre { dinv, top: tp, corners: nc, mid_first, mid_list, free1, dof1, amg, work: Work::default(), res: vec![0.0; nn], r1: vec![0.0; n1], x1: vec![0.0; n1], full: vec![0.0; nc], alpha: heat.alpha, rest }
     }
 
     /// z ≈ A⁻¹·r: smoothing, the linear model's correction, smoothing.
     fn apply(&mut self, t: &Tet10, heat: &Heat, r: &[f64], z: &mut [f64]) {
-        let held = &heat.held;
+        let held = &heat.skip;
         let a2 = |u: &[f64], y: &mut [f64]| heat.apply(t, u, y);
         chebyshev(&a2, &self.dinv, (self.top / RATIO, self.top), DEGREE, r, z, true, Some(held), &mut self.work);
         let Some(amg) = self.amg.as_mut() else { return };
@@ -939,6 +1201,10 @@ impl Pre {
                 }
             });
         }
+        // (parts that touch: a following corner's handed to those it follows)
+        if let Some(j) = &heat.join {
+            j.cties.gather(&mut self.full);
+        }
         {
             let (full, free1) = (&self.full, &self.free1);
             par::chunks(&mut self.r1, &|o, c| {
@@ -956,6 +1222,9 @@ impl Pre {
                     *v = if k == u32::MAX { 0.0 } else { x1[k as usize] };
                 }
             });
+        }
+        if let Some(j) = &heat.join {
+            j.cties.spread(&mut self.full);
         }
         {
             let (full, ends) = (&self.full, &t.ends);

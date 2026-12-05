@@ -7,7 +7,7 @@
 // symmetric and, with any cooling or fixed temperature, positive definite).
 // Units: mm, W, °C (kelvin for radiation), J.
 
-import type { CurrentSpec, FilmSpec, FixedTempSpec, HeatLoadSpec } from "../spec";
+import type { CurrentSpec, FilmSpec, FixedTempSpec, HeatLoadSpec, JointSpec } from "../spec";
 
 /** What a heat analysis asks for, as the solver input carries it (heat loads already resolved to part names and instances). */
 export interface ThermalInput {
@@ -30,6 +30,8 @@ export interface ThermalInput {
   start?: number;
   /** °C limit for every part */
   maxTemp?: number;
+  /** how heat crosses where parts touch, pair by pair (unlisted pairs, and the voxels always: as one piece) */
+  joints?: JointSpec[];
 }
 
 /** The heat problem on the grid: everything the solver needs, already mapped onto cells and nodes. */

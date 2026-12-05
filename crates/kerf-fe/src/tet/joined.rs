@@ -149,7 +149,7 @@ impl Ties {
     /// besides), until none is (each tie follows a part of coarser lattice, or a contact's node the movements of its
     /// own that are not tied, so this ends), the same unknown met twice taken once with the weights added, and the
     /// rows by unknown.
-    fn resolved(mut rows: Vec<(u32, Vec<(u32, f64)>, f64)>, n: usize) -> Ties {
+    pub(crate) fn resolved(mut rows: Vec<(u32, Vec<(u32, f64)>, f64)>, n: usize) -> Ties {
         rows.sort_by_key(|r| r.0);
         let mut at = vec![u32::MAX; n];
         for (i, r) in rows.iter().enumerate() {
@@ -914,6 +914,132 @@ fn mortar(parts: &[&Tet10], first: &[usize], h: &[f64], touches: &[Touch]) -> Mo
         }
     }
     Mortar { rows: out, tilde: tildes }
+}
+
+/// A tie's row: the unknown, those it follows and how much of each, and what it has besides.
+pub(crate) type Row = (u32, Vec<(u32, f64)>, f64);
+
+/// A boundary face of a part that passes heat to the part it lies on through a contact conductance (heat_rows): the
+/// face (over all the parts' faces in turn), the conductance (W/(mm²·K)), and per node of it (corners a, b, c, then the
+/// middles of ab, bc, ca) the other part's temperature where it lies, as its nodes and how much of each (over all the
+/// parts' nodes in turn: the mortar's row where the faces round the node are covered all over, so the heat each face
+/// passes reaches the other part's nodes as a flux on its own faces would, else its point's), and per corner the same
+/// through the other face's corners alone at its point (the corners' model).
+#[derive(Clone, Debug)]
+pub struct HeatFace {
+    pub face: u32,
+    pub hc: f64,
+    pub rows: [Vec<(u32, f64)>; 6],
+    pub rows1: [Vec<(u32, f64)>; 3],
+}
+
+/// Where heat passes between parts that touch (heat_parts.rs), over all the parts' nodes in turn: the temperatures of
+/// the nodes that follow another part as a glued node's movement does (hold(): the mortar's ties where the faces round
+/// a node are covered all over, else its point on the face it touches, or the element it is inside), and the corners'
+/// (their faces' or elements' corners, for the corners' model); but where `hc(part followed, part that follows)` is
+/// finite (a contact conductance, W/(mm²·K), rather than one piece), the follower's faces whose corners all touch that
+/// part pass heat to it through the conductance instead (HeatFace), and none of its nodes touching it follow it.
+pub(crate) fn heat_rows(parts: &[&Tet10], h: &[f64], touches: &[Touch], inside: &[Inside], hc: &dyn Fn(u32, u32) -> f64) -> (Vec<Row>, Vec<Row>, Vec<HeatFace>) {
+    let np = parts.len();
+    let mut first = vec![0usize; np + 1];
+    for (k, t) in parts.iter().enumerate() {
+        first[k + 1] = first[k] + t.nodes();
+    }
+    let part_of = |v: u32| first.partition_point(|&f| f <= v as usize) - 1;
+    let through = |t: &Touch| hc(t.part, part_of(t.node) as u32).is_finite();
+    let mut by: FxMap<u32, usize> = FxMap::default();
+    for (i, t) in touches.iter().enumerate() {
+        by.insert(t.node, i);
+    }
+    // the glued: the mortar's rows where the faces round a node are covered all over, else its point's
+    let glued: Vec<Touch> = touches.iter().filter(|t| !through(t)).copied().collect();
+    let mo = mortar(parts, &first, h, &glued);
+    let mut node_rows: FxMap<u32, Vec<(u32, f64)>> = FxMap::default();
+    for (&v, r) in &mo.rows {
+        node_rows.insert(v, r.clone());
+    }
+    for t in &glued {
+        let nf = face_shapes(t.at);
+        node_rows.entry(t.node).or_insert_with(|| (0..6).map(|i| (t.face[i], nf[i])).collect());
+    }
+    for t in inside {
+        let ns = shapes(t.at);
+        node_rows.entry(t.node).or_insert_with(|| (0..10).map(|i| (t.el[i], ns[i])).collect());
+    }
+    let mut rows: Vec<Row> = node_rows.into_iter().map(|(v, r)| (v, r, 0.0)).collect();
+    rows.sort_by_key(|r| r.0);
+    // the corners': a corner on a face, by where it lies on the face's corners; inside an element, its corners
+    let corner = |v: u32| {
+        let k = part_of(v);
+        (v as usize - first[k]) < parts[k].corners
+    };
+    let mut crows: Vec<Row> = Vec::new();
+    for t in &glued {
+        if corner(t.node) {
+            crows.push((t.node, (0..3).map(|i| (t.face[i], t.at[i])).collect(), 0.0));
+        }
+    }
+    for t in inside {
+        if corner(t.node) && !by.contains_key(&t.node) {
+            crows.push((t.node, (0..4).map(|i| (t.el[i], t.at[i])).collect(), 0.0));
+        }
+    }
+    crows.sort_by_key(|r| r.0);
+    // the faces through a conductance: each follower face whose corners all touch the same part through one, each
+    // node's row the mortar's (those faces' own) where there is one
+    let apart: Vec<Touch> = touches.iter().filter(|t| through(t)).copied().collect();
+    let mc = if apart.is_empty() { None } else { Some(mortar(parts, &first, h, &apart)) };
+    let mut faces = Vec::new();
+    let mut fo = 0u32;
+    for (b, tb) in parts.iter().enumerate() {
+        let ob = first[b] as u32;
+        for q in &tb.faces {
+            let f = fo;
+            fo += 1;
+            let g = q.map(|v| v + ob);
+            let tc: Vec<Option<&Touch>> = g.iter().map(|v| by.get(v).map(|&i| &touches[i])).collect();
+            let Some(a) = tc[0].map(|t| t.part) else { continue };
+            if !tc[..3].iter().all(|t| t.is_some_and(|t| t.part == a && through(t))) {
+                continue;
+            }
+            let k = hc(a, b as u32);
+            let row = |t: &Touch| match mc.as_ref().and_then(|m| m.rows.get(&t.node)) {
+                Some(r) => r.clone(),
+                None => {
+                    let nf = face_shapes(t.at);
+                    (0..6).map(|i| (t.face[i], nf[i])).filter(|e| e.1 != 0.0).collect::<Vec<_>>()
+                }
+            };
+            let mut rs: [Vec<(u32, f64)>; 6] = Default::default();
+            for i in 0..3 {
+                rs[i] = row(tc[i].unwrap());
+            }
+            // a middle node that touches nothing of that part: halfway between its ends' (exact for what is linear)
+            for (m, (u, w)) in [(3, (0, 1)), (4, (1, 2)), (5, (2, 0))] {
+                rs[m] = match tc[m].filter(|t| t.part == a) {
+                    Some(t) => row(t),
+                    None => {
+                        let mut all: Vec<(u32, f64)> = rs[u].iter().chain(&rs[w]).map(|&(j, x)| (j, 0.5 * x)).collect();
+                        all.sort_by_key(|e| e.0);
+                        let mut merged: Vec<(u32, f64)> = Vec::with_capacity(all.len());
+                        for (j, x) in all {
+                            match merged.last_mut() {
+                                Some(l) if l.0 == j => l.1 += x,
+                                _ => merged.push((j, x)),
+                            }
+                        }
+                        merged
+                    }
+                };
+            }
+            let rows1 = [0, 1, 2].map(|i| {
+                let t = tc[i].unwrap();
+                (0..3).map(|c| (t.face[c], t.at[c])).filter(|e| e.1 != 0.0).collect::<Vec<_>>()
+            });
+            faces.push(HeatFace { face: f, hc: k, rows: rs, rows1 });
+        }
+    }
+    (rows, crows, faces)
 }
 
 /// A node's ũ where the faces round it on its stretch are covered all over: the nodes of the faces under them it

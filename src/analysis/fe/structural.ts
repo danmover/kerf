@@ -4324,6 +4324,8 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
       const list = [...tooSmall];
       warnings.push(`${list.join(", ")} ${list.length > 1 ? "are" : "is"} smaller than the ${fmt(h)} mm elements, so ${list.length > 1 ? "their" : "its"} heat is put at the nearest solid point. Use a smaller resolution: to see ${list.length > 1 ? "their" : "its"} own temperature.`);
     }
+    // (a joint's contact conductance is taken only on the parts' own shapes; the voxels pass heat as through one piece)
+    if (inp.parts.length > 1 && th.joints?.some((j) => Number.isFinite(j.h))) warnings.push(`Heat passes between touching parts here as through one piece: the joints' contact resistance (${[...new Set(th.joints.filter((j) => Number.isFinite(j.h)).map((j) => j.text))].join(", ")}) is left out, so the hot side of each joint comes out somewhat cooler than it is.`);
 
     // current through conductors: its Joule heat, worked out from the potential across them at each pass's temperatures
     const qBase = Float64Array.from(q);

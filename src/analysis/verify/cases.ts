@@ -10,7 +10,7 @@ import type { ThermalInput } from "../fe/thermal";
 import { JOINT_DAMPING } from "../fe/vibration";
 import type { V3 } from "../fe/voxel";
 import { mechMaterial, type MechMaterial } from "../materials";
-import { thermalMaterial } from "../thermalMaterials";
+import { JOINTS, thermalMaterial } from "../thermalMaterials";
 import { RESOLUTION_TARGET, type RegionSpec } from "../spec";
 import { MechSystem } from "../../sim/mech/system";
 import { FRAME, type MechModel } from "../../sim/mech/model";
@@ -898,6 +898,42 @@ export const CASES: VerifyCase[] = [
         return (100 - r.thermal!.maxTemp.value) / 80;
       });
       return { values, size: `${elements.toLocaleString("en")} elements` };
+    },
+  },
+  {
+    id: "heat-contact",
+    title: "Heat through a pressed joint",
+    solver: "heat",
+    source: "Incropera et al., Fundamentals of Heat and Mass Transfer, §3.1.4: a contact resistance in a series circuit, ΔT = q·R″ₜ,c",
+    setup:
+      "An aluminium bar and a steel bar, each 50 × 10 × 10 mm, pressed together end to end dry (2000 W/m²K), meshed apart; 5 W into the steel's far end, the aluminium's held at 20 °C, the sides sealed. Read: the temperature jump across the joint, and how much hotter the heated end gets.",
+    quantities: (() => {
+      const [ka, kb] = [thermalMaterial("Aluminum 6061").k / 1000, thermalMaterial("Steel").k / 1000];
+      const jump = 5 / ((JOINTS.dry.h / 1e6) * 100);
+      return [
+        { name: "jump across the joint", unit: "K", reference: jump },
+        { name: "temperature rise", unit: "K", reference: (5 * 50) / (ka * 100) + jump + (5 * 50) / (kb * 100) },
+      ];
+    })(),
+    plan: 0.01,
+    target: 0.005,
+    run: () => {
+      const r = solve({
+        parts: [
+          { id: "al", name: "al", mesh: gridBox([0, 0, 0], [50, 10, 10], [10, 4, 4]), material: 0 },
+          { id: "steel", name: "steel", mesh: gridBox([50, 0, 0], [100, 10, 10], [10, 4, 4]), material: 1 },
+        ],
+        materials: [mechMaterial("Aluminum 6061"), mechMaterial("Steel")],
+        thermalMaterials: [thermalMaterial("Aluminum 6061"), thermalMaterial("Steel")],
+        thermal: heat({
+          heat: [{ region: sideOf("steel", [1, 0, 0]), watts: 5, label: "heater" }],
+          fixed: [{ region: sideOf("al", [-1, 0, 0]), temp: 20 }],
+          joints: [{ a: "al", b: "steel", ...JOINTS.dry }],
+        }),
+      });
+      // the two sides of the joint, each on its own bar
+      const side = (pi: number) => r.parts[pi].temp![nearestVertex(r, [50, 5, 5], pi)];
+      return { values: [side(1) - side(0), r.thermal!.maxTemp.value - 20], size: size(r) };
     },
   },
   {

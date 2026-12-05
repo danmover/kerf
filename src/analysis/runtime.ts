@@ -602,6 +602,7 @@ export function structuralInput(
             ...(th.time !== undefined ? { time: th.time } : {}),
             ...(th.start !== undefined ? { start: th.start } : {}),
             ...(th.maxTemp !== undefined ? { maxTemp: th.maxTemp } : {}),
+            ...(th.joints?.length ? { joints: th.joints } : {}),
           },
         }
       : {}),

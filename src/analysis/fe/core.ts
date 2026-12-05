@@ -71,7 +71,17 @@ interface Exports {
   tet_warm_begin?(h: number, end: number, start: number, rtol: number, stops: number, n: number): number;
   tet_warm_step?(h: number, n: number, tol: number, max: number): number;
   tet_warm_state?(h: number, out: number, temps: number): number;
-  tet_scalar_at?(h: number, v: number, points: number, n: number, out: number): number;
+  tet_scalar_at?(h: number, v: number, points: number, n: number, out: number, outside: number, near: number): number;
+  tet_heats_new?(handles: number, n: number, pairs: number, m: number): number;
+  tet_heats_info(h: number, out: number): number;
+  tet_heats_pairs(h: number, out: number, buried: number): number;
+  tet_heats_set(h: number, amb: number, mats: number, faces: number, fixed: number): number;
+  tet_heats_steady(h: number, start: number, tol: number, max: number, temps: number, info: number): number;
+  tet_heats_balance(h: number, temps: number, out: number): number;
+  tet_heats_warm_begin(h: number, end: number, start: number, rtol: number, stops: number, n: number): number;
+  tet_heats_warm_step(h: number, n: number, tol: number, max: number): number;
+  tet_heats_warm_state(h: number, out: number, temps: number): number;
+  tet_heats_drop(h: number): void;
   tet_join?(handles: number, n: number): number;
   tet_join_info(h: number, out: number): number;
   tet_join_pairs(h: number, out: number): number;
@@ -392,6 +402,31 @@ export class FeCore {
     } finally {
       ins.forEach((a, k) => this.free(at[k], a));
     }
+  }
+
+  /**
+   * Parts meshed apart (tet) as one mesh for heat (crates/kerf-fe tet::heat_parts): heat passes where they touch as
+   * through one piece (the finer part's temperatures there following the other's, as join() glues movements), or for
+   * the pairs given (the parts by their places among these) through a contact conductance hc, W/(mm²·K). The parts may
+   * be given back once it is made, but their meshes read its answers part by part. Null where the core does not have it.
+   */
+  heats(parts: TetModel[], pairs: { a: number; b: number; hc: number }[]): TetHeats | null {
+    if (!this.x.tet_heats_new) return null;
+    const hs = Uint32Array.from(parts.map((m) => m.handle));
+    const pr = Float64Array.from(pairs.flatMap((p) => [p.a, p.b, p.hc]));
+    const [ah, ap] = [this.put(hs), this.put(pr)];
+    try {
+      const handle = this.x.tet_heats_new(ah, hs.length, ap, pairs.length);
+      return handle < 0 ? null : new TetHeats(this, handle, parts);
+    } finally {
+      this.free(ah, hs);
+      this.free(ap, pr);
+    }
+  }
+
+  /** Whether the core can solve heat through parts that touch (heats). */
+  get heatsParts(): boolean {
+    return !!this.x.tet_heats_new;
   }
 
   /** Whether the core can solve parts glued together (join). */
@@ -1101,12 +1136,22 @@ export class TetModel {
 
   /** A field of one number a node (temperatures) at each point (3 numbers each), through the element it is in (NaN far off). */
   scalarAt(v: Float64Array, points: Float64Array): Float64Array {
+    return this.scalarOutside(v, points).values;
+  }
+
+  /**
+   * scalarAt, and how far outside the element it was read from each point lies (its barycentric coordinates' most below
+   * nothing: 0 inside, NaN far off); near: the rings of the core's boxes (a lattice spacing each) round each point's own
+   * searched for its element: 2, or 1 for a grid through the part, which needs no number further off it.
+   */
+  scalarOutside(v: Float64Array, points: Float64Array, near = 2): { values: Float64Array; outside: Float64Array } {
     this.live();
     const n = points.length / 3;
-    if (!n) return new Float64Array(0);
+    if (!n) return { values: new Float64Array(0), outside: new Float64Array(0) };
     const [pv, pp] = [this.core.put(v), this.core.put(points)];
     try {
-      return this.f64(n, (o) => this.core.x.tet_scalar_at!(this.handle, pv, pp, n, o));
+      const o = this.f64(2 * n, (at) => this.core.x.tet_scalar_at!(this.handle, pv, pp, n, at, at + 8 * n, near));
+      return { values: o.subarray(0, n), outside: o.subarray(n) };
     } finally {
       this.core.free(pv, v);
       this.core.free(pp, points);
@@ -1455,6 +1500,144 @@ export interface JoinTies {
   part: Int32Array;
   inside: Uint8Array;
 }
+
+/** Parts that touch, as one mesh for heat (FeCore.heats): numbers a node, face or part over all the parts' in turn. */
+export class TetHeats {
+  private dropped = false;
+  /** each part's first node and first boundary face over all of them (parts + 1 numbers each) */
+  readonly first: number[];
+  readonly ffirst: number[];
+  readonly nodes: number;
+  readonly faces: number;
+  readonly elements: number;
+  /** the nodes that follow another part, and the faces that pass heat through a contact conductance */
+  readonly followers: number;
+  readonly through: number;
+  readonly pairs: GluedPair[];
+  /** a byte a boundary face in turn: 1 where it lies on another part (no film, no radiation there) */
+  readonly buried: Uint8Array;
+
+  constructor(
+    private core: FeCore,
+    readonly handle: number,
+    parts: TetModel[],
+  ) {
+    heatsLive++;
+    this.first = [0];
+    this.ffirst = [0];
+    for (const m of parts) {
+      this.first.push(this.first[this.first.length - 1] + m.info.nodes);
+      this.ffirst.push(this.ffirst[this.ffirst.length - 1] + m.info.faces);
+    }
+    const info = this.f64(6, (at) => core.x.tet_heats_info(handle, at));
+    [this.nodes, this.faces, this.elements, this.followers, this.through] = [info[0], info[1], info[2], info[3], info[4]];
+    const n = info[5];
+    const x = core.x;
+    const bp = x.kerf_alloc(Math.max(8, this.faces));
+    try {
+      const pr = this.f64(4 * n, (at) => x.tet_heats_pairs(handle, at, bp));
+      this.pairs = Array.from({ length: n }, (_, i) => ({ to: pr[4 * i], from: pr[4 * i + 1], nodes: pr[4 * i + 2], area: pr[4 * i + 3] }));
+      this.buried = new Uint8Array(x.memory.buffer, bp, this.faces).slice();
+    } finally {
+      x.kerf_free(bp, Math.max(8, this.faces));
+    }
+  }
+
+  private live() {
+    if (this.dropped) throw new Error("this model of parts for heat was given back");
+  }
+
+  private f64(n: number, f: (at: number) => number): Float64Array {
+    const x = this.core.x;
+    const at = x.kerf_alloc(8 * Math.max(1, n));
+    try {
+      if (!f(at)) throw new Error("the finite element core no longer holds this model of parts for heat");
+      return new Float64Array(x.memory.buffer, at, n).slice();
+    } finally {
+      x.kerf_free(at, 8 * Math.max(1, n));
+    }
+  }
+
+  /**
+   * Sets the heat problem: the surroundings' temperature for radiation (°C); per part (3 numbers each) its conductivity
+   * (W/(mm·K)), heat capacity (J/(mm³·K)) and heat made (W/mm³); per boundary face in turn (4 numbers each) its film
+   * (W/(mm²·K)), the film's air (°C), emissivity and heat let in (W/mm²); per node in turn the temperature it is held
+   * at (°C, NaN where free).
+   */
+  set(amb: number, mats: Float64Array, faces: Float64Array, fixed: Float64Array) {
+    this.live();
+    const [pm, pf, px] = [this.core.put(mats), this.core.put(faces), this.core.put(fixed)];
+    try {
+      if (!this.core.x.tet_heats_set(this.handle, amb, pm, pf, px)) throw new Error("the finite element core no longer holds this model of parts for heat");
+    } finally {
+      this.core.free(pm, mats);
+      this.core.free(pf, faces);
+      this.core.free(px, fixed);
+    }
+  }
+
+  /** The steady temperatures (one a node in turn, °C) from start, Newton's method on radiation, each solve to tol. */
+  steady(start: Float64Array, tol: number, max: number): { temps: Float64Array; iterations: number; residual: number; newtons: number; converged: boolean } {
+    this.live();
+    const n = this.nodes;
+    const ps = this.core.put(start);
+    try {
+      const o = this.f64(n + 4, (at) => this.core.x.tet_heats_steady(this.handle, ps, tol, max, at, at + 8 * n));
+      return { temps: o.subarray(0, n), iterations: o[n], residual: o[n + 1], newtons: o[n + 2], converged: o[n + 3] === 1 };
+    } finally {
+      this.core.free(ps, start);
+    }
+  }
+
+  /** Where the heat goes at these temperatures, W: made, into the films, out by radiation, into the held nodes. */
+  balance(temps: Float64Array): { made: number; film: number; radiation: number; held: number } {
+    this.live();
+    const pt = this.core.put(temps);
+    try {
+      const o = this.f64(4, (at) => this.core.x.tet_heats_balance(this.handle, pt, at));
+      return { made: o[0], film: o[1], radiation: o[2], held: o[3] };
+    } finally {
+      this.core.free(pt, temps);
+    }
+  }
+
+  /** Starts a warm-up of `end` seconds from `start` °C, as TetModel.warmBegin. */
+  warmBegin(end: number, start: number, rtol: number, stops: number[] = []) {
+    this.live();
+    const st = Float64Array.from(stops);
+    const ps = this.core.put(st);
+    try {
+      if (!this.core.x.tet_heats_warm_begin(this.handle, end, start, rtol, ps, st.length)) throw new Error("the finite element core no longer holds this model of parts for heat");
+    } finally {
+      this.core.free(ps, st);
+    }
+  }
+
+  /** Up to n steps of the warm-up; false once it has reached its end. */
+  warmStep(n: number, tol: number, max: number): boolean {
+    this.live();
+    return this.core.x.tet_heats_warm_step(this.handle, n, tol, max) === 1;
+  }
+
+  /** The warm-up so far, as TetModel.warmState (temperatures one a node in turn). */
+  warmState(temps: boolean): { t: number; steps: number; rejected: number; iterations: number; residual: number; done: boolean; temps: Float64Array | null } {
+    this.live();
+    const n = temps ? this.nodes : 0;
+    const o = this.f64(6 + n, (at) => this.core.x.tet_heats_warm_state(this.handle, at, temps ? at + 48 : 0));
+    return { t: o[0], steps: o[1], rejected: o[2], iterations: o[3], residual: o[4], done: o[5] === 1, temps: temps ? o.subarray(6) : null };
+  }
+
+  drop() {
+    if (this.dropped) return;
+    this.dropped = true;
+    heatsLive--;
+    this.core.x.tet_heats_drop(this.handle);
+  }
+}
+
+let heatsLive = 0;
+/** How many models of parts for heat are held in the core (tests: none left over). */
+export const tetHeatsLive = () => heatsLive;
 
 export class JoinedTets {
   private dropped = false;

@@ -1,15 +1,17 @@
 // Heat in quadratic tetrahedra on the part's own shape (src/analysis/fe/tetHeat.ts, the core's kerf_fe::tet::heat)
 // against the textbook: Fourier's law along a bar, a cooling fin, a block cooled by radiation alone, a bar cooling from
 // a held end at every step of its warm-up against the exact series, heating with no way out, and a part passing its
-// limit on the way.
+// limit on the way; and through an assembly of two bars meshed apart, as one piece and through a joint's contact
+// resistance, steady and warming up.
 
 import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { FeCore, tetModelsLive } from "../src/analysis/fe/core";
+import { FeCore, tetHeatsLive, tetModelsLive } from "../src/analysis/fe/core";
 import { useFeCore } from "../src/analysis/fe/solver";
 import { FeaError, runStructural, useTetMesh, type FeaPart, type StructuralInput, type StructuralResult } from "../src/analysis/fe/structural";
 import type { ThermalInput } from "../src/analysis/fe/thermal";
 import type { V3 } from "../src/analysis/fe/voxel";
+import { electricMaterial } from "../src/analysis/electricMaterials";
 import { mechMaterial } from "../src/analysis/materials";
 import { thermalMaterial } from "../src/analysis/thermalMaterials";
 import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
@@ -71,9 +73,22 @@ function on(core: FeCore, inp: StructuralInput): StructuralResult {
   }
 }
 
-/** Temperature on the part's surface nearest a point. */
-function tempAt(r: StructuralResult, p: V3): number {
-  const f = r.parts[0];
+/**
+ * Two bars 50 × 10 × 10 mm end to end, a (x 0..50, the first material) and b (x 50..100, the second: unless one is
+ * given, aluminium and steel), heat as given, nothing holding them.
+ */
+function two(over: Partial<StructuralInput>, bMaterial = 1): StructuralInput {
+  return input("Aluminum 6061", {
+    parts: [part("a", [0, 0, 0], [50, 10, 10]), { ...part("b", [50, 0, 0], [100, 10, 10]), material: bMaterial }],
+    materials: [mechMaterial("Aluminum 6061"), mechMaterial("Steel")],
+    thermalMaterials: [thermalMaterial("Aluminum 6061"), thermalMaterial("Steel")],
+    ...over,
+  });
+}
+
+/** Temperature on a part's surface (the first, or the one named) nearest a point. */
+function tempAt(r: StructuralResult, p: V3, name?: string): number {
+  const f = name ? r.parts.find((q) => q.name === name)! : r.parts[0];
   let best = 0,
     bd = Infinity;
   for (let v = 0; v < f.positions.length / 3; v++) {
@@ -121,10 +136,11 @@ describe("heat on the part's own shape", () => {
     expect(b.made).toBeCloseTo(5, 9);
     expect(b.held).toBeCloseTo(5, 6);
     expect(r.ranges.temp![0]).toBeCloseTo(20, 4);
-    // the section through it: the middle of the bar halfway up
+    // the section through it: the grid point nearest the middle of the bar halfway up, against Fourier's law where it is
     const v = r.interior!;
-    const at = (x: number) => v.temp![Math.round(x / v.step[0]) + v.n[0] * (Math.round(5 / v.step[1]) + v.n[1] * Math.round(5 / v.step[2]))];
-    expect(rel(at(50) - 20, (5 * 50) / (k * 100))).toBeLessThan(0.01);
+    const i = Math.round(50 / v.step[0]);
+    const mid = v.temp![i + v.n[0] * (Math.round(5 / v.step[1]) + v.n[1] * Math.round(5 / v.step[2]))];
+    expect(rel(mid - 20, (5 * i * v.step[0]) / (k * 100))).toBeLessThan(1e-4);
     const t = on(threadedCore(3), inp);
     expect(Array.from(t.parts[0].temp!)).toEqual(Array.from(r.parts[0].temp!));
     expect(t.thermal!.maxTemp.value).toBe(r.thermal!.maxTemp.value);
@@ -199,12 +215,100 @@ describe("heat on the part's own shape", () => {
     expect(rel(over.time, ((tm.maxC - 20) * 10 * tm.density * tm.cp) / 2)).toBeLessThan(0.01);
   });
 
-  it("leaves assemblies and current to the voxels", { timeout: 60_000 }, () => {
-    const two = input("Aluminum 6061", {
-      parts: [part("a", [0, 0, 0], [50, 10, 10]), part("b", [50, 0, 0], [100, 10, 10])],
-      thermal: heat({ heat: [{ part: "b", watts: 1, label: "chip" }], fixed: [{ region: face([-1, 0, 0], "a"), temp: 20 }] }),
-    });
-    expect(on(FeCore.of(mod), two).mesh.tets).toBeUndefined();
+  it("carries heat along two bars of different metals end to end, meshed apart, as along one", { timeout: 60_000 }, () => {
+    // aluminium (x 0..50) and steel (x 50..100), 5 W in at x = 100, x = 0 held at 20 °C, the sides sealed: each bar's
+    // Q·L/(k·A) in series
+    const inp = two({ thermal: heat({ heat: [{ region: face([1, 0, 0], "b"), watts: 5, label: "heater" }], fixed: [{ region: face([-1, 0, 0], "a"), temp: 20 }] }) });
+    const r = on(FeCore.of(mod), inp);
+    expect(r.mesh.tets).toBeDefined();
+    expect(r.heatOnly).toBe(true);
+    const [ka, kb] = [thermalMaterial("Aluminum 6061").k / 1000, thermalMaterial("Steel").k / 1000];
+    const joint = (5 * 50) / (ka * 100);
+    const end = joint + (5 * 50) / (kb * 100);
+    expect(rel(r.thermal!.maxTemp.value - 20, end)).toBeLessThan(1e-6);
+    expect(r.thermal!.maxTemp.part).toBe("b");
+    expect(rel(tempAt(r, [100, 5, 5], "b") - 20, end)).toBeLessThan(1e-4);
+    // both sides of the joint at the one temperature
+    expect(rel(tempAt(r, [50, 5, 5], "a") - 20, joint)).toBeLessThan(1e-4);
+    expect(rel(tempAt(r, [50, 5, 5], "b") - 20, joint)).toBeLessThan(1e-4);
+    expect(r.thermal!.parts.map((p) => p.name)).toEqual(["a", "b"]);
+    expect(rel(r.thermal!.parts[0].max - 20, joint)).toBeLessThan(1e-4);
+    // (the faces where they touch are inside the assembly: no film, no radiation, no hot spot there)
+    const b = r.thermal!.balance!;
+    expect(b.held).toBeCloseTo(5, 6);
+    // the section through them: the grid points nearest halfway along each bar, from the bar each lies in, against the
+    // series where they are
+    const v = r.interior!;
+    const at = (x: number) => {
+      const i = Math.round((x - v.origin[0]) / v.step[0]);
+      return { x: v.origin[0] + i * v.step[0], t: v.temp![i + v.n[0] * (Math.round((5 - v.origin[1]) / v.step[1]) + v.n[1] * Math.round((5 - v.origin[2]) / v.step[2]))] };
+    };
+    const [qa, qb] = [at(25), at(75)];
+    expect(rel(qa.t - 20, (5 * qa.x) / (ka * 100))).toBeLessThan(1e-4);
+    expect(rel(qb.t - 20, joint + (5 * (qb.x - 50)) / (kb * 100))).toBeLessThan(1e-4);
+    const t = on(threadedCore(3), inp);
+    expect(Array.from(t.parts[1].temp!)).toEqual(Array.from(r.parts[1].temp!));
+    expect(tetModelsLive()).toBe(0);
+    expect(tetHeatsLive()).toBe(0);
+  });
+
+  it("puts a joint's contact resistance between them: the temperature jumps by Q/(h·A) across it", { timeout: 60_000 }, () => {
+    // bare metal pressed together, 2000 W/(m²·K) over 100 mm²: 5 W jumps 25 K
+    const joints = [{ a: "a", b: "b", h: 2000, text: "dry" }];
+    const r = on(FeCore.of(mod), two({ thermal: heat({ heat: [{ region: face([1, 0, 0], "b"), watts: 5, label: "heater" }], fixed: [{ region: face([-1, 0, 0], "a"), temp: 20 }], joints }) }));
+    expect(r.mesh.tets).toBeDefined();
+    const [ka, kb] = [thermalMaterial("Aluminum 6061").k / 1000, thermalMaterial("Steel").k / 1000];
+    const jump = 5 / (2000e-6 * 100);
+    const joint = (5 * 50) / (ka * 100);
+    expect(rel(r.thermal!.maxTemp.value - 20, joint + jump + (5 * 50) / (kb * 100))).toBeLessThan(1e-6);
+    expect(rel(tempAt(r, [50, 5, 5], "a") - 20, joint)).toBeLessThan(1e-4);
+    expect(rel(tempAt(r, [50, 5, 5], "b") - 20, joint + jump)).toBeLessThan(1e-4);
+    expect(r.thermal!.balance!.held).toBeCloseTo(5, 6);
+    // joint("all", …) does the same for every pair that touches
+    const all = on(FeCore.of(mod), two({ thermal: heat({ heat: [{ region: face([1, 0, 0], "b"), watts: 5, label: "heater" }], fixed: [{ region: face([-1, 0, 0], "a"), temp: 20 }], joints: [{ a: "all", b: "", h: 2000, text: "dry" }] }) }));
+    expect(all.thermal!.maxTemp.value).toBeCloseTo(r.thermal!.maxTemp.value, 9);
+    expect(tetHeatsLive()).toBe(0);
+  });
+
+  it("warms the bar in two pieces across the joint as the exact series says", { timeout: 60_000 }, () => {
+    const tm = thermalMaterial("Aluminum 6061");
+    const alpha = tm.k / 1000 / ((tm.density / 1000) * tm.cp);
+    const time = 10000 / alpha;
+    const r = on(FeCore.of(mod), two({ materials: [mechMaterial("Aluminum 6061")], thermalMaterials: [tm], thermal: heat({ fixed: [{ region: face([-1, 0, 0], "a"), temp: 20 }], time, start: 100 }) }, 0));
+    expect(r.mesh.tets).toBeDefined();
+    const tr = r.thermal!.transient!;
+    expect(tr.times.at(-1)).toBeCloseTo(time, 6);
+    expect(tr.parts.map((p) => p.name)).toEqual(["a", "b"]);
+    // the far end (in b) is the hottest point: within a percent of the change at every step
+    let worst = 0;
+    tr.times.forEach((t, i) => (worst = Math.max(worst, Math.abs((100 - tr.max[i]) / 80 - sealedEnd((alpha * t) / 10000)))));
+    expect(worst).toBeLessThan(0.01);
+    expect(tr.settles).toBeCloseTo(20, 6);
+  });
+
+  it("says which parts hold heat with nowhere to go, counting what they touch", { timeout: 60_000 }, () => {
+    // c touches neither bar: its watt cannot reach the held end
+    const three = (watts: number) =>
+      two({
+        parts: [part("a", [0, 0, 0], [50, 10, 10]), { ...part("b", [50, 0, 0], [100, 10, 10]), material: 1 }, part("c", [0, 20, 0], [10, 30, 10])],
+        thermal: heat({ heat: [{ part: "b", watts: 1, label: "chip" }, { part: "c", watts, label: "lamp" }], fixed: [{ region: face([-1, 0, 0], "a"), temp: 20 }] }),
+      });
+    expect(() => on(FeCore.of(mod), three(1))).toThrow(/1 W made in c has nowhere to go/);
+    // without it, b's watt goes through a
+    expect(on(FeCore.of(mod), three(0)).thermal!.balance!.held).toBeCloseTo(1, 6);
+    expect(tetHeatsLive()).toBe(0);
+  });
+
+  it("leaves current to the voxels, which say they leave the joints out", { timeout: 60_000 }, () => {
+    const r = on(
+      FeCore.of(mod),
+      two({
+        electricMaterials: [electricMaterial("Aluminum 6061"), electricMaterial("Steel")],
+        thermal: heat({ cooling: 10, coolingText: "still air", currents: [{ from: face([-1, 0, 0], "a"), to: face([1, 0, 0], "b"), amps: 20, label: "feed" }], joints: [{ a: "a", b: "b", h: 2000, text: "dry" }] }),
+      }),
+    );
+    expect(r.mesh.tets).toBeUndefined();
+    expect(r.warnings.some((w) => w.includes("contact resistance (dry) is left out"))).toBe(true);
     expect(tetModelsLive()).toBe(0);
   });
 });

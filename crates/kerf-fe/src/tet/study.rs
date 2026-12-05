@@ -715,25 +715,38 @@ impl Model {
     /// A field of one number a node (temperatures) at each point (3 numbers each), through the quadratic shapes of the
     /// element it is in (or is least outside of nearby), on the threads; NaN for a point far from the mesh.
     pub fn scalar_at(&mut self, pts: &[f64], v: &[f64]) -> Vec<f64> {
+        self.scalar_at_outside(pts, v, NEAR).0
+    }
+
+    /// scalar_at, and per point how far outside the element it was read from it lies, as the most its barycentric
+    /// coordinates go below nothing (0 inside; NaN where none was near): near, the rings of the locator's boxes round a
+    /// point's own that are searched for an element it is in or least outside of (1 for a grid through the part, which
+    /// needs no number more than a box off it and is mostly read outside it between fins and ribs; NEAR, 2, else).
+    pub fn scalar_at_outside(&mut self, pts: &[f64], v: &[f64], near: usize) -> (Vec<f64>, Vec<f64>) {
         if self.find.is_none() {
             self.find = Some(Locator::new(&self.t, self.h));
         }
         let np = pts.len() / 3;
         let mut out = vec![f64::NAN; np];
+        let mut off = vec![f64::NAN; np];
         let (t, find) = (&self.t, self.find.as_ref().unwrap());
-        let oo = Out(out.as_mut_ptr());
+        let (oo, fo) = (Out(out.as_mut_ptr()), Out(off.as_mut_ptr()));
         par::ranges(np, 512, &|a, b| {
             let mut last = usize::MAX;
             for i in a..b {
-                let Some((k, l)) = find.locate_near(t, [pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]], last) else { continue };
+                let Some((k, l)) = find.locate_near_within(t, [pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]], last, near) else { continue };
                 last = k;
                 let (n, q) = (shapes(l), &t.el[k]);
                 let x: f64 = (0..10).map(|j| n[j] * v[q[j] as usize]).sum();
-                // SAFETY: point i's own number
-                unsafe { *oo.at().add(i) = x };
+                let below = l.iter().fold(0.0f64, |m, &c| m.max(-c));
+                // SAFETY: point i's own numbers
+                unsafe {
+                    *oo.at().add(i) = x;
+                    *fo.at().add(i) = below;
+                }
             }
         });
-        out
+        (out, off)
     }
 
     /// Sets the heat problem (heat.rs): the part's conductivity (W/(mm·K)), heat capacity (J/(mm³·K)) and heat made
@@ -861,6 +874,9 @@ pub(crate) struct Locator {
     list: Vec<u32>,
 }
 
+/// The rings of boxes round a point's own that Locator::locate searches for an element it is in or least outside of.
+pub(crate) const NEAR: usize = 2;
+
 impl Locator {
     pub(crate) fn new(t: &Tet10, h: f64) -> Locator {
         let mut lo = [f64::INFINITY; 3];
@@ -968,20 +984,29 @@ impl Locator {
     /// locate, trying element `hint` first (usize::MAX: none): a point well inside it (every coordinate over 1e-9) is
     /// in no other element, so locate would come to it too.
     fn locate_near(&self, t: &Tet10, p: [f64; 3], hint: usize) -> Option<(usize, [f64; 4])> {
+        self.locate_near_within(t, p, hint, NEAR)
+    }
+
+    /// locate_near searching `near` rings of boxes round the point's own.
+    fn locate_near_within(&self, t: &Tet10, p: [f64; 3], hint: usize, near: usize) -> Option<(usize, [f64; 4])> {
         if hint < t.el.len() {
             let l = Self::coords(t, hint, p);
             if l.iter().all(|&v| v > 1e-9) {
                 return Some((hint, Self::settle(l)));
             }
         }
-        self.locate(t, p)
+        self.locate_within(t, p, near)
     }
 
     fn locate(&self, t: &Tet10, p: [f64; 3]) -> Option<(usize, [f64; 4])> {
+        self.locate_within(t, p, NEAR)
+    }
+
+    fn locate_within(&self, t: &Tet10, p: [f64; 3], near: usize) -> Option<(usize, [f64; 4])> {
         let c = [0, 1, 2].map(|a| ((p[a] - self.lo[a]) / self.cell).floor() as i64);
         let mut best: Option<(f64, usize, [f64; 4])> = None;
         // the point's own box, then the boxes round it while nothing holds it
-        for r in 0..3i64 {
+        for r in 0..=near as i64 {
             for z in c[2] - r..=c[2] + r {
                 for y in c[1] - r..=c[1] + r {
                     for x in c[0] - r..=c[0] + r {

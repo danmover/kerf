@@ -1818,6 +1818,13 @@ function HeatSetup({ spec, r }: { spec: StructuralSpec; r?: StructuralResult }) 
           {degC(f.temp)} on {describeRegion(f.region)}
         </div>
       ))}
+      {th.joints?.map((j, i) => (
+        <div key={`j${i}`}>
+          <span className="tag">joint</span>
+          {j.a === "all" ? "every pair that touches" : `${j.a} and ${j.b}`}: {j.text}
+          {Number.isFinite(j.h) && !j.text.includes("W/m²K") ? ` (${fmtNum(j.h, 0)} W/m²K)` : ""}
+        </div>
+      ))}
       <div>
         <span className="tag">air</span>
         {ambient !== undefined ? degC(ambient) : "the brief's hottest, else 25 °C"}
@@ -1843,7 +1850,7 @@ function HeatSetup({ spec, r }: { spec: StructuralSpec; r?: StructuralResult }) 
 function NotesBox({ spec, r }: { spec: StructuralSpec; r: StructuralResult }) {
   const grid = r.mesh.tets ? `quadratic tetrahedra about ${fmtNum(r.mesh.tets.size, 2)} mm on ${r.parts.length > 1 ? "the parts' own shapes" : "the part's own shape"}` : `a ${fmtNum(r.mesh.h, 2)} mm voxel grid`;
   const heat = spec.thermal
-    ? `${spec.thermal.time !== undefined ? "Heat conduction over time" : "Steady heat conduction"} on the same ${r.mesh.tets ? "mesh" : "grid"}: heat flows through the parts where they touch and leaves their outer surfaces by convection and radiation. Film coefficients are typical values for the cooling named; real airflow, gaps and contact between parts change the answer, so leave margin and measure a prototype.`
+    ? `${spec.thermal.time !== undefined ? "Heat conduction over time" : "Steady heat conduction"} on the same ${r.mesh.tets ? "mesh" : "grid"}: heat flows through the parts where they touch${r.mesh.tets && spec.thermal.joints?.some((j) => Number.isFinite(j.h)) ? " (across each joint given as its contact conductance lets it)" : ""} and leaves their outer surfaces by convection and radiation. Film coefficients are typical values for the cooling named; real airflow, gaps and contact between parts change the answer, so leave margin and measure a prototype.`
     : "";
   return (
     <div className="an-box">
@@ -1904,8 +1911,10 @@ function ConvergenceBox({ run, r }: { run: StructuralRun; r?: StructuralResult }
     const hi = Math.max(0, ...ys);
     return ys.map((y, i) => `${((i / (ys.length - 1)) * 100).toFixed(2)},${(4 + ((hi - y) / (hi - lo)) * 46).toFixed(2)}`).join(" ");
   }, [trace]);
-  // shaking: the inertia the parts shake with balances the supports, not the loads
-  const balance = r && !r.vibration ? r.equilibrium : null;
+  // shaking: the inertia the parts shake with balances the supports, not the loads; temperatures alone: the heat made
+  // and let in against the heat given off and taken by held surfaces (none for a warm-up, which stores some)
+  const hb = r?.heatOnly ? r.thermal?.balance : null;
+  const balance = hb ? Math.abs(hb.made - hb.film - hb.radiation - hb.held) / Math.max(Math.abs(hb.made), Math.abs(hb.film), Math.abs(hb.radiation), Math.abs(hb.held), 1e-12) : r && !r.vibration && !r.heatOnly ? r.equilibrium : null;
   return (
     <div className="an-box">
       <h4>
@@ -1925,7 +1934,7 @@ function ConvergenceBox({ run, r }: { run: StructuralRun; r?: StructuralResult }
       <div className="mono dim" style={{ fontSize: 10.5, marginTop: 4 }}>
         residual per iteration (log)
         {r && ` · ${r.mesh.levels} ${r.mesh.tets ? "solver" : "grid"} levels · ${r.mesh.dofs.toLocaleString()} unknowns`}
-        {balance !== null && ` · reactions balance loads within ${balance < 1e-3 ? "0.1" : fmtNum(balance * 100, 1)}%`}
+        {balance !== null && ` · ${hb ? "heat in and out balance" : "reactions balance loads"} within ${balance < 1e-3 ? "0.1" : fmtNum(balance * 100, 1)}%`}
       </div>
     </div>
   );

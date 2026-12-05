@@ -278,6 +278,15 @@ export interface FilmSpec {
   ambient?: number;
 }
 
+/** How heat crosses where two parts touch (joint()): the parts ("all" and "": every pair that touches), the contact
+ * conductance across, W/(m²·K) (∞: as one piece), and what it is, in words. */
+export interface JointSpec {
+  a: string;
+  b: string;
+  h: number;
+  text: string;
+}
+
 /**
  * A heat analysis: where heat is made (watts), how the surface is cooled, and any surfaces held at a temperature.
  * Solved by conduction through the parts on the same voxel grid as the stress analysis; with fix: as well, the
@@ -307,6 +316,8 @@ export interface ThermalSpec {
   start?: number;
   /** highest allowed temperature for every part, °C (default: each material's long-use limit) */
   maxTemp?: number;
+  /** how heat crosses where parts touch, pair by pair (unlisted pairs: as one piece) */
+  joints?: JointSpec[];
 }
 
 /**

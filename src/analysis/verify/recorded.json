@@ -176,6 +176,14 @@
       "size": "9,472 elements",
       "seconds": 2.1
     },
+    "heat-contact": {
+      "values": [
+        25,
+        89.97005988048039
+      ],
+      "size": "9,088 elements",
+      "seconds": 0.3
+    },
     "pendulum": {
       "values": [
         1.4302565472984734,

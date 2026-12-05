@@ -692,6 +692,7 @@ analysis "Motor mount heat" {
   cooling: ["still air", film(face(driver, +Z), "fan")]   // sealed, still air (default), indoors, breeze, fan, wind, oil, water, flowing water, or W/m²K; film() cools part of the surface differently
   ambient: 35C              // the surrounding air; default the brief's hottest temp:, else 25 °C
   emissivity: 0.9           // optional: works radiation out on its own (0.9 paint, plastics, anodising; 0.1 bare metal)
+  joints: [joint(driver, mount, "pad")]   // optional: how heat crosses where two parts touch: "bonded" (as one piece, the default), "solder", "paste", "pad", "bolted", "dry", "loose" or W/m²K; joint("all", "dry") for every touching pair
   time: 10min               // optional: a warm-up from start: (default ambient) over this long, instead of the steady state
   max_temp: 80C             // optional: one limit for every part; default each material's long-use limit (85 °C for electronics)
   fix: face(mount, -Z)      // optional: thermal stress, from assembled_at: (default the ambient)

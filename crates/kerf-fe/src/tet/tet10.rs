@@ -263,6 +263,49 @@ impl Tet10 {
         self.x.len()
     }
 
+    /// The parts' meshes as one (heat through parts that touch: heat_parts.rs): every part's corners first, in turn,
+    /// then every part's middle nodes; the elements and boundary faces in turn, each part's slabs after the one
+    /// before's (no two parts share a node, so the slabs' parities still keep the threads apart). And per node over all
+    /// the parts' nodes in turn, its number in the whole.
+    pub fn join(parts: &[&Tet10]) -> (Tet10, Vec<u32>) {
+        let corners: usize = parts.iter().map(|t| t.corners).sum();
+        let nn: usize = parts.iter().map(|t| t.nodes()).sum();
+        let mut perm = Vec::with_capacity(nn);
+        let (mut c0, mut m0) = (0usize, corners);
+        for t in parts {
+            perm.extend((0..t.nodes()).map(|v| if v < t.corners { (c0 + v) as u32 } else { (m0 + v - t.corners) as u32 }));
+            c0 += t.corners;
+            m0 += t.nodes() - t.corners;
+        }
+        let ne: usize = parts.iter().map(|t| t.el.len()).sum();
+        let mut x = vec![[0.0; 3]; nn];
+        let (mut el, mut grad, mut vol) = (Vec::with_capacity(ne), Vec::with_capacity(ne), Vec::with_capacity(ne));
+        let (mut e, mut nu, mut lm) = (Vec::with_capacity(ne), Vec::with_capacity(ne), Vec::with_capacity(ne));
+        let (mut faces, mut slabs, mut ends) = (Vec::new(), vec![0u32], vec![(0u32, 0u32); nn - corners]);
+        let mut o = 0usize;
+        for t in parts {
+            let p = &perm[o..o + t.nodes()];
+            for (v, &q) in p.iter().enumerate() {
+                x[q as usize] = t.x[v];
+            }
+            let base = el.len() as u32;
+            el.extend(t.el.iter().map(|q| q.map(|v| p[v as usize])));
+            grad.extend_from_slice(&t.grad);
+            vol.extend_from_slice(&t.vol);
+            e.extend_from_slice(&t.e);
+            nu.extend_from_slice(&t.nu);
+            lm.extend_from_slice(&t.lm);
+            faces.extend(t.faces.iter().map(|f| f.map(|v| p[v as usize])));
+            slabs.extend(t.slabs[1..].iter().map(|&s| s + base));
+            for (m, &(a, b)) in t.ends.iter().enumerate() {
+                ends[p[t.corners + m] as usize - corners] = (p[a as usize], p[b as usize]);
+            }
+            o += t.nodes();
+        }
+        let tri = vec![NONE; nn];
+        (Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs, ends, misfit: Vec::new(), moved: Vec::new() }, perm)
+    }
+
     /// y = K·u (3 numbers a node), for every element.
     pub fn apply(&self, u: &[f64], y: &mut [f64]) {
         par::chunks(y, &|_, c| c.fill(0.0));

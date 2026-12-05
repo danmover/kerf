@@ -48,14 +48,14 @@
 import { Args } from "../lang/args";
 import { Fn, Obj, Ref, Vec, typeName, type Value } from "../lang/values";
 import type { Span } from "../lang/ast";
-import type { AnalysisSpec, BucklingSpec, CurrentSpec, DropSpec, Excitation, FatigueSpec, FilmSpec, FixedTempSpec, HeatLoadSpec, LoadSpec, MassSpec, ModalSpec, PliesSpec, PreloadSpec, RandomSpec, RegionSpec, Resolution, SineSpec, SupportSpec, ThermalSpec, TopologySpec, TouchingSpec, TouchSpec, V3, Within } from "./spec";
+import type { AnalysisSpec, BucklingSpec, CurrentSpec, DropSpec, Excitation, FatigueSpec, FilmSpec, FixedTempSpec, HeatLoadSpec, JointSpec, LoadSpec, MassSpec, ModalSpec, PliesSpec, PreloadSpec, RandomSpec, RegionSpec, Resolution, SineSpec, SupportSpec, ThermalSpec, TopologySpec, TouchingSpec, TouchSpec, V3, Within } from "./spec";
 import { PLIES_KIND, describeRegion } from "./spec";
 import { grms, PSD_PRESETS } from "./fe/vibration";
 import { layupText, parseLayup, plyMaterial, PLY_MATERIALS } from "./fe/laminate";
 import { FINISHES, MEAN_STRESS, mergeCycles, rainflow, type Finish, type LoadCycle, type MeanStress } from "./fe/fatigue";
 import { MECH, mechMaterial } from "./materials";
 import { FLOORS, MIN_ELEMENT_SIZE } from "./spec";
-import { COOLING } from "./thermalMaterials";
+import { COOLING, JOINTS } from "./thermalMaterials";
 import { buildAirflow } from "./aeroLang";
 import { buildFlow } from "./flowLang";
 import { buildStudy } from "./studyLang";
@@ -65,7 +65,7 @@ import { optNum, type ResolvedOptions } from "../core/options";
 export const MAX_BOUNDARY_ITEMS = 200;
 
 /** heat: where heat is made and how the parts are cooled; with fix: the temperatures then load the structure */
-export const HEAT_PROPS = ["heat", "hold", "cooling", "ambient", "emissivity", "time", "start", "max_temp"];
+export const HEAT_PROPS = ["heat", "hold", "cooling", "ambient", "emissivity", "time", "start", "max_temp", "joints"];
 /** fatigue: how the loads repeat over the part's life, and what lowers the material's fatigue strength */
 export const FATIGUE_PROPS = ["loading", "history", "repeats", "mean_stress", "finish", "reliability"];
 /** topology optimisation: the stiffest shape for the loads from a share of the material, and what it must keep */
@@ -126,6 +126,7 @@ const HEAT = "heat source";
 const CURRENT = "electric current";
 const HELD = "held temperature";
 const FILM = "film";
+const JOINT = "heat joint";
 const BLOCK = "load block";
 const SINE = "sine sweep";
 const PSD = "random spectrum";
@@ -534,6 +535,34 @@ export const ANALYSIS_FNS: Record<string, Fn> = Object.fromEntries([
       return wrap(FILM, { region: r, h, ...(conv !== undefined ? { conv } : {}), ...(a.has("air") ? { ambient: a.num("air") } : {}) } satisfies FilmSpec, "film");
     },
     'film(face(heatsink, +Y), "fan", air: 35C) → different cooling on part of the surface: a named cooling ("fan", "water"...) or a film coefficient in W/m²K, and the temperature of what flows past it (default: ambient:). Use it in cooling:.',
+  ),
+  def(
+    "joint",
+    ["a", "b", "how"],
+    (a) => {
+      const first = a.value("a");
+      const all = first === "all" || (first instanceof Ref && first.name === "all");
+      // joint("all", "dry"): every pair that touches; the second argument is then how
+      const hv = all && a.value("how") === undefined ? a.value("b") : a.value("how");
+      let h: number;
+      let text: string;
+      if (typeof hv === "string") {
+        const j = JOINTS[hv.toLowerCase()];
+        if (!j) a.ctx.error(`joint(): "${hv}" is not a joint Kerf knows; use one of ${Object.keys(JOINTS).map((k) => `"${k}"`).join(", ")} or a contact conductance in W/m²K, like 3000`);
+        h = j!.h;
+        text = j!.text;
+      } else if (typeof hv === "number") {
+        h = hv;
+        if (!(h > 0)) a.ctx.error("joint(): the contact conductance should be more than 0, in W/m²K (bare metal pressed together about 2000, thermal paste 20000)");
+        text = `a contact conductance of ${Math.round(h)} W/m²K`;
+      } else return a.ctx.error('joint(): say how heat crosses the joint, like joint(sink, chip, "paste") or joint(lid, box, 2000) (W/m²K)');
+      if (all) return wrap(JOINT, { a: "all", b: "", h, text } satisfies JointSpec, "every joint");
+      const pa = refName(first, a, "the first part");
+      const pb = refName(a.value("b"), a, "the second part");
+      if (pa === pb) a.ctx.error(`joint(): name two different parts, like joint(sink, chip, "paste"); got ${pa} twice`);
+      return wrap(JOINT, { a: pa, b: pb, h, text } satisfies JointSpec, "joint");
+    },
+    'joint(sink, chip, "paste") → how heat crosses where two analysed parts touch: "bonded" (as one piece, how parts touch unless a joint says otherwise), "solder", "paste", "pad", "bolted" (bare metal bolted firmly), "dry" (bare surfaces pressed together), "loose", or a contact conductance in W/m²K. joint("all", "dry") sets it for every pair that touches. Use it in joints: of a heat analysis.',
   ),
   def(
     "band",
@@ -1070,6 +1099,24 @@ export function buildAnalysis(label: string, props: AnalysisItem[], flags: Analy
     const ambient = plain("ambient", "the surrounding air temperature, like ambient: 30C", (v) => v > -273.15);
     const maxTemp = plain("max_temp", "the highest temperature allowed, like max_temp: 80C", (v) => v > -273.15);
     if (startT !== undefined && time === undefined) fail("start: is the temperature a warm-up starts at; give time: too, like time: 10min", one("start")!.span);
+    // how heat crosses where parts touch: joint(a, b, how) pair by pair, joint("all", how) for the rest
+    const jointsP = one("joints");
+    const joints: JointSpec[] = [];
+    if (jointsP) {
+      for (const x of listOf(jointsP.value)) {
+        if (x instanceof Obj && x.kind === JOINT) joints.push(x.fields.spec as unknown as JointSpec);
+        else fail(`joints: lists how heat crosses where parts touch, like joints: [joint(sink, chip, "paste")] or joint("all", "dry"); got ${typeName(x)}`, jointsP.span);
+      }
+      if (joints.filter((q) => q.a === "all").length > 1) fail('joints: joint("all", …) is given twice', jointsP.span);
+      for (const j of joints) {
+        if (j.a === "all") continue;
+        for (const n of [j.a, j.b]) {
+          const k = env.kindOf(n);
+          if (k !== "part" && k !== "component") fail(`joints: "${n}" is not a part or component`, jointsP.span);
+        }
+        if (joints.filter((q) => (q.a === j.a && q.b === j.b) || (q.a === j.b && q.b === j.a)).length > 1) fail(`joints: ${j.a} and ${j.b} are given twice`, jointsP.span);
+      }
+    }
     thermal = {
       heat: heatLoads,
       ...(currents.length ? { currents } : {}),
@@ -1083,6 +1130,7 @@ export function buildAnalysis(label: string, props: AnalysisItem[], flags: Analy
       ...(time !== undefined ? { time } : {}),
       ...(startT !== undefined ? { start: startT } : {}),
       ...(maxTemp !== undefined ? { maxTemp } : {}),
+      ...(joints.length ? { joints } : {}),
     };
     if (!heatLoads.length && !currents.length && !auto && !fixedTemps.length) fail('heat: lists no heat sources; add source(part, watts), current(from, to, amps) or "auto"', heatP!.span);
   } else if (emissivity !== undefined) fail("emissivity: goes with heat: (radiation from a hot surface).", one("emissivity")!.span);

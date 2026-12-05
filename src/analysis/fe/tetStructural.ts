@@ -1165,9 +1165,9 @@ const none = (why: string): null => {
  * a part too thin or small for the assembly's lattice spacing (a screw, a pin) is meshed this much finer each time, up
  * to THIN_TRIES spacings in all, while it comes to no more than THIN_SHARE of the assembly's elements at its spacing
  */
-const THIN_STEP = 1.5;
-const THIN_TRIES = 5;
-const THIN_SHARE = 0.5;
+export const THIN_STEP = 1.5;
+export const THIN_TRIES = 5;
+export const THIN_SHARE = 0.5;
 
 /** One part of an assembly as solved: its place in the input, its model and lattice spacing, where its nodes and boundary faces start over all the parts', its nodes and faces, and its material. */
 interface Piece {
@@ -1189,7 +1189,7 @@ interface Piece {
  * and faces start over all of them, its nodes, faces and their geometry, and the faces to pass over (on another part);
  * the study's parts (for the names, and how far out face() and extreme() go), and its size.
  */
-interface Over {
+export interface Over {
   parts: { part: StructuralInput["parts"][number]; h: number; node0: number; face0: number; X: Float64Array; F: Uint32Array; nf: number; g: ReturnType<typeof faceGeometry>; skip: Uint8Array | null }[];
   all: StructuralInput["parts"];
   diag: number;
@@ -2749,7 +2749,7 @@ function pieceAt(pieces: { node0: number }[], n: number): number {
 }
 
 /** All the parts' nodes in turn, and their boundary faces (8 numbers a face: its six nodes over all the parts', then its part's face and input triangle as they were). */
-function overMesh(o: Over, nn: number, nf: number): { X: Float64Array; F: Uint32Array } {
+export function overMesh(o: Over, nn: number, nf: number): { X: Float64Array; F: Uint32Array } {
   const X = new Float64Array(3 * nn);
   const F = new Uint32Array(8 * nf);
   for (const q of o.parts) {
@@ -2769,7 +2769,7 @@ function overMesh(o: Over, nn: number, nf: number): { X: Float64Array; F: Uint32
  * reaching as far out as all of them; extreme() over all the parts; faces named by their triangles on the first part
  * named; zones on any part. Each part's outside picked as one part's is (selectRegion), in the numbering over all.
  */
-function selectOver(o: Over, r: RegionSpec): Sel {
+export function selectOver(o: Over, r: RegionSpec): Sel {
   let on = o.parts;
   let P: ArrayLike<number> = [];
   if (r.t === "face" || r.t === "tris") {
