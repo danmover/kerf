@@ -52,6 +52,14 @@
       "size": "158,866 elements; buckling on 43,051",
       "seconds": 4.3
     },
+    "imperfect-column": {
+      "values": [
+        10.79664713312507,
+        9.816989572072915
+      ],
+      "size": "158,866 elements; buckling on 43,051; 10 steps past it",
+      "seconds": 12.1
+    },
     "plate-buckling": {
       "values": [
         10.123579584257818

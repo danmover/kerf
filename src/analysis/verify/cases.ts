@@ -67,6 +67,8 @@ export interface CaseRun {
 }
 
 const STANDARD = RESOLUTION_TARGET.standard;
+/** the Euler column's buckling load factor: π²EI / 4L² over its 1000 N (steel, 10 × 10 mm, 200 mm tall, held at its foot) */
+const EULER_COLUMN = (Math.PI ** 2 * 210000 * (10 ** 4 / 12)) / (4 * 200 * 200) / 1000;
 /** the NAFEMS benchmarks' steel */
 const NAFEMS_STEEL: MechMaterial = { ...mechMaterial("Steel"), name: "NAFEMS steel", E: 210000, nu: 0.3 };
 
@@ -413,7 +415,7 @@ export const CASES: VerifyCase[] = [
     solver: "buckling",
     source: "Timoshenko and Gere, Theory of Elastic Stability (1961): P = π²EI / 4L²",
     setup: "A steel column 10 × 10 mm and 200 mm tall, held at its foot, 1000 N down on its top. Read: the load factor it buckles at.",
-    quantities: [{ name: "buckling factor", unit: "", reference: (Math.PI ** 2 * 210000 * (10 ** 4 / 12)) / (4 * 200 * 200) / 1000 }],
+    quantities: [{ name: "buckling factor", unit: "", reference: EULER_COLUMN }],
     plan: 0.03,
     target: 0.01,
     run: () => {
@@ -424,6 +426,37 @@ export const CASES: VerifyCase[] = [
         buckling: { modes: 1 },
       });
       return { values: [r.buckling!.factors[0]], size: eigSize(r, "buckling", r.buckling) };
+    },
+  },
+  {
+    id: "imperfect-column",
+    title: "Euler column drawn a thousandth of its length off true",
+    solver: "buckling",
+    source: "Southwell (1932): a column drawn δ₀ off true in its buckled shape bows a further δ₀·λ/(λcr − λ) under λ times its load, so δ against δ/λ is a line of slope 1/λcr; Timoshenko and Gere (1961) for λcr",
+    setup:
+      "The Euler column (steel, 10 × 10 mm and 200 mm tall, held at its foot, 1000 N down on its top) drawn 0.2 mm off true in its first buckled shape and loaded on past its buckling load, bending and turning as far as they go. Read: Southwell's buckling load factor from the path up to it, and the load factor at which its top has bowed ten times as far as it was drawn off (10/11 of the buckling load).",
+    quantities: [
+      { name: "Southwell's buckling factor", unit: "", reference: EULER_COLUMN },
+      { name: "load factor at a bow of 2 mm", unit: "", reference: (EULER_COLUMN * 10) / 11 },
+    ],
+    plan: 0.03,
+    target: 0.01,
+    run: () => {
+      const r = solve({
+        parts: [{ id: "col", name: "col", mesh: gridBox([0, 0, 0], [10, 10, 200], [4, 4, 20]), material: 0 }],
+        supports: [{ region: sideOf("col", [0, 0, -1]) }],
+        loads: [{ t: "force", region: sideOf("col", [0, 0, 1]), f: [0, 0, -1000] }],
+        buckling: { modes: 1, imperfection: 0.2 },
+      });
+      const lg = r.buckling?.large;
+      if (!lg?.southwell) throw new Error("the column's path past its buckling load was not followed");
+      // the load at a bow of 2 mm, between the path's points round it along Southwell's line (bow / load straight
+      // against bow), which the path follows where a straight line between its points would cut the bend short
+      const k = lg.path.findIndex((p) => p.along >= 2);
+      if (k < 2) throw new Error("the column's path did not bow 2 mm");
+      const [a, b] = [lg.path[k - 1], lg.path[k]];
+      const q = a.along / a.lam + ((2 - a.along) / (b.along - a.along)) * (b.along / b.lam - a.along / a.lam);
+      return { values: [lg.southwell, 2 / q], size: `${eigSize(r, "buckling", r.buckling)}; ${lg.steps} steps past it` };
     },
   },
   {

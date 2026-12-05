@@ -53,6 +53,12 @@ interface Exports {
   tet_eig_drop?(h: number): void;
   tet_eig_at?(h: number, points: number, n: number, out: number): number;
   tet_mass_along?(h: number, rho: number, mr: number, along: number): number;
+  tet_imperfect?(h: number, shape: number, amp: number): number;
+  tet_large_begin?(h: number, b: number, ctrl: number, dir: number, first: number, upto: number, far: number, tol: number): number;
+  tet_large_step?(h: number, n: number): number;
+  tet_large_state?(h: number, out: number, room: number, u: number): number;
+  tet_large_drop?(h: number): void;
+  tet_large_peak?(h: number, u: number, out: number): number;
   tet_mass_apply?(h: number, rho: number, x: number, y: number): number;
   tet_disp_many?(h: number, us: number, nu: number, points: number, n: number, out: number): number;
   tet_shrink?(h: number, head: number): number;
@@ -676,6 +682,45 @@ export interface EigenSolve {
   at?: Float64Array[];
 }
 
+/** One settled point of a large-deflection path (TetModel.largePath). */
+export interface LargePoint {
+  /** the load factor */
+  lam: number;
+  /** how far the control node has moved along its way, mm */
+  along: number;
+  /** the control node's whole movement, mm */
+  moved: V3;
+  /** the largest von Mises stress anywhere, MPa, and where (as the part is drawn) */
+  peak: number;
+  peakAt: V3;
+}
+
+/**
+ * How a large-deflection path ended: at the load factor it was to reach; past a collapse (the load it carries fell from
+ * its largest); with the control node moved as far as it was to; its steps would not settle however small; or cut short
+ * at the Newton iterations it was given.
+ */
+export type LargeEnd = "reached" | "collapsed" | "far" | "stuck" | "cut";
+
+/** A large-deflection path: how it ended, its settled points from nothing loaded up, its last settled movements (3 a node), and its cost. */
+export interface LargePath {
+  end: LargeEnd;
+  points: LargePoint[];
+  u: Float64Array;
+  steps: number;
+  rejected: number;
+  newtons: number;
+  cgs: number;
+  /** how often its preconditioner was drawn again on the part as bent */
+  redrawn: number;
+  ms: number;
+}
+
+/** tet_large_state's numbers before its points, and for each point */
+const LARGE_HEAD = 8;
+const LARGE_POINT = 11;
+const LARGE_ENDS: LargeEnd[] = ["cut", "reached", "collapsed", "far", "stuck"];
+
 /** A joined eigen search's options: as EigenOpts, but the points each part's shapes are read at, part by part (null: none). */
 export type JoinedEigenOpts = Omit<EigenOpts, "at"> & { at?: (Float64Array | null)[] };
 
@@ -958,6 +1003,109 @@ export class TetModel {
   get canEigen(): boolean {
     const x = this.core.x;
     return !!x.tet_modes_start && !!x.tet_buckle_start && !!x.tet_eig_step && !!x.tet_eig_state && !!x.tet_eig_vector && !!x.tet_eig_drop && !!x.tet_mass_along && !!x.tet_mass_apply && !!x.tet_eig_at;
+  }
+
+  /** Whether the core can follow a part's large-deflection path (imperfect, largePath). */
+  get canLarge(): boolean {
+    const x = this.core.x;
+    return !!x.tet_imperfect && !!x.tet_large_begin && !!x.tet_large_step && !!x.tet_large_state && !!x.tet_large_drop && !!x.tet_large_peak;
+  }
+
+  /** The largest von Mises stress at any element's corners under the movements u (3 a node), as a large-deflection path's points give it (MPa), and where. */
+  largePeak(u: Float64Array): { value: number; at: V3 } {
+    this.live();
+    const pu = this.core.put(u);
+    try {
+      const o = this.f64(4, (at) => this.core.x.tet_large_peak!(this.handle, pu, at));
+      return { value: o[0], at: [o[1], o[2], o[3]] };
+    } finally {
+      this.core.free(pu, u);
+    }
+  }
+
+  /**
+   * Draws the part imperfect: its corners moved off where they are drawn by amp × shape (3 a node), its middles kept at
+   * their edges' middles (its elements straight-sided); amp 0 draws it as it was, to the last bit. Its preconditioner
+   * stays hold()'s, for a part drawn a small share of its size off.
+   */
+  imperfect(shape: Float64Array, amp: number) {
+    this.live();
+    const p = this.core.put(shape);
+    try {
+      if (!this.core.x.tet_imperfect!(this.handle, p, amp)) throw new Error("the finite element core no longer holds this model");
+    } finally {
+      this.core.free(p, shape);
+    }
+  }
+
+  /**
+   * The part's large-deflection path under the loads b (3 a node; held as hold() holds it, the held unknowns at
+   * nothing), from the part as drawn now (imperfect, for a buckling path): by the load to the factor `first`, then in
+   * how far node `ctrl` moves along `dir` (a unit), each step's load factor found with it (so it passes a buckling load
+   * and a collapse alike); to the factor `upto`, until that node has moved `far` mm, or past a collapse. Each step
+   * settles to a residual of tol of the loads; at most maxNewton Newton iterations in all (then "cut"). onStep after
+   * each settled step.
+   */
+  largePath(
+    b: Float64Array,
+    o: { ctrl: number; dir: V3; first: number; upto: number; far: number; tol?: number; maxNewton?: number; onStep?: (p: LargePoint, steps: number) => void },
+  ): LargePath {
+    this.live();
+    const x = this.core.x;
+    const t0 = Date.now();
+    const dir = Float64Array.from(o.dir);
+    const [pb, pd] = [this.core.put(b), this.core.put(dir)];
+    let room = LARGE_HEAD + LARGE_POINT * 256;
+    let out = x.kerf_alloc(8 * room);
+    const read = (u = 0) => {
+      x.tet_large_state!(this.handle, out, room, u);
+      return new Float64Array(x.memory.buffer, out, room).slice();
+    };
+    const pointOf = (s: Float64Array, k: number): LargePoint => {
+      const a = LARGE_HEAD + LARGE_POINT * k;
+      return { lam: s[a], along: s[a + 1], moved: [s[a + 2], s[a + 3], s[a + 4]], peak: s[a + 5], peakAt: [s[a + 6], s[a + 7], s[a + 8]] };
+    };
+    try {
+      if (!x.tet_large_begin!(this.handle, pb, o.ctrl, pd, o.first, o.upto, o.far, o.tol ?? 1e-6)) throw new Error("the tetrahedral model has no supports set (hold) or is gone");
+      let seen = 0;
+      let cut = false;
+      for (;;) {
+        const more = x.tet_large_step!(this.handle, 1);
+        let s = read();
+        const n = s[6];
+        if (n > (room - LARGE_HEAD) / LARGE_POINT) {
+          x.kerf_free(out, 8 * room);
+          room = LARGE_HEAD + LARGE_POINT * 2 * n;
+          out = x.kerf_alloc(8 * room);
+          s = read();
+        }
+        for (; seen < n; seen++) o.onStep?.(pointOf(s, seen), s[1]);
+        if (!more) break;
+        if (s[3] >= (o.maxNewton ?? 300)) {
+          cut = true;
+          break;
+        }
+      }
+      const s = read();
+      const u = this.f64(3 * this.info.nodes, (at) => x.tet_large_state!(this.handle, out, room, at));
+      const n = s[6];
+      return {
+        end: cut ? "cut" : (LARGE_ENDS[s[0]] ?? "stuck"),
+        points: Array.from({ length: n }, (_, k) => pointOf(s, k)),
+        u,
+        steps: s[1],
+        rejected: s[2],
+        newtons: s[3],
+        cgs: s[4],
+        redrawn: s[7],
+        ms: Date.now() - t0,
+      };
+    } finally {
+      x.kerf_free(out, 8 * room);
+      this.core.free(pb, b);
+      this.core.free(pd, dir);
+      x.tet_large_drop!(this.handle);
+    }
   }
 
   /** M·x for elements of densities rho (t/mm³, one an element). */

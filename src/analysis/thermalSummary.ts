@@ -125,14 +125,56 @@ export function currentText(r: StructuralResult): string {
   return out;
 }
 
-/** The lowest buckling factor against the target: under 1 the loads as given buckle the parts. */
+/**
+ * The lowest buckling factor against the target: under 1 the loads as given buckle the parts. Where the part was also
+ * drawn a little off true and followed past its buckling load (nonlinear buckling), what that part carries (its
+ * collapse load, or the load that first brings its stress to the allowable, whichever comes first) under 1 fails too,
+ * and under the strength target warns.
+ */
 export function bucklingVerdict(spec: StructuralSpec, r: StructuralResult): { status: Verdict; factor: number | null; margin: number } | null {
   if (!r.buckling || !spec.buckling) return null;
   const f = r.buckling.factors[0];
   if (f === undefined) return { status: "pass", factor: null, margin: Infinity };
   let status: Verdict = f < 1 ? "fail" : f < spec.buckling.safety ? "warn" : "pass";
   if (!r.buckling.converged && status === "pass") status = "warn";
+  const carries = imperfectCarries(r);
+  if (carries !== null && carries < 1) status = "fail";
+  else if (carries !== null && carries < spec.safety && status === "pass") status = "warn";
   return { status, factor: f, margin: f - spec.buckling.safety };
+}
+
+/** What the part drawn a little off true carries (nonlinear buckling): its collapse load or the load that first yields it, whichever is lower; null where it was not followed, or neither is on its path. */
+export function imperfectCarries(r: StructuralResult): number | null {
+  const lg = r.buckling?.large;
+  if (!lg) return null;
+  const c = Math.min(lg.end === "collapsed" ? lg.top : Infinity, lg.firstYield ?? Infinity);
+  return Number.isFinite(c) ? c : null;
+}
+
+/** The part drawn a little off true and loaded on past its buckling load (nonlinear buckling), in words. */
+/** A load as a share of the buckling load, in percent: to a tenth near all of it (99.8 %), else whole (87 %). */
+export const ofBuckling = (x: number) => `${fmtNum(100 * x, x > 0.995 && x < 1.005 ? 1 : 0)} % of its buckling load`;
+
+export function largeBucklingWords(r: StructuralResult): string {
+  const b = r.buckling!;
+  const lg = b.large!;
+  const lcr = b.factors[0];
+  const last = lg.path[lg.path.length - 1];
+  const off = `${fmtNum(lg.imperfection, lg.imperfection < 1 ? 2 : 1)} mm`;
+  let s = `Drawn ${off} off true in its first buckled shape (${lg.given ? "as asked" : "a thousandth of its longest side"}) and loaded on past its buckling load, `;
+  if (lg.end === "collapsed") s += `it collapses at ${fmtNum(lg.top, 2)}× the loads, ${ofBuckling(lg.top / lcr)}: past that it carries less the further it bends.`;
+  else if (lg.end === "far") s += `it bends on without snapping: by ${fmtNum(last.lam, 2)}× the loads (${ofBuckling(last.lam / lcr)}) it has bowed ${fmtNum(last.along, 1)} mm near ${p3(lg.at)}, far past any use, and carries little more.`;
+  else if (lg.end === "reached") s += `it carries twice its buckling load without collapsing, bowed ${fmtNum(last.along, 1)} mm near ${p3(lg.at)}: it stiffens as it bends, as a plate does once its middle ripples.`;
+  else s += `it was followed up to ${fmtNum(last.lam, 2)}× the loads (bowed ${fmtNum(last.along, 1)} mm), short of a collapse.`;
+  const sf = r.minSafety.nearBoundary && r.minSafety.away ? r.minSafety.away.value : r.minSafety.value;
+  if (lg.firstYield !== null) {
+    s += ` Its stress first reaches the allowable at ${fmtNum(lg.firstYield, 2)}× the loads${lg.firstYield < lcr ? ", short of its buckling load" : ""}`;
+    s += lg.firstYield < 0.98 * sf ? `, as the bow bends it (drawn true, not until ${fmtNum(sf, 2)}×).` : ".";
+  }
+  else s += " Its stress stays under the allowable along the way.";
+  if (lg.growth !== null && lg.growth >= 0.005) s += ` Under the loads as given, the bow raises its peak stress ${pct(lg.growth)}.`;
+  if (lg.southwell !== null) s += ` Southwell's estimate of its buckling load from how it bows on the way up, ${fmtNum(lg.southwell, 2)}×, ${Math.abs(lg.southwell / lcr - 1) < 0.03 ? "agrees with" : "differs from"} the buckling search's.`;
+  return s;
 }
 
 export function bucklingText(spec: StructuralSpec, r: StructuralResult): { detail: string; fix?: string } | null {
@@ -149,8 +191,11 @@ export function bucklingText(spec: StructuralSpec, r: StructuralResult): { detai
   const target = spec.buckling!.safety;
   let detail = `The loads would have to be ${fmtNum(v.factor, 2)}× as large to buckle the parts (target ${fmtNum(target, 1)}×); the first buckled shape moves most near ${p3(b.peaks[0])}.`;
   if (b.factors.length > 1) detail += ` The next shapes need ${b.factors.slice(1).map((x) => `${fmtNum(x, 2)}×`).join(", ")}.`;
-  detail += ` This assumes a perfect shape and straight loads; real parts with small dents, print lines or off-centre loads buckle sooner, which is why the target is above 1.`;
-  if (v.status === "fail") detail += " Under the loads as given, it buckles.";
+  const carries = imperfectCarries(r);
+  if (b.large) detail += ` ${largeBucklingWords(r)}`;
+  else detail += ` This assumes a perfect shape and straight loads; real parts with small dents, print lines or off-centre loads buckle sooner, which is why the target is above 1.`;
+  if (v.factor < 1) detail += " Under the loads as given, it buckles.";
+  else if (carries !== null && carries < 1) detail += " Drawn a little off true, it fails under the loads as given.";
   return {
     detail,
     fix: v.status === "pass" ? undefined : "Make the slender walls or struts thicker, add ribs or a flange, shorten the unsupported length or brace it partway, or use a stiffer material.",

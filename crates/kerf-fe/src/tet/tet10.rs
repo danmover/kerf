@@ -54,6 +54,7 @@ pub const MASS: [[f64; 10]; 10] = [
 ];
 
 /// A mesh of quadratic tetrahedra.
+#[derive(Clone)]
 pub struct Tet10 {
     /// node positions: the corner mesh's nodes first, then the edges' middles
     pub x: Vec<[f64; 3]>,

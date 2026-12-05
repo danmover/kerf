@@ -625,6 +625,118 @@ pub unsafe extern "C" fn tet_mass_apply(handle: u32, rho: *const f64, x: *const 
     .unwrap_or(0)
 }
 
+// ---------- large deflection: an imperfect part's path past its buckling load (kerf_fe::tet::large) ----------
+
+/// Draws the part imperfect (Model::imperfect): its corners moved off where they are drawn by amp times `shape` (3 a
+/// node), its middles to their edges' middles; amp 0 draws it as it was, to the last bit. Returns 1 (0: no such model).
+///
+/// # Safety
+/// shape is 3 × nodes numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_imperfect(handle: u32, shape: *const f64, amp: f64) -> u32 {
+    with_tet(handle, |m| {
+        let n = 3 * m.t.nodes();
+        m.imperfect(std::slice::from_raw_parts(shape, n), amp);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Begins a large-deflection path under the loads b (3 a node; Model::large_begin), held as tet_hold holds it: by the
+/// load to the factor `first`, then in how far node `ctrl` moves along `dir` (3 numbers, a unit), to the factor `upto`,
+/// until that node has moved `far` (mm), or past a collapse; each step settled to a residual of tol of the loads.
+/// Returns 1 (0: no such model, or no tet_hold yet).
+///
+/// # Safety
+/// b is 3 × nodes numbers, dir 3.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tet_large_begin(handle: u32, b: *const f64, ctrl: u32, dir: *const f64, first: f64, upto: f64, far: f64, tol: f64) -> u32 {
+    with_tet(handle, |m| {
+        if m.levels().is_empty() || ctrl as usize >= m.t.nodes() {
+            return 0;
+        }
+        let n = 3 * m.t.nodes();
+        let d = std::slice::from_raw_parts(dir, 3);
+        m.large_begin(std::slice::from_raw_parts(b, n), ctrl as usize, [d[0], d[1], d[2]], first, upto, far, tol);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Up to n Newton iterations of the path; 1 while it goes on, 0 once it has ended.
+#[no_mangle]
+pub extern "C" fn tet_large_step(handle: u32, n: u32) -> u32 {
+    with_tet(handle, |m| {
+        for _ in 0..n.max(1) {
+            if !m.large_step() {
+                return 0;
+            }
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The path so far into `out` (at most `room` numbers): how it ended (0 going on, 1 reached its load, 2 collapsed, 3
+/// moved as far as it was to, 4 would not settle), its steps, steps thrown back, Newton and conjugate gradient
+/// iterations, the load factor of the step under way, how many points, and how often its preconditioner was drawn
+/// again on the part as bent; then each settled point's 11 numbers: its
+/// load factor, how far the control node has moved along its way (mm), its movement (3), the largest von Mises stress
+/// (MPa) and where (3), and the Newton and conjugate gradient iterations so far. Its last settled movements go into
+/// `u` (3 a node) unless u is null. Returns how many points (0: no path).
+///
+/// # Safety
+/// out has room for `room` numbers, u (when not null) for 3 × nodes.
+#[no_mangle]
+pub unsafe extern "C" fn tet_large_state(handle: u32, out: *mut f64, room: u32, u: *mut f64) -> u32 {
+    use kerf_fe::tet::large::PathEnd;
+    with_tet(handle, |m| {
+        let Some(r) = m.path.as_ref() else { return 0 };
+        let o = std::slice::from_raw_parts_mut(out, room as usize);
+        let end = match r.end {
+            None => 0.0,
+            Some(PathEnd::Reached) => 1.0,
+            Some(PathEnd::Collapsed) => 2.0,
+            Some(PathEnd::Far) => 3.0,
+            Some(PathEnd::Stuck) => 4.0,
+        };
+        let head = [end, r.steps as f64, r.rejected as f64, r.newtons as f64, r.cgs as f64, r.lam, r.path.len() as f64, r.redrawn as f64];
+        let pts = r.path.iter().flat_map(|q| {
+            [q.lam, q.along, q.moved[0], q.moved[1], q.moved[2], q.peak, q.peak_at[0], q.peak_at[1], q.peak_at[2], q.newtons as f64, q.cgs as f64]
+        });
+        for (i, v) in head.into_iter().chain(pts).enumerate().take(o.len()) {
+            o[i] = v;
+        }
+        if !u.is_null() {
+            std::slice::from_raw_parts_mut(u, r.last.0.len()).copy_from_slice(&r.last.0);
+        }
+        r.path.len() as u32
+    })
+    .unwrap_or(0)
+}
+
+/// The largest von Mises stress at any element's corners under the movements u (3 a node), large (as a path's points
+/// give it: Tet10::large_peak), and where: 4 numbers into `out`. Returns 1 (0: no such model).
+///
+/// # Safety
+/// u is 3 × nodes numbers, out has room for 4.
+#[no_mangle]
+pub unsafe extern "C" fn tet_large_peak(handle: u32, u: *const f64, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let (v, at) = m.t.large_peak(std::slice::from_raw_parts(u, 3 * m.t.nodes()));
+        std::slice::from_raw_parts_mut(out, 4).copy_from_slice(&[v, at[0], at[1], at[2]]);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Ends the path (its memory back).
+#[no_mangle]
+pub extern "C" fn tet_large_drop(handle: u32) {
+    with_tet(handle, |m| m.large_drop());
+}
+
 #[no_mangle]
 pub extern "C" fn tet_drop(handle: u32) {
     TETS.with(|all| {

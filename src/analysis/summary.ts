@@ -613,6 +613,8 @@ export function analysisLine(spec: AnalysisSpec, run: RunLike | undefined, dt: D
     state = `${structuralVerdict(spec, r)}${r.drop ? `, ${fmtNum(r.drop.g, 0)} g on landing` : ""}${r.modal ? `, first mode ${fmtNum(r.modal.modes[0]?.freq ?? 0, 1)} Hz` : ""}, safety ${sf(r.minSafety.value)}, peak ${fmtNum(r.maxStress.value, 1)} MPa, deflection ${fmtNum(r.maxDisp.value, 3)} mm`;
     if (r.thermal && spec.thermal) state += `, hottest ${degC(r.thermal.maxTemp.value)}`;
     if (r.buckling) state += r.buckling.factors.length ? `, buckles at ${fmtNum(r.buckling.factors[0], 2)}× the loads` : ", does not buckle";
+    const lg = r.buckling?.large;
+    if (lg) state += lg.end === "collapsed" ? ` (drawn ${fmtNum(lg.imperfection, 2)} mm off true it collapses at ${fmtNum(lg.top, 2)}×${lg.firstYield !== null ? `, first yields at ${fmtNum(lg.firstYield, 2)}×` : ""})` : ` (drawn ${fmtNum(lg.imperfection, 2)} mm off true it bends on without collapsing${lg.firstYield !== null ? `, first yields at ${fmtNum(lg.firstYield, 2)}×` : ""})`;
     if (r.convergence) state += `, accuracy check ${r.convergence.verdict}`;
   }
   return `"${spec.label}" structural (${setup}): ${state}`;

@@ -105,6 +105,7 @@ export const STRUCTURAL_PROPS = [
   "preload",
   "buckling",
   "buckling_safety",
+  "imperfection",
   "large_deflection",
   "elements",
   "layup",
@@ -1109,8 +1110,14 @@ export function buildAnalysis(label: string, props: AnalysisItem[], flags: Analy
     }
     if (modal || drop) fail(`Check buckling in a separate analysis from the ${modal ? modalName : "drop"}.`, at);
     if (!loads.length && !accel && !thermalOn && uniformTemp === undefined && !supports.some((s) => s.move)) fail("buckling needs loads to scale: add load: (or gravity) for what presses on the parts.", at);
-    buckling = { modes, safety: plain("buckling_safety", "the lowest buckling factor wanted, like buckling_safety: 3", (v) => v >= 1) ?? optNum(env.options?.(), "limits.buckling_safety") };
+    const imperfection = plain("imperfection", "how far off true to draw the part for nonlinear buckling, in mm, like imperfection: 0.2 (0 skips it)", (v) => v >= 0);
+    buckling = {
+      modes,
+      safety: plain("buckling_safety", "the lowest buckling factor wanted, like buckling_safety: 3", (v) => v >= 1) ?? optNum(env.options?.(), "limits.buckling_safety"),
+      ...(imperfection !== undefined ? { imperfection } : {}),
+    };
   } else if (one("buckling_safety")) fail("buckling_safety: goes with buckling.", one("buckling_safety")!.span);
+  else if (one("imperfection")) fail("imperfection: goes with buckling.", one("imperfection")!.span);
 
   // ---- topology optimisation: on its own, with the loads it must carry ----
   const topology = buildTopology(props, one, fail, env, parts, {

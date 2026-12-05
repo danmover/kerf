@@ -609,7 +609,7 @@ export function structuralInput(
     ...(spec.refTemp !== undefined ? { refTemp: spec.refTemp } : {}),
     ...(temps ? { thermalMaterials: thermalMats } : {}),
     ...(currents ? { electricMaterials: electricMats } : {}),
-    ...(spec.buckling ? { buckling: { modes: spec.buckling.modes } } : {}),
+    ...(spec.buckling ? { buckling: { modes: spec.buckling.modes, ...(spec.buckling.imperfection !== undefined ? { imperfection: spec.buckling.imperfection } : {}) } } : {}),
     ...(spec.converge ? { converge: true } : {}),
     ...(spec.large !== undefined ? { large: spec.large } : {}),
     ...(beams || membersAuto ? { elements: "beams" as const, ...(membersAuto ? { elementsAuto: true } : {}) } : {}),

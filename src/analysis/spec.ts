@@ -339,6 +339,12 @@ export interface BucklingSpec {
   modes: number;
   /** required lowest buckling factor; buckling is sensitive to small imperfections, so this is larger than a strength safety factor */
   safety: number;
+  /**
+   * nonlinear buckling: the part drawn this far off true (mm) in its first buckled shape and loaded on past its buckling
+   * load, for where it collapses and the load that first yields it. Unset: a thousandth of the part's longest side, run
+   * when the lowest factor is under 10 (solid parts on their own); 0 never runs it
+   */
+  imperfection?: number;
 }
 
 /**

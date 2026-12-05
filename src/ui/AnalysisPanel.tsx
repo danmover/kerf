@@ -2,7 +2,7 @@
 // and convergence, and choose how its results are drawn on the model.
 
 import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useDesign } from "../core/engine";
 import { useView, revealSpan } from "../app/view";
 import { useAnalysis, showResults, runFine, runAccuracyCheck, runTopology, stopTopology, type StructuralRun, type ResultField } from "../analysis/runtime";
@@ -25,7 +25,7 @@ import { failureWords, type PlyFailure } from "../analysis/fe/laminate";
 import type { DrivetrainResult } from "../analysis/drivetrain";
 import { safetyColor, safetyT } from "../analysis/colormap";
 import { FIELD_INFO, autoDeform, fieldFor, resultFields, shownMode } from "./ResultsLayer";
-import { accuracyText, amps, bucklingText, bucklingVerdict, degC, density, duration, ohms, temperatureText, temperatureVerdict, volts, watts } from "../analysis/thermalSummary";
+import { accuracyText, amps, bucklingText, bucklingVerdict, degC, density, duration, ofBuckling, ohms, temperatureText, temperatureVerdict, volts, watts } from "../analysis/thermalSummary";
 import { dampingOf, dropVerdict, lifeWords, modeWords, resonances, shakingText, shakingVerdict, vibrationText, vibrationVerdict } from "../analysis/dynamics";
 import { psdAt } from "../analysis/fe/vibration";
 import { Menu, MenuItem, Segmented } from "./common";
@@ -1175,12 +1175,130 @@ function BucklingBox({ spec, r }: { spec: StructuralSpec; r: StructuralResult })
           </tbody>
         </table>
       )}
+      {b.large && b.factors.length > 0 && <LargePathChart b={b} />}
       {text && (
         <div className="an-note" style={{ marginTop: 8 }}>
           {text.detail}
         </div>
       )}
       {text?.fix && <div className="an-note">{text.fix}</div>}
+    </div>
+  );
+}
+
+/**
+ * Nonlinear buckling's path: the load factor against how far the buckled shape's peak bows, for the part drawn a
+ * little off true; the perfect part's buckling load and the loads as given marked, and where its stress first reaches
+ * the allowable. Hovering reads any point off; the points are listed below it too.
+ */
+function LargePathChart({ b }: { b: NonNullable<StructuralResult["buckling"]> }) {
+  const lg = b.large!;
+  const lcr = b.factors[0];
+  const [hover, setHover] = useState<number | null>(null);
+  // drawn in the panel's own pixels, so its words stay the size of the captions however wide the panel is
+  const box = useRef<HTMLDivElement>(null);
+  const [w, setW] = useState(480);
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setW(el.clientWidth));
+    ro.observe(el);
+    setW(el.clientWidth);
+    return () => ro.disconnect();
+  }, []);
+  const [W, H, L, R, T, B] = [Math.max(240, Math.min(w, 760)), 170, 40, 12, 14, 22];
+  const chart = useMemo(() => {
+    const pts = lg.path;
+    const xMax = Math.max(...pts.map((p) => p.along), 1e-9);
+    const yMax = Math.max(lcr, lg.top, 1) * 1.1;
+    const x = (v: number) => L + (Math.max(0, v) / xMax) * (W - L - R);
+    const y = (v: number) => T + (1 - Math.max(0, v) / yMax) * (H - T - B);
+    const line = pts.map((p) => `${x(p.along).toFixed(1)},${y(p.lam).toFixed(1)}`).join(" ");
+    // where it first yields, along the path
+    let fy: { x: number; y: number } | null = null;
+    const k = lg.firstYield === null ? -1 : pts.findIndex((p) => p.lam >= lg.firstYield!);
+    if (k > 0) {
+      const [p, q] = [pts[k - 1], pts[k]];
+      const t = q.lam > p.lam ? (lg.firstYield! - p.lam) / (q.lam - p.lam) : 1;
+      fy = { x: x(p.along + t * (q.along - p.along)), y: y(lg.firstYield!) };
+    }
+    return { pts, xMax, yMax, x, y, line, fy };
+  }, [lg, lcr, W, H, L, R, T, B]);
+  const at = hover === null ? null : chart.pts[hover];
+  const pick = (e: React.PointerEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const vx = ((e.clientX - rect.left) / Math.max(rect.width, 1)) * W;
+    let best = 0;
+    chart.pts.forEach((p, i) => {
+      if (Math.abs(chart.x(p.along) - vx) < Math.abs(chart.x(chart.pts[best].along) - vx)) best = i;
+    });
+    setHover(best);
+  };
+  const ref = (v: number, dash: string, label: string) =>
+    v <= chart.yMax ? (
+      <g>
+        <line x1={L} x2={W - R} y1={chart.y(v)} y2={chart.y(v)} stroke="var(--text-3)" strokeDasharray={dash} strokeWidth={1} />
+        <text x={W - R} y={chart.y(v) - 3} textAnchor="end" fontSize={10.5} fill="var(--text-3)">
+          {label}
+        </text>
+      </g>
+    ) : null;
+  return (
+    <div ref={box} style={{ marginTop: 10 }}>
+      <svg viewBox={`0 0 ${W} ${H}`} width={W} height={H} style={{ display: "block", maxWidth: "100%", touchAction: "none" }} onPointerMove={pick} onPointerLeave={() => setHover(null)} role="img" aria-label="Load against bow for the part drawn a little off true">
+        <line x1={L} x2={W - R} y1={H - B} y2={H - B} stroke="var(--text-3)" strokeWidth={1} />
+        <line x1={L} x2={L} y1={T} y2={H - B} stroke="var(--text-3)" strokeWidth={1} />
+        {ref(lcr, "4 3", `buckling load ${fmtNum(lcr, 2)}×`)}
+        {ref(1, "1 3", "the loads")}
+        <polyline points={chart.line} fill="none" stroke="var(--accent)" strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
+        {chart.fy && <circle cx={chart.fy.x} cy={chart.fy.y} r={4} fill="var(--warn)" stroke="var(--bg-1)" strokeWidth={2} />}
+        {at && (
+          <g>
+            <line x1={chart.x(at.along)} x2={chart.x(at.along)} y1={T} y2={H - B} stroke="var(--text-2)" strokeWidth={1} />
+            <circle cx={chart.x(at.along)} cy={chart.y(at.lam)} r={4} fill="var(--accent)" stroke="var(--bg-1)" strokeWidth={2} />
+          </g>
+        )}
+        <text x={L - 4} y={T + 4} textAnchor="end" fontSize={10.5} fill="var(--text-3)">
+          {fmtNum(chart.yMax, chart.yMax < 10 ? 1 : 0)}×
+        </text>
+        <text x={L - 4} y={H - B} textAnchor="end" fontSize={10.5} fill="var(--text-3)">
+          0
+        </text>
+        <text x={W - R} y={H - 6} textAnchor="end" fontSize={10.5} fill="var(--text-3)">
+          {fmtNum(chart.xMax, chart.xMax < 1 ? 2 : 1)} mm
+        </text>
+        <text x={L} y={H - 6} fontSize={10.5} fill="var(--text-3)">
+          bow
+        </text>
+      </svg>
+      <div className="mono dim" style={{ fontSize: 10.5, marginTop: 4 }}>
+        {at
+          ? `${fmtNum(at.lam, 2)}× the loads (${ofBuckling(at.lam / lcr)}): bowed ${fmtNum(at.along, at.along < 1 ? 3 : 2)} mm, peak stress ${fmtNum(at.peak, 0)} MPa`
+          : `Load against how far it bows near ${v3(lg.at)}, drawn ${fmtNum(lg.imperfection, 2)} mm off true${chart.fy ? " · amber: its stress first reaches the allowable" : ""} · hover to read`}
+      </div>
+      <details style={{ marginTop: 4 }}>
+        <summary className="dim" style={{ fontSize: 11, cursor: "pointer" }}>
+          The path, step by step
+        </summary>
+        <table className="an-table" style={{ marginTop: 4 }}>
+          <thead>
+            <tr>
+              <th className="num">Load</th>
+              <th className="num">Bow</th>
+              <th className="num">Peak stress</th>
+            </tr>
+          </thead>
+          <tbody>
+            {chart.pts.slice(1).map((p, i) => (
+              <tr key={i}>
+                <td className="num mono">{fmtNum(p.lam, 2)}×</td>
+                <td className="num mono">{fmtNum(p.along, p.along < 1 ? 3 : 2)} mm</td>
+                <td className="num mono">{fmtNum(p.peak, 0)} MPa</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
     </div>
   );
 }

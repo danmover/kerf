@@ -12,9 +12,9 @@ import { principalPeak, vonMises } from "./element";
 import { allowableStress } from "../materials";
 import { describeRegion, UNRELIABLE_RESIDUAL, type BoltResult, type RegionSpec, type TouchingSpec, type TouchResult, type TouchSpec } from "../spec";
 import { tetBoltLayout, type TetBolt } from "./bolts";
-import type { ContactNodes, EigenOpts, EigenSolve, FeCore, JoinedEigenSolve, JoinedTets, TetModel } from "./core";
+import type { ContactNodes, EigenOpts, EigenSolve, FeCore, JoinedEigenSolve, JoinedTets, LargePath, TetModel } from "./core";
 import { cyclesAt, snCurve, strengthAt as snStrengthAt, type SnCurve } from "./fatigue";
-import { FeaError, LARGE_TURN, shareTorque, turnOf, vibrationOf, type Band, type BucklingResult, type Located, type ModalResult, type ModeResult, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
+import { FeaError, LARGE_TURN, shareTorque, turnOf, vibrationOf, type Band, type BucklingResult, type LargeBucklingResult, type Located, type ModalResult, type ModeResult, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
 import { JOINT_DAMPING, dampModes, shakeResponse, type ShakeAnswer } from "./vibration";
 import type { ResultVolume } from "./volume";
 import type { V3 } from "./voxel";
@@ -422,9 +422,34 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   if (inp.buckling && !still) {
     // factors past a hundred times the load that first yields the part are not looked for (it yields long before)
     const most = Math.max(10, BUCKLE_PAST_YIELD * (vm[iS] > 0 ? allow.value / vm[iS] : 1e6));
-    const bk = tetBuckling(target!, loadedE(), inp.buckling.modes, most, posE, progress, 0.76, inp.prestress ? 0.12 : 0.17, eigWarnings);
+    const imp = inp.buckling.imperfection;
+    const mayLarge = imp !== 0 && ME.canLarge;
+    const span = (inp.prestress ? 0.12 : 0.17) * (mayLarge ? 0.5 : 1);
+    const bk = tetBuckling(target!, loadedE(), inp.buckling.modes, most, posE, progress, 0.76, span, eigWarnings);
     buckling = bk.buckling;
     if (bk.buckling.factors.length) shown = bk.surface[0];
+    // nonlinear buckling: the part drawn a little off true in its first buckled shape, loaded on past its buckling load,
+    // on a mesh of its own as coarse as it can be (largeMesh), or the eigen searches'
+    const lcr = bk.buckling.factors[0];
+    if (mayLarge && lcr !== undefined && (imp !== undefined || lcr < LARGE_BELOW)) {
+      if (em ? em.x0.some((v) => v !== 0) : moved) eigWarnings.push("Nonlinear buckling is not followed where a support moves the part a set distance (displace): these are the perfect part's buckling loads.");
+      else {
+        const size = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+        const hP = Math.max(ME.info.h, Math.min((2 * info.volume) / meshArea(P, part.mesh.indices), Math.cbrt((12 * info.volume) / LARGE_ELEMENTS)));
+        const lm = hP > 1.2 * ME.info.h ? largeMesh(m, region, lo, hi, hP, mat, subSupports, subLoads, body, diag, lcr, most, also) : null;
+        const on = lm ?? { m: ME, f: em ? em.f : f, held: em ? em.held : held, u: loadedE(), phi: bk.shapes[0], lcr, pos: posE };
+        const lg = tetLarge(on.m, on.f, on.held, on.u, on.phi, on.lcr, size, imp, on.pos, bk.buckling.peaks[0], progress, 0.76 + span, span, eigWarnings);
+        // its load factors as the eigen searches' finer mesh finds the buckling load (the path's own is a little off it)
+        if (lg && on.lcr !== lcr) {
+          const k = lcr / on.lcr;
+          lg.top *= k;
+          if (lg.southwell !== null) lg.southwell *= k;
+          for (const p of lg.path) p.lam *= k;
+          lg.growth = lg.linearPeak > 0 && lg.top >= 1 ? peakAt(lg.path, 1) / lg.linearPeak - 1 : null;
+        }
+        if (lg) buckling.large = lg;
+      }
+    }
   } else if (inp.buckling) {
     buckling = { factors: [], peaks: [], reversed: null, iterations: 0, converged: true, ms: 0 };
     eigWarnings.push("Nothing buckles: the part has no loads.");
@@ -479,6 +504,8 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const tEnd = now();
   progress("Done", 1);
   const safetyNearBC = !!nearBC[iF];
+  const minSafety = { ...safetyOf(iF), nearBoundary: safetyNearBC, away: safetyNearBC && iFA >= 0 ? safetyOf(iFA) : null };
+  if (buckling?.large) buckling.large.firstYield = firstYieldOf(buckling.large, (minSafety.nearBoundary && minSafety.away ? minSafety.away : minSafety).value);
   return {
     label: inp.label,
     ...(probes ? { probes } : {}),
@@ -507,7 +534,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     maxDisp: { value: dMax, at: pos(iD), ...(dispBand ? { band: dispBand } : {}) },
     maxStress: { ...stressAt(iS), nearBoundary: !!nearBC[iS], away: iA >= 0 ? stressAt(iA) : null },
     maxStrain: { value: strainPeak, at: pos(iE) },
-    minSafety: { ...safetyOf(iF), nearBoundary: safetyNearBC, away: safetyNearBC && iFA >= 0 ? safetyOf(iFA) : null },
+    minSafety,
     layer: null,
     hotSpots: spots.map((n) => ({ at: pos(n), stress: vm[n], safety: sfN[n] })),
     applied,
@@ -760,6 +787,27 @@ function peakOf(v: Float64Array): { n: number; value: number } {
   return { n, value };
 }
 
+/**
+ * The node moving most in v; or, of the nodes moving within 2% of the most, the one nearest near: so where a part has
+ * peaks moving alike (a column's top corners), the one named is the one the buckling search named.
+ */
+function peakNear(v: Float64Array, near: V3 | undefined, pos: (n: number) => V3): { n: number; value: number } {
+  const pk = peakOf(v);
+  if (!near) return pk;
+  let n = pk.n,
+    best = Infinity;
+  for (let i = 0; i < v.length; i += 3) {
+    if (Math.hypot(v[i], v[i + 1], v[i + 2]) < 0.98 * pk.value) continue;
+    const p = pos(i / 3);
+    const d = Math.hypot(p[0] - near[0], p[1] - near[1], p[2] - near[2]);
+    if (d < best) {
+      best = d;
+      n = i / 3;
+    }
+  }
+  return { n, value: Math.hypot(v[3 * n], v[3 * n + 1], v[3 * n + 2]) };
+}
+
 function dotN(a: Float64Array, b: Float64Array): number {
   let s = 0;
   for (let i = 0; i < a.length; i++) s += a[i] * b[i];
@@ -917,7 +965,7 @@ function tetModes(
  * The lowest buckling load factors of the loads whose solve left the movements u, up to `most` (none past it is looked
  * for), each one's peak and shape on the part's surface; where none buckles, the lowest with the loads reversed.
  */
-function tetBuckling(m: EigenTarget, u: Float64Array, wanted: number, most: number, pos: (n: number) => V3, progress: Progress, at: number, span: number, warnings: string[]): { buckling: BucklingResult; surface: Float32Array[][] } {
+function tetBuckling(m: EigenTarget, u: Float64Array, wanted: number, most: number, pos: (n: number) => V3, progress: Progress, at: number, span: number, warnings: string[]): { buckling: BucklingResult; surface: Float32Array[][]; shapes: Float64Array[] } {
   const what = "Finding buckling loads";
   progress(what, at);
   const t0 = now();
@@ -942,7 +990,159 @@ function tetBuckling(m: EigenTarget, u: Float64Array, wanted: number, most: numb
         ? `Nothing buckles under these loads (up to ${fmt(most, 0)}× them); with the loads reversed it would buckle at ${fmt(reversed, 2)}× them.`
         : `Nothing buckles under these loads, up to ${fmt(most, 0)}× them (${BUCKLE_PAST_YIELD}× the load that first yields the part), nor with them reversed: they stretch the parts rather than press them.`,
     );
-  return { buckling, surface: unitShapes(sol.surface.map((at) => keep.map((q) => at[q.j]))) };
+  return { buckling, surface: unitShapes(sol.surface.map((at) => keep.map((q) => at[q.j]))), shapes: keep.map((q) => sol.shapes[q.j]) };
+}
+
+/** nonlinear buckling runs unasked where the lowest buckling factor is under this (where an imperfect part's answer matters) */
+const LARGE_BELOW = 10;
+/**
+ * the elements nonlinear buckling's own mesh aims at (largeMesh): its answers are shares of the buckling load, which a
+ * coarse mesh finds as well as a fine one (the bending both get a little stiff alike), so it need be no finer than this
+ * or than the part's thickness (twice its volume over its area: a plate's, half a square bar's side)
+ */
+const LARGE_ELEMENTS = 6000;
+/** the imperfection when none is given: this share of the part's longest side, a straightness tolerance */
+const IMPERFECTION_SHARE = 1e-3;
+/**
+ * the path: by the load to LARGE_FIRST of the buckling load, then by how far the buckled shape's peak bows, up to
+ * LARGE_UPTO times the buckling load or until it has bowed LARGE_FAR of the part's longest side (far past what a part is
+ * any use at: a column bowed a tenth of its length carries about its buckling load and no more)
+ */
+const LARGE_FIRST = 0.25;
+const LARGE_UPTO = 2;
+const LARGE_FAR = 0.1;
+/** each step settles to this residual of the loads; the path takes at most this many Newton iterations in all */
+const LARGE_TOL = 1e-6;
+const LARGE_NEWTONS = 150;
+
+/**
+ * Nonlinear buckling (stage 5.7): the part (its eigen searches' mesh M, held as its study's loads b are) drawn `given`
+ * mm off true in its first buckled shape phi (at the shape's peak; unset, a thousandth of its longest side, `size`), and
+ * its large-deflection path followed under the loads from nothing (TetModel.largePath: by the load to a quarter of its
+ * buckling load lcr, then by how far that peak bows, so past the buckling load and any collapse alike), the part drawn
+ * true again after. uLin: the perfect part's movements under the loads, for its peak stress measured as the path's.
+ * The load that first yields it is filled in once the study's safety factor is known (firstYieldOf). Null where the
+ * path found nothing.
+ */
+function tetLarge(M: TetModel, b: Float64Array, held: Uint8Array, uLin: Float64Array, phi: Float64Array, lcr: number, size: number, given: number | undefined, pos: (n: number) => V3, near: V3 | undefined, progress: Progress, at: number, span: number, warnings: string[]): LargeBucklingResult | null {
+  const what = "Following the imperfect part past its buckling load";
+  progress(what, at);
+  const t0 = now();
+  // the shape a unit at its peak, and where (as the buckling search named it: near) and which way that peak moves
+  const top0 = peakOf(phi).value;
+  if (!(top0 > 0) || !(size > 0)) return null;
+  const shape = phi.map((v) => v / top0);
+  const pk = peakNear(phi, near, pos);
+  const dir: V3 = [phi[3 * pk.n] / pk.value, phi[3 * pk.n + 1] / pk.value, phi[3 * pk.n + 2] / pk.value];
+  const amp = given ?? IMPERFECTION_SHARE * size;
+  const linearPeak = M.largePeak(uLin).value;
+  const bm = b.map((v, i) => (held[i] ? 0 : v));
+  const far = LARGE_FAR * size;
+  const upto = LARGE_UPTO * lcr;
+  M.imperfect(shape, amp);
+  let path: LargePath;
+  try {
+    path = M.largePath(bm, {
+      ctrl: pk.n,
+      dir,
+      first: LARGE_FIRST * lcr,
+      upto,
+      far,
+      tol: LARGE_TOL,
+      maxNewton: LARGE_NEWTONS,
+      onStep: (p) => progress(what, at + span * Math.min(1, Math.max(p.lam / upto, Math.abs(p.along) / far))),
+    });
+  } finally {
+    M.imperfect(shape, 0);
+  }
+  // its bow: how far the peak has moved along its buckled direction past what the loads move it there anyway, straight
+  // (a column's squash, seen at a top corner whose buckled way leans up or down, is not bow), as Southwell measured
+  const lin = uLin[3 * pk.n] * dir[0] + uLin[3 * pk.n + 1] * dir[1] + uLin[3 * pk.n + 2] * dir[2];
+  const pts = path.points.map((p) => ({ lam: p.lam, along: p.along - p.lam * lin, peak: p.peak }));
+  if (pts.length < 2) {
+    warnings.push("Nonlinear buckling could not take its first step: these are the perfect part's buckling loads.");
+    return null;
+  }
+  const top = pts.reduce((a, p) => Math.max(a, p.lam), 0);
+  if (path.end === "stuck" || path.end === "cut")
+    warnings.push(`Nonlinear buckling stopped at ${fmt(pts[pts.length - 1].lam, 2)}× the loads, short of a collapse or of bowing far (${path.end === "cut" ? "out of the iterations it is given" : "its steps would not settle"}): its answers hold up to there.`);
+  return {
+    imperfection: amp,
+    given: given !== undefined,
+    end: path.end,
+    top,
+    firstYield: null,
+    southwell: southwellOf(pts, lcr),
+    growth: linearPeak > 0 && top >= 1 ? peakAt(pts, 1) / linearPeak - 1 : null,
+    at: pos(pk.n),
+    dir,
+    path: pts,
+    linearPeak,
+    elements: M.info.elements,
+    steps: path.steps,
+    newtons: path.newtons,
+    cgs: path.cgs,
+    ms: now() - t0,
+  };
+}
+
+/**
+ * Nonlinear buckling's own mesh: the part meshed again at the spacing hP (eigenMesh), solved under the loads and its
+ * lowest buckling load found there (lcr, from the eigen searches' mesh, says which: within a tenth of it), for tetLarge;
+ * its model put in `also` (for the study to give back). Null where it comes out wrong or finds another buckling load.
+ */
+function largeMesh(m: TetModel, region: RegionCtx, lo: V3, hi: V3, hP: number, mat: { E: number; nu: number }, supports: SubSupport[], loads: SubLoad[], body: V3 | null, diag: number, lcr: number, most: number, also: TetModel[]) {
+  const pm = eigenMesh(m, region, lo, hi, hP, mat, supports, loads, body, diag);
+  if (!pm) return null;
+  also.push(pm.m);
+  const b = pm.f.map((v, i) => (pm.held[i] ? 0 : v));
+  const { u, stats } = pm.m.solve(b, pm.x0.some((v) => v !== 0) ? pm.x0 : null, { tol: 1e-8, maxIter: 1000 });
+  if (!(stats.residual <= UNRELIABLE_RESIDUAL)) return null;
+  const sol = pm.m.buckling(u, 1, most, { tol: EIG_TOL, maxIter: EIG_STEPS });
+  const th = sol.theta[0];
+  if (!(th < 0) || !sol.shapes[0] || Math.abs(-1 / th / lcr - 1) > 0.1) return null;
+  const X = pm.X;
+  return { m: pm.m, f: pm.f, held: pm.held, u, phi: sol.shapes[0], lcr: -1 / th, pos: (n: number): V3 => [X[3 * n], X[3 * n + 1], X[3 * n + 2]] };
+}
+
+/** The path's largest stress at the load factor lam, straight between its points (its last past them). */
+function peakAt(pts: { lam: number; peak: number }[], lam: number): number {
+  for (let k = 1; k < pts.length; k++) {
+    const [a, b] = [pts[k - 1], pts[k]];
+    if (b.lam >= lam) return b.lam > a.lam ? a.peak + ((lam - a.lam) / (b.lam - a.lam)) * (b.peak - a.peak) : b.peak;
+  }
+  return pts[pts.length - 1].peak;
+}
+
+/**
+ * Southwell's estimate of the buckling load factor from the path's points between 0.3 and 0.95 of it: the bow δ
+ * against δ/λ lies on a line of slope 1/λcr where the buckled shape's growth decides the bow. Null with fewer than
+ * three points there, or no line of a rising slope.
+ */
+function southwellOf(pts: { lam: number; along: number }[], lcr: number): number | null {
+  const q = pts.filter((p) => p.lam > 0.3 * lcr && p.lam < 0.95 * lcr && p.along !== 0).map((p) => [p.along, p.along / p.lam]);
+  if (q.length < 3) return null;
+  const [mx, my] = [q.reduce((a, p) => a + p[0], 0) / q.length, q.reduce((a, p) => a + p[1], 0) / q.length];
+  const sxx = q.reduce((a, p) => a + (p[0] - mx) ** 2, 0);
+  const slope = sxx > 0 ? q.reduce((a, p) => a + (p[0] - mx) * (p[1] - my), 0) / sxx : 0;
+  return slope > 0 ? 1 / slope : null;
+}
+
+/**
+ * The load factor at which the imperfect part's stress first reaches the allowable, judged as its study judges it:
+ * the study's safety factor `safety` (the perfect part's, under the loads as given) is the factor that brings its peak
+ * to the allowable, so the imperfect part gets there where the path's peak stress first comes to `safety` times the
+ * perfect part's (measured alike); straight between the path's points. Null where the path never gets there.
+ */
+export function firstYieldOf(lg: LargeBucklingResult, safety: number): number | null {
+  if (!(safety > 0) || !Number.isFinite(safety) || !(lg.linearPeak > 0)) return null;
+  const want = safety * lg.linearPeak;
+  const pts = lg.path;
+  for (let k = 1; k < pts.length; k++) {
+    const [a, b] = [pts[k - 1], pts[k]];
+    if (b.peak >= want) return b.peak > a.peak ? a.lam + ((want - a.peak) / (b.peak - a.peak)) * (b.lam - a.lam) : b.lam;
+  }
+  return null;
 }
 
 // ---------- several parts, glued where they touch ----------

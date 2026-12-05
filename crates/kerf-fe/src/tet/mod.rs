@@ -8,6 +8,7 @@ pub mod error;
 pub mod features;
 pub mod fx;
 pub mod joined;
+pub mod large;
 pub mod par;
 pub mod smooth;
 pub mod solve;
@@ -21,6 +22,8 @@ pub mod walls;
 mod contact_tests;
 #[cfg(test)]
 mod eigen_tests;
+#[cfg(test)]
+mod large_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
