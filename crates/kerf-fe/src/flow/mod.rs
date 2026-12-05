@@ -3,14 +3,14 @@
 //! Momentum carried with the flow goes upwind, with a TVD correction (van Leer's limiter) put in as a source: second
 //! order where the flow is smooth, with no wiggles where it is not. Turbulence is k-ω SST (Menter 2003, sst.rs) with
 //! the wall treatment that holds at any distance from a wall (walls.rs). The pressure correction is solved by
-//! conjugate gradients with smoothed aggregation multigrid.
+//! conjugate gradients with an additive correction multigrid (acm.rs).
 //!
 //! Each cell is air (FLUID), solid (SOLID: a wall), the still surroundings at zero pressure (AMBIENT: air is drawn in
 //! from rest and leaves freely), a symmetry plane (SLIP: no flow through it and no shear along it), or a set inflow
 //! (INLET: its faces onto the air hold the speeds set on them, and its cell the turbulence and temperature the air
 //! comes in with; a moving wall is the same, its faces along the wall set). The grid's outermost layer is never air.
-//! Every sweep goes in two colours (the faces or cells of one colour at a time, on the threads), so the answers are
-//! the same to the last bit on any number of threads.
+//! Every sweep goes a layer at a time in two turns (the even layers, then the odd, each layer in order on a thread of
+//! its own), so the answers are the same to the last bit on any number of threads.
 
 use crate::pool::Out;
 use crate::tet::par;
@@ -120,12 +120,62 @@ pub(crate) fn layers(m: usize, per: usize, f: &(dyn Fn(usize) + Sync)) {
     }
 }
 
+/// Gauss-Seidel sweeps of the equations of a grid of dimensions d (the faces of an axis, or the cells), solving those
+/// whose `mask` is `want`: x = fin((b + each neighbour's a·x) · ap), the neighbours of coefficients 2k and 2k + 1 at
+/// +st[k] and −st[k]. A sweep goes a z layer at a time in two turns, the even layers and then the odd, each layer in
+/// order on a thread of its own: a layer's neighbours either side are of the other turn, so it sees them as that turn
+/// left them whichever thread does it and when (the same answers on any number of threads), and each sweep reads the
+/// equations once (sweeping by colours of a checkerboard reads them twice, and memory is what a sweep waits on).
+fn sweep_layers(co: &Coefs, d: [usize; 3], st: [usize; 3], mask: &[u8], want: u8, x: &mut [f64], sweeps: usize, fin: &(dyn Fn(f64) -> f64 + Sync)) {
+    let xo = Out(x.as_mut_ptr());
+    let per = d[0] * d[1];
+    let (b, ap) = (&co.b, &co.ap);
+    // the neighbours along the row last: the one just before is the only one this sweep has only now moved, so the
+    // others' terms are summed while it is still being worked out
+    let row = (0..3).find(|&k| st[k] == 1).unwrap_or(2);
+    let [k0, k1, k2] = match row {
+        0 => [1, 2, 0],
+        1 => [0, 2, 1],
+        _ => [0, 1, 2],
+    };
+    let pair = |k: usize| (&co.a[2 * k], &co.a[2 * k + 1], st[k]);
+    let ((a0, b0, s0), (a1, b1, s1), (a2, b2, s2)) = (pair(k0), pair(k1), pair(k2));
+    for _ in 0..sweeps {
+        for turn in 0..2 {
+            layers((d[2] + 1 - turn) / 2, per, &|q| {
+                let kz = 2 * q + turn;
+                for f in kz * per..(kz + 1) * per {
+                    if mask[f] == want {
+                        // SAFETY: a layer's own entries are written only here; the layers either side, of the other
+                        // turn, are only read
+                        unsafe {
+                            let at = |g: usize| *xo.at().add(g);
+                            let s = b[f]
+                                + a0[f] as f64 * at(f + s0)
+                                + b0[f] as f64 * at(f - s0)
+                                + a1[f] as f64 * at(f + s1)
+                                + b1[f] as f64 * at(f - s1)
+                                + a2[f] as f64 * at(f + s2)
+                                + b2[f] as f64 * at(f - s2);
+                            *xo.at().add(f) = fin(s * ap[f]);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// The momentum equations of one axis (or k's or ω's): per face (cell) one over its diagonal (relaxed), its six
-/// neighbours' coefficients (+axis, −axis, then + and − along the next two axes), and its source.
+/// neighbours' coefficients (+axis, −axis, then + and − along the next two axes), and its source. The neighbours'
+/// are kept in single precision (a sweep waits on memory, not on sums), and what that rounds off, times the
+/// neighbours' values as they stand, goes in the source: the values the iterations settle to solve the equations in
+/// double precision (else a part in ten million off in every coefficient holds the air's imbalance at a few
+/// millionths of its flow, short of where a settled flow stops).
 #[derive(Default)]
 struct Coefs {
     ap: Vec<f64>,
-    a: [Vec<f64>; 6],
+    a: [Vec<f32>; 6],
     b: Vec<f64>,
 }
 
@@ -502,7 +552,7 @@ impl Flow {
         let edges = &self.edges;
         let apo = Out(co.ap.as_mut_ptr());
         let bo = Out(co.b.as_mut_ptr());
-        let ao: [Out; 6] = std::array::from_fn(|s| Out(co.a[s].as_mut_ptr()));
+        let ao: [Out<f32>; 6] = std::array::from_fn(|s| Out(co.a[s].as_mut_ptr()));
         let dout = Out(da.as_mut_ptr());
         // per axis across this one: the axis, its faces' dimensions, the step between its faces along it, and the step
         // from a cell's face on it to the cell's below on this axis
@@ -512,6 +562,8 @@ impl Flow {
             (b, db, st[b], st[a])
         });
         let simple = &self.simple[a];
+        // the steps to a face's neighbours, in the coefficients' order
+        let st6 = [fs[a], fs[(a + 1) % 3], fs[(a + 2) % 3]];
         layers(fd[2], fd[0] * fd[1], &|kz| {
             for j in 0..fd[1] {
                 for i in 0..fd[0] {
@@ -520,7 +572,7 @@ impl Flow {
                     let put = |ap: f64, c6: [f64; 6], b: f64, d: f64| unsafe {
                         *apo.at().add(f) = ap;
                         for s in 0..6 {
-                            *ao[s].at().add(f) = c6[s];
+                            *ao[s].at().add(f) = c6[s] as f32;
                         }
                         *bo.at().add(f) = b;
                         *dout.at().add(f) = d;
@@ -724,6 +776,11 @@ impl Flow {
                     }
                     let apr = ap * by_relax;
                     src += (apr - ap) * uf;
+                    // (what the coefficients' single precision rounds off: see Coefs)
+                    for s in 0..6 {
+                        let g = if s % 2 == 0 { f + st6[s / 2] } else { f - st6[s / 2] };
+                        src += (c6[s] - c6[s] as f32 as f64) * ua[g];
+                    }
                     put(1.0 / apr, c6, src, area / (apr - free).max(1e-30));
                 }
             }
@@ -736,39 +793,7 @@ impl Flow {
                 }
             }
         }
-        // the sweeps, a colour at a time
-        let uo = Out(self.u[a].as_mut_ptr());
-        let co_ = &co;
-        for _ in 0..self.sweeps {
-            for colour in 0..2 {
-                layers(fd[2], fd[0] * fd[1], &|kz| {
-                    let st = [fs[a], fs[(a + 1) % 3], fs[(a + 2) % 3]];
-                    for j in 0..fd[1] {
-                        let mut i = (j + kz + colour) % 2;
-                        while i < fd[0] {
-                            let f = i + fd[0] * (j + fd[1] * kz);
-                            if held[f] == FREE {
-                                let c = &co_.a;
-                                // SAFETY: faces of this colour are written only here; their neighbours, of the other
-                                // colour, only read
-                                unsafe {
-                                    let at = |g: usize| *uo.at().add(g);
-                                    let s = co_.b[f]
-                                        + c[0][f] * at(f + st[0])
-                                        + c[1][f] * at(f - st[0])
-                                        + c[2][f] * at(f + st[1])
-                                        + c[3][f] * at(f - st[1])
-                                        + c[4][f] * at(f + st[2])
-                                        + c[5][f] * at(f - st[2]);
-                                    *uo.at().add(f) = s * co_.ap[f];
-                                }
-                            }
-                            i += 2;
-                        }
-                    }
-                });
-            }
-        }
+        sweep_layers(&co, fd, st6, held, FREE, &mut self.u[a], self.sweeps, &|v| v);
         self.co = co;
         self.d[a] = da;
     }

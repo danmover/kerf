@@ -311,7 +311,7 @@ impl Flow {
         let ah = area / h;
         let apo = Out(co.ap.as_mut_ptr());
         let bo = Out(co.b.as_mut_ptr());
-        let ao: [Out; 6] = std::array::from_fn(|s| Out(co.a[s].as_mut_ptr()));
+        let ao: [Out<f32>; 6] = std::array::from_fn(|s| Out(co.a[s].as_mut_ptr()));
         layers(n[2], n[0] * n[1], &|kz| {
             for j in 0..n[1] {
                 for i in 0..n[0] {
@@ -320,7 +320,7 @@ impl Flow {
                     let put = |ap: f64, c6: [f64; 6], b: f64| unsafe {
                         *apo.at().add(c) = ap;
                         for s in 0..6 {
-                            *ao[s].at().add(c) = c6[s];
+                            *ao[s].at().add(c) = c6[s] as f32;
                         }
                         *bo.at().add(c) = b;
                     };
@@ -414,44 +414,18 @@ impl Flow {
                     }
                     let apr = ap * by_relax;
                     src += (apr - ap) * pc;
+                    // (what the coefficients' single precision rounds off: see Coefs)
+                    for s in 0..6 {
+                        let q = if s % 2 == 0 { c + cs[s / 2] } else { c - cs[s / 2] };
+                        src += (c6[s] - c6[s] as f32 as f64) * phi[q];
+                    }
                     put(1.0 / apr, c6, src);
                 }
             }
         });
-        // the sweeps, a colour at a time
-        let out = if is_k { Out(self.k.as_mut_ptr()) } else { Out(self.w.as_mut_ptr()) };
-        let kind = &self.kind;
-        let co_ = &co;
         let floor = if is_k { K_MIN } else { W_MIN };
-        for _ in 0..self.sweeps {
-            for colour in 0..2 {
-                layers(n[2], n[0] * n[1], &|kz| {
-                    for j in 0..n[1] {
-                        let mut i = (j + kz + colour) % 2;
-                        while i < n[0] {
-                            let c = i + n[0] * (j + n[1] * kz);
-                            if kind[c] == FLUID {
-                                let a = &co_.a;
-                                // SAFETY: cells of this colour are written only here; their neighbours, of the other
-                                // colour, only read
-                                unsafe {
-                                    let at = |q: usize| *out.at().add(q);
-                                    let s = co_.b[c]
-                                        + a[0][c] * at(c + cs[0])
-                                        + a[1][c] * at(c - cs[0])
-                                        + a[2][c] * at(c + cs[1])
-                                        + a[3][c] * at(c - cs[1])
-                                        + a[4][c] * at(c + cs[2])
-                                        + a[5][c] * at(c - cs[2]);
-                                    *out.at().add(c) = (s * co_.ap[c]).max(floor);
-                                }
-                            }
-                            i += 2;
-                        }
-                    }
-                });
-            }
-        }
+        let x = if is_k { &mut self.k } else { &mut self.w };
+        sweep_layers(&co, n, cs, &self.kind, FLUID, x, self.sweeps, &|v| v.max(floor));
         self.co = co;
     }
 }

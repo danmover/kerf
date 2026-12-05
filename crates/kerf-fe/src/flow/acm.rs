@@ -355,7 +355,11 @@ impl Acm {
             });
             c.x.iter_mut().for_each(|v| *v = 0.0);
         }
-        self.vcycle(l + 1);
+        // the finest level's coarse correction from one cycle of the next; each coarser level's from two (a W-cycle
+        // below the finest: coarse levels' sweeps cost a sixth of the finest's, and a fifth fewer cycles are needed)
+        for _ in 0..if l == 0 { 1 } else { 2 } {
+            self.vcycle(l + 1);
+        }
         let (fine, coarse) = self.levels.split_at_mut(l + 1);
         let (f, c) = (&mut fine[l], &coarse[0]);
         {
