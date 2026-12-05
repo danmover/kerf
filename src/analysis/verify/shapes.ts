@@ -68,6 +68,42 @@ export function stripPlate(inner: V2[], outer: V2[], z0: number, z1: number, out
   return b.done();
 }
 
+/**
+ * A solid turned about Z: its profile (r, z) round its section, either from the axis round to the axis (a bolt: its
+ * first and last points on it) or a loop off it (a sleeve), counter-clockwise with r across and z up; n facets round.
+ */
+export function turned(profile: V2[], n = 64): TriMesh {
+  const pos: number[] = [];
+  const idx: number[] = [];
+  const at = profile.map(([r, z]) => {
+    if (r === 0) {
+      pos.push(0, 0, z);
+      return [pos.length / 3 - 1];
+    }
+    const ring: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const t = (2 * Math.PI * i) / n;
+      pos.push(r * Math.cos(t), r * Math.sin(t), z);
+      ring.push(pos.length / 3 - 1);
+    }
+    return ring;
+  });
+  const m = profile.length;
+  const loop = profile[0][0] !== 0 || profile[m - 1][0] !== 0;
+  for (let k = 0; k < (loop ? m : m - 1); k++) {
+    const a = at[k],
+      b = at[(k + 1) % m];
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const [ai, aj] = a.length === 1 ? [a[0], a[0]] : [a[i], a[j]];
+      const [bi, bj] = b.length === 1 ? [b[0], b[0]] : [b[i], b[j]];
+      if (a.length > 1) idx.push(ai, aj, bj);
+      if (b.length > 1) idx.push(ai, bj, bi);
+    }
+  }
+  return { positions: new Float64Array(pos), indices: new Uint32Array(idx) };
+}
+
 /** Points along an ellipse's quarter, a and b its half-axes along X and Y, from the X axis (i = 0) to the Y axis. */
 export function quarterEllipse(a: number, b: number, n: number): V2[] {
   return Array.from({ length: n + 1 }, (_, i) => {

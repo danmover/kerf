@@ -42,6 +42,13 @@ fn cross(a: V, b: V) -> V {
 pub const REACH: f64 = 0.3;
 /// A node faces a face when one of its own faces turns at least this far against it (cos 120°).
 const FACING: f64 = -0.5;
+/// A contact node past the edge of the face it would press on by more than its gap and this share of its own part's
+/// lattice spacing touches nothing (contacts).
+const OVER: f64 = 0.05;
+/// A contact node at the rim of where its part touches another's face is tied over the part of its faces that face
+/// covers (rim_tilde) where at least this share of its mortar basis's integral is covered: past the rim the dual
+/// basis integrates to little or less than nothing (a node a tenth of an element past it to 63%, a third to nothing).
+const KEEP: f64 = 0.5;
 
 /// A node of one part on another's face: the node (over all the parts' nodes in turn), the face's part and number in
 /// it, its six nodes (corners a, b, c, then the middles of ab, bc, ca, over all the parts' nodes) and where on it the
@@ -542,7 +549,197 @@ struct Glued {
     area: f64,
     whole: bool,
     dd: [f64; 6],
+    /// per node of it, the integral of its dual basis over where the faces under it cover it (dd covered all over)
+    dc: [f64; 6],
     m: [Vec<(u32, f64)>; 6],
+}
+
+/// A face's mortar integrals (Glued) against the faces of other parts under it, seen along its normal: from the faces
+/// seeds (those its nodes touch, sorted), outward through their neighbours while they overlap it. None where it has no
+/// area or nothing covers it.
+fn face_mortar(parts: &[&Tet10], first: &[usize], b: usize, q: &[u32; 6], seeds: &[(u32, u32)], nbrs: &mut [Option<Vec<[u32; 3]>>]) -> Option<Glued> {
+    let tb = parts[b];
+    let g = q.map(|v| v + first[b] as u32);
+    // the face's plane: its first corner, its sides' directions, its normal
+    let (p0, p1, p2) = (tb.x[q[0] as usize], tb.x[q[1] as usize], tb.x[q[2] as usize]);
+    let nrm = cross(sub(p1, p0), sub(p2, p0));
+    let ln = dot(nrm, nrm).sqrt();
+    if ln <= 0.0 {
+        return None;
+    }
+    let n = [nrm[0] / ln, nrm[1] / ln, nrm[2] / ln];
+    let e1 = sub(p1, p0);
+    let l1 = dot(e1, e1).sqrt();
+    let t1 = [e1[0] / l1, e1[1] / l1, e1[2] / l1];
+    let t2 = cross(n, t1);
+    let flat = |p: V| -> P2 {
+        let r = sub(p, p0);
+        [dot(r, t1), dot(r, t2)]
+    };
+    let s = [flat(p0), flat(p1), flat(p2)];
+    let area = 0.5 * area2(s[0], s[1], s[2]);
+    // the dual basis's coefficients on this face: ψ = A·φ̃ with A = D·M⁻¹ (D the basis's integrals, M its
+    // products' integrals)
+    let mut mm = [[0.0; 6]; 6];
+    for (l, w) in RULE7 {
+        let f = mortar_shapes(l);
+        for j in 0..6 {
+            for k in 0..6 {
+                mm[j][k] += w * area * f[j] * f[k];
+            }
+        }
+    }
+    let inv = inverse6(mm)?;
+    let dd = [2.0 / 15.0, 2.0 / 15.0, 2.0 / 15.0, 0.2, 0.2, 0.2].map(|v| v * area);
+    let mut coef = [[0.0; 6]; 6];
+    for j in 0..6 {
+        for k in 0..6 {
+            coef[j][k] = dd[j] * inv[j][k];
+        }
+    }
+    // the faces under it: from those its corners touch, outward through their neighbours while they overlap it
+    let mut seen: Vec<(u32, u32)> = seeds.to_vec();
+    let mut todo = seen.clone();
+    let mut covered = 0.0;
+    let mut dc = [0.0; 6];
+    let mut by_part: Vec<(u32, f64)> = Vec::new();
+    let mut acc = [FxMap::<u32, f64>::default(), FxMap::default(), FxMap::default(), FxMap::default(), FxMap::default(), FxMap::default()];
+    while let Some((a, f)) = todo.pop() {
+        let ta = parts[a as usize];
+        let qa = ta.faces[f as usize];
+        let (m0, m1, m2) = (ta.x[qa[0] as usize], ta.x[qa[1] as usize], ta.x[qa[2] as usize]);
+        // facing it (a corner's face that does not, round the edge of the other's face, leads on to those
+        // that do)
+        let nm = cross(sub(m1, m0), sub(m2, m0));
+        if dot(nm, n) >= FACING * dot(nm, nm).sqrt() {
+            if seeds.binary_search(&(a, f)).is_ok() {
+                let nb = nbrs[a as usize].get_or_insert_with(|| face_neighbours(ta));
+                for &g2 in &nb[f as usize] {
+                    if g2 != u32::MAX && !seen.contains(&(a, g2)) {
+                        seen.push((a, g2));
+                        todo.push((a, g2));
+                    }
+                }
+            }
+            continue;
+        }
+        let flat_m = [flat(m0), flat(m1), flat(m2)];
+        let mut tri = flat_m;
+        if area2(tri[0], tri[1], tri[2]) < 0.0 {
+            tri.swap(1, 2);
+        }
+        let poly = clip(&s, tri);
+        let mut got = 0.0;
+        for k in 1..poly.len().saturating_sub(1) {
+            let (a0, a1, a2) = (poly[0], poly[k], poly[k + 1]);
+            let sa = 0.5 * area2(a0, a1, a2);
+            if sa <= 0.0 {
+                continue;
+            }
+            got += sa;
+            for (l, w) in RULE7 {
+                let x = [l[0] * a0[0] + l[1] * a1[0] + l[2] * a2[0], l[0] * a0[1] + l[1] * a1[1] + l[2] * a2[1]];
+                let fs = mortar_shapes(shares(x, s[0], s[1], s[2]));
+                let nm6 = face_shapes(shares(x, flat_m[0], flat_m[1], flat_m[2]));
+                let mut psi = [0.0; 6];
+                for j in 0..6 {
+                    for k in 0..6 {
+                        psi[j] += coef[j][k] * fs[k];
+                    }
+                }
+                for j in 0..6 {
+                    dc[j] += w * sa * psi[j];
+                    for i in 0..6 {
+                        *acc[j].entry(qa[i] + first[a as usize] as u32).or_insert(0.0) += w * sa * psi[j] * nm6[i];
+                    }
+                }
+            }
+        }
+        if got > 1e-12 * area {
+            covered += got;
+            match by_part.iter_mut().find(|e| e.0 == a) {
+                Some(e) => e.1 += got,
+                None => by_part.push((a, got)),
+            }
+        } else if !boxes_meet(&s, &flat_m, 1e-6 * l1) {
+            // (nothing of it under the face, and not next to it: where the two meshes' nodes lie on each
+            // other, a corner touches a face that meets the face only there, and the faces under it are
+            // round that corner from it)
+            continue;
+        }
+        // its neighbours by its corner edges
+        let nb = nbrs[a as usize].get_or_insert_with(|| face_neighbours(ta));
+        for &g2 in &nb[f as usize] {
+            if g2 != u32::MAX && !seen.contains(&(a, g2)) {
+                seen.push((a, g2));
+                todo.push((a, g2));
+            }
+        }
+    }
+    let &(main, _) = by_part.iter().max_by(|x, y| x.1.total_cmp(&y.1))?;
+    let m = acc.map(|a| {
+        let mut v: Vec<(u32, f64)> = a.into_iter().collect();
+        v.sort_by_key(|e| e.0);
+        v
+    });
+    Some(Glued { nodes: g, main, n, area, whole: (covered / area - 1.0).abs() < 1e-6, dd, dc, m })
+}
+
+/// A contact node's ũ at the rim of where its part touches part a, where its faces are covered by a's only in part
+/// (a plate's round a bolt's head on it): as the mortar ties take a node covered all over (Tilde), over the parts of
+/// its faces facing a's that a's faces cover (each from the faces its nodes touch outward), so where it presses ends
+/// where a's face ends, not at a node; None where less than KEEP of its basis's integral is covered (mostly past the
+/// rim: point-tied if a lies under it, else it presses on nothing).
+fn rim_tilde(parts: &[&Tet10], first: &[usize], touches: &[Touch], by: &FxMap<u32, usize>, v: u32, b: usize, own: &(Vec<u32>, Vec<u32>), nbrs: &mut [Option<Vec<[u32; 3]>>]) -> Option<Tilde> {
+    let t = &touches[*by.get(&v)?];
+    let a = t.part;
+    let tb = parts[b];
+    let ta = parts[a as usize];
+    let ob = first[b] as u32;
+    let lv = v as usize - first[b];
+    let qa = ta.faces[t.index as usize];
+    let nm = cross(sub(ta.x[qa[1] as usize], ta.x[qa[0] as usize]), sub(ta.x[qa[2] as usize], ta.x[qa[0] as usize]));
+    let lm = dot(nm, nm).sqrt();
+    let (cnt, list) = own;
+    let (mut dj, mut full) = (0.0, 0.0);
+    let mut nn = [0.0; 3];
+    let mut all: Vec<(u32, f64)> = Vec::new();
+    for &f in &list[cnt[lv] as usize..cnt[lv + 1] as usize] {
+        let q = &tb.faces[f as usize];
+        let (p0, p1, p2) = (tb.x[q[0] as usize], tb.x[q[1] as usize], tb.x[q[2] as usize]);
+        let c = cross(sub(p1, p0), sub(p2, p0));
+        let lc = dot(c, c).sqrt();
+        if lc <= 0.0 || dot(c, nm) >= FACING * lc * lm {
+            continue;
+        }
+        let Some(j) = q.iter().position(|&x| x as usize == lv) else { continue };
+        full += 0.5 * lc * if j < 3 { 2.0 / 15.0 } else { 0.2 };
+        let mut seeds: Vec<(u32, u32)> = q.iter().filter_map(|&x| by.get(&(x + ob))).map(|&k| &touches[k]).filter(|u| u.part == a).map(|u| (u.part, u.index)).collect();
+        seeds.sort_unstable();
+        seeds.dedup();
+        let Some(gf) = face_mortar(parts, first, b, q, &seeds, nbrs) else { continue };
+        if gf.main != a {
+            continue;
+        }
+        dj += gf.dc[j];
+        for d in 0..3 {
+            nn[d] += gf.area * gf.n[d];
+        }
+        all.extend_from_slice(&gf.m[j]);
+    }
+    if !(dj > 0.0 && dj >= KEEP * full) {
+        return None;
+    }
+    all.sort_by_key(|e| e.0);
+    let mut merged: Vec<(u32, f64)> = Vec::with_capacity(all.len());
+    for (i, w) in all {
+        match merged.last_mut() {
+            Some(l) if l.0 == i => l.1 += w,
+            _ => merged.push((i, w)),
+        }
+    }
+    let l = dot(nn, nn).sqrt();
+    Some(Tilde { row: merged.into_iter().filter(|e| e.1 != 0.0).map(|(i, w)| (i, w / dj)).collect(), d: dj, n: nn.map(|x| x / l), main: a })
 }
 
 /// The mortar ties of glued faces (Wohlmuth's dual mortar, its basis on six-node triangles as Popp and others take it):
@@ -573,130 +770,12 @@ fn mortar(parts: &[&Tet10], first: &[usize], h: &[f64], touches: &[Touch]) -> Mo
         for q in &tb.faces {
             let g = q.map(|v| v + ob);
             let Some(tc) = [0, 1, 2].iter().map(|&i| by.get(&g[i]).map(|&k| &touches[k])).collect::<Option<Vec<_>>>() else { continue };
-            // the face's plane: its first corner, its sides' directions, its normal
-            let (p0, p1, p2) = (tb.x[q[0] as usize], tb.x[q[1] as usize], tb.x[q[2] as usize]);
-            let nrm = cross(sub(p1, p0), sub(p2, p0));
-            let ln = dot(nrm, nrm).sqrt();
-            if ln <= 0.0 {
-                continue;
+            let mut seeds: Vec<(u32, u32)> = tc.iter().map(|t| (t.part, t.index)).collect();
+            seeds.sort_unstable();
+            seeds.dedup();
+            if let Some(gf) = face_mortar(parts, first, b, q, &seeds, &mut nbrs) {
+                glued.push(gf);
             }
-            let n = [nrm[0] / ln, nrm[1] / ln, nrm[2] / ln];
-            let e1 = sub(p1, p0);
-            let l1 = dot(e1, e1).sqrt();
-            let t1 = [e1[0] / l1, e1[1] / l1, e1[2] / l1];
-            let t2 = cross(n, t1);
-            let flat = |p: V| -> P2 {
-                let r = sub(p, p0);
-                [dot(r, t1), dot(r, t2)]
-            };
-            let s = [flat(p0), flat(p1), flat(p2)];
-            let area = 0.5 * area2(s[0], s[1], s[2]);
-            // the dual basis's coefficients on this face: ψ = A·φ̃ with A = D·M⁻¹ (D the basis's integrals, M its
-            // products' integrals)
-            let mut mm = [[0.0; 6]; 6];
-            for (l, w) in RULE7 {
-                let f = mortar_shapes(l);
-                for j in 0..6 {
-                    for k in 0..6 {
-                        mm[j][k] += w * area * f[j] * f[k];
-                    }
-                }
-            }
-            let Some(inv) = inverse6(mm) else { continue };
-            let dd = [2.0 / 15.0, 2.0 / 15.0, 2.0 / 15.0, 0.2, 0.2, 0.2].map(|v| v * area);
-            let mut coef = [[0.0; 6]; 6];
-            for j in 0..6 {
-                for k in 0..6 {
-                    coef[j][k] = dd[j] * inv[j][k];
-                }
-            }
-            // the faces under it: from those its corners touch, outward through their neighbours while they overlap it
-            let mut seen: Vec<(u32, u32)> = tc.iter().map(|t| (t.part, t.index)).collect();
-            seen.sort_unstable();
-            seen.dedup();
-            let mut todo = seen.clone();
-            let seeds = seen.clone();
-            let mut covered = 0.0;
-            let mut by_part: Vec<(u32, f64)> = Vec::new();
-            let mut acc = [FxMap::<u32, f64>::default(), FxMap::default(), FxMap::default(), FxMap::default(), FxMap::default(), FxMap::default()];
-            while let Some((a, f)) = todo.pop() {
-                let ta = parts[a as usize];
-                let qa = ta.faces[f as usize];
-                let (m0, m1, m2) = (ta.x[qa[0] as usize], ta.x[qa[1] as usize], ta.x[qa[2] as usize]);
-                // facing it (a corner's face that does not, round the edge of the other's face, leads on to those
-                // that do)
-                let nm = cross(sub(m1, m0), sub(m2, m0));
-                if dot(nm, n) >= FACING * dot(nm, nm).sqrt() {
-                    if seeds.binary_search(&(a, f)).is_ok() {
-                        let nb = nbrs[a as usize].get_or_insert_with(|| face_neighbours(ta));
-                        for &g2 in &nb[f as usize] {
-                            if g2 != u32::MAX && !seen.contains(&(a, g2)) {
-                                seen.push((a, g2));
-                                todo.push((a, g2));
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let flat_m = [flat(m0), flat(m1), flat(m2)];
-                let mut tri = flat_m;
-                if area2(tri[0], tri[1], tri[2]) < 0.0 {
-                    tri.swap(1, 2);
-                }
-                let poly = clip(&s, tri);
-                let mut got = 0.0;
-                for k in 1..poly.len().saturating_sub(1) {
-                    let (a0, a1, a2) = (poly[0], poly[k], poly[k + 1]);
-                    let sa = 0.5 * area2(a0, a1, a2);
-                    if sa <= 0.0 {
-                        continue;
-                    }
-                    got += sa;
-                    for (l, w) in RULE7 {
-                        let x = [l[0] * a0[0] + l[1] * a1[0] + l[2] * a2[0], l[0] * a0[1] + l[1] * a1[1] + l[2] * a2[1]];
-                        let fs = mortar_shapes(shares(x, s[0], s[1], s[2]));
-                        let nm6 = face_shapes(shares(x, flat_m[0], flat_m[1], flat_m[2]));
-                        let mut psi = [0.0; 6];
-                        for j in 0..6 {
-                            for k in 0..6 {
-                                psi[j] += coef[j][k] * fs[k];
-                            }
-                        }
-                        for j in 0..6 {
-                            for i in 0..6 {
-                                *acc[j].entry(qa[i] + first[a as usize] as u32).or_insert(0.0) += w * sa * psi[j] * nm6[i];
-                            }
-                        }
-                    }
-                }
-                if got > 1e-12 * area {
-                    covered += got;
-                    match by_part.iter_mut().find(|e| e.0 == a) {
-                        Some(e) => e.1 += got,
-                        None => by_part.push((a, got)),
-                    }
-                } else if !boxes_meet(&s, &flat_m, 1e-6 * l1) {
-                    // (nothing of it under the face, and not next to it: where the two meshes' nodes lie on each
-                    // other, a corner touches a face that meets the face only there, and the faces under it are
-                    // round that corner from it)
-                    continue;
-                }
-                // its neighbours by its corner edges
-                let nb = nbrs[a as usize].get_or_insert_with(|| face_neighbours(ta));
-                for &g2 in &nb[f as usize] {
-                    if g2 != u32::MAX && !seen.contains(&(a, g2)) {
-                        seen.push((a, g2));
-                        todo.push((a, g2));
-                    }
-                }
-            }
-            let Some(&(main, _)) = by_part.iter().max_by(|x, y| x.1.total_cmp(&y.1)) else { continue };
-            let m = acc.map(|a| {
-                let mut v: Vec<(u32, f64)> = a.into_iter().collect();
-                v.sort_by_key(|e| e.0);
-                v
-            });
-            glued.push(Glued { nodes: g, main, n, area, whole: (covered / area - 1.0).abs() < 1e-6, dd, m });
         }
     }
     // the stretches: glued faces joined across their corner edges where they lie on the same part and turn less than 30°
@@ -920,6 +999,52 @@ fn face_neighbours(t: &Tet10) -> Vec<[u32; 3]> {
 /// some), of those no support holds the ones where the kept conditions' columns are best (the largest determinant),
 /// each from the other's, the node's own others, and (a middle node under the mortar basis, its movement
 /// (1 − 2α)·ũ + α·(its ends')) its ends'. Per tied unknown (numbered by dof(node, d)), its row and constant.
+/// The eigenvalues of a symmetric 6 × 6 matrix and its eigenvectors (as columns), by Jacobi's rotations.
+fn eigen6(mut a: [[f64; 6]; 6]) -> ([f64; 6], [[f64; 6]; 6]) {
+    let mut v = [[0.0; 6]; 6];
+    for (i, r) in v.iter_mut().enumerate() {
+        r[i] = 1.0;
+    }
+    for _ in 0..60 {
+        let off: f64 = (0..6).flat_map(|p| (p + 1..6).map(move |q| (p, q))).map(|(p, q)| a[p][q] * a[p][q]).sum();
+        let diag: f64 = (0..6).map(|i| a[i][i] * a[i][i]).sum();
+        if !(off > 1e-30 * diag) {
+            break;
+        }
+        for p in 0..6 {
+            for q in p + 1..6 {
+                if a[p][q] == 0.0 {
+                    continue;
+                }
+                let th = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                let t = if th >= 0.0 { 1.0 } else { -1.0 } / (th.abs() + (th * th + 1.0).sqrt());
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                for k in 0..6 {
+                    let (x, y) = (a[k][p], a[k][q]);
+                    a[k][p] = c * x - s * y;
+                    a[k][q] = s * x + c * y;
+                }
+                for k in 0..6 {
+                    let (x, y) = (a[p][k], a[q][k]);
+                    a[p][k] = c * x - s * y;
+                    a[q][k] = s * x + c * y;
+                }
+                for r in v.iter_mut() {
+                    let (x, y) = (r[p], r[q]);
+                    r[p] = c * x - s * y;
+                    r[q] = s * x + c * y;
+                }
+            }
+        }
+    }
+    ([0, 1, 2, 3, 4, 5].map(|i| a[i][i]), v)
+}
+
+fn add3(a: V, b: V) -> V {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
 fn tie_rows(node: u32, w: &[(u32, f64)], mid: Option<(u32, u32)>, cs: &[V], c0: &[f64], free: [bool; 3], dof: &dyn Fn(u32, usize) -> u32) -> Vec<(u32, Vec<(u32, f64)>, f64)> {
     let s = if mid.is_some() { 1.0 - 2.0 * ALPHA } else { 1.0 };
     let subsets = |m: usize, n: usize| -> Vec<Vec<usize>> {
@@ -1786,6 +1911,9 @@ const LOCK: f64 = 10.0;
 pub(crate) const STICK_TOL: f64 = 0.01;
 /// the cosine past which a sliding node's friction turns only half way in a round (a tenth of a right angle)
 const TURN: f64 = 0.987_688_340_595_137_7;
+/// a sliding node's friction turning back by more than this (radians, about 3°) after turning the other way the round
+/// before, twice running, swings (contact_update)
+const SWING: f64 = 0.05;
 
 /// A node of a part where it touches another it may press on, slide on and lift off (contact), rather than glued to
 /// it. Pressed, its gap stays closed (exactly: the node's movement along its normal tied to the other's, no springs);
@@ -1847,10 +1975,22 @@ pub struct Joined {
     cfric: Vec<f64>,
     cflips: Vec<u8>,
     cindex: Vec<u32>,
+    /// per node: on a part in contact with another but past the edge of the face it would press on (contacts): it
+    /// touches nothing, neither pressing nor glued
+    cbeyond: Vec<bool>,
     /// per contact node sliding: whether it is held to its friction's way (sliding only along it)
     clock: Vec<bool>,
-    /// per contact node: stuck for good (holding a part nothing else holds: contact_hold_loose)
+    /// per contact node: stuck for good (contact_fix: a pair held stuck all over)
     cfixed: Vec<bool>,
+    /// per contact node: the ways it is held along for good, whatever its state, relative to the face it meets (the
+    /// rigid movements of a part nothing else holds: contact_hold_loose)
+    cpin: Vec<Vec<V>>,
+    /// per contact node sliding: how far its friction's way turned in the last round (about its normal, radians), how
+    /// many rounds running it turned back, and whether it has swung to and fro (held to its way while it slides from
+    /// then on: contact_update)
+    cturn: Vec<f64>,
+    cback: Vec<u8>,
+    cswing: Vec<bool>,
 }
 
 impl Joined {
@@ -1888,8 +2028,13 @@ impl Joined {
             cfric: Vec::new(),
             cflips: Vec::new(),
             cindex: Vec::new(),
+            cbeyond: Vec::new(),
             clock: Vec::new(),
             cfixed: Vec::new(),
+            cpin: Vec::new(),
+            cturn: Vec::new(),
+            cback: Vec::new(),
+            cswing: Vec::new(),
         }
     }
 
@@ -1965,6 +2110,9 @@ impl Joined {
         let mut own: Vec<Option<(Vec<u32>, Vec<u32>)>> = vec![None; parts.len()];
         let mut bows: Vec<Option<Vec<f64>>> = vec![None; parts.len()];
         let mut contact = Vec::new();
+        let mut beyond = vec![false; first[parts.len()]];
+        let by: FxMap<u32, usize> = self.touches.iter().enumerate().map(|(i, t)| (t.node, i)).collect();
+        let mut nbrs: Vec<Option<Vec<[u32; 3]>>> = vec![None; parts.len()];
         for (ti, t) in self.touches.iter().enumerate() {
             let b = part_of(t.node);
             let Some(&(_, _, mu, lift)) = pair(t.part, b as u32) else { continue };
@@ -1974,8 +2122,11 @@ impl Joined {
                 let (a, c) = tb.ends[v - tb.corners];
                 (a + first[b] as u32, c + first[b] as u32)
             });
-            let (w, d, n, mortar) = match mo.tilde.get(&t.node) {
-                Some(tl) if tl.main == t.part && tl.d > 0.0 => (tl.row.clone(), tl.d, tl.n, true),
+            let whole = mo.tilde.get(&t.node).filter(|tl| tl.main == t.part && tl.d > 0.0);
+            let rim = if whole.is_none() { rim_tilde(parts, first, &self.touches, &by, t.node, b, own[b].get_or_insert_with(|| own_faces(tb)), &mut nbrs) } else { None };
+            let (w, d, n, mortar) = match (whole, rim) {
+                (Some(tl), _) => (tl.row.clone(), tl.d, tl.n, true),
+                (None, Some(tl)) => (tl.row, tl.d, tl.n, true),
                 _ => {
                     // at its point on the face it lies on; its normal and share of the area by its own faces facing it
                     let ta = parts[t.part as usize];
@@ -2022,6 +2173,20 @@ impl Joined {
                 _ => xv,
             };
             let g = dot(n, sub(xm, xs));
+            // A node past the edge of the face it would press on, as a plate's round a bolt's head on it (its nodes
+            // within reach of the head's rim found that rim nearest): where it meets that face is off it along the
+            // face by more than its gap and a twentieth of its lattice spacing (a node over a crease of a round face
+            // is off by less than its gap). It presses on nothing; held to the rim, the ring of the plate round the
+            // head would bear as if the head were up to a third of an element wider (the VDI 2230 check's M10 joint
+            // read 7% stiffer on its coarsest mesh). Nodes the mortar basis ties are covered (rim_tilde).
+            if !mortar {
+                let dv = sub(xm, xs);
+                let along = [0, 1, 2].map(|k| dv[k] - g * n[k]);
+                if dot(along, along).sqrt() > OVER * self.h[b] + g.abs() {
+                    beyond[t.node as usize] = true;
+                    continue;
+                }
+            }
             // Drawn touching: a gap within `adjust`, and any overlap (no press fit: the parts drawn into each other
             // touch, as the voxels take them); and where a round face bulging out sits in one hollow (a pin in its hole,
             // a ball in its seat), a gap within how far the two stand off the round faces they are laid on (face_bows:
@@ -2043,10 +2208,15 @@ impl Joined {
         self.cflips = vec![0; contact.len()];
         self.clock = vec![false; contact.len()];
         self.cfixed = vec![false; contact.len()];
+        self.cpin = vec![Vec::new(); contact.len()];
+        self.cturn = vec![0.0; contact.len()];
+        self.cback = vec![0; contact.len()];
+        self.cswing = vec![false; contact.len()];
         self.cindex = vec![u32::MAX; self.nodes()];
         for (i, c) in contact.iter().enumerate() {
             self.cindex[c.node as usize] = i as u32;
         }
+        self.cbeyond = beyond;
         self.cpairs = pairs.iter().map(|p| (p.0, p.1)).collect();
         self.contact = contact;
         self.mg = None;
@@ -2059,6 +2229,14 @@ impl Joined {
         &self.cstate
     }
 
+    /// Scales the sliding contact nodes' friction forces by k: with the loads scaled by k, the answer scales by k
+    /// while every contact node stays as it is (its friction with the force pressing it), and nothing else changes.
+    pub fn contact_scale(&mut self, k: f64) {
+        for f in self.cfric.iter_mut() {
+            *f *= k;
+        }
+    }
+
     /// Sets the contact nodes' states (STICK, SLIP, OPEN), and friction forces (3 a node, in the mortar basis; on the
     /// sliding ones only); hold() after.
     pub fn set_contact(&mut self, states: &[u8], friction: &[f64]) {
@@ -2068,6 +2246,10 @@ impl Joined {
         self.cfric.copy_from_slice(friction);
         self.clock.fill(false);
         self.cfixed.fill(false);
+        self.cpin.iter_mut().for_each(|p| p.clear());
+        self.cturn.fill(0.0);
+        self.cback.fill(0);
+        self.cswing.fill(false);
         self.mg = None;
         self.run = None;
     }
@@ -2083,7 +2265,8 @@ impl Joined {
             self.mortar = Some(mortar(parts, &self.first, &self.h, &self.touches));
         }
         let mo = self.mortar.as_ref().unwrap();
-        let pressed = |v: u32| self.cindex.get(v as usize).is_some_and(|&c| c != u32::MAX);
+        // (a contact node, or one that touches nothing past the edge of the face it would press on: neither glued)
+        let pressed = |v: u32| self.cindex.get(v as usize).is_some_and(|&c| c != u32::MAX) || self.cbeyond.get(v as usize).is_some_and(|&b| b);
         let presses = |a: u32, b: usize| self.cpairs.iter().any(|p| (p.0 == a && p.1 as usize == b) || (p.1 == a && p.0 as usize == b));
         // each glued node's row: the mortar ties' where its glued faces are covered (not on a part it is in contact
         // with), else the face it touches at its point
@@ -2121,22 +2304,14 @@ impl Joined {
         for (ci, c) in self.contact.iter().enumerate() {
             let v = c.node as usize;
             let st = self.cstate[ci];
-            if st == OPEN {
+            if st == OPEN && self.cpin[ci].is_empty() {
                 continue;
             }
             let free = [0, 1, 2].map(|d| !supports[3 * v + d]);
-            let fr = [self.cfric[3 * ci], self.cfric[3 * ci + 1], self.cfric[3 * ci + 2]];
-            let (cs, c0): (Vec<V>, Vec<f64>) = if st == STICK {
-                (vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], c.n.map(|x| c.g0 * x).to_vec())
-            } else {
-                let e = cross(c.n, fr);
-                let le = dot(e, e).sqrt();
-                if self.clock[ci] && le > 0.0 {
-                    (vec![c.n, e.map(|x| x / le)], vec![c.g0, 0.0])
-                } else {
-                    (vec![c.n], vec![c.g0])
-                }
-            };
+            // and the ways it is pinned along, past those (no closing of the gap along them: a node apart stays as far
+            // apart as it is)
+            let (cs, c0) = self.conditions(ci);
+            let c0: Vec<f64> = c0.iter().map(|&g| g * c.g0).collect();
             // under the mortar basis a middle node's own movement is (1 − 2α)·ũ + α·(its ends')
             let mid = if c.mortar { c.ends } else { None };
             let fine = |g: u32, d: usize| 3 * g + d as u32;
@@ -2489,11 +2664,25 @@ impl Joined {
                         to
                     };
                     fr = dir.map(|v| hold * v);
+                    // turned back (by SWING) after turning the other way the round before, twice running, it swings: the
+                    // part it is in turns to and fro with its friction (a bolt twisting in its hole with the friction
+                    // under its head, its slide across its way set by the friction it slides with), round after round
+                    if old == SLIP && hw > 0.0 {
+                        let wd = was.map(|v| v / hw);
+                        let ang = dot(c.n, cross(wd, dir)).atan2(dot(wd, dir));
+                        let back = ang * self.cturn[ci] < 0.0 && ang.abs() > SWING && self.cturn[ci].abs() > SWING;
+                        self.cback[ci] = if back { self.cback[ci].saturating_add(1) } else { 0 };
+                        if self.cback[ci] >= 2 {
+                            self.cswing[ci] = true;
+                        }
+                        self.cturn[ci] = ang;
+                    }
                     // held to its way from now while it slides but a little (its slip within LOCK of what its stiffness
-                    // takes to its friction's hold), and in its first round sliding (from stuck): there the slip
-                    // across the way would be set by the friction itself (as a Newton step takes a node that has not
-                    // slid yet: its friction turning with a slide of nothing is held across as if by a stiff spring)
-                    lock = (old == SLIP && k * dot(sl, sl).sqrt() < LOCK * hold) || old == STICK;
+                    // takes to its friction's hold), in its first round sliding (from stuck), and once it swings: there
+                    // the slip across the way would be set by the friction itself (as a Newton step takes a node that
+                    // has not slid yet, or slid but a little: its friction turning with a slide across of nothing is
+                    // held across as if by a stiff spring), and its way turns with the force across it
+                    lock = (old == SLIP && k * dot(sl, sl).sqrt() < LOCK * hold) || old == STICK || self.cswing[ci];
                 }
             }
             if st != old || (st == SLIP && lock != self.clock[ci]) {
@@ -2511,6 +2700,9 @@ impl Joined {
             if st != SLIP {
                 fr = [0.0; 3];
                 lock = false;
+                self.cturn[ci] = 0.0;
+                self.cback[ci] = 0;
+                self.cswing[ci] = false;
             }
             if st != old || lock != self.clock[ci] {
                 changed += 1;
@@ -2528,8 +2720,8 @@ impl Joined {
         (changed, if most > 0.0 { moved / most } else { 0.0 })
     }
 
-    /// Holds the contact nodes given (by their places among the contact nodes) stuck for good (as contact_hold_loose
-    /// does its three); hold() after.
+    /// Holds the contact nodes given (by their places among the contact nodes) stuck for good (a pair held stuck all
+    /// over); hold() after.
     pub fn contact_fix(&mut self, list: &[u32]) {
         for &ci in list {
             let ci = ci as usize;
@@ -2547,19 +2739,64 @@ impl Joined {
         &self.cfric
     }
 
-    /// The contact nodes stuck for good (contact_hold_loose).
+    /// The contact nodes stuck for good (contact_fix).
     pub fn contact_fixed(&self) -> &[bool] {
         &self.cfixed
     }
 
+    /// The ways a contact node is pinned along (contact_hold_loose).
+    pub fn contact_pins(&self, ci: usize) -> &[V] {
+        &self.cpin[ci]
+    }
+
+    /// A contact node's conditions as hold() makes them: the ways (unit, each square to those before) its movement
+    /// is tied to the face it meets, and per way the share of its drawn gap closed along it (1 along its normal while
+    /// it presses, else 0). Stuck: all three; sliding: its normal, and the way across its friction's while held to
+    /// that way; apart: none; then its pins past those.
+    fn conditions(&self, ci: usize) -> (Vec<V>, Vec<f64>) {
+        let c = &self.contact[ci];
+        let st = if self.cfixed[ci] { STICK } else { self.cstate[ci] };
+        let (mut cs, mut c0): (Vec<V>, Vec<f64>) = match st {
+            STICK => {
+                // (along the normal only, in the axes' terms: the gap closed is g0·n)
+                return (vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], c.n.to_vec());
+            }
+            SLIP => {
+                let fr = [self.cfric[3 * ci], self.cfric[3 * ci + 1], self.cfric[3 * ci + 2]];
+                let e = cross(c.n, fr);
+                let le = dot(e, e).sqrt();
+                if self.clock[ci] && le > 0.0 {
+                    (vec![c.n, e.map(|x| x / le)], vec![1.0, 0.0])
+                } else {
+                    (vec![c.n], vec![1.0])
+                }
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+        for p in &self.cpin[ci] {
+            let mut q = *p;
+            for w in &cs {
+                let k = dot(q, *w);
+                q = sub(q, w.map(|x| k * x));
+            }
+            let lq = dot(q, q).sqrt();
+            if lq > 0.3 && cs.len() < 3 {
+                cs.push(q.map(|x| x / lq));
+                c0.push(0.0);
+            }
+        }
+        (cs, c0)
+    }
+
     /// Parts that nothing holds but contacts that do not hold them all six ways they could move (all apart, or
     /// sliding with nothing to stop them; with the parts glued to them, and taking parts held so as holding in turn):
-    /// each such group is held where three of its contact nodes far apart are stuck (for good: contact_update leaves
-    /// them), as the voxels hold such a pair, so the solve has an answer. A group holds where its contacts' conditions
-    /// with held parts (stuck: three ways, sliding: along the normal, apart: none) take all six of its rigid
-    /// movements (a determinant past a billionth of the largest). `supports` as hold() takes them. Returns, per group
-    /// so held, its three contact nodes (by their places among the contact nodes).
-    pub fn contact_hold_loose(&mut self, parts: &[&Tet10], supports: &[bool]) -> Vec<[u32; 3]> {
+    /// each such group is pinned (for good) where its contact nodes move most in the ways nothing holds, one way to a
+    /// pin, till all six are held, so the solve has an answer (as the voxels hold such a pair). A group holds where
+    /// its contacts' conditions with held parts (conditions(): stuck, three ways; sliding, along the normal and while
+    /// held to its friction's way across that too; apart, none; and pins) take all six of its rigid movements (no
+    /// eigenvalue of their product below a billionth of the largest). `supports` as hold() takes them. Returns, per
+    /// group so held, the contact nodes pinned (by their places among the contact nodes).
+    pub fn contact_hold_loose(&mut self, parts: &[&Tet10], supports: &[bool]) -> Vec<Vec<u32>> {
         let np = parts.len();
         let first = &self.first;
         let part_of = |v: u32| first.partition_point(|&f| f <= v as usize) - 1;
@@ -2626,79 +2863,84 @@ impl Joined {
                     }
                 }
                 let size = mine.iter().map(|&ci| dot(sub(at(ci), mid), sub(at(ci), mid))).fold(0.0, f64::max).sqrt().max(1e-9);
+                // a condition's row on the six: its way, and its turn about the middle (the middle and size scaled out)
+                let row = |ci: usize, w: V| {
+                    let r0 = sub(at(ci), mid).map(|x| x / size);
+                    let t = cross(r0, w);
+                    [w[0], w[1], w[2], t[0], t[1], t[2]]
+                };
                 let mut m = [[0.0; 6]; 6];
+                let add = |m: &mut [[f64; 6]; 6], v: [f64; 6]| {
+                    for a in 0..6 {
+                        for b in 0..6 {
+                            m[a][b] += v[a] * v[b];
+                        }
+                    }
+                };
                 for &ci in &mine {
                     let other = if sides[ci].0 == g { sides[ci].1 } else { sides[ci].0 };
                     if !held[other] {
                         continue;
                     }
-                    let st = if self.cfixed[ci] { STICK } else { self.cstate[ci] };
-                    let rows: Vec<V> = match st {
-                        STICK => vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                        SLIP => vec![self.contact[ci].n],
-                        _ => vec![],
-                    };
-                    let r0 = sub(at(ci), mid).map(|x| x / size);
-                    for r in rows {
-                        let t = cross(r0, r);
-                        let v = [r[0], r[1], r[2], t[0], t[1], t[2]];
-                        for a in 0..6 {
-                            for b in 0..6 {
-                                m[a][b] += v[a] * v[b];
-                            }
-                        }
+                    for w in self.conditions(ci).0 {
+                        add(&mut m, row(ci, w));
                     }
                 }
-                // its rank: elimination taking the largest pivot each time
-                let top = (0..6).map(|a| m[a][a]).fold(0.0, f64::max);
-                let mut rank = 0;
-                let mut a = m;
-                let mut left: Vec<usize> = (0..6).collect();
-                while let Some((pi, &p)) = left.iter().enumerate().max_by(|x, y| a[*x.1][*x.1].total_cmp(&a[*y.1][*y.1])) {
-                    if !(a[p][p] > 1e-9 * top) {
-                        break;
-                    }
-                    rank += 1;
-                    left.remove(pi);
-                    for &i in &left {
-                        let f = a[i][p] / a[p][p];
-                        for &k in &left {
-                            a[i][k] -= f * a[p][k];
-                        }
-                    }
-                }
-                if rank == 6 {
+                let free_ways = |m: &[[f64; 6]; 6]| {
+                    let (val, vec) = eigen6(*m);
+                    let top = val.iter().fold(0.0f64, |a, &b| a.max(b));
+                    (0..6).filter(|&i| !(val[i] > 1e-9 * top)).map(|i| [0, 1, 2, 3, 4, 5].map(|a| vec[a][i])).collect::<Vec<[f64; 6]>>()
+                };
+                let mut free = free_ways(&m);
+                if free.is_empty() {
                     held[g] = true;
                     progress = true;
                     continue;
                 }
-                // held where three of its contact nodes far apart are stuck: those with held groups if any
+                // pinned where its movements nothing holds are biggest past what holds its nodes already: those with
+                // held groups if any, one way at a time (each to the node and way a rigid movement left free moves
+                // most), till all six are held. Pins hold only what is free, so they carry only what would move the
+                // part as a whole (a part nothing pushes along carries nothing on them), where three nodes stuck all
+                // ways would carry what the faces round them do too.
                 let with_held: Vec<usize> = mine.iter().copied().filter(|&ci| held[if sides[ci].0 == g { sides[ci].1 } else { sides[ci].0 }]).collect();
                 let pool = if with_held.is_empty() { &mine } else { &with_held };
                 if with_held.is_empty() && !(0..np).any(|h| held[h]) {
                     continue;
                 }
-                let far = |from: V, skip: &[usize]| pool.iter().copied().filter(|ci| !skip.contains(ci)).max_by(|&x, &y| dot(sub(at(x), from), sub(at(x), from)).total_cmp(&dot(sub(at(y), from), sub(at(y), from))));
-                let Some(n1) = far(mid, &[]) else { continue };
-                let n2 = far(at(n1), &[n1]).unwrap_or(n1);
-                let (p1, p2) = (at(n1), at(n2));
-                let l = sub(p2, p1);
-                let n3 = pool
-                    .iter()
-                    .copied()
-                    .filter(|&ci| ci != n1 && ci != n2)
-                    .max_by(|&x, &y| {
-                        let (cx, cy) = (cross(l, sub(at(x), p1)), cross(l, sub(at(y), p1)));
-                        dot(cx, cx).total_cmp(&dot(cy, cy))
-                    })
-                    .unwrap_or(n2);
-                for ci in [n1, n2, n3] {
-                    self.cstate[ci] = STICK;
-                    self.cfixed[ci] = true;
-                    self.cfric[3 * ci..3 * ci + 3].fill(0.0);
-                    self.clock[ci] = false;
+                let mut pinned: Vec<u32> = Vec::new();
+                while !free.is_empty() && pinned.len() < 6 {
+                    let mut best: Option<(f64, usize, V)> = None;
+                    for &ci in pool.iter() {
+                        let v = 3 * self.contact[ci].node as usize;
+                        if supports.get(v..v + 3).is_some_and(|s| s.iter().any(|&h| h)) {
+                            continue;
+                        }
+                        let have = self.conditions(ci).0;
+                        if have.len() >= 3 {
+                            continue;
+                        }
+                        let r0 = sub(at(ci), mid).map(|x| x / size);
+                        for w in &free {
+                            let mut q = add3([w[0], w[1], w[2]], cross([w[3], w[4], w[5]], r0));
+                            for h in &have {
+                                let k = dot(q, *h);
+                                q = sub(q, h.map(|x| k * x));
+                            }
+                            let lq = dot(q, q).sqrt();
+                            if best.as_ref().is_none_or(|b| lq > b.0) {
+                                best = Some((lq, ci, q.map(|x| x / lq.max(1e-300))));
+                            }
+                        }
+                    }
+                    let Some((_, ci, q)) = best.filter(|b| b.0 > 1e-6) else { break };
+                    self.cpin[ci].push(q);
+                    add(&mut m, row(ci, q));
+                    if !pinned.contains(&(ci as u32)) {
+                        pinned.push(ci as u32);
+                    }
+                    free = free_ways(&m);
                 }
-                out.push([n1 as u32, n2 as u32, n3 as u32]);
+                out.push(pinned);
                 held[g] = true;
                 progress = true;
             }

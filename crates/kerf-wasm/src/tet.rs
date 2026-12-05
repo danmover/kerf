@@ -208,6 +208,65 @@ pub unsafe extern "C" fn tet_apply(handle: u32, x: *const f64, y: *mut f64) -> u
     .unwrap_or(0)
 }
 
+/// Shrinks the part's length where (x − c)·a lies between t0 and t1 by delta, mm (Tet10::set_shrink: a tightened
+/// bolt's free length; delta 0 takes it off): its stresses come from its movements less that misfit from then on.
+/// `head` holds 9 numbers: c (3), a (3, unit), t0, t1 and delta. Returns 1 (0: no such model).
+///
+/// # Safety
+/// `head` has 9 numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_shrink(handle: u32, head: *const f64) -> u32 {
+    with_tet(handle, |m| {
+        let h = std::slice::from_raw_parts(head, 9);
+        m.t.set_shrink([h[0], h[1], h[2]], [h[3], h[4], h[5]], h[6], h[7], h[8]);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// What the part's misfit (tet_shrink) puts on its nodes, K·misfit, into `out` (3 a node; nothing without one).
+/// Returns 1.
+///
+/// # Safety
+/// `out` has room for 3 × nodes numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_shrink_load(handle: u32, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let o = std::slice::from_raw_parts_mut(out, 3 * m.t.nodes());
+        o.fill(0.0);
+        m.t.shrink_load(o);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The force across the plane through c square to a (Tet10::section: what the side a points from pulls on the
+/// other), from the movements u, into `out` (4 numbers: the force (3), N, and the area cut, mm²). `head` holds c (3)
+/// and a (3, unit). Returns 1.
+///
+/// # Safety
+/// `u` is 3 × nodes numbers, `head` 6, and `out` has room for 4.
+#[no_mangle]
+pub unsafe extern "C" fn tet_section(handle: u32, u: *const f64, head: *const f64, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let h = std::slice::from_raw_parts(head, 6);
+        let (f, a) = m.t.section(std::slice::from_raw_parts(u, 3 * m.t.nodes()), [h[0], h[1], h[2]], [h[3], h[4], h[5]]);
+        std::slice::from_raw_parts_mut(out, 4).copy_from_slice(&[f[0], f[1], f[2], a]);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The strain energy the movements u (3 a node) store in the part, its misfit (tet_shrink) taken off, N·mm; -1 for no
+/// such model.
+///
+/// # Safety
+/// `u` is 3 × nodes numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_energy(handle: u32, u: *const f64) -> f64 {
+    with_tet(handle, |m| m.t.energy(std::slice::from_raw_parts(u, 3 * m.t.nodes()))).unwrap_or(-1.0)
+}
+
 /// Starts the solve of K·u = b on the free unknowns, from `x0` (the held unknowns' set values and a first guess at
 /// the rest; null: from nothing), to `tol` of b's size or `max` iterations. Returns 1.
 ///
@@ -493,6 +552,27 @@ pub unsafe extern "C" fn tet_join_touched(handle: u32, out: *mut u8) -> u32 {
         }
         for t in &j.inside {
             o[t.node as usize] = 1;
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Where the parts touch, node by node, into `out` (3 numbers a tie: the node, over all the parts' nodes, the part it
+/// is glued to, by its place in the handles given, and 1 where it is inside that part, drawn overlapping it, else 0):
+/// each node on another part's face, then each inside one. Returns 1.
+///
+/// # Safety
+/// `out` has room for 3 numbers a node that touches (tet_join_info).
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_ties(handle: u32, out: *mut f64) -> u32 {
+    with_join(handle, |j, _| {
+        let o = std::slice::from_raw_parts_mut(out, 3 * (j.touches.len() + j.inside.len()));
+        let all = j.touches.iter().map(|t| (t.node, t.part, 0.0)).chain(j.inside.iter().map(|t| (t.node, t.part, 1.0)));
+        for (i, (n, p, inside)) in all.enumerate() {
+            o[3 * i] = n as f64;
+            o[3 * i + 1] = p as f64;
+            o[3 * i + 2] = inside;
         }
         1
     })
@@ -892,6 +972,17 @@ pub unsafe extern "C" fn tet_join_contact_states(handle: u32, states: *mut u8, f
     .unwrap_or(0)
 }
 
+/// Scales the sliding contact nodes' friction forces by k (Joined::contact_scale: the loads scaled by k, the answer
+/// with them). Returns 1.
+#[no_mangle]
+pub extern "C" fn tet_join_contact_scale(handle: u32, k: f64) -> u32 {
+    with_join(handle, |j, _| {
+        j.contact_scale(k);
+        1
+    })
+    .unwrap_or(0)
+}
+
 /// Sets the contact nodes' states (0 stuck, 1 sliding, 2 apart) and friction forces (3 a node); tet_join_hold after.
 /// Returns 1.
 ///
@@ -910,19 +1001,22 @@ pub unsafe extern "C" fn tet_join_contact_set(handle: u32, states: *const u8, fr
 }
 
 /// Holds the parts that nothing holds but contacts that do not hold them all ways (Joined::contact_hold_loose):
-/// `held` as tet_join_hold takes it; into `out` the three contact nodes stuck for each group so held. Returns how many
-/// groups (tet_join_hold after, when any).
+/// `held` as tet_join_hold takes it; into `out` six numbers for each group so held, the contact nodes pinned to hold
+/// it (−1 past them). Returns how many groups (tet_join_hold after, when any).
 ///
 /// # Safety
-/// `held` is 3 × all the parts' nodes bytes; out has room for 3 numbers a part.
+/// `held` is 3 × all the parts' nodes bytes; out has room for 6 numbers a part.
 #[no_mangle]
 pub unsafe extern "C" fn tet_join_contact_loose(handle: u32, held: *const u8, out: *mut f64) -> u32 {
     with_join(handle, |j, parts| {
         let h: Vec<bool> = std::slice::from_raw_parts(held, 3 * j.nodes()).iter().map(|&b| b != 0).collect();
         let got = j.contact_hold_loose(parts, &h);
-        let o = std::slice::from_raw_parts_mut(out, 3 * got.len());
+        let o = std::slice::from_raw_parts_mut(out, 6 * got.len());
+        o.fill(-1.0);
         for (i, g) in got.iter().enumerate() {
-            o[3 * i..3 * i + 3].copy_from_slice(&g.map(|c| c as f64));
+            for (k, &c) in g.iter().take(6).enumerate() {
+                o[6 * i + k] = c as f64;
+            }
         }
         got.len() as u32
     })

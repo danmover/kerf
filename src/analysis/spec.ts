@@ -391,6 +391,13 @@ export interface BoltResult {
   soft: boolean;
   /** the parts it clamps */
   clamps: string[];
+  /**
+   * how stiff it is along its axis (with the nut or insert its thread holds in) and how stiff the parts it clamps are
+   * between its head and its thread, N/mm, from what tightening it stretched and squeezed (VDI 2230's 1/δS and 1/δP),
+   * and the share of a pull on the joint at its head and nut that it takes (the load factor Φ = δP/(δS + δP)); for a
+   * bolt that clamps no part another tightened bolt clamps, solved on the parts' own shapes
+   */
+  stiffness?: { bolt: number; joint: number; factor: number };
 }
 
 export interface TouchResult {

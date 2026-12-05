@@ -310,9 +310,9 @@ fn nudged_block_holds_at_its_middle() {
 
 #[test]
 fn loose_blocks_are_held_where_they_touch() {
-    // the upper block held by nothing but the lower one: pressed without friction it could slide off either way, so
-    // three of its contact nodes far apart are stuck, and they carry nothing along the face (nothing pushes it
-    // across); pulled up, it lets go everywhere, and is held by those three, which carry the whole pull
+    // the upper block held by nothing but the lower one: pressed without friction it could slide off either way or
+    // turn, so it is pinned along those three ways only, where it moves most in them, and the pins carry nothing (nothing
+    // pushes it across); pulled up, it lets go everywhere, and is held by pins all six ways, which carry the whole pull
     let (ea, na, eb, nb, p) = (70000.0, 0.33, 200000.0, 0.29, 10.0);
     let (a, b) = blocks(10.0, ea, na, eb, nb);
     let ts = [&a.t, &b.t];
@@ -348,7 +348,9 @@ fn loose_blocks_are_held_where_they_touch() {
             }
         }
         let across = (ft[0] * ft[0] + ft[1] * ft[1] + ft[2] * ft[2]).sqrt();
-        println!("{sign} loose block: held at nodes {on:?}, which press {fn_:.6} N and carry {across:.2e} N across");
+        let pins: usize = on.iter().map(|&ci| j.contact_pins(ci).len()).sum();
+        println!("{sign} loose block: pinned {pins} ways at nodes {on:?}, which press {fn_:.6} N and carry {across:.2e} N across");
+        assert_eq!(pins, if mu == 0.0 { 3 } else { 6 }, "{sign}: pinned only the ways nothing holds");
         if mu == 0.0 {
             assert!(across < 1e-6 * p * 100.0, "across {across}");
         } else {

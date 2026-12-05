@@ -4,12 +4,14 @@
 // a load on a face covers all of it), the core solves, and the results are sampled back onto the part's surface. An
 // assembly's parts are each meshed so and solved as one, glued where they touch (runJoined, step 5.5). The voxel solve
 // (structural.ts) still takes what this does not cover yet: printed parts, heat, natural frequencies, buckling,
-// tightened bolts, pins, springs, fatigue, large deflection; tetCannot says which. Parts that touch as contacts
-// (touching:) are solved here too, exactly on the meshes where they touch (settleTouch).
+// pins, springs, fatigue, large deflection; tetCannot says which. Parts that touch as contacts (touching:) are solved
+// here too, exactly on the meshes where they touch (settleTouch), and so are tightened bolts (preload:), each one's
+// free length made shorter than its grip (shrinkBolts) before the loads.
 
 import { principalPeak, vonMises } from "./element";
 import { allowableStress } from "../materials";
-import { describeRegion, UNRELIABLE_RESIDUAL, type RegionSpec, type TouchingSpec, type TouchResult } from "../spec";
+import { describeRegion, UNRELIABLE_RESIDUAL, type BoltResult, type RegionSpec, type TouchingSpec, type TouchResult, type TouchSpec } from "../spec";
+import { tetBoltLayout, type TetBolt } from "./bolts";
 import type { ContactNodes, FeCore, JoinedTets, TetModel } from "./core";
 import { FeaError, LARGE_TURN, shareTorque, turnOf, type Band, type Located, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
 import type { ResultVolume } from "./volume";
@@ -46,7 +48,7 @@ export function tetCannot(inp: StructuralInput): string | null {
   if (inp.drop) return "a drop";
   if (inp.fatigue) return "fatigue";
   if (inp.topology) return "topology optimisation";
-  if (inp.preload?.length) return "tightened bolts";
+  if (inp.preload?.length && inp.parts.length < 2) return "tightened bolts";
   // (parts that touch, as contacts: in an assembly, joined)
   if (inp.touching && inp.parts.length < 2) return "touching parts";
   if (inp.large) return "large deflection";
@@ -614,6 +616,31 @@ function* solveJoined(
   const { fArea } = faceGeometry(X, F, nf);
   const select = (r: RegionSpec): Sel => selectOver(over, r);
 
+  // ---------- bolts tightened before the loads (bolts.ts tetBoltLayout) ----------
+  let bolts: TetBolt[] = [];
+  const boltWarnings: string[] = [];
+  if (inp.preload?.length) {
+    if (mix) return none("tightened bolts with walls or frame members");
+    const ties = j.ties();
+    if (!ties || !models[0].canShrink || !j.canTouch || !j.canScale) return none("the core cannot tighten bolts");
+    const lay = tetBoltLayout(
+      pieces.map((p) => ({
+        info: { name: p.part.name, ...(p.part.bolt ? { bolt: p.part.bolt } : {}), ...(p.part.threads ? { threads: p.part.threads } : {}), metal: p.mat.E >= 40000, ...(p.part.joining ? { joining: true } : {}) },
+        X: p.X,
+        node0: p.node0,
+        h: p.h,
+        positions: p.part.mesh.positions,
+        indices: p.part.mesh.indices,
+        E: p.mat.E,
+      })),
+      ties,
+      inp.preload,
+    );
+    if (lay.cannot) return none(lay.cannot);
+    bolts = lay.bolts;
+    boltWarnings.push(...lay.warnings);
+  }
+
   // ---------- supports ----------
   const held = new Uint8Array(3 * nn);
   const uSet = new Float64Array(3 * nn);
@@ -781,7 +808,10 @@ function* solveJoined(
   }
   // touching parts: contacts that press, part and slide where they touch, instead of glued (settleTouch); parts that
   // nothing holds but contacts that would let them go are held where they touch, as the voxels hold them
-  const touch = inp.touching && !mix ? touchSet(inp.touching, pieces, j, TOUCH_DRAWN * diag) : null;
+  // (the parts tightened bolts clamp touch as contacts too, and so does a bolt with what its shank is glued to along its
+  // free length: boltTouching)
+  const touchSpec = boltTouching(inp, pieces, bolts);
+  const touch = touchSpec && !mix ? touchSet(touchSpec, pieces, j, TOUCH_DRAWN * diag) : null;
   const touchOn = touch !== null && touch.nodes.n > 0;
   if (touchOn) touch.loose.push(...j.contactLoose(held));
   j.hold(held);
@@ -799,13 +829,148 @@ function* solveJoined(
       // steps is let go after 150, and the study solved all as solids, rather than minutes later)
       giveUp: mix ? (it, rel) => it >= GIVE_UP && rel > UNRELIABLE_RESIDUAL && (rel >= 1 || (it * Math.log(t)) / Math.log(rel) > 1000) : undefined,
     });
-  let { u, stats } = touchOn ? solveFrom(moved ? uSet : null, Math.max(tol, TOUCH_ROUGH), "Solving where the parts touch (round 1)", 0.15, 0.75 / TOUCH_ROUNDS) : solveFrom(moved ? uSet : null, tol, "Solving", 0.15, 0.75);
+  // ---------- tightening the bolts, before the loads ----------
+  // The bolts alone load the parts, each one's free length made shorter than its grip by its delta (TetModel.shrink):
+  // solve, let the faces it clamps settle, and scale each delta to the tension wanted (the answer scales with it while
+  // the faces press, part and slide as they do), till each carries it to 0.2 %. The loads then go on with the shrinks
+  // kept, as a tightened bolt keeps its stretch, so its tension changes with what the joint does.
+  const bPre = new Float64Array(3 * nn);
+  let uPre: Float64Array | null = null;
+  let boltIterations = 0;
+  const stiffnessOf = new Map<TetBolt, NonNullable<BoltResult["stiffness"]>>();
+  if (bolts.length) {
+    let settledB = false;
+    const tighten = (stage: string, frac: number, info?: Parameters<Progress>[2]) => progress(`Tightening the bolts: ${stage.charAt(0).toLowerCase()}${stage.slice(1)}`, 0.1 + 0.05 * frac, info);
+    for (let round = 0; round < BOLT_ROUNDS; round++) {
+      shrinkBolts(pieces, bolts, bPre);
+      for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : bPre[i];
+      let r = solveFrom(uPre, touchOn ? Math.max(tol, TOUCH_ROUGH) : Math.max(tol, BOLT_TOL), `Tightening the bolts${round ? ` (round ${round + 1})` : ""}`, 0.1, 0.05);
+      if (touchOn && r.stats.residual <= UNRELIABLE_RESIDUAL) r = settleTouch(j, touch, held, b, r.u, r.stats, Math.max(tol, BOLT_TOL), solveFrom, tighten, magnitude(b));
+      boltIterations += r.stats.iterations;
+      if (!(r.stats.residual <= UNRELIABLE_RESIDUAL)) return none(`tightening the bolts did not converge (${r.stats.residual.toExponential(1)})`);
+      uPre = r.u;
+      let wrong = 0,
+        sum = 0,
+        count = 0;
+      for (const bt of bolts) {
+        if (bt.delta === 0) continue;
+        const N = boltTension(pieces, bt, uPre);
+        if (!(N > 1e-6 * bt.target)) {
+          boltWarnings.push(`preload: ${bt.label} pulls on nothing that resists it, so it is left untightened; check its head bears on a part and its thread goes into one.`);
+          bt.delta = 0;
+          wrong++;
+          continue;
+        }
+        const ratio = bt.target / N;
+        if (Math.abs(ratio - 1) > BOLT_MATCH) {
+          bt.delta *= ratio;
+          wrong++;
+        }
+        sum += ratio;
+        count++;
+      }
+      if (!wrong) {
+        settledB = true;
+        break;
+      }
+      // every shrink scaled alike (one bolt, or bolts alike): the answer is this one scaled so, exactly, while every
+      // contact node stays as it is (its friction with the force pressing it) and no gap a scaled movement closes
+      const k = sum / count;
+      const alike = count > 0 && bolts.every((bt) => bt.delta === 0 || Math.abs(bt.target / boltTension(pieces, bt, uPre!) - k) <= 1e-9 * k);
+      for (let i = 0; i < uPre.length; i++) uPre[i] *= k;
+      if (alike && touchOn) {
+        shrinkBolts(pieces, bolts, bPre);
+        for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : bPre[i];
+        const n = touch.nodes.n;
+        const read = j.contactRead(uPre, b, n);
+        const states = j.contactStates(n);
+        // (by more than settleTouch lets a node apart into the other: a thousandth of the widest gap)
+        let gmax = 0;
+        for (let i = 0; i < n; i++) if (states[i] === 2) gmax = Math.max(gmax, read[8 * i + 4]);
+        let closes = false;
+        for (let i = 0; i < n && !closes; i++) if (states[i] === 2 && read[8 * i + 4] < -(1e-3 * gmax + 1e-12)) closes = true;
+        if (!closes) {
+          j.contactScale(k);
+          settledB = true;
+          break;
+        }
+      } else if (alike) {
+        shrinkBolts(pieces, bolts, bPre);
+        settledB = true;
+        break;
+      }
+    }
+    glue = j.held();
+    if (!settledB) {
+      // (each bolt's tension as tightened, where it is further off what was asked than the tightening aims for)
+      const off = bolts.filter((bt) => bt.delta !== 0).map((bt) => ({ bt, N: boltTension(pieces, bt, uPre!) })).filter(({ bt, N }) => !(Math.abs(N / bt.target - 1) <= 0.02));
+      const kN = (v: number) => `${+(v / 1000).toPrecision(3)} kN`;
+      boltWarnings.push(
+        off.length
+          ? `Tightening the bolts had not settled after ${BOLT_ROUNDS} rounds: ${off.map(({ bt, N }) => `${bt.label} carries ${kN(N)} of the ${kN(bt.target)} asked`).join(", ")}.`
+          : `Tightening the bolts had not quite settled after ${BOLT_ROUNDS} rounds; their tensions may be a little off what was asked.`,
+      );
+    }
+    // how stiff each bolt and its joint are along it, as VDI 2230's resiliences are: the parts it clamps give way by fP
+    // as it is tightened to F, between where its head bears on them and where its nut does (or, its thread in a part,
+    // where they bear on that part), each side's movement along it weighted by what presses there, so δP = fP/F; the
+    // bolt with its nut or insert takes the rest of its shrink, δS = δ/F − δP (F·(δS + δP) = δ). Each where it is the
+    // only bolt tightened on the parts it clamps, and both its ends press as contacts.
+    if (touchOn) {
+      const n = touch.nodes.n;
+      const read = j.contactRead(uPre!, b, n);
+      const states = j.contactStates(n);
+      for (const bt of bolts) {
+        if (bt.delta === 0 || bolts.some((o) => o !== bt && o.delta !== 0 && o.clamps.some((c) => bt.clamps.includes(c)))) continue;
+        const F = boltTension(pieces, bt, uPre!);
+        const free = bt.eng - bt.seat;
+        const name = pieces[bt.piece].part.name;
+        const far = pieces[bt.into].part.name;
+        // (the nodes pressed across the axis, near the end's plane and within a head's width of the axis)
+        const face = (end: number, has: (x: string, y: string) => boolean) => {
+          let w = 0,
+            m = 0;
+          for (let i = 0; i < n; i++) {
+            const k = touch.pair[i];
+            if (k < 0) continue;
+            const pr = touch.pairs[k];
+            if (!has(pr.a, pr.b) && !has(pr.b, pr.a)) continue;
+            const nm = touch.nodes.normal;
+            if (Math.abs(nm[3 * i] * bt.axis[0] + nm[3 * i + 1] * bt.axis[1] + nm[3 * i + 2] * bt.axis[2]) < 0.7) continue;
+            const v = touch.nodes.node[i];
+            const q = pos(v);
+            const r: V3 = [q[0] - bt.c[0], q[1] - bt.c[1], q[2] - bt.c[2]];
+            const t = dot(r, bt.axis);
+            if (Math.abs(t - end) > 0.25 * free || Math.hypot(r[0] - t * bt.axis[0], r[1] - t * bt.axis[1], r[2] - t * bt.axis[2]) > bt.headD) continue;
+            if (states[i] === 2 || !(read[8 * i] > 0)) continue;
+            w += read[8 * i];
+            m += read[8 * i] * (uPre![3 * v] * bt.axis[0] + uPre![3 * v + 1] * bt.axis[1] + uPre![3 * v + 2] * bt.axis[2]);
+          }
+          return w > 0 ? m / w : null;
+        };
+        const nut = pieces[bt.into].part.joining;
+        const head = face(bt.seat, (x) => x === name);
+        const foot = face(bt.eng, (x, y) => x === far && y !== name && (nut || bt.clamps.some((c) => c !== bt.into && pieces[c].part.name === y)));
+        if (head === null || foot === null || !(F > 0)) continue;
+        const fP = head - foot;
+        const dP = fP / F,
+          dS = bt.delta / F - dP;
+        if (dS > 0 && dP > 0) stiffnessOf.set(bt, { bolt: 1 / dS, joint: 1 / dP, factor: dP / (dS + dP) });
+      }
+    }
+  }
+  for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : f[i] + bPre[i];
+  // (from the bolts tightened, the supports moved where they are to be)
+  let x0 = uPre ?? (moved ? uSet : null);
+  if (uPre && moved) {
+    x0 = uPre.slice();
+    for (let i = 0; i < x0.length; i++) if (held[i]) x0[i] = uSet[i];
+  }
+  let { u, stats } = touchOn ? solveFrom(x0, Math.max(tol, TOUCH_ROUGH), "Solving where the parts touch (round 1)", 0.15, 0.75 / TOUCH_ROUNDS) : solveFrom(x0, tol, "Solving", 0.15, 0.75);
   let touchRounds = 1;
   let touchSettled = true;
   if (touchOn && stats.residual <= UNRELIABLE_RESIDUAL) {
-    let loadMag = 0;
-    for (let n = 0; n < nn; n++) loadMag += Math.hypot(f[3 * n], f[3 * n + 1], f[3 * n + 2]);
-    const r = settleTouch(j, touch, held, b, u, stats, tol, solveFrom, progress, loadMag);
+    const r = settleTouch(j, touch, held, b, u, stats, tol, solveFrom, progress, magnitude(b));
     ({ u, stats } = r);
     touchRounds = r.rounds;
     touchSettled = r.settled;
@@ -823,7 +988,8 @@ function* solveJoined(
   // ---------- reactions ----------
   // what holds each held unknown, less the loads on it, those on the nodes that follow it handed to it
   const Ku = j.apply(u);
-  const fb = j.fold(f);
+  // (with the bolts' shrinks: what holds each part where it is drawn with its shrink, K·misfit, is no load on it)
+  const fb = j.fold(bolts.length ? f.map((v, i) => v + bPre[i]) : f);
   const reaction = sum3(Ku, held, fb);
   inp.supports.forEach((_, si) => {
     const R: V3 = [0, 0, 0];
@@ -962,13 +1128,15 @@ function* solveJoined(
   const lookTouching: JLook["touching"] = touchOn
     ? {
         spec: {
-          pairs: [...inp.touching!.pairs.filter((p) => p.mu === "glued"), ...touch.pairs.map((p, k) => ({ a: p.a, b: p.b, mu: touch.held.has(k) ? ("glued" as const) : p.mu, lift: p.lift }))],
-          ...(inp.touching!.all ? { all: inp.touching!.all } : {}),
+          pairs: [...touchSpec!.pairs.filter((p) => p.mu === "glued"), ...touch.pairs.map((p, k) => ({ a: p.a, b: p.b, mu: touch.held.has(k) ? ("glued" as const) : p.mu, lift: p.lift }))],
+          ...(touchSpec!.all ? { all: touchSpec!.all } : {}),
         },
         adjust: TOUCH_DRAWN * diag,
       }
     : null;
-  const look: JLook = { core, pieces, us, diag, bcAt, tol, supports: subSupports, loads: subLoads, accel, all: inp.parts, touching: lookTouching };
+  // (each look's bolts shrunk as the study's: where along them is by their places, the same on any mesh of them)
+  const lookBolts: JLook["bolts"] = bolts.filter((bt) => bt.delta !== 0).map((bt) => ({ i: bt.piece, c: bt.c, axis: bt.axis, span: shrinkSpan(bt), delta: bt.delta }));
+  const look: JLook = { core, pieces, us, diag, bcAt, tol, supports: subSupports, loads: subLoads, accel, all: inp.parts, touching: lookTouching, bolts: lookBolts };
   const spot = nearBC[iF] ? iFA : iF;
   // (mixed: a look round where the walls rest on the solids would miss what they put on them there)
   const nearRest = (p: V3, hp: number) => {
@@ -1017,6 +1185,7 @@ function* solveJoined(
     );
   const missed = pieces.reduce((s, p) => s + p.m.info.missedCorners, 0);
   if (missed > 0) warnings.push(`${missed} of the parts' corners could not be kept sharp in the mesh without flattening an element; stresses right at them are rough.`);
+  warnings.push(...boltWarnings);
   if (touch) warnings.push(...touch.warnings);
   if (touchOn && !touchSettled) warnings.push(`Where the parts touch (what presses, parts and slides) had not quite settled after ${TOUCH_ROUNDS} rounds; the stress next to the contacts may be a little off.`);
   if (turned > LARGE_TURN) warnings.push(`Parts turn up to ${Math.round((turned * 180) / Math.PI)}° under the loads, where a small-deflection answer is only rough; with touching faces Kerf cannot solve it for large deflection yet.`);
@@ -1045,6 +1214,28 @@ function* solveJoined(
     }
     msPress = now() - tPress;
   }
+  // what each tightened bolt was tightened to and carries under the loads
+  const boltResults: BoltResult[] | undefined = bolts.length
+    ? bolts.map((bt) => {
+        const force = bt.delta === 0 ? 0 : boltTension(pieces, bt, u);
+        return {
+          part: bt.label,
+          size: bt.size,
+          ...(bt.grade ? { grade: bt.grade } : {}),
+          preload: bt.delta === 0 ? 0 : bt.target,
+          why: bt.why,
+          force,
+          area: bt.area,
+          stress: force / bt.area,
+          proof: bt.proof,
+          grip: bt.eng - bt.seat,
+          into: pieces[bt.into].part.name,
+          soft: bt.soft,
+          clamps: [...new Set(bt.clamps.filter((c) => c !== bt.into).map((c) => pieces[c].part.name))],
+          ...(stiffnessOf.has(bt) ? { stiffness: stiffnessOf.get(bt)! } : {}),
+        };
+      })
+    : undefined;
   const tEnd = now();
   progress("Done", 1);
   const safetyNearBC = !!nearBC[iF];
@@ -1072,7 +1263,7 @@ function* solveJoined(
       },
     },
     solve: {
-      iterations: stats.iterations,
+      iterations: stats.iterations + boltIterations,
       residual: stats.residual,
       converged: stats.converged,
       history: stats.history,
@@ -1100,11 +1291,79 @@ function* solveJoined(
     // (the pairs that touch as contacts are not glued)
     glued: j.pairs.filter((pr) => !touch?.touches(pr.to, pr.from)).map((pr) => ({ parts: [pieces[pr.to].part.name, pieces[pr.from].part.name] as [string, string], area: pr.area })),
     ...(touching ? { touching } : {}),
+    ...(boltResults ? { bolts: boltResults } : {}),
     materials: inp.materials.map((mm) => {
       const a = allowableStress(mm, inp.cycles);
       return { name: mm.name, E: mm.E, yield: mm.yield, allowable: a.value, basis: a.basis, layerFactor: mm.layerFactor, assumed: !!mm.assumed };
     }),
   };
+}
+
+// ---------- tightened bolts ----------
+
+/** rounds for tightening the bolts before the loads (each scales the shrinks to the tensions wanted) */
+const BOLT_ROUNDS = 12;
+/** a bolt carries the tension it is tightened to within this share */
+const BOLT_MATCH = 2e-3;
+/** the accuracy of the solves tightening them (their tensions are read off them) */
+const BOLT_TOL = 1e-5;
+
+/** The sum of the loads' sizes, node by node (3 numbers a node). */
+function magnitude(v: Float64Array): number {
+  let m = 0;
+  for (let i = 0; i < v.length; i += 3) m += Math.hypot(v[i], v[i + 1], v[i + 2]);
+  return m;
+}
+
+/** Where along a bolt its free length is shrunk (the middle half of it: where along it makes no difference to what it carries). */
+const shrinkSpan = (bt: TetBolt): [number, number] => {
+  const free = bt.eng - bt.seat;
+  return [bt.seat + free / 4, bt.eng - free / 4];
+};
+
+/** Each bolt's free length shrunk by its delta, and what that puts on its nodes (TetModel.shrinkLoad) into bPre. */
+function shrinkBolts(pieces: Piece[], bolts: TetBolt[], bPre: Float64Array) {
+  bPre.fill(0);
+  for (const bt of bolts) {
+    const p = pieces[bt.piece];
+    const [t0, t1] = shrinkSpan(bt);
+    p.m.shrink(bt.c, bt.axis, t0, t1, bt.delta);
+    if (bt.delta === 0) continue;
+    const g = p.m.shrinkLoad();
+    for (let i = 0; i < g.length; i++) bPre[3 * p.node0 + i] += g[i];
+  }
+}
+
+/** A bolt's tension, N: the force along it across its shank half way along its free length, from the movements u. */
+function boltTension(pieces: Piece[], bt: TetBolt, u: Float64Array): number {
+  const p = pieces[bt.piece];
+  const t = (bt.seat + bt.eng) / 2;
+  const at: V3 = [bt.c[0] + t * bt.axis[0], bt.c[1] + t * bt.axis[1], bt.c[2] + t * bt.axis[2]];
+  return dot(p.m.section(u.subarray(3 * p.node0, 3 * (p.node0 + p.m.info.nodes)), at, bt.axis).force, bt.axis);
+}
+
+/**
+ * The study's touching with its tightened bolts': the parts each bolt clamps touch each other as contacts (with the
+ * friction touching: "all" gives, μ 0.3 otherwise; a pair touching: names keeps what it says), so the loads can part
+ * and slide them, as the voxels take them; and a bolt touches what its shank is glued to along its free length (a hole
+ * drawn as wide as it) as a contact, free to part from it as it stretches.
+ */
+function boltTouching(inp: StructuralInput, pieces: Piece[], bolts: TetBolt[]): TouchingSpec | undefined {
+  if (!bolts.length) return inp.touching;
+  const have = new Set<string>();
+  const named = (a: string, c: string) => inp.touching?.pairs.some((t) => (t.a === a && t.b === c) || (t.a === c && t.b === a));
+  const pairs: TouchSpec[] = [];
+  const add = (a: string, c: string) => {
+    const key = a < c ? `${a}|${c}` : `${c}|${a}`;
+    if (a === c || have.has(key) || named(a, c)) return;
+    have.add(key);
+    pairs.push({ a, b: c, mu: inp.touching?.all?.mu ?? 0.3, lift: inp.touching?.all?.lift ?? true, auto: true });
+  };
+  for (const bt of bolts) {
+    for (const p of bt.clamps) for (const q of bt.clamps) add(pieces[p].part.name, pieces[q].part.name);
+    for (const o of [...bt.rub, ...bt.under]) add(pieces[bt.piece].part.name, pieces[o].part.name);
+  }
+  return { ...(inp.touching ?? {}), pairs: [...(inp.touching?.pairs ?? []), ...pairs] };
 }
 
 // ---------- touching parts ----------
@@ -1265,24 +1524,31 @@ function settleTouch(j: JoinedTets, T: TouchSet, held: Uint8Array, b: Float64Arr
   for (; rounds < TOUCH_ROUNDS; rounds++) {
     const read = j.contactRead(u, b, n);
     const um = largestMove3(u);
-    // the most any node carries (across the faces or along them, a node a support holds aside), and the widest gap
-    let smax = 0,
+    // the pressure the contacts carry on the whole (their force over the area pressed, a node a support holds aside),
+    // and the widest gap
+    let force = 0,
+      area = 0,
       gmax = 0;
     const states = j.contactStates(n);
     for (let i = 0; i < n; i++) {
       if (!(T.nodes.d[i] > 0) || heldAcross(held, T, i)) continue;
       const o = 8 * i;
       if (states[i] === 2) gmax = Math.max(gmax, read[o + 4]);
-      else smax = Math.max(smax, Math.abs(read[o]) / T.nodes.d[i], Math.hypot(read[o + 1], read[o + 2], read[o + 3]) / T.nodes.d[i]);
+      else if (read[o] > 0) {
+        force += read[o];
+        area += T.nodes.d[i];
+      }
     }
-    // faces part only under a pull worth the name, a hundredth of the most the contact carries, and close past a
-    // thousandth of the widest gap (as the voxels take them): where two parts bend alike the faces carry next to
-    // nothing either way, and flicking those nodes open and shut changes nothing but the count of rounds
-    const step = j.contactUpdate(read, 1e-3 * gmax + 1e-12, 1e-2 * smax, T.stiff);
+    // faces part only under a pull worth the name, a hundredth of that pressure (the solves are good to a thousandth),
+    // and close past a thousandth of the widest gap: where two parts bend alike the faces carry next to nothing either
+    // way, and flicking those nodes open and shut changes nothing but the count of rounds. (Not a hundredth of the
+    // most any node carries: where a bolt clamps two plates the faces press hardest right at its hole, and the plates'
+    // edges, lifting off under a pull a few hundredths of that, would be held shut.)
+    const step = j.contactUpdate(read, 1e-3 * gmax + 1e-12, area > 0 ? (1e-2 * force) / area : 0, T.stiff);
     const loose = j.contactLoose(held);
     // a group held where it touches whose holding nodes carry more than contacts would (it comes right off, or slides
     // away): its pairs held stuck all over from now on, as the voxels hold such a pair (the answer says it is not what
-    // would happen); one they do not (a part free to slide, but nothing pushes it along) stays held at the three
+    // would happen); one they do not (a part free to slide, but nothing pushes it along) stays pinned
     const fixed = holdPairs(j, T, read, n, loadMag);
     T.loose.push(...loose);
     // a few nodes still switching at a contact's edge while the most movement holds to a thousandth is settled
@@ -1310,7 +1576,7 @@ function settleTouch(j: JoinedTets, T: TouchSet, held: Uint8Array, b: Float64Arr
 }
 
 /**
- * Of the groups held where they touch (contactLoose), those whose three holding nodes carry more than contacts would
+ * Of the groups held where they touch (contactLoose), those whose pinned nodes carry more than contacts would
  * (past a thousandth of the loads: pulled off, or pushed along past their friction): their pairs held stuck all over
  * (contactFix), each said to be apart (most of it, or more apart than slid) or to slide. How many pairs so held.
  */
@@ -1750,6 +2016,8 @@ interface JLook {
   all: StructuralInput["parts"];
   /** the study's touching pairs (those it held stuck all over, glued), each look's contacts as the study's; none: glued */
   touching: { spec: TouchingSpec; adjust: number } | null;
+  /** the tightened bolts: each one's part (its place among the pieces) and its shrink (TetModel.shrink), as the study's */
+  bolts: { i: number; c: V3; axis: V3; span: [number, number]; delta: number }[];
 }
 
 /** A part's region in a look (or the whole part in the study): which of the study's parts it is of, its model and its movements. */
@@ -1901,6 +2169,15 @@ function lookJoined(L: JLook, parents: LookPart[], c: V3, R: number, scale: numb
         const g: V3 = [rho * L.accel![0] * G0, rho * L.accel![1] * G0, rho * L.accel![2] * G0];
         bodyForce(o.X, s.m.elements(), s.m.info.elements, g, 1, f.subarray(3 * o.node0, 3 * (o.node0 + s.m.info.nodes)));
       });
+    // a tightened bolt's region shrunk as the study's bolt is
+    subs.forEach((s, q) => {
+      const bt = L.bolts.find((x) => x.i === s.par.i);
+      if (!bt) return;
+      s.m.shrink(bt.c, bt.axis, bt.span[0], bt.span[1], bt.delta);
+      const g = s.m.shrinkLoad();
+      const o = 3 * over.parts[q].node0;
+      for (let i = 0; i < g.length; i++) f[o + i] += g[i];
+    });
     const b = new Float64Array(3 * nn);
     for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : f[i];
     // the parts touching in the study touch in the look too, their contacts settled afresh on the finer meshes

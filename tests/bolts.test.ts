@@ -192,11 +192,14 @@ describe("tightened bolts", { timeout: 180000 }, () => {
 describe("how tight", () => {
   it("does a bolt up to 75 % of its proof load in metal, gently in plastic, or as given", () => {
     const proof = stressAreaOf(5, 0.8) * 580;
-    expect(tighten({ part: "s" }, 5, "8.8", proof, false).target).toBeCloseTo(0.75 * proof, 6);
-    // 1 N·m on an M5 in plastic: 1000 / (0.2 × 5)
-    expect(tighten({ part: "s" }, 5, "8.8", proof, true)).toMatchObject({ target: 1000, why: expect.stringMatching(/1 N·m/) });
-    expect(tighten({ part: "s", torque: 4000 }, 5, "8.8", proof, false).target).toBeCloseTo(4000, 6);
-    expect(tighten({ part: "s", force: 2500 }, 5, "8.8", proof, true)).toEqual({ target: 2500, why: "as given" });
+    expect(tighten({ part: "s" }, 5, 0.8, 8.5, "8.8", proof, false).target).toBeCloseTo(0.75 * proof, 6);
+    // a torque by VDI 2230: M = F·(0.16·P + 0.58·d2·μ + μ·Dk/2), an M5 (pitch 0.8, d2 4.48) with an 8.5 mm head over
+    // a 5.5 mm clearance hole (Dk 7), friction 0.14: 0.982 mm, so 1 N·m in plastic does it up to 1019 N
+    const lever = 0.16 * 0.8 + 0.14 * (0.58 * (5 - 0.6495 * 0.8) + 7 / 2);
+    expect(lever).toBeCloseTo(0.9818, 4);
+    expect(tighten({ part: "s" }, 5, 0.8, 8.5, "8.8", proof, true)).toMatchObject({ target: expect.closeTo(1000 / lever, 6), why: expect.stringMatching(/1 N·m/) });
+    expect(tighten({ part: "s", torque: 4000 }, 5, 0.8, 8.5, "8.8", proof, false)).toMatchObject({ target: expect.closeTo(4000 / lever, 6), why: expect.stringMatching(/4 N·m on its thread \(VDI 2230, friction 0.14\)/) });
+    expect(tighten({ part: "s", force: 2500 }, 5, 0.8, 8.5, "8.8", proof, true)).toEqual({ target: 2500, why: "as given" });
   });
 });
 
@@ -284,8 +287,10 @@ analysis "Bolted" {
     expect(input.materials[input.parts.find((p) => p.name === "bolt_1")!.material].yield).toBe(580);
     const r = runStructural(input);
     const b = r.bolts![0];
-    // 10 N·m on an M8: 10000 / (0.2 × 8)
-    expect(b.preload).toBeCloseTo(6250, 0);
+    // 10 N·m on an M8 by VDI 2230: its 13 mm head over a 9 mm clearance hole (Dk 11), pitch 1.25 (d2 7.19), friction
+    // 0.14: 10000 / (0.16 × 1.25 + 0.14 × (0.58 × 7.19 + 11 / 2)) = 6436 N
+    expect(b.preload).toBeCloseTo(10000 / (0.16 * 1.25 + 0.14 * (0.58 * (8 - 0.6495 * 1.25) + 11 / 2)), 0);
+    expect(b.preload).toBeCloseTo(6436, 0);
     expect(b.into).toBe("base");
     expect(b.clamps).toEqual(["top"]);
     expect(Math.abs(b.force / b.preload - 1)).toBeLessThan(0.1);

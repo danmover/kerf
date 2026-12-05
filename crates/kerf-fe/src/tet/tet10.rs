@@ -51,6 +51,10 @@ pub struct Tet10 {
     pub slabs: Vec<u32>,
     /// per middle node (node corners + i): its edge's ends, the lower first
     pub ends: Vec<(u32, u32)>,
+    /// a movement the mesh is made with (3 a node): its elements' stresses come from the movement less it, so it is
+    /// where the parts would sit unstressed (a tightened bolt drawn as long as it is once stretched, its head side made
+    /// nearer its thread: shrink); none while empty
+    pub misfit: Vec<f64>,
 }
 
 #[inline]
@@ -188,7 +192,7 @@ impl Tet10 {
             }
         }
         let lm = e.iter().zip(&nu).map(|(&e, &nu)| lame(e, nu)).collect();
-        Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs, ends }
+        Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs, ends, misfit: Vec::new() }
     }
 
     /// f(k) for every element k, slab by slab: the slabs of one parity at once on the threads, then the other's. f may
@@ -346,16 +350,116 @@ impl Tet10 {
         dg
     }
 
-    /// Each element's stress (xx, yy, zz, xy, yz, zx) at barycentric point l.
+    /// Each element's stress (xx, yy, zz, xy, yz, zx) at barycentric point l: from the movements u, less the misfit.
     pub fn stress_at(&self, k: usize, l: [f64; 4], u: &[f64]) -> [f64; 6] {
         let q = &self.el[k];
         let mut ue = [[0.0; 3]; 10];
         for n in 0..10 {
             let b = 3 * q[n] as usize;
             ue[n] = [u[b], u[b + 1], u[b + 2]];
+            if !self.misfit.is_empty() {
+                for d in 0..3 {
+                    ue[n][d] -= self.misfit[b + d];
+                }
+            }
         }
         let (lam, mu) = self.lm[k];
         stress_of(&shape_grads(&self.grad[k], l), &ue, lam, mu)
+    }
+
+    /// Shrinks the length where (x − c)·a lies between t0 and t1 (a unit) by delta, mm, as a tightened bolt's free length
+    /// is shorter than the grip it is stretched across: the misfit moves everything before t0 (its head side) delta
+    /// along a, nothing past t1 (its thread side), and between them in proportion. The misfit is a movement the elements
+    /// can make (each one's strain from it is one its own shapes give), so it leaves no stress of its own anywhere: what
+    /// the part carries is exactly that of the part drawn delta short and pulled to where its ties hold it (its head
+    /// pulled delta off what it bears on), however the mesh crosses t0 and t1, which only shape how its movement
+    /// between them shows. Nothing (delta 0) takes it off.
+    pub fn set_shrink(&mut self, c: [f64; 3], a: [f64; 3], t0: f64, t1: f64, delta: f64) {
+        self.misfit.clear();
+        if delta == 0.0 || !(t1 >= t0) {
+            return;
+        }
+        self.misfit.resize(3 * self.x.len(), 0.0);
+        for (n, p) in self.x.iter().enumerate() {
+            let t = (p[0] - c[0]) * a[0] + (p[1] - c[1]) * a[1] + (p[2] - c[2]) * a[2];
+            let r = if t <= t0 { 1.0 } else if t >= t1 { 0.0 } else { (t1 - t) / (t1 - t0) };
+            for d in 0..3 {
+                self.misfit[3 * n + d] = delta * r * a[d];
+            }
+        }
+    }
+
+    /// What the misfit puts on the nodes, added into b (3 a node): K·misfit, the forces that hold the part where it is
+    /// drawn with its misfit in it (the stress its elements make from the movement less it, ∫Bᵀ·C·ε(misfit) dV).
+    pub fn shrink_load(&self, b: &mut [f64]) {
+        if self.misfit.is_empty() {
+            return;
+        }
+        let mut y = vec![0.0; self.misfit.len()];
+        self.apply(&self.misfit, &mut y);
+        for (bi, yi) in b.iter_mut().zip(&y) {
+            *bi += yi;
+        }
+    }
+
+    /// The strain energy the movements u store in the part (mJ: N·mm), its misfit taken off: ½·wᵀ·K·w, w = u − misfit.
+    pub fn energy(&self, u: &[f64]) -> f64 {
+        let w: Vec<f64> = if self.misfit.is_empty() { u.to_vec() } else { u.iter().zip(&self.misfit).map(|(a, b)| a - b).collect() };
+        let mut y = vec![0.0; w.len()];
+        self.apply(&w, &mut y);
+        0.5 * w.iter().zip(&y).map(|(a, b)| a * b).sum::<f64>()
+    }
+
+    /// The force across the plane through c square to the unit vector a (what the side a points to pulls on the side
+    /// it points from: ∫σ·a dA over where the plane cuts the elements, a bolt's tension along a and its shear across
+    /// it) and the area cut, mm². Each element's stress is linear (its sides straight), so each triangle of its cut is
+    /// summed exactly by its stress at its middle.
+    pub fn section(&self, u: &[f64], c: [f64; 3], a: [f64; 3]) -> ([f64; 3], f64) {
+        let mut force = [0.0; 3];
+        let mut area = 0.0;
+        for (k, q) in self.el.iter().enumerate() {
+            let x = [0, 1, 2, 3].map(|i| self.x[q[i] as usize]);
+            let s = x.map(|p| (p[0] - c[0]) * a[0] + (p[1] - c[1]) * a[1] + (p[2] - c[2]) * a[2]);
+            if s.iter().all(|&v| v >= 0.0) || s.iter().all(|&v| v < 0.0) {
+                continue;
+            }
+            // where the plane cuts the element's edges: the point and its barycentric coordinates
+            let mut pts: Vec<([f64; 3], [f64; 4])> = Vec::with_capacity(4);
+            for &(i, j) in &EDGES {
+                if (s[i] >= 0.0) == (s[j] >= 0.0) {
+                    continue;
+                }
+                let t = s[i] / (s[i] - s[j]);
+                let mut l = [0.0; 4];
+                l[i] = 1.0 - t;
+                l[j] = t;
+                pts.push(([0, 1, 2].map(|d| x[i][d] + t * (x[j][d] - x[i][d])), l));
+            }
+            if pts.len() < 3 {
+                continue;
+            }
+            // round the cut in order (a quadrilateral's corners by their angle about its middle, in the plane)
+            let m = [0, 1, 2].map(|d| pts.iter().map(|p| p.0[d]).sum::<f64>() / pts.len() as f64);
+            let r0 = sub(pts[0].0, m);
+            let r1 = cross(a, r0);
+            let ang = |p: &[f64; 3]| {
+                let r = sub(*p, m);
+                (r[0] * r1[0] + r[1] * r1[1] + r[2] * r1[2]).atan2(r[0] * r0[0] + r[1] * r0[1] + r[2] * r0[2])
+            };
+            pts.sort_by(|p, q| ang(&p.0).total_cmp(&ang(&q.0)));
+            for w in 1..pts.len() - 1 {
+                let (p0, p1, p2) = (&pts[0], &pts[w], &pts[w + 1]);
+                let n = cross(sub(p1.0, p0.0), sub(p2.0, p0.0));
+                let at = 0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let l = [0, 1, 2, 3].map(|i| (p0.1[i] + p1.1[i] + p2.1[i]) / 3.0);
+                let t = sym_dot(&self.stress_at(k, l, u), &a);
+                for d in 0..3 {
+                    force[d] += at * t[d];
+                }
+                area += at;
+            }
+        }
+        (force, area)
     }
 
     /// The stress at each node, recovered from the elements' stresses round it (superconvergent patch recovery, after

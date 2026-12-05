@@ -827,8 +827,8 @@ function mixedStudy(inp: StructuralInput, progress: Progress, fell: string[]): S
   let why = "";
   while (cur.parts.some(thin)) {
     const alone = cur.parts.every(thin);
-    // (parts that touch as contacts are solved in tetrahedra with solid parts only)
-    const cannot = alone ? null : cur.touching ? "touching parts" : tetCannot({ ...cur, elements: undefined, elementsAuto: undefined, parts: cur.parts.filter((p) => !thin(p)) });
+    // (parts that touch as contacts, and tightened bolts, are solved in tetrahedra with solid parts only)
+    const cannot = alone ? null : cur.touching ? "touching parts" : cur.preload?.length ? "tightened bolts" : tetCannot({ ...cur, elements: undefined, elementsAuto: undefined, parts: cur.parts.filter((p) => !thin(p)) });
     const core = (alone || tetMesh) && !cannot ? feCoreNow() : null;
     if (!core) {
       why = cannot ? `${cannot} needs the parts solved alike` : !alone && !tetMesh ? "solid parts are solved in tetrahedra only in the analysis workers" : "the finite element core is not running here";
@@ -870,14 +870,14 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   }
   if (inp.elements === "beams") {
     if (!inp.supports.length) throw new FeaError("The analysis has no supports. Add fix: to say how the frame is held, for example fix: face(stand, -Z).");
-    if (!inp.loads.length && !inp.accel && !inp.supports.some((s) => s.move)) throw new FeaError("The analysis has no loads. Add load: force(...), pressure(...) or torque(...), or gravity.");
+    if (!inp.loads.length && !inp.accel && !inp.preload?.length && !inp.supports.some((s) => s.move)) throw new FeaError("The analysis has no loads. Add load: force(...), pressure(...) or torque(...), or gravity.");
     // frame members with solid parts: one model, the members as beams joined to the solids in tetrahedra
     if (inp.parts.some((p) => !p.beam)) return mixedStudy(inp, progress, []);
     return runBeams(inp, progress);
   }
   if (inp.elements === "shells") {
     if (!inp.supports.length) throw new FeaError("The analysis has no supports. Add fix: to say how the part is held, for example fix: face(bracket, -Z).");
-    if (!inp.loads.length && !inp.accel && !inp.supports.some((s) => s.move)) throw new FeaError("The analysis has no loads. Add load: force(...), pressure(...) or torque(...), or gravity.");
+    if (!inp.loads.length && !inp.accel && !inp.preload?.length && !inp.supports.some((s) => s.move)) throw new FeaError("The analysis has no loads. Add load: force(...), pressure(...) or torque(...), or gravity.");
     // walls with solid parts: one model, the walls as shells joined to the solids in tetrahedra
     if (inp.parts.some((p) => !p.shell)) return mixedStudy(inp, progress, []);
     try {
@@ -896,7 +896,7 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
   if (temps && (!inp.thermalMaterials || inp.thermalMaterials.length !== inp.materials.length)) throw new FeaError("Thermal properties are missing for the analysed materials.");
   if (!inp.supports.length && !heatOnly) throw new FeaError("The analysis has no supports. Add fix: to say how the part is held, for example fix: face(bracket, -Y).");
   const moved = inp.supports.some((s) => s.move);
-  if (!heatOnly && !inp.loads.length && !inp.accel && !inp.modes && !temps && !moved) throw new FeaError("The analysis has no loads. Add load: force(...), pressure(...) or torque(...), or gravity.");
+  if (!heatOnly && !inp.loads.length && !inp.accel && !inp.preload?.length && !inp.modes && !temps && !moved) throw new FeaError("The analysis has no loads. Add load: force(...), pressure(...) or torque(...), or gravity.");
   if (inp.buckling && !inp.loads.length && !inp.accel && !temps && !moved) throw new FeaError("Buckling needs loads to scale: add load: (or gravity) to say what presses on the parts.");
   if (inp.buckling && inp.modes) throw new FeaError("Check natural frequencies and buckling in separate analyses.");
   if (inp.prestress) {

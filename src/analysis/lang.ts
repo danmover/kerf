@@ -358,7 +358,7 @@ export const ANALYSIS_FNS: Record<string, Fn> = Object.fromEntries([
       if (first === "all" || (first instanceof Ref && first.name === "all")) return wrap(BOLT, { part: "all", ...how }, "every bolt tightened");
       return wrap(BOLT, { part: refName(first, a, "the screw or bolt"), ...how }, BOLT);
     },
-    'bolt(screw_1, 3kN) → in preload:, a screw or bolt tightened to this tension before the loads go on; bolt(screw_1, torque: 2Nm) by the torque it is done up to (tension = torque / (0.2 × its diameter)); bolt(screw_1) as it usually is (75 % of its proof load into a nut or metal, the usual hand torque into plastic or an insert); bolt("all", torque: 1Nm) for every screw and bolt analysed.',
+    'bolt(screw_1, 3kN) → in preload:, a screw or bolt tightened to this tension before the loads go on; bolt(screw_1, torque: 2Nm) by the torque it is done up to (tension by VDI 2230: torque / (0.16 × pitch + 0.14 × (0.58 × pitch diameter + the mean diameter the head bears on / 2)), friction 0.14); bolt(screw_1) as it usually is (75 % of its proof load into a nut or metal, the usual hand torque into plastic or an insert); bolt("all", torque: 1Nm) for every screw and bolt analysed.',
   ),
   def(
     "spring",

@@ -13,7 +13,7 @@ import { thermalMaterial } from "../thermalMaterials";
 import { RESOLUTION_TARGET, type RegionSpec } from "../spec";
 import { MechSystem } from "../../sim/mech/system";
 import { FRAME, type MechModel } from "../../sim/mech/model";
-import { alongPath, domeMesh, quarterBall, quarterEllipse, roofMesh, stripPlate, type Shape, type V2 } from "./shapes";
+import { alongPath, domeMesh, quarterBall, quarterEllipse, roofMesh, stripPlate, turned, type Shape, type V2 } from "./shapes";
 
 export type VerifySolver = "stress" | "shells" | "contact" | "buckling" | "modes" | "heat" | "flow" | "airflow" | "motion";
 
@@ -187,6 +187,28 @@ function hertzRadius(F: number, R: number, E: number, nu: number): number {
   return ((3 * F * R) / (4 * Es)) ** (1 / 3);
 }
 
+/**
+ * VDI 2230 Part 1: the preload a tightening torque M gives a metric thread d × P (VDI's R13 with its flank angle,
+ * 0.16·P + μ·(0.58·d2 + Dkm/2)), its head bearing between dW across and the hole dh, friction μ on thread and head.
+ */
+function vdiPreload(M: number, d: number, P: number, dW: number, dh: number, mu: number): number {
+  const d2 = d - 0.6495 * P;
+  return M / (0.16 * P + mu * (0.58 * d2 + (dW + dh) / 4));
+}
+
+/**
+ * and the stiffness of the parts a through bolt and nut clamp (w = 1), lK long, by VDI's deformation cones from each
+ * bearing face (tan φ = 0.362 + 0.032·ln(βL/2) + 0.153·ln y), where the parts reach past the cones (DA at least dW +
+ * lK·tan φ)
+ */
+function vdiJoint(dW: number, dh: number, lK: number, DA: number, E: number): number {
+  const tan = 0.362 + 0.032 * Math.log(lK / dW / 2) + 0.153 * Math.log(DA / dW);
+  const reach = dW + lK * tan;
+  if (DA < reach) throw new Error("the parts do not reach past VDI's cones");
+  const dP = (2 * Math.log(((dW + dh) * (reach - dh)) / ((dW - dh) * (reach + dh)))) / (E * Math.PI * dh * tan);
+  return 1 / dP;
+}
+
 function heat(over: Partial<ThermalInput>): ThermalInput {
   return { heat: [], fixed: [], cooling: 0, coolingText: "none", films: [], ambient: 20, ...over };
 }
@@ -328,6 +350,46 @@ export const CASES: VerifyCase[] = [
       if (!t?.peak.band || t.peak.band.singular || !t.patch) throw new Error("the ball's contact pressure did not settle in finer looks");
       // (a quarter of the round patch)
       return { values: [t.peak.value, Math.sqrt((4 * t.patch.area) / Math.PI)], size: size(r) };
+    },
+  },
+  {
+    id: "vdi2230",
+    title: "A bolted joint: VDI 2230's M10 through bolt",
+    solver: "contact",
+    source: "VDI 2230 Part 1 (2015): the tightening torque's preload and the clamped parts' deformation cones (an estimate: finite element studies find the parts softer, Bruzzone, Delprete and Rosso 2019)",
+    setup:
+      "An M10 8.8 bolt (head 16 mm across) through two steel sleeves 10 mm long, 11 mm bore and 32 mm across, with a nut, done up to 50 N·m with friction 0.14 on its thread and head; the faces it clamps do not slip, as VDI's cones take them. Read: its tension, and the sleeves' stiffness (the tension over how far its head's and nut's bearing faces close).",
+    quantities: [
+      { name: "bolt tension", unit: "N", reference: vdiPreload(50000, 10, 1.5, 16, 11, 0.14), target: 0.005 },
+      { name: "clamped parts' stiffness", unit: "N/mm", reference: vdiJoint(16, 11, 20, 32, 210000) },
+    ],
+    plan: 0.05,
+    target: 0.05,
+    run: () => {
+      const tube = (ri: number, ro: number, z0: number, z1: number) => turned([[ri, z0], [ro, z0], [ro, z1], [ri, z1]]);
+      const parts: FeaPart[] = [
+        {
+          id: "bolt",
+          name: "bolt",
+          mesh: turned([[0, -10], [5, -10], [5, 20], [8, 20], [8, 26.4], [0, 26.4]]),
+          material: 0,
+          joining: true,
+          bolt: { headTop: [0, 0, 26.4], outward: [0, 0, 1], size: "M10", headD: 16, headH: 6.4, grade: "8.8" },
+        },
+        { id: "nut", name: "nut", mesh: tube(5, 8, -8, 0), material: 0, joining: true, threads: "nut" },
+        part("upper", { mesh: tube(5.5, 16, 10, 20), faces: {} }),
+        part("lower", { mesh: tube(5.5, 16, 0, 10), faces: {} }),
+      ];
+      const r = solve({
+        parts,
+        // (held at a point on the lower sleeve's side: tightened, the joint pulls only on itself)
+        supports: [{ region: { t: "sphere", at: [16, 0, 5], r: 1.2 } }],
+        preload: [{ part: "bolt", torque: 50000 }],
+        touching: { pairs: [], all: { mu: "rough", lift: true } },
+      });
+      const b = r.bolts?.[0];
+      if (!b?.stiffness) throw new Error("the bolt's joint stiffness was not read");
+      return { values: [b.force, b.stiffness.joint], size: size(r) };
     },
   },
   {

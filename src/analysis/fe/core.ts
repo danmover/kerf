@@ -7,6 +7,7 @@ import type { ElementMatrices } from "./element";
 import type { SurfaceMesh } from "./shellMesh";
 import type { NodeSprings, SolveStats } from "./solver";
 import { instantiateThreaded, type ThreadStart } from "./threads";
+import type { V3 } from "./voxel";
 
 interface Exports {
   memory: WebAssembly.Memory;
@@ -43,6 +44,10 @@ interface Exports {
   tet_sub(h: number, head: number): number;
   tet_disp_at(h: number, u: number, points: number, n: number, out: number): number;
   tet_drop(h: number): void;
+  tet_shrink?(h: number, head: number): number;
+  tet_shrink_load?(h: number, out: number): number;
+  tet_section?(h: number, u: number, head: number, out: number): number;
+  tet_energy?(h: number, u: number): number;
   tet_join?(handles: number, n: number): number;
   tet_join_info(h: number, out: number): number;
   tet_join_pairs(h: number, out: number): number;
@@ -55,6 +60,7 @@ interface Exports {
   tet_join_state(h: number, out: number, u: number): number;
   tet_join_drop(h: number): void;
   tet_join_buried?(h: number, out: number): number;
+  tet_join_ties?(h: number, out: number): number;
   tet_join_levels?(h: number): number;
   tet_join_contacts?(h: number, pairs: number, n: number, adjust: number): number;
   tet_join_contact_info?(h: number, out: number): number;
@@ -62,6 +68,7 @@ interface Exports {
   tet_join_contact_update?(h: number, read: number, gap: number, pull: number, stiff: number, out: number): number;
   tet_join_contact_states?(h: number, states: number, friction: number): number;
   tet_join_contact_set?(h: number, states: number, friction: number): number;
+  tet_join_contact_scale?(h: number, k: number): number;
   tet_join_contact_loose?(h: number, held: number, out: number): number;
   tet_join_contact_fix?(h: number, list: number, n: number): number;
   tet_join_walls?(h: number, shell: number, pos: number, spots: number, nspots: number, held: number, vals: number, f: number, ne: number, eidx: number, evals: number): number;
@@ -889,6 +896,60 @@ export class TetModel {
     }
   }
 
+  /** Whether the core can shrink a part's length (a tightened bolt: shrink, shrinkLoad, section, energy). */
+  get canShrink(): boolean {
+    return !!this.core.x.tet_shrink && !!this.core.x.tet_shrink_load && !!this.core.x.tet_section && !!this.core.x.tet_energy;
+  }
+
+  /** The strain energy the movements u store in this part, its shrink taken off, N·mm. */
+  energy(u: Float64Array): number {
+    this.live();
+    const pu = this.core.put(u);
+    try {
+      const e = this.core.x.tet_energy!(this.handle, pu);
+      if (e < 0) throw new Error("the finite element core no longer holds this model");
+      return e;
+    } finally {
+      this.core.free(pu, u);
+    }
+  }
+
+  /**
+   * Shrinks this part's length where (x − c)·a lies between t0 and t1 by delta, mm, as a tightened bolt's free length
+   * is shorter than the grip it is stretched across (a unit, from its head toward its thread): everything before t0
+   * moved delta along a, nothing past t1, in proportion between. Its stresses come from its movements less that from
+   * then on, so it carries what the bolt drawn delta short and pulled into place carries. delta 0 takes it off.
+   */
+  shrink(c: V3, a: V3, t0: number, t1: number, delta: number) {
+    this.live();
+    const head = Float64Array.of(...c, ...a, t0, t1, delta);
+    const ph = this.core.put(head);
+    try {
+      if (!this.core.x.tet_shrink!(this.handle, ph)) throw new Error("the finite element core no longer holds this model");
+    } finally {
+      this.core.free(ph, head);
+    }
+  }
+
+  /** What the shrink puts on the nodes (3 a node): add it to the loads, as what holds the part where it is drawn. */
+  shrinkLoad(): Float64Array {
+    return this.f64(3 * this.info.nodes, (at) => this.core.x.tet_shrink_load!(this.handle, at));
+  }
+
+  /** The force across the plane through c square to a (what the side a points from pulls on the other), N, and the area it cuts, mm², from the movements u. */
+  section(u: Float64Array, c: V3, a: V3): { force: V3; area: number } {
+    this.live();
+    const head = Float64Array.of(...c, ...a);
+    const [pu, ph] = [this.core.put(u), this.core.put(head)];
+    try {
+      const o = this.f64(4, (at) => this.core.x.tet_section!(this.handle, pu, ph, at));
+      return { force: [o[0], o[1], o[2]], area: o[3] };
+    } finally {
+      this.core.free(pu, u);
+      this.core.free(ph, head);
+    }
+  }
+
   /** The movement at each point (3 numbers each) from the movements u, through the element it is in (NaN far off). */
   dispAt(u: Float64Array, points: Float64Array): Float64Array {
     this.live();
@@ -943,6 +1004,13 @@ export interface ContactNodes {
   normal: Float64Array;
   d: Float64Array;
   g0: Float64Array;
+}
+
+/** Where a joined model's parts touch, node by node (JoinedTets.ties). */
+export interface JoinTies {
+  node: Int32Array;
+  part: Int32Array;
+  inside: Uint8Array;
 }
 
 export class JoinedTets {
@@ -1015,6 +1083,26 @@ export class JoinedTets {
     } finally {
       x.kerf_free(at, Math.max(8, n));
     }
+  }
+
+  /**
+   * Where the parts touch, node by node: each tie's node (over all the parts' nodes), the part it is glued to (by its
+   * place among this model's parts), and 1 where the node is inside that part (the two drawn overlapping), else 0 (on
+   * its face). null: the core cannot say.
+   */
+  ties(): JoinTies | null {
+    this.live();
+    const x = this.core.x;
+    if (!x.tet_join_ties) return null;
+    const n = this.f64(4, (at) => x.tet_join_info(this.handle, at))[1];
+    const o = n ? this.f64(3 * n, (at) => x.tet_join_ties!(this.handle, at)) : new Float64Array(0);
+    const out: JoinTies = { node: new Int32Array(n), part: new Int32Array(n), inside: new Uint8Array(n) };
+    for (let i = 0; i < n; i++) {
+      out.node[i] = o[3 * i];
+      out.part[i] = o[3 * i + 1];
+      out.inside[i] = o[3 * i + 2];
+    }
+    return out;
   }
 
   /** Whether the core can make parts touch as contacts (contacts). */
@@ -1099,6 +1187,17 @@ export class JoinedTets {
     }
   }
 
+  /** Whether the core can scale the contacts' friction (contactScale). */
+  get canScale(): boolean {
+    return !!this.core.x.tet_join_contact_scale;
+  }
+
+  /** Scales the sliding contact nodes' friction forces by k: the loads scaled by k, the answer scales with them (as the contacts stay as they are). */
+  contactScale(k: number) {
+    this.live();
+    if (!this.core.x.tet_join_contact_scale?.(this.handle, k)) throw new Error("the finite element core cannot scale the contacts' friction");
+  }
+
   /** The contact nodes' friction forces (3 a node, N; nothing but on sliding ones). */
   contactFriction(n: number): Float64Array {
     this.live();
@@ -1113,25 +1212,26 @@ export class JoinedTets {
 
   /**
    * Holds the parts nothing holds but contacts that do not hold them all ways (pulled off, or sliding with nothing to
-   * stop them): per group so held, the three contact nodes stuck for good. hold after, when any.
+   * stop them): per group so held, the contact nodes pinned for good along the ways nothing else holds it. hold after,
+   * when any.
    */
   contactLoose(held: Uint8Array): number[][] {
     this.live();
     const x = this.core.x;
     const ph = this.core.put(held);
-    const room = 3 * Math.max(1, this.parts.length);
+    const room = 6 * Math.max(1, this.parts.length);
     const at = x.kerf_alloc(8 * room);
     try {
       const n = x.tet_join_contact_loose!(this.handle, ph, at);
-      const o = new Float64Array(x.memory.buffer, at, 3 * n);
-      return Array.from({ length: n }, (_, i) => [o[3 * i], o[3 * i + 1], o[3 * i + 2]]);
+      const o = new Float64Array(x.memory.buffer, at, 6 * n);
+      return Array.from({ length: n }, (_, i) => Array.from(o.subarray(6 * i, 6 * i + 6)).filter((c) => c >= 0));
     } finally {
       x.kerf_free(at, 8 * room);
       this.core.free(ph, held);
     }
   }
 
-  /** Holds the contact nodes given (by their places among them) stuck for good, as contactLoose does its three. hold after. */
+  /** Holds the contact nodes given (by their places among them) stuck for good. hold after. */
   contactFix(list: number[]) {
     this.live();
     const x = this.core.x;

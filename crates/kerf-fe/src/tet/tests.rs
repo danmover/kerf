@@ -1483,3 +1483,70 @@ fn overlapping_halves_join_through_the_overlap() {
         }
     }
 }
+
+#[test]
+fn a_bar_shrunk_and_held_at_both_ends_pulls_evenly() {
+    // a steel bar 100 long, 10 × 10, shrunk by delta between x = 41.3 and 58.9 (across the elements, as a tightened
+    // bolt's free length is): held at both ends it is a bar delta short stretched to fit, a tension E·A·delta/L all
+    // along it and nothing else anywhere (however the mesh crosses where the shrink starts and ends); let go at one
+    // end, it is shorter by delta and carries nothing. Then shrunk all at once at x = 50 (from one node to the next):
+    // the same
+    let (e, nu, delta) = (210000.0, 0.3, 0.01);
+    let mut m = box_model([0.0, 0.0, 0.0], [100.0, 10.0, 10.0], 2.5, e, nu);
+    let nn = m.t.nodes();
+    let want_n = e * 100.0 * delta / 100.0;
+    for (t0, t1) in [(41.3, 58.9), (50.0, 50.0)] {
+        m.t.set_shrink([0.0, 5.0, 5.0], [1.0, 0.0, 0.0], t0, t1, delta);
+        for both in [true, false] {
+            // rollers: the ends along x (one or both), the faces y = 0 and z = 0 across them
+            let mut held = vec![false; 3 * nn];
+            for (i, x) in m.t.x.iter().enumerate() {
+                if x[0].abs() < 1e-9 || (both && (x[0] - 100.0).abs() < 1e-9) {
+                    held[3 * i] = true;
+                }
+                if x[1].abs() < 1e-9 {
+                    held[3 * i + 1] = true;
+                }
+                if x[2].abs() < 1e-9 {
+                    held[3 * i + 2] = true;
+                }
+            }
+            let mut b = vec![0.0; 3 * nn];
+            m.t.shrink_load(&mut b);
+            for (bi, &h) in b.iter_mut().zip(&held) {
+                if h {
+                    *bi = 0.0;
+                }
+            }
+            m.hold(held);
+            m.start(&b, &vec![0.0; 3 * nn], 1e-11, 4000);
+            while m.step(10) {}
+            let (it, res, ok, u) = m.state().unwrap();
+            assert!(ok, "{it} iterations, residual {res}");
+            let u = u.to_vec();
+            let want = if both { want_n } else { 0.0 };
+            let sec: Vec<([f64; 3], f64)> = [20.3, 41.3, 50.3, 58.0, 80.3].iter().map(|&x| m.t.section(&u, [x, 5.0, 5.0], [1.0, 0.0, 0.0])).collect();
+            let ends: Vec<usize> = (0..nn).filter(|&i| (m.t.x[i][0] - 100.0).abs() < 1e-9).collect();
+            let end = ends.iter().map(|&i| u[3 * i]).sum::<f64>() / ends.len() as f64;
+            // the stress anywhere: a tension want/A along the bar and nothing else
+            let mut off = 0.0f64;
+            for k in 0..m.t.el.len() {
+                for l in [[0.25; 4], [1.0, 0.0, 0.0, 0.0], [0.0, 0.5, 0.5, 0.0]] {
+                    let s = m.t.stress_at(k, l, &u);
+                    let d = [s[0] - want / 100.0, s[1], s[2], s[3], s[4], s[5]];
+                    off = off.max(d.iter().fold(0.0f64, |a, &x| a.max(x.abs())));
+                }
+            }
+            println!("bar shrunk {t0}..{t1} (both ends held: {both}): {it} iterations; tension {:?} against {want:.4}, shear {:?}, far end moves {end:.7}, stress off a plain tension by at most {off:.2e} MPa (of {:.1})", sec.iter().map(|s| format!("{:.4}", s.0[0])).collect::<Vec<_>>(), sec.iter().map(|s| format!("{:.1e}", s.0[1].abs().max(s.0[2].abs()))).collect::<Vec<_>>(), want_n / 100.0);
+            for (f, a) in &sec {
+                assert!((a - 100.0).abs() < 1e-9, "cut area {a}");
+                assert!((f[0] - want).abs() < 1e-6 * want_n, "tension {} against {want}", f[0]);
+                assert!(f[1].abs().max(f[2].abs()) < 1e-6 * want_n, "shear across the bar {f:?}");
+            }
+            assert!(off < 1e-6 * want_n / 100.0, "the stress is off a plain tension by {off} MPa");
+            if !both {
+                assert!((end / -delta - 1.0).abs() < 1e-6, "free end moves {end}");
+            }
+        }
+    }
+}
