@@ -39,6 +39,7 @@ interface Exports {
   tet_sample(h: number, u: number, ns: number, points: number, n: number, out: number): number;
   tet_turn(h: number, u: number): number;
   tet_after(h: number, head: number, u: number, from: number, points: number, vm: number, sf: number, size: number, near: number, samples: number, picks: number): number;
+  tet_after_ns?(h: number, head: number, u: number, ns: number, from: number, points: number, vm: number, sf: number, size: number, near: number, samples: number, picks: number): number;
   tet_stress_rows(h: number, nodes: number, n: number, out: number): number;
   tet_energy_error(h: number, u: number, out: number): number;
   tet_sub(h: number, head: number): number;
@@ -868,19 +869,23 @@ export class TetModel {
    * What follows a solve with movements u, in one call on the core's threads: the nodal stresses (kept in the core
    * for stressRows), per node its von Mises stress and safety factor on `allowable`, the strain's size from the
    * material's E, ν and G, and whether it is within r of a node of `from` (looked for in cells `cell` across, at
-   * least r), the nodes of the largest of those, and the movement and stress at the points (3 numbers each).
+   * least r), the nodes of the largest of those, and the movement and stress at the points (3 numbers each). With ns,
+   * those nodal stresses (6 a node) rather than u's own (shaking's: each node's own peak).
    */
-  after(u: Float64Array, from: Uint32Array, r: number, cell: number, allowable: number, k: { E: number; nu: number; G: number }, points: Float64Array): TetAfter {
+  after(u: Float64Array, from: Uint32Array, r: number, cell: number, allowable: number, k: { E: number; nu: number; G: number }, points: Float64Array, ns?: Float64Array): TetAfter {
     this.live();
     const x = this.core.x;
     const nn = this.info.nodes;
     const n = points.length / 3;
-    const ins = [Float64Array.of(from.length, r, cell, allowable, k.E, k.nu, k.G, n), u, from, points];
+    const ins = [Float64Array.of(from.length, r, cell, allowable, k.E, k.nu, k.G, n), u, from, points, ...(ns ? [ns] : [])];
     const at = ins.map((a) => this.core.put(a));
     const bytes = [4 * nn, 4 * nn, 8 * nn, nn, 80 * n, 8 * (6 + MOVED_FIRST)].map((b) => Math.max(8, b));
     const outs = bytes.map((b) => x.kerf_alloc(b));
     try {
-      if (!x.tet_after(this.handle, at[0], at[1], at[2], at[3], outs[0], outs[1], outs[2], outs[3], outs[4], outs[5])) throw new Error("the finite element core no longer holds this model");
+      const done = ns
+        ? x.tet_after_ns!(this.handle, at[0], at[1], at[4], at[2], at[3], outs[0], outs[1], outs[2], outs[3], outs[4], outs[5])
+        : x.tet_after(this.handle, at[0], at[1], at[2], at[3], outs[0], outs[1], outs[2], outs[3], outs[4], outs[5]);
+      if (!done) throw new Error("the finite element core no longer holds this model");
       // (the module's memory may have grown in the call: its buffer read after)
       const buf = x.memory.buffer;
       const picks = new Float64Array(buf, outs[5], 6 + MOVED_FIRST);

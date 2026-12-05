@@ -509,6 +509,13 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     pub fn after(&mut self, u: &[f64], from: &[u32], r: f64, cell: f64, allowable: f64, e: f64, nu: f64, g: f64, pts: &[f64], out: &mut [f64]) -> (NodeFields, Vec<u8>) {
         let s = self.t.nodal_stress(u);
+        self.after_with(u, s, from, r, cell, allowable, e, nu, g, pts, out)
+    }
+
+    /// after() with the nodal stresses s given (a field that is not u's own: shaking's, each node's own peak) rather
+    /// than worked out from u.
+    #[allow(clippy::too_many_arguments)]
+    pub fn after_with(&mut self, u: &[f64], s: Vec<[f64; 6]>, from: &[u32], r: f64, cell: f64, allowable: f64, e: f64, nu: f64, g: f64, pts: &[f64], out: &mut [f64]) -> (NodeFields, Vec<u8>) {
         let near = after::near(&self.t.x, from, r, cell);
         let f = after::node_fields(&s, u, &near, allowable, e, nu, g);
         self.sample_all(pts, u, &s, out);

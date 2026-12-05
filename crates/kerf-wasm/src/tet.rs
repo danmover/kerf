@@ -398,6 +398,24 @@ pub unsafe extern "C" fn tet_turn(handle: u32, u: *const f64) -> f64 {
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tet_after(handle: u32, head: *const f64, u: *const f64, from: *const u32, points: *const f64, vm: *mut f32, sf: *mut f32,
     size: *mut f64, near: *mut u8, samples: *mut f64, picks: *mut f64) -> u32 {
+    after_into(handle, head, u, std::ptr::null(), from, points, vm, sf, size, near, samples, picks)
+}
+
+/// tet_after with the nodal stresses `ns` given (6 a node: a field that is not u's own, as shaking's peaks) rather than
+/// worked out from u (Model::after_with).
+///
+/// # Safety
+/// As tet_after; ns has 6 × nodes numbers.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tet_after_ns(handle: u32, head: *const f64, u: *const f64, ns: *const f64, from: *const u32, points: *const f64, vm: *mut f32,
+    sf: *mut f32, size: *mut f64, near: *mut u8, samples: *mut f64, picks: *mut f64) -> u32 {
+    after_into(handle, head, u, ns, from, points, vm, sf, size, near, samples, picks)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn after_into(handle: u32, head: *const f64, u: *const f64, ns: *const f64, from: *const u32, points: *const f64, vm: *mut f32, sf: *mut f32,
+    size: *mut f64, near: *mut u8, samples: *mut f64, picks: *mut f64) -> u32 {
     let h = std::slice::from_raw_parts(head, 8);
     let (nf, np) = (h[0] as usize, h[7] as usize);
     with_tet(handle, |m| {
@@ -406,7 +424,12 @@ pub unsafe extern "C" fn tet_after(handle: u32, head: *const f64, u: *const f64,
         let from = std::slice::from_raw_parts(from, nf);
         let p = std::slice::from_raw_parts(points, 3 * np);
         let o = std::slice::from_raw_parts_mut(samples, 10 * np);
-        let (f, nr) = m.after(u, from, h[1], h[2], h[3], h[4], h[5], h[6], p, o);
+        let (f, nr) = if ns.is_null() {
+            m.after(u, from, h[1], h[2], h[3], h[4], h[5], h[6], p, o)
+        } else {
+            let s: Vec<[f64; 6]> = std::slice::from_raw_parts(ns, 6 * nn).chunks_exact(6).map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]]).collect();
+            m.after_with(u, s, from, h[1], h[2], h[3], h[4], h[5], h[6], p, o)
+        };
         std::slice::from_raw_parts_mut(vm, nn).copy_from_slice(&f.vm);
         std::slice::from_raw_parts_mut(sf, nn).copy_from_slice(&f.sf);
         std::slice::from_raw_parts_mut(size, nn).copy_from_slice(&f.size);

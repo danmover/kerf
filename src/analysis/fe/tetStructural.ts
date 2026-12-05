@@ -13,7 +13,9 @@ import { allowableStress } from "../materials";
 import { describeRegion, UNRELIABLE_RESIDUAL, type BoltResult, type RegionSpec, type TouchingSpec, type TouchResult, type TouchSpec } from "../spec";
 import { tetBoltLayout, type TetBolt } from "./bolts";
 import type { ContactNodes, EigenOpts, EigenSolve, FeCore, JoinedEigenSolve, JoinedTets, TetModel } from "./core";
-import { FeaError, LARGE_TURN, shareTorque, turnOf, type Band, type BucklingResult, type Located, type ModalResult, type ModeResult, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
+import { cyclesAt, snCurve, strengthAt as snStrengthAt, type SnCurve } from "./fatigue";
+import { FeaError, LARGE_TURN, shareTorque, turnOf, vibrationOf, type Band, type BucklingResult, type Located, type ModalResult, type ModeResult, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
+import { shakeResponse, type ShakeAnswer } from "./vibration";
 import type { ResultVolume } from "./volume";
 import type { V3 } from "./voxel";
 
@@ -44,7 +46,6 @@ export function tetCannot(inp: StructuralInput): string | null {
   if (inp.printed || inp.parts.some((p) => p.print)) return "a printed part";
   if (inp.parts.some((p) => p.beam || p.shell)) return "a frame member or wall";
   if (inp.thermal || inp.uniformTemp !== undefined) return "temperatures";
-  if (inp.shake || inp.random) return "shaking";
   if ((inp.modes || inp.buckling) && (inp.touching || inp.preload?.length)) return "natural frequencies or buckling of touching parts or tightened bolts";
   if (inp.drop) return "a drop";
   if (inp.fatigue) return "fatigue";
@@ -108,7 +109,8 @@ export function runTet(inp: StructuralInput, core: FeCore, progress: Progress): 
   progress("Meshing the part in tetrahedra", 0.02);
   // natural frequencies and buckling on a coarser mesh of their own (eigenSpacing); a study of the frequencies alone
   // (nothing loads it) needs no other, so it is meshed at that spacing (or, where that fails, at the study's)
-  const hE = inp.modes || inp.buckling ? eigenSpacing(h, vol, meshArea(P, I)) : h;
+  // (shaking's stresses come from the modes: they are found on the study's mesh)
+  const hE = (inp.modes || inp.buckling) && !shakes(inp) ? eigenSpacing(h, vol, meshArea(P, I)) : h;
   const alone = eigenAlone(inp);
   for (const hm of alone && hE > h ? [hE, h] : [h]) {
     // the smooth surface's normals at the triangles' corners, where the part brings them (the kernel's, from its faces)
@@ -310,10 +312,42 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   /** nothing loads the part (a study of its natural frequencies alone): its stresses are nothing, and have no band */
   const still = !moved && !b.some((v) => v !== 0);
   if (!(stats.residual <= UNRELIABLE_RESIDUAL)) return null;
+  // ---------- shaking: a sine sweep or random vibration, answered from the modes ----------
+  // (as the voxels answer it, vibration.ts: each node's stress the modes' nodal stresses combined at every frequency)
+  let vib: ShakeAnswer | undefined;
+  let vibCurve: SnCurve | null = null;
+  if (shakes(inp) && unloaded?.shapes.length) {
+    progress("Shaking it", 0.74);
+    vibCurve = snCurve(mat, inp.shakeLife?.finishes[part.material] ?? "machined", inp.shakeLife?.reliability ?? 0.5);
+    const c = vibCurve;
+    vib = shakeResponse(
+      {
+        nn,
+        shapes: unloaded.shapes,
+        w: unloaded.modal.modes.map((md) => 2 * Math.PI * md.freq),
+        gamma: unloaded.modal.modes.map((md) => md.gamma),
+        massAlong: massOf!.along,
+        stressOf: (v, out) => out.set(m.stress(v)),
+        nodePos: pos,
+        fatigueAt: () => c.se,
+        cyclesAt: (_, sv) => cyclesAt(c, sv),
+        materialAt: () => mat.name,
+        ...(inp.shake && inp.shake.accel === undefined ? { force: b } : {}),
+        progress: (fr) => progress("Shaking it", 0.74 + 0.1 * fr),
+      },
+      { shake: inp.shake, random: inp.random, damping: inp.damping, duration: inp.duration },
+      eigWarnings,
+    );
+  }
+  /** the movement and the stresses shown: the loads', or shaking's (its amplitude, each node's stress its own peak) */
+  const uShow = vib ? vib.u : u;
+  /** shaking: the cycles its stresses are judged for (a count given in cycles:, the duration's, or for good) */
+  const vibCycles = vib ? (inp.cycles ?? vib.cycles) : 0;
   // a part that turns more than a degree may want large deflection: the voxel solve checks and solves it so
   if (inp.large !== false && m.turn(u) > TURN_LOOK) return null;
   // ---------- reactions ----------
-  const Ku = m.apply(u);
+  // (shaking: what the supports push with at the moment shown, as the voxels give it)
+  const Ku = m.apply(uShow);
   const reaction = sum3(Ku, held, f);
   inp.supports.forEach((_, si) => {
     const R: V3 = [0, 0, 0];
@@ -331,8 +365,8 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const appliedMag = Math.hypot(...applied) || 1;
   const equilibrium = Math.hypot(applied[0] + reaction[0], applied[1] + reaction[1], applied[2] + reaction[2]) / appliedMag;
   // ---------- stresses, and onto the part's surface, the probes and the inside ----------
-  progress("Stresses", eigen ? 0.74 : 0.92);
-  const allow = allowableStress(mat, inp.cycles);
+  progress("Stresses", vib ? 0.86 : eigen ? 0.74 : 0.92);
+  const allow = vib && vibCurve ? vibAllowable(vibCurve, mat, vibCycles) : allowableStress(mat, inp.cycles);
   const hooke: Hooke = { E: mat.E, nu: mat.nu, G: mat.E / (2 * (1 + mat.nu)) };
   // the core's sampling at all of them in one pass: the part's surface's vertices, the probes, then a grid through it
   const PF = part.mesh.positions;
@@ -350,10 +384,10 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   for (const s of supportSel) for (const n of s.held.keys()) bc.push(n);
   for (const n of loadNodes) bc.push(n);
   const from = Uint32Array.from(bc);
-  const after = m.after(u, from, 2 * h, nearCell(X, from, 2 * h), allow.value, hooke, pts);
+  const after = m.after(uShow, from, 2 * h, nearCell(X, from, 2 * h), allow.value, hooke, pts, vib?.S);
   const { vm, sf: sfN, near: nearBC, samples } = after;
   const { iE, strainPeak } = largestStrain(after.size, after.big, (nodes) => m.stressRows(nodes), hooke);
-  const { iD, dMax } = largestMove(u, after.moved, after.movedFirst, nn);
+  const { iD, dMax } = largestMove(uShow, after.moved, after.movedFirst, nn);
   const [iS, iF, iA, iFA] = [after.top, after.least, after.topAway, after.leastAway];
   // hot spots: the highest-stress surface nodes, spread apart
   const cand = hotCandidates(F, nf, vm, 0.3 * vm[iS], nn);
@@ -363,7 +397,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     const p = pos(n);
     if (spots.every((s) => dist(pos(s), p) > Math.max(6 * h, 0.12 * diag))) spots.push(n);
   }
-  const safetyAt = (n: number) => ({ value: sfN[n], at: pos(n), mode: "yield" as const, allowable: allow.value, material: mat.name });
+  const safetyAt = (n: number) => ({ value: sfN[n], at: pos(n), mode: vib ? allow.basis : ("yield" as const), allowable: allow.value, material: mat.name });
   const { disp, stress, strain, safety, ranges } = surfaceFields(samples, nv, allow.value, hooke);
   // the node maxima are the reported values; keep the colour scale consistent with them (as structural.ts does)
   ranges.stress[1] = Math.max(ranges.stress[1], vm[iS]);
@@ -411,9 +445,10 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const look: Look = { m, u, h, diag, bcAt, part, P, E: mat.E, nu: mat.nu, allow: allow.value, hooke, tol, supports: subSupports, loads: subLoads, body };
   // the peak that decides: the lowest safety factor, or where that sits at a support or load, the lowest a short way off
   const spot = nearBC[iF] ? iFA : iF;
-  const peak = spot >= 0 && inp.band !== false && !still ? settle(look, pos(spot), [vm[spot]], false) : null;
+  // (shaking's stresses are each node's own peak, not a field of the loads a finer look could solve again)
+  const peak = spot >= 0 && inp.band !== false && !still && !vib ? settle(look, pos(spot), [vm[spot]], false) : null;
   probes?.forEach((pr, k) => {
-    if (!pr || inp.band === false || still) return;
+    if (!pr || inp.band === false || still || vib) return;
     const s = settle(look, probeAt[k], pr.stress, true);
     if (s) probes[k] = { stress: s.last, disp: pr.disp, band: s.band };
   });
@@ -428,7 +463,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   if (peak && !peak.band.singular) ranges.stress[1] = Math.max(ranges.stress[1], peak.last[0]);
   // the movements' band: the share by which the solve's strain energy is off (Zienkiewicz and Zhu's estimate over the
   // whole mesh), which is about the share by which its movements are
-  const energy = inp.band !== false && !still ? m.energyError(u) : null;
+  const energy = inp.band !== false && !still && !vib ? m.energyError(u) : null;
   const dispBand: Band | undefined = energy && energy.energy > 0 ? { rel: Math.max(DISP_FLOOR, DISP_SAFETY * (energy.error / energy.energy)), rounds: [dMax] } : undefined;
   const msBands = now() - tBands;
   // the fields inside, for a section through the result: each sample from the element it is in, or from the nearest
@@ -484,11 +519,12 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     parts,
     ranges,
     warnings,
-    materials: inp.materials.map((mm) => {
-      const a = allowableStress(mm, inp.cycles);
+    materials: inp.materials.map((mm, i) => {
+      const a = vib && i === part.material ? allow : allowableStress(mm, inp.cycles);
       return { name: mm.name, E: mm.E, yield: mm.yield, allowable: a.value, basis: a.basis, layerFactor: mm.layerFactor, assumed: !!mm.assumed };
     }),
     ...(modal ? { modal } : {}),
+    ...(vib ? { vibration: vibrationOf(vib, vibCycles) } : {}),
     ...(buckling ? { buckling } : {}),
   };
 }
@@ -517,7 +553,16 @@ function eigenSpacing(h: number, vol: number, area: number): number {
 
 /** A study of the natural frequencies alone (nothing loads or moves the parts): it is meshed at the eigen spacing. */
 function eigenAlone(inp: StructuralInput): boolean {
-  return !!inp.modes && !inp.buckling && !inp.prestress && !inp.loads.length && !(inp.accel && Math.hypot(...inp.accel) > 0) && !inp.supports.some((s) => s.move) && !inp.preload?.length;
+  return !!inp.modes && !shakes(inp) && !inp.buckling && !inp.prestress && !inp.loads.length && !(inp.accel && Math.hypot(...inp.accel) > 0) && !inp.supports.some((s) => s.move) && !inp.preload?.length;
+}
+
+/** A study of shaking: a sine sweep or random vibration, answered from the modes (vibration.ts). */
+const shakes = (inp: StructuralInput) => !!(inp.shake || inp.random);
+
+/** What shaking's stresses are judged against (as the voxels judge them): the yield stress for a thousand cycles or
+ * fewer, past that the fatigue strength for the cycles (its S-N curve's), never above the yield stress. */
+function vibAllowable(c: SnCurve, mat: { yield: number }, cycles: number): { value: number; basis: "yield" | "fatigue" } {
+  return cycles <= 1e3 ? { value: mat.yield, basis: "yield" } : { value: Math.min(snStrengthAt(c, cycles), mat.yield), basis: "fatigue" };
 }
 
 /** A closed surface's area. */
@@ -1276,7 +1321,8 @@ function* solveJoined(
   const eigWarnings: string[] = [];
   // their own meshes, coarser (eigenSpacing, part by part), glued, held and loaded as the study's (eigenJoined), or
   // where they cannot be, the study's (a study of the frequencies alone is meshed at that spacing already)
-  const hE = eigen && !eigenAlone(inp) ? pieces.map((p) => eigenSpacing(p.h, p.m.info.volume, meshArea(p.part.mesh.positions, p.part.mesh.indices))) : [];
+  // (shaking's stresses come from the modes: they are found on the study's meshes)
+  const hE = eigen && !eigenAlone(inp) && !shakes(inp) ? pieces.map((p) => eigenSpacing(p.h, p.m.info.volume, meshArea(p.part.mesh.positions, p.part.mesh.indices))) : [];
   const ej = hE.some((v, q) => v > pieces[q].h * 1.05) ? eigenJoined(core, pieces, lo, hi, diag, hE, subSupports, subLoads, accel, inp.parts, j.pairs.length, also) : null;
   const JE = ej?.j ?? j;
   const XE = ej?.X ?? X;
@@ -1472,9 +1518,47 @@ function* solveJoined(
   const turned = touchOn ? Math.max(0, ...pieces.map((p, i) => p.m.turn(us[i]))) : 0;
   if (mix) yield { t: "solved", j, u, turn: Math.max(0, ...pieces.map((p, i) => p.m.turn(us[i]))) };
   else if (!touchOn && inp.large !== false && pieces.some((p, i) => p.m.turn(us[i]) > TURN_LOOK)) return none("a part turns more than a degree (the voxels check large deflection)");
+  // ---------- shaking: a sine sweep or random vibration, answered from the modes (as solveOn does, every part's) ----------
+  let vib: ShakeAnswer | undefined;
+  let vibCurves: SnCurve[] | null = null;
+  if (shakes(inp) && unloaded?.shapes.length) {
+    progress("Shaking it", 0.74);
+    vibCurves = inp.materials.map((mm, i) => snCurve(mm, inp.shakeLife?.finishes[i] ?? "machined", inp.shakeLife?.reliability ?? 0.5));
+    const cv = vibCurves;
+    const curveOf = (n: number) => cv[pieceOf(n).part.material];
+    vib = shakeResponse(
+      {
+        nn,
+        shapes: unloaded.shapes,
+        w: unloaded.modal.modes.map((md) => 2 * Math.PI * md.freq),
+        gamma: unloaded.modal.modes.map((md) => md.gamma),
+        massAlong: massOf!.along,
+        // each part's nodal stresses from its own share of the shape
+        stressOf: (v, out) => {
+          for (const p of pieces) out.set(p.m.stress(v.subarray(3 * p.node0, 3 * (p.node0 + p.m.info.nodes))), 6 * p.node0);
+        },
+        nodePos: pos,
+        fatigueAt: (n) => curveOf(n).se,
+        cyclesAt: (n, sv) => cyclesAt(curveOf(n), sv),
+        materialAt: (n) => pieceOf(n).mat.name,
+        ...(inp.shake && inp.shake.accel === undefined ? { force: b } : {}),
+        progress: (fr) => progress("Shaking it", 0.74 + 0.1 * fr),
+      },
+      { shake: inp.shake, random: inp.random, damping: inp.damping, duration: inp.duration },
+      eigWarnings,
+    );
+  }
+  /** the movement shown: the loads', or shaking's (its amplitude, or 3σ), each part's share of it */
+  const uShow = vib ? vib.u : u;
+  const usShow = vib ? pieces.map((p) => uShow.subarray(3 * p.node0, 3 * (p.node0 + p.m.info.nodes))) : us;
+  /** shaking: the cycles its stresses are judged for, and each material's allowable for them (as solveOn's) */
+  const vibCycles = vib ? (inp.cycles ?? vib.cycles) : 0;
+  const shakeAllow = vibCurves ? vibCurves.map((c, i) => vibAllowable(c, inp.materials[i], vibCycles)) : null;
+  if (shakeAllow) for (const p of pieces) p.allow = shakeAllow[p.part.material].value;
   // ---------- reactions ----------
   // what holds each held unknown, less the loads on it, those on the nodes that follow it handed to it
-  const Ku = j.apply(u);
+  // (shaking: what the supports push with at the moment shown, as the voxels give it)
+  const Ku = j.apply(uShow);
   // (with the bolts' shrinks: what holds each part where it is drawn with its shrink, K·misfit, is no load on it)
   const fb = j.fold(bolts.length ? f.map((v, i) => v + bPre[i]) : f);
   const reaction = sum3(Ku, held, fb);
@@ -1492,7 +1576,7 @@ function* solveJoined(
   const appliedMag = Math.hypot(...applied) || 1;
   const equilibrium = Math.hypot(applied[0] + reaction[0], applied[1] + reaction[1], applied[2] + reaction[2]) / appliedMag;
   // ---------- stresses, onto each part's surface, the probes and the inside ----------
-  progress("Stresses", eigen ? 0.74 : 0.92);
+  progress("Stresses", vib ? 0.86 : eigen ? 0.74 : 0.92);
   const probeAt = inp.probes ?? [];
   const grid = interiorGrid(lo, hi, h);
   const nGrid = grid.n[0] * grid.n[1] * grid.n[2];
@@ -1524,7 +1608,8 @@ function* solveJoined(
     }
     const from = Uint32Array.from(bcOf[i]);
     const r = 2 * p.h;
-    return { nv, gi, after: p.m.after(us[i], from, r, from.length ? nearCell(p.X, from, r) : r, p.allow, p.hooke, pts) };
+    const ns = vib ? vib.S.subarray(6 * p.node0, 6 * (p.node0 + p.m.info.nodes)) : undefined;
+    return { nv, gi, after: p.m.after(usShow[i], from, r, from.length ? nearCell(p.X, from, r) : r, p.allow, p.hooke, pts, ns) };
   });
   const vm = new Float32Array(nn);
   const sfN = new Float32Array(nn);
@@ -1554,7 +1639,7 @@ function* solveJoined(
       strainPeak = s.strainPeak;
       iE = p.node0 + s.iE;
     }
-    const d = largestMove(us[i], a.moved, a.movedFirst, p.m.info.nodes);
+    const d = largestMove(usShow[i], a.moved, a.movedFirst, p.m.info.nodes);
     if (d.dMax > dMax) {
       dMax = d.dMax;
       iD = p.node0 + d.iD;
@@ -1572,7 +1657,7 @@ function* solveJoined(
   }
   const safetyAt = (n: number) => {
     const p = pieceOf(n);
-    return { value: sfN[n], at: pos(n), mode: "yield" as const, allowable: p.allow, material: p.mat.name };
+    return { value: sfN[n], at: pos(n), mode: shakeAllow ? shakeAllow[p.part.material].basis : ("yield" as const), allowable: p.allow, material: p.mat.name };
   };
   const ranges: StructuralResult["ranges"] = { stress: [Infinity, -Infinity], disp: [0, 0], strain: [Infinity, -Infinity], safety: [Infinity, -Infinity] };
   const parts: PartField[] = post.map(({ nv, after: a }, i) => {
@@ -1663,9 +1748,10 @@ function* solveJoined(
     return false;
   };
   const atRest = spot >= 0 && nearRest(pos(spot), pieceOf(spot).h);
-  const peak = spot >= 0 && inp.band !== false && !atRest && !still ? settleJoined(look, pos(spot), [vm[spot]], false, pieceOf(spot).h) : null;
+  // (shaking's stresses are each node's own peak, not a field of the loads a finer look could solve again)
+  const peak = spot >= 0 && inp.band !== false && !atRest && !still && !vib ? settleJoined(look, pos(spot), [vm[spot]], false, pieceOf(spot).h) : null;
   probes?.forEach((pr, k) => {
-    if (!pr || inp.band === false || still || nearRest(probeAt[k], pieces[probeOwner[k]].h)) return;
+    if (!pr || inp.band === false || still || vib || nearRest(probeAt[k], pieces[probeOwner[k]].h)) return;
     const s = settleJoined(look, probeAt[k], pr.stress, true, pieces[probeOwner[k]].h);
     if (s) probes[k] = { stress: s.last, disp: pr.disp, band: s.band };
   });
@@ -1678,7 +1764,7 @@ function* solveJoined(
   if (peak && !peak.band.singular) ranges.stress[1] = Math.max(ranges.stress[1], peak.last[0]);
   // the movements' band: the energy error's share over all the parts
   let dispBand: Band | undefined;
-  if (inp.band !== false && !still) {
+  if (inp.band !== false && !still && !vib) {
     let error = 0,
       energy = 0;
     for (let i = 0; i < pieces.length && energy >= 0; i++) {
@@ -1814,9 +1900,10 @@ function* solveJoined(
     ...(touching ? { touching } : {}),
     ...(boltResults ? { bolts: boltResults } : {}),
     ...(modal ? { modal } : {}),
+    ...(vib ? { vibration: vibrationOf(vib, vibCycles) } : {}),
     ...(buckling ? { buckling } : {}),
-    materials: inp.materials.map((mm) => {
-      const a = allowableStress(mm, inp.cycles);
+    materials: inp.materials.map((mm, i) => {
+      const a = shakeAllow?.[i] ?? allowableStress(mm, inp.cycles);
       return { name: mm.name, E: mm.E, yield: mm.yield, allowable: a.value, basis: a.basis, layerFactor: mm.layerFactor, assumed: !!mm.assumed };
     }),
   };

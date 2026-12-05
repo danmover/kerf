@@ -412,7 +412,7 @@ export interface DropResult {
 }
 
 /** The result of a sine sweep or random shaking: what vibration.ts answered, less the fields (they are the result's). */
-function vibrationOf(v: ShakeAnswer, cycles: number): VibrationResult {
+export function vibrationOf(v: ShakeAnswer, cycles: number): VibrationResult {
   const { u: _u, S: _S, ...rest } = v;
   void _u;
   void _S;
