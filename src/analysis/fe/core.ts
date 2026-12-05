@@ -65,6 +65,7 @@ interface Exports {
   tet_shrink_load?(h: number, out: number): number;
   tet_section?(h: number, u: number, head: number, out: number): number;
   tet_energy?(h: number, u: number): number;
+  tet_scalar_grid?(h: number, v: number, head: number, out: number, outside: number): number;
   tet_warm?(h: number, temps: number, alpha: number, t0: number): number;
   tet_warm_load?(h: number, out: number): number;
   tet_moduli?(h: number, e: number): number;
@@ -1284,6 +1285,29 @@ export class TetModel implements Conductors {
     } finally {
       this.core.free(pv, v);
       this.core.free(pp, points);
+    }
+  }
+
+  /**
+   * scalarOutside on a grid (its first point, spacing and points each way, x fastest): each point through the element
+   * it is in, or the one it is least outside of among those whose corners' box it is within `reach` (mm) of, clamped
+   * into it; and how far outside that element it lies (0 inside; NaN, and the value NaN, where none is that near).
+   * Each element visits the points round it, far quicker where much of the grid lies outside the part. Null where the
+   * core is too old for it.
+   */
+  scalarGrid(v: Float64Array, grid: { origin: V3; step: V3; n: [number, number, number] }, reach: number): { values: Float64Array; outside: Float64Array } | null {
+    if (!this.core.x.tet_scalar_grid) return null;
+    this.live();
+    const n = grid.n[0] * grid.n[1] * grid.n[2];
+    if (!n) return { values: new Float64Array(0), outside: new Float64Array(0) };
+    const head = Float64Array.of(...grid.origin, ...grid.step, ...grid.n, reach);
+    const [pv, ph] = [this.core.put(v), this.core.put(head)];
+    try {
+      const o = this.f64(2 * n, (at) => this.core.x.tet_scalar_grid!(this.handle, pv, ph, at, at + 8 * n));
+      return { values: o.subarray(0, n), outside: o.subarray(n) };
+    } finally {
+      this.core.free(pv, v);
+      this.core.free(ph, head);
     }
   }
 

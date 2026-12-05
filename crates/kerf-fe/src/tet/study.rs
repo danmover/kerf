@@ -752,6 +752,139 @@ impl Model {
         (out, off)
     }
 
+    /// A field of one number a node (temperatures) on a grid (its first point origin, its spacing step and its points
+    /// n along x, y and z, x fastest), each point read through the quadratic shapes of the element it is in, or of the
+    /// one it is least outside of among those whose corners' box it lies within `reach` of each way (clamped into it,
+    /// as scalar_at_outside reads a point); and how far outside that element it lies (the most its barycentric
+    /// coordinates go below nothing: 0 inside). NaN for both where no element is that near. Each element visits the
+    /// grid points round it, where scalar_at_outside has each point search the boxes round it for its element: far
+    /// fewer coordinates worked out where much of the grid lies outside the part, between fins and ribs. A point on
+    /// elements' common faces takes the first of them (their values agree), and the grid's layers go in bands each
+    /// one thread's, so the answers are the same on any number of threads.
+    pub fn scalar_grid(&self, v: &[f64], origin: [f64; 3], step: [f64; 3], n: [usize; 3], reach: f64) -> (Vec<f64>, Vec<f64>) {
+        let t = &self.t;
+        let ne = t.el.len();
+        let np = n[0] * n[1] * n[2];
+        if np == 0 || ne == 0 {
+            return (vec![f64::NAN; np], vec![f64::NAN; np]);
+        }
+        // each element's grid points each way (none where its box, reach out, takes in none)
+        let along = |a: usize, lo: f64, hi: f64| -> Option<[usize; 2]> {
+            let st = if step[a] > 0.0 { step[a] } else { f64::INFINITY };
+            let i0 = ((lo - reach - origin[a]) / st).ceil().max(0.0);
+            let i1 = ((hi + reach - origin[a]) / st).floor().min((n[a] - 1) as f64);
+            (i0 <= i1).then_some([i0 as usize, i1 as usize])
+        };
+        let mut spans = vec![[[0usize; 2]; 3]; ne];
+        let mut some = vec![false; ne];
+        {
+            let (so, mo) = (Out(spans.as_mut_ptr()), Out(some.as_mut_ptr()));
+            par::ranges(ne, 4096, &|a, b| {
+                for k in a..b {
+                    let mut lo = [f64::INFINITY; 3];
+                    let mut hi = [f64::NEG_INFINITY; 3];
+                    for &c in &t.el[k][..4] {
+                        let p = t.x[c as usize];
+                        for d in 0..3 {
+                            lo[d] = lo[d].min(p[d]);
+                            hi[d] = hi[d].max(p[d]);
+                        }
+                    }
+                    let (Some(x), Some(y), Some(z)) = (along(0, lo[0], hi[0]), along(1, lo[1], hi[1]), along(2, lo[2], hi[2])) else { continue };
+                    // SAFETY: element k's own
+                    unsafe {
+                        *so.at().add(k) = [x, y, z];
+                        *mo.at().add(k) = true;
+                    }
+                }
+            });
+        }
+        // the elements by the first layer (z) they reach, in order within each; the most layers one reaches
+        let nz = n[2];
+        let mut first = vec![0u32; nz + 1];
+        let mut deepest = 0;
+        for k in 0..ne {
+            if some[k] {
+                first[spans[k][2][0] + 1] += 1;
+                deepest = deepest.max(spans[k][2][1] - spans[k][2][0]);
+            }
+        }
+        for z in 0..nz {
+            first[z + 1] += first[z];
+        }
+        let mut list = vec![0u32; first[nz] as usize];
+        let mut fill = first.clone();
+        for k in 0..ne {
+            if some[k] {
+                let z = spans[k][2][0];
+                list[fill[z] as usize] = k as u32;
+                fill[z] += 1;
+            }
+        }
+        // the layers in bands, each band's points written by the thread doing it alone
+        let mut best = vec![f64::INFINITY; np];
+        let mut who = vec![u32::MAX; np];
+        let bands = (4 * par::pieces()).clamp(1, nz);
+        let (bo, wo) = (Out(best.as_mut_ptr()), Out(who.as_mut_ptr()));
+        par::in_turn(par::pieces(), bands, &|b| {
+            let (z0, z1) = (nz * b / bands, nz * (b + 1) / bands);
+            if z0 >= z1 {
+                return;
+            }
+            for &k in &list[first[z0.saturating_sub(deepest)] as usize..first[z1] as usize] {
+                let k = k as usize;
+                let s = spans[k];
+                if s[2][1] < z0 {
+                    continue;
+                }
+                let g = &t.grad[k];
+                let x0 = t.x[t.el[k][0] as usize];
+                for iz in s[2][0].max(z0)..=s[2][1].min(z1 - 1) {
+                    let dz = origin[2] + iz as f64 * step[2] - x0[2];
+                    for iy in s[1][0]..=s[1][1] {
+                        let dy = origin[1] + iy as f64 * step[1] - x0[1];
+                        let (c1, c2, c3) = (g[1][1] * dy + g[1][2] * dz, g[2][1] * dy + g[2][2] * dz, g[3][1] * dy + g[3][2] * dz);
+                        let row = n[0] * (iy + n[1] * iz);
+                        for ix in s[0][0]..=s[0][1] {
+                            let dx = origin[0] + ix as f64 * step[0] - x0[0];
+                            let (l1, l2, l3) = (g[1][0] * dx + c1, g[2][0] * dx + c2, g[3][0] * dx + c3);
+                            let l0 = 1.0 - l1 - l2 - l3;
+                            let out = -(l0.min(l1).min(l2).min(l3).min(0.0));
+                            let i = row + ix;
+                            // SAFETY: point i is in this band's layers, which no other thread writes
+                            unsafe {
+                                let (bp, wp) = (bo.at().add(i), wo.at().add(i));
+                                if out < *bp || (out == *bp && (k as u32) < *wp) {
+                                    *bp = out;
+                                    *wp = k as u32;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        // each point's value through its element, clamped into it
+        let mut out = vec![f64::NAN; np];
+        let oo = Out(out.as_mut_ptr());
+        par::ranges(np, 4096, &|a, b| {
+            for i in a..b {
+                let k = who[i];
+                if k == u32::MAX {
+                    continue;
+                }
+                let (ix, iy, iz) = (i % n[0], (i / n[0]) % n[1], i / (n[0] * n[1]));
+                let p = [origin[0] + ix as f64 * step[0], origin[1] + iy as f64 * step[1], origin[2] + iz as f64 * step[2]];
+                let l = Locator::settle(Locator::coords(t, k as usize, p));
+                let (sh, q) = (shapes(l), &t.el[k as usize]);
+                // SAFETY: point i's own
+                unsafe { *oo.at().add(i) = (0..10).map(|j| sh[j] * v[q[j] as usize]).sum() };
+            }
+        });
+        let off = best.into_iter().map(|b| if b.is_finite() { b } else { f64::NAN }).collect();
+        (out, off)
+    }
+
     /// Sets the heat problem (heat.rs): the part's conductivity (W/(mm·K)), heat capacity (J/(mm³·K)) and heat made
     /// (W/mm³); per boundary face its film (W/(mm²·K)) and the film's air (°C), emissivity and heat let in (W/mm²); the
     /// surroundings' temperature for radiation (°C); per node the temperature it is held at (NaN: free).

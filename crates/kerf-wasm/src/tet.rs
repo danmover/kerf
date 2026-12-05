@@ -1017,6 +1017,28 @@ pub unsafe extern "C" fn tet_scalar_at(handle: u32, v: *const f64, points: *cons
     .unwrap_or(0)
 }
 
+/// A field of one number a node (`v`: temperatures) on a grid (Model::scalar_grid): `head` holds its first point (3),
+/// its spacing (3), its points along x, y and z (3) and how far past an element's corners' box a point is still read
+/// from it (1, mm); into out each point's value (NaN where no element is that near) and, where `outside` is not null,
+/// how far outside the element it was read from it lies (0 inside). Returns 1 (0: no such model).
+///
+/// # Safety
+/// v one number a node, head 10, out room for the grid's points, outside null or room for them.
+#[no_mangle]
+pub unsafe extern "C" fn tet_scalar_grid(handle: u32, v: *const f64, head: *const f64, out: *mut f64, outside: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let v = std::slice::from_raw_parts(v, m.t.nodes());
+        let h = std::slice::from_raw_parts(head, 10);
+        let (x, off) = m.scalar_grid(v, [h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6] as usize, h[7] as usize, h[8] as usize], h[9]);
+        std::slice::from_raw_parts_mut(out, x.len()).copy_from_slice(&x);
+        if !outside.is_null() {
+            std::slice::from_raw_parts_mut(outside, off.len()).copy_from_slice(&off);
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
 // ---------- heat through parts that touch (kerf_fe::tet::heat_parts) ----------
 
 use kerf_fe::tet::heat_parts::HeatParts;

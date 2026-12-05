@@ -530,7 +530,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   // the fields inside, for a section through the result: each sample from the element it is in, or from the nearest
   // within a couple of elements, which carries them a little way past the surface so the cut face blends cleanly up to it
   const inside = insideFields(samples, 10 * (nv + probeAt.length), nGrid, allow.value, hooke);
-  const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...inside, ...(wm ? { temp: warmInside(m, wm, pts.subarray(3 * (nv + probeAt.length)), inside) } : {}) };
+  const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...inside, ...(wm ? { temp: warmInside(m, wm, grid, inside) } : {}) };
   const warnings: string[] = [...(warmth?.heat?.warnings ?? []), ...eigWarnings];
   if (stats.residual > tol * 10) warnings.push(`The solve stopped at a residual of ${stats.residual.toExponential(1)}, short of the ${tol.toExponential(0)} asked for: the answers are rough.`);
   if (turned > LARGE_TURN) warnings.push(turnWarning(turned, "temperatures"));
@@ -2083,7 +2083,7 @@ function* solveJoined(
   const msBands = now() - tBands;
   // the fields inside, each sample from the part it is in, or the one it is least outside of
   const { owner, ...inside } = insideOver(post, pieces, probeAt.length, nGrid);
-  const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...inside, ...(warmed ? { temp: warmInsideOver(pieces, warmed, owner, gpts, inside) } : {}) };
+  const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...inside, ...(warmed ? { temp: warmInsideOver(pieces, warmed, owner, grid, inside) } : {}) };
   const warnings: string[] = [...(warmth?.heat?.warnings ?? []), ...eigWarnings];
   shown.forEach((sh, k) => {
     if (sh.length) parts[k].modes = sh;
@@ -3797,8 +3797,28 @@ function countFree(held: Uint8Array): number {
   return n;
 }
 
+/** A grid of points through the parts: its first point, its spacing and its points along x, y and z (x fastest). */
+export interface Grid {
+  origin: V3;
+  step: V3;
+  n: [number, number, number];
+}
+
+/**
+ * A field of one number a node through mesh m on a grid through the parts (the section views): each point read up to
+ * a spacing of the grid past the mesh, which sampling between the grid's points just inside the surface needs
+ * (TetModel.scalarGrid), or point by point where the core is too old for that.
+ */
+export function onGrid(m: TetModel, v: Float64Array, grid: Grid): { values: Float64Array; outside: Float64Array } {
+  const g = m.scalarGrid(v, grid, Math.max(...grid.step));
+  if (g) return g;
+  const gp = new Float64Array(3 * grid.n[0] * grid.n[1] * grid.n[2]);
+  gridPoints(gp, 0, grid);
+  return m.scalarOutside(v, gp, 1);
+}
+
 /** A regular grid over the part's box for the fields inside: about INTERIOR_SAMPLES samples, none closer than a third of the lattice's spacing. */
-export function interiorGrid(lo: V3, hi: V3, h: number): { origin: V3; step: V3; n: [number, number, number] } {
+export function interiorGrid(lo: V3, hi: V3, h: number): Grid {
   const ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
   const s = Math.max(Math.cbrt((ext[0] * ext[1] * ext[2]) / INTERIOR_SAMPLES), h / 3);
   const n = ext.map((e) => Math.max(2, Math.round(e / s) + 1)) as [number, number, number];
@@ -4181,12 +4201,11 @@ function warmLook(sm: TetModel, w: Warmed, f: Float64Array) {
 }
 
 /**
- * The temperatures through the inside (a grid's points, 3 numbers each), from the part's mesh m as warmed (w; 0 where
- * none is read), with its utilisation and strain there (inside, as insideFields gives them) at its allowable and
- * stiffness at each.
+ * The temperatures through the inside (on the grid), from the part's mesh m as warmed (w; 0 where none is read), with
+ * its utilisation and strain there (inside, as insideFields gives them) at its allowable and stiffness at each.
  */
-function warmInside(m: TetModel, w: Warmed, points: Float64Array, inside: ReturnType<typeof insideFields>): Float32Array {
-  const T = m.scalarOutside(w.T, points, 1).values;
+function warmInside(m: TetModel, w: Warmed, grid: Grid, inside: ReturnType<typeof insideFields>): Float32Array {
+  const T = onGrid(m, w.T, grid).values;
   const out = new Float32Array(T.length);
   for (let g = 0; g < T.length; g++) {
     if (!Number.isFinite(T[g])) continue;
@@ -4218,28 +4237,23 @@ function warmRanges(ranges: StructuralResult["ranges"], w: Warmth, tSurf: (Float
 }
 
 /**
- * An assembly's temperatures through the inside (each of the grid's points, 3 numbers each in gpts, read from the
- * part its other fields are: owner; 0 where none is), with its utilisation and strain there at each part's allowable
- * and stiffness at each.
+ * An assembly's temperatures through the inside (on the grid, each point's from the part its other fields are: owner;
+ * 0 where none is), with its utilisation and strain there at each part's allowable and stiffness at each.
  */
-function warmInsideOver(pieces: Piece[], warmed: Warmed[], owner: Int32Array, gpts: Float64Array, inside: { util: Float32Array; strain: Float32Array }): Float32Array {
+function warmInsideOver(pieces: Piece[], warmed: Warmed[], owner: Int32Array, grid: Grid, inside: { util: Float32Array; strain: Float32Array }): Float32Array {
   const out = new Float32Array(owner.length);
   pieces.forEach((p, i) => {
-    const mine: number[] = [];
-    for (let g = 0; g < owner.length; g++) if (owner[g] === i) mine.push(g);
-    if (!mine.length) return;
-    const pts = new Float64Array(3 * mine.length);
-    mine.forEach((g, q) => pts.set(gpts.subarray(3 * g, 3 * g + 3), 3 * q));
-    const T = p.m.scalarOutside(warmed[i].T, pts, 1).values;
+    if (!owner.includes(i)) return;
+    const T = onGrid(p.m, warmed[i].T, grid).values;
     const tm = warmed[i].tm;
-    mine.forEach((g, q) => {
-      if (!Number.isFinite(T[q])) return;
-      out[g] = T[q];
-      const d = warmStrength(tm, T[q]);
-      if (d >= 1) return;
+    for (let g = 0; g < owner.length; g++) {
+      if (owner[g] !== i || !Number.isFinite(T[g])) continue;
+      out[g] = T[g];
+      const d = warmStrength(tm, T[g]);
+      if (d >= 1) continue;
       inside.util[g] /= d;
       if (tm.softens) inside.strain[g] /= d;
-    });
+    }
   });
   return out;
 }

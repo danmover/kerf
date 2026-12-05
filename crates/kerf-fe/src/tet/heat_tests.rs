@@ -149,3 +149,56 @@ fn bar_warming_from_a_held_end() {
     assert_eq!(said.len(), fo.len());
     assert!(worst < 2e-3);
 }
+
+#[test]
+fn a_grid_read_element_by_element_as_point_by_point() {
+    // a box 20 × 10 × 6 mm and a quadratic field on it (which its elements hold exactly), read on a grid reaching 3 mm
+    // past it all round: inside, the field itself (as reading each point on its own gives it); just outside, within
+    // reach of an element, the nearest element's value clamped into it; further out, nothing
+    let mut m = box_model([0.0, 0.0, 0.0], [20.0, 10.0, 6.0], 2.0, 70000.0, 0.3);
+    let f = |p: [f64; 3]| 3.0 + 0.5 * p[0] - 0.2 * p[1] + 0.1 * p[2] + 0.01 * p[0] * p[0] + 0.02 * p[1] * p[2];
+    let v: Vec<f64> = m.t.x.iter().map(|&p| f(p)).collect();
+    let (lo, top) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+    let (origin, step, n, reach) = ([-3.0, -3.0, -3.0], [0.7, 0.65, 0.6], [40usize, 25, 21], 0.7);
+    crate::pool::set_threads(3);
+    let (vals, off) = m.scalar_grid(&v, origin, step, n, reach);
+    crate::pool::set_threads(1);
+    let (one, off1) = m.scalar_grid(&v, origin, step, n, reach);
+    assert!(vals.iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits()), "the same on any number of threads");
+    assert!(off.iter().zip(&off1).all(|(a, b)| a.to_bits() == b.to_bits()));
+    let mut pts = Vec::new();
+    let mut idx = Vec::new();
+    let (mut inside, mut near, mut far) = (0, 0, 0);
+    for iz in 0..n[2] {
+        for iy in 0..n[1] {
+            for ix in 0..n[0] {
+                let i = ix + n[0] * (iy + n[1] * iz);
+                let p = [origin[0] + ix as f64 * step[0], origin[1] + iy as f64 * step[1], origin[2] + iz as f64 * step[2]];
+                let hi = [20.0, 10.0, 6.0];
+                // how far outside the box it is along each axis
+                let d = [0, 1, 2].map(|a| (-p[a]).max(p[a] - hi[a]).max(0.0));
+                if d.iter().all(|&x| x <= 1e-9) {
+                    inside += 1;
+                    assert!(off[i] <= 1e-12, "inside: {p:?} {}", off[i]);
+                    assert!((vals[i] - f(p)).abs() < 1e-9, "{p:?}: {} against {}", vals[i], f(p));
+                    pts.extend_from_slice(&p);
+                    idx.push(i);
+                } else if d.iter().all(|&x| x <= reach - 1e-9) {
+                    near += 1;
+                    assert!(off[i] > 0.0 && vals[i].is_finite(), "near: {p:?}");
+                    // (clamped into the element it is least outside of: the field at a point of that element)
+                    assert!(vals[i] >= lo - 1e-9 && vals[i] <= top + 1e-9, "{p:?}: {}", vals[i]);
+                } else if d.iter().any(|&x| x > reach + 1e-9) {
+                    far += 1;
+                    assert!(vals[i].is_nan() && off[i].is_nan(), "far: {p:?}");
+                }
+            }
+        }
+    }
+    assert!(inside > 2000 && near > 1000 && far > 5000, "{inside} {near} {far}");
+    // inside, as each point read on its own
+    let (each, _) = m.scalar_at_outside(&pts, &v, 1);
+    for (j, &i) in idx.iter().enumerate() {
+        assert!((each[j] - vals[i]).abs() < 1e-12);
+    }
+}

@@ -26,8 +26,8 @@ import {
   THIN_TRIES,
   TETS_PER_TARGET,
   faceGeometry,
-  gridPoints,
   interiorGrid,
+  onGrid,
   meshArea,
   overMesh,
   selectOver,
@@ -419,10 +419,8 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
   const nv = PF.length / 3;
   const grid = interiorGrid(lo, hi, HEAT_GRID * h);
   const nGrid = grid.n[0] * grid.n[1] * grid.n[2];
-  const gp = new Float64Array(3 * nGrid);
-  gridPoints(gp, 0, grid);
   const at = m.scalarAt(T, Float64Array.from(PF));
-  const atGrid = m.scalarOutside(T, gp, 1).values;
+  const atGrid = onGrid(m, T, grid).values;
   const stats = tempStats(T, X, E, ne, F, nf, h, diag, th.ambient, pos);
   const temp = new Float32Array(nv);
   const range: [number, number] = [stats.lo.value, stats.hi.value];
@@ -440,7 +438,7 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
   const ranges: StructuralResult["ranges"] = { stress: [0, 0], disp: [0, 0], strain: [0, 0], safety: [1e6, 1e6], temp: range };
   if (cur) {
     current = densityOn(m.scalarAt(cur.J, Float64Array.from(PF)));
-    currentIn = densityOn(m.scalarOutside(cur.J, gp, 1).values);
+    currentIn = densityOn(onGrid(m, cur.J, grid).values);
     ranges.current = [0, Math.max(largest(current), cur.peak?.value ?? 0)];
   }
   const result: ThermalResult = {
@@ -889,8 +887,6 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
   const hMin = Math.min(...hs);
   const grid = interiorGrid(lo, hi, HEAT_GRID * hMin);
   const nGrid = grid.n[0] * grid.n[1] * grid.n[2];
-  const gp = new Float64Array(3 * nGrid);
-  gridPoints(gp, 0, grid);
   const inside = new Float32Array(nGrid);
   const best = new Float64Array(nGrid).fill(Infinity);
   // (each point's part, for the current through the grid)
@@ -918,7 +914,7 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
     }
     temps.push(temp);
     if (cur) currents.push(densityOn(m.scalarAt(cur.J.subarray(hp.first[k], hp.first[k + 1]), Float64Array.from(PF))));
-    const g = m.scalarOutside(Tk, gp, 1);
+    const g = onGrid(m, Tk, grid);
     for (let i = 0; i < nGrid; i++) {
       const o = g.outside[i];
       if (Number.isFinite(g.values[i]) && o < best[i]) {
@@ -934,13 +930,9 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
   if (cur) {
     currentIn = new Float32Array(nGrid);
     models.forEach((m, k) => {
-      const at: number[] = [];
-      for (let i = 0; i < nGrid; i++) if (owner[i] === k) at.push(i);
-      if (!at.length) return;
-      const pts = new Float64Array(3 * at.length);
-      at.forEach((i, j) => pts.set(gp.subarray(3 * i, 3 * i + 3), 3 * j));
-      const v = densityOn(m.scalarOutside(cur!.J.subarray(hp.first[k], hp.first[k + 1]), pts, 1).values);
-      at.forEach((i, j) => (currentIn![i] = v[j]));
+      if (!owner.includes(k)) return;
+      const v = densityOn(onGrid(m, cur!.J.subarray(hp.first[k], hp.first[k + 1]), grid).values);
+      for (let i = 0; i < nGrid; i++) if (owner[i] === k) currentIn![i] = v[i];
     });
     ranges.current = [0, Math.max(...currents.map((c) => largest(c)), cur.peak?.value ?? 0)];
   }
