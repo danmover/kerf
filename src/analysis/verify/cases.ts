@@ -633,6 +633,47 @@ export const CASES: VerifyCase[] = [
     },
   },
   {
+    id: "nafems-5h",
+    title: "NAFEMS 5H: a deep beam's load swinging through its first mode",
+    solver: "modes",
+    source: "NAFEMS, Selected Benchmarks for Forced Vibration (R0016, 1989), test 5H",
+    setup:
+      "A steel beam 10 m long and 2 × 2 m across, simply supported at its ends (held across it over their whole faces: a beam this deep is about 1.5 % stiffer so than held on its axis, as beam theory's supports are), under 1 MN/m along its length going up and down at 40 to 45 Hz, with 2 % damping in every mode. Read: how far its middle moves and the bending stress at its bottom there, at the worst frequency, and that frequency.",
+    quantities: [
+      { name: "movement at mid-span", unit: "mm", reference: 13.45 },
+      { name: "bending stress at mid-span", unit: "MPa", reference: 241.9 },
+      { name: "frequency of the peak", unit: "Hz", reference: 42.65 },
+    ],
+    // (the plan names no band for answers to shaking: our own 3 %)
+    plan: 0.03,
+    target: 0.03,
+    run: () => {
+      const L = 10000,
+        b = 2000;
+      const r = solve({
+        parts: [{ id: "beam", name: "beam", mesh: gridBox([0, 0, 0], [L, b, b], [20, 4, 4]), material: 0 }],
+        materials: [{ ...NAFEMS_STEEL, E: 200000, density: 8 }],
+        supports: [
+          // the ends kept from moving across the beam (so from twisting too), and one end's middle along it
+          { region: sideOf("beam", [-1, 0, 0]), dir: [0, 1, 0] },
+          { region: sideOf("beam", [-1, 0, 0]), dir: [0, 0, 1] },
+          { region: sideOf("beam", [1, 0, 0]), dir: [0, 1, 0] },
+          { region: sideOf("beam", [1, 0, 0]), dir: [0, 0, 1] },
+          { region: { t: "sphere", at: [0, b / 2, b / 2], r: 200 }, dir: [1, 0, 0] },
+        ],
+        loads: [{ t: "force", region: sideOf("beam", [0, 1, 0]), f: [0, 1e7, 0] }],
+        modes: 8,
+        shake: { lo: 40, hi: 45 },
+        damping: 0.02,
+      });
+      // the middle of a side at mid-height (on the beam's axis), and the middle of its bottom
+      const d = r.parts[0].disp;
+      const mid = nearestVertex(r, [L / 2, b / 2, 0]);
+      const bottom = nearestVertex(r, [L / 2, 0, b / 2]);
+      return { values: [Math.hypot(d[3 * mid], d[3 * mid + 1], d[3 * mid + 2]), r.parts[0].stress[bottom], r.vibration!.at!], size: size(r) };
+    },
+  },
+  {
     id: "heat-bar",
     title: "Heat along a bar",
     solver: "heat",
