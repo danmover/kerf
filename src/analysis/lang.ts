@@ -546,23 +546,26 @@ export const ANALYSIS_FNS: Record<string, Fn> = Object.fromEntries([
       const hv = all && a.value("how") === undefined ? a.value("b") : a.value("how");
       let h: number;
       let text: string;
+      let insulates = false;
       if (typeof hv === "string") {
         const j = JOINTS[hv.toLowerCase()];
         if (!j) a.ctx.error(`joint(): "${hv}" is not a joint Kerf knows; use one of ${Object.keys(JOINTS).map((k) => `"${k}"`).join(", ")} or a contact conductance in W/m²K, like 3000`);
         h = j!.h;
         text = j!.text;
+        insulates = !!j!.insulates;
       } else if (typeof hv === "number") {
         h = hv;
         if (!(h > 0)) a.ctx.error("joint(): the contact conductance should be more than 0, in W/m²K (bare metal pressed together about 2000, thermal paste 20000)");
         text = `a contact conductance of ${Math.round(h)} W/m²K`;
       } else return a.ctx.error('joint(): say how heat crosses the joint, like joint(sink, chip, "paste") or joint(lid, box, 2000) (W/m²K)');
-      if (all) return wrap(JOINT, { a: "all", b: "", h, text } satisfies JointSpec, "every joint");
+      const ins = insulates ? { insulates: true } : {};
+      if (all) return wrap(JOINT, { a: "all", b: "", h, text, ...ins } satisfies JointSpec, "every joint");
       const pa = refName(first, a, "the first part");
       const pb = refName(a.value("b"), a, "the second part");
       if (pa === pb) a.ctx.error(`joint(): name two different parts, like joint(sink, chip, "paste"); got ${pa} twice`);
-      return wrap(JOINT, { a: pa, b: pb, h, text } satisfies JointSpec, "joint");
+      return wrap(JOINT, { a: pa, b: pb, h, text, ...ins } satisfies JointSpec, "joint");
     },
-    'joint(sink, chip, "paste") → how heat crosses where two analysed parts touch: "bonded" (as one piece, how parts touch unless a joint says otherwise), "solder", "paste", "pad", "bolted" (bare metal bolted firmly), "dry" (bare surfaces pressed together), "loose", or a contact conductance in W/m²K. joint("all", "dry") sets it for every pair that touches. Use it in joints: of a heat analysis.',
+    'joint(sink, chip, "paste") → how heat crosses where two analysed parts touch: "bonded" (as one piece, how parts touch unless a joint says otherwise), "solder", "paste", "pad", "bolted" (bare metal bolted firmly), "dry" (bare surfaces pressed together), "loose", or a contact conductance in W/m²K (a pad or paste also stops current() through the parts). joint("all", "dry") sets it for every pair that touches. Use it in joints: of a heat analysis.',
   ),
   def(
     "band",

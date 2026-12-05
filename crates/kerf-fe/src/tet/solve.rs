@@ -91,7 +91,9 @@ impl Pcg {
                 t
             })
         };
-        if pq <= 0.0 || self.rz == 0.0 {
+        // (NaN too: a preconditioner that is no longer positive, as one where heat made grows faster with the
+        // temperature than the conduction and cooling can take it away)
+        if !(pq > 0.0) || self.rz == 0.0 || self.rz.is_nan() {
             self.broke = true;
             return false;
         }

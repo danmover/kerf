@@ -4,6 +4,7 @@
 //! conductance (a film between the two faces). Every number a node, face or part in and out is over all the parts'
 //! nodes, faces or the parts in turn, as the parts were given.
 
+use super::current::Currents;
 use super::heat::{Heat, HeatSolve, Joins, Warm};
 use super::joined::{heat_rows, touches, HeatFace, Pair, Row, Ties};
 use super::tet10::Tet10;
@@ -22,18 +23,27 @@ pub struct HeatParts {
     pub pairs: Vec<Pair>,
     /// per boundary face in turn: whether it lies on another part (inside the assembly: no film, no radiation)
     pub buried: Vec<bool>,
-    /// the followers' rows and the corners' (over the whole mesh's numbering), and the faces through a conductance
+    /// the followers' rows and the corners' (over the whole mesh's numbering), and the faces through a conductance;
+    /// for current, where it differs (new_with), the rows of the parts it passes between as through one piece
     rows: Vec<Row>,
     crows: Vec<Row>,
     pub faces: Vec<HeatFace>,
+    erows: Option<(Vec<Row>, Vec<Row>)>,
     pub heat: Option<Heat>,
     pub warm: Option<Warm>,
+    pub currents: Option<Currents>,
 }
 
 impl HeatParts {
     /// The parts (each with its lattice spacing h), heat passing between two that touch through the contact
     /// conductance hc(the part followed, the part that follows it) (W/(mm²·K); ∞: as one piece).
     pub fn new(parts: &[&Tet10], h: &[f64], hc: &dyn Fn(u32, u32) -> f64) -> HeatParts {
+        HeatParts::new_with(parts, h, hc, None)
+    }
+
+    /// As new, and current passing between two parts that touch as through one piece where ec(the part followed, the
+    /// part that follows it) is infinite, and not at all where it is 0 (a thermal pad or paste between them).
+    pub fn new_with(parts: &[&Tet10], h: &[f64], hc: &dyn Fn(u32, u32) -> f64, ec: Option<&dyn Fn(u32, u32) -> f64>) -> HeatParts {
         let np = parts.len();
         let (mut first, mut efirst, mut ffirst) = (vec![0usize; np + 1], vec![0usize; np + 1], vec![0usize; np + 1]);
         for (k, t) in parts.iter().enumerate() {
@@ -43,9 +53,11 @@ impl HeatParts {
         }
         let (tc, inside, pairs, buried) = touches(parts, h);
         let (rows, crows, faces) = heat_rows(parts, h, &tc, &inside, hc);
+        let erows = ec.map(|ec| heat_rows(parts, h, &tc, &inside, ec));
         let (t, perm) = Tet10::join(parts);
         let map = |rs: Vec<Row>| -> Vec<Row> { rs.into_iter().map(|(d, r, c)| (perm[d as usize], r.into_iter().map(|(j, w)| (perm[j as usize], w)).collect(), c)).collect() };
         let (rows, crows) = (map(rows), map(crows));
+        let erows = erows.map(|(r, c, _)| (map(r), map(c)));
         let faces = faces
             .into_iter()
             .map(|mut f| {
@@ -57,7 +69,7 @@ impl HeatParts {
                 f
             })
             .collect();
-        HeatParts { t, perm, first, efirst, ffirst, pairs, buried: buried.into_iter().flatten().collect(), rows, crows, faces, heat: None, warm: None }
+        HeatParts { t, perm, first, efirst, ffirst, pairs, buried: buried.into_iter().flatten().collect(), rows, crows, faces, erows, heat: None, warm: None, currents: None }
     }
 
     /// All the parts' nodes.
@@ -109,6 +121,51 @@ impl HeatParts {
         let heat = self.heat.as_mut()?;
         let en = heat.radiate_between(&self.t, patches, rays)?;
         Some((en.patches(), en.rays, en.shared()))
+    }
+
+    /// Sets the heat made in each element (in turn over the parts) to q + qt·T (W/mm³ and W/(mm³·K), T in °C; qt
+    /// empty: none), heat_set first: a current's, which moves with its conductor's resistance. False before heat_set.
+    pub fn heat_made(&mut self, q: Vec<f64>, qt: Vec<f64>) -> bool {
+        let Some(heat) = self.heat.as_mut() else { return false };
+        heat.set_made(q, qt);
+        true
+    }
+
+    /// Each element's conductivity (in turn over the parts) for currents through them (S/mm; 0 where it does not
+    /// conduct), every current's.
+    pub fn current_sigma(&mut self, sigma: Vec<f64>) {
+        match &mut self.currents {
+            Some(c) => c.set_sigma(sigma),
+            None => self.currents = Some(Currents::new(sigma)),
+        }
+    }
+
+    /// A current from the nodes `from` to the nodes `to` (each in turn over the parts' nodes; current_sigma first),
+    /// passing between parts that touch where new_with lets it: its number, or None where no conductor joins them.
+    pub fn current_add(&mut self, from: &[u32], to: &[u32]) -> Option<usize> {
+        let whole = |v: &[u32]| -> Vec<u32> { v.iter().map(|&n| self.perm[n as usize]).collect() };
+        let (from, to) = (whole(from), whole(to));
+        let (rows, crows) = self.erows.as_ref().map_or((&self.rows, &self.crows), |(r, c)| (r, c));
+        self.currents.as_mut()?.add(&self.t, &from, &to, rows, crows)
+    }
+
+    /// Current i's potential with 1 V across it (each node's in turn), the conductance between its ends (S), the
+    /// iterations and whether it converged.
+    pub fn current_solve(&mut self, i: usize, tol: f64, max: usize) -> Option<(Vec<f64>, f64, usize, bool)> {
+        let c = self.currents.as_mut()?;
+        if i >= c.len() {
+            return None;
+        }
+        let (phi, g, it, ok) = c.solve(&self.t, i, tol, max);
+        Some((self.to_turn(&phi), g, it, ok))
+    }
+
+    /// The heat a potential (each node's in turn, V) makes in each element (W), and how dense its current runs there
+    /// (A/mm²).
+    pub fn current_power(&self, phi: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+        let c = self.currents.as_ref()?;
+        let phi = self.to_whole(phi);
+        Some((c.power(&self.t, &phi), c.density(&self.t, &phi)))
     }
 
     /// The steady temperatures (one a node in turn) from `start` (heat_set first; None before).

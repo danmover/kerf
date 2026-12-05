@@ -285,6 +285,8 @@ export interface JointSpec {
   b: string;
   h: number;
   text: string;
+  /** current through the parts does not cross it (a thermal pad or paste) */
+  insulates?: boolean;
 }
 
 /**

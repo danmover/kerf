@@ -34,7 +34,13 @@ import { mixedWhy, runMixed, runThin } from "./mixed";
 import { FINISHES, criticalStress, cyclesAt, damageOf, damageShares, peakScale, snCurve, strengthAt as snStrengthAt, type FatigueInput, type Finish, type LoadCycle, type MeanStress, type SnCurve } from "./fatigue";
 import { JOINT_DAMPING, dampModes, shakeResponse, type ShakeAnswer } from "./vibration";
 
-export class FeaError extends Error {}
+export class FeaError extends Error {
+  /**
+   * found on the parts' own shapes where the voxels would not see it (a joint that stops current, a current that runs
+   * away): the study stops with it rather than being handed to the voxels to try
+   */
+  sure = false;
+}
 
 export interface FeaPart {
   /** instance id (EvalPart.id) */
@@ -317,6 +323,8 @@ export interface ThermalResult {
     parts: { name: string; max: number[] }[];
     /** where it would settle if it ran on (null: no way for the heat to leave, it keeps heating) */
     settles: number | null;
+    /** (settles null) a current's heat outruns the cooling as it warms: it never settles, it heats until it fuses */
+    runsAway?: boolean;
     /** the first part to pass its limit and when, s */
     overLimit: { part: string; time: number } | null;
   };
@@ -878,8 +886,10 @@ function tetStudy(inp: StructuralInput, progress: Progress): StructuralResult | 
   try {
     return heat ? runTetHeat(inp, core, progress) : inp.parts.length > 1 ? runJoined(inp, core, progress) : runTet(inp, core, progress);
   } catch (e) {
-    // the voxels then say what is wrong with the set-up, in their own words; a core that stopped (out of its memory,
-    // most likely) is no use for the rest of the run, so the TypeScript solves it, as it did before there was a core
+    // the voxels then say what is wrong with the set-up, in their own words (unless it is what only the tetrahedra
+    // see); a core that stopped (out of its memory, most likely) is no use for the rest of the run, so the TypeScript
+    // solves it, as it did before there was a core
+    if (e instanceof FeaError && e.sure) throw e;
     if (e instanceof WebAssembly.RuntimeError || e instanceof RangeError) feCoreFailed();
     return null;
   }

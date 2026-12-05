@@ -69,11 +69,22 @@ interface Exports {
   tet_heat_steady?(h: number, start: number, tol: number, max: number, temps: number, info: number): number;
   tet_heat_radiate?(h: number, patches: number, rays: number, out: number): number;
   tet_heat_balance?(h: number, temps: number, out: number): number;
+  tet_heat_made?(h: number, q: number, qt: number): number;
+  tet_current_sigma?(h: number, sigma: number): number;
+  tet_current_add?(h: number, from: number, nf: number, to: number, nt: number): number;
+  tet_current_solve?(h: number, i: number, tol: number, max: number, phi: number, info: number): number;
+  tet_current_power?(h: number, phi: number, power: number, density: number): number;
   tet_warm_begin?(h: number, end: number, start: number, rtol: number, stops: number, n: number): number;
   tet_warm_step?(h: number, n: number, tol: number, max: number): number;
   tet_warm_state?(h: number, out: number, temps: number): number;
   tet_scalar_at?(h: number, v: number, points: number, n: number, out: number, outside: number, near: number): number;
   tet_heats_new?(handles: number, n: number, pairs: number, m: number): number;
+  tet_heats_new_with?(handles: number, n: number, pairs: number, m: number, open: number, k: number): number;
+  tet_heats_made?(h: number, q: number, qt: number): number;
+  tet_heats_current_sigma?(h: number, sigma: number): number;
+  tet_heats_current_add?(h: number, from: number, nf: number, to: number, nt: number): number;
+  tet_heats_current_solve?(h: number, i: number, tol: number, max: number, phi: number, info: number): number;
+  tet_heats_current_power?(h: number, phi: number, power: number, density: number): number;
   tet_heats_info(h: number, out: number): number;
   tet_heats_pairs(h: number, out: number, buried: number): number;
   tet_heats_set(h: number, amb: number, mats: number, faces: number, fixed: number): number;
@@ -411,18 +422,23 @@ export class FeCore {
    * through one piece (the finer part's temperatures there following the other's, as join() glues movements), or for
    * the pairs given (the parts by their places among these) through a contact conductance hc, W/(mm²·K). The parts may
    * be given back once it is made, but their meshes read its answers part by part. Null where the core does not have it.
+   * With `open` (for currents through them: TetHeats.currentSigma …), current passes between parts that touch as
+   * through one piece except between the pairs it lists (a thermal pad or paste between them), and none there.
    */
-  heats(parts: TetModel[], pairs: { a: number; b: number; hc: number }[]): TetHeats | null {
+  heats(parts: TetModel[], pairs: { a: number; b: number; hc: number }[], open?: { a: number; b: number }[]): TetHeats | null {
     if (!this.x.tet_heats_new) return null;
+    if (open && !this.x.tet_heats_new_with) return null;
     const hs = Uint32Array.from(parts.map((m) => m.handle));
     const pr = Float64Array.from(pairs.flatMap((p) => [p.a, p.b, p.hc]));
-    const [ah, ap] = [this.put(hs), this.put(pr)];
+    const op = Float64Array.from((open ?? []).flatMap((p) => [p.a, p.b]));
+    const [ah, ap, ao] = [this.put(hs), this.put(pr), this.put(op)];
     try {
-      const handle = this.x.tet_heats_new(ah, hs.length, ap, pairs.length);
+      const handle = open ? this.x.tet_heats_new_with!(ah, hs.length, ap, pairs.length, ao, open.length) : this.x.tet_heats_new(ah, hs.length, ap, pairs.length);
       return handle < 0 ? null : new TetHeats(this, handle, parts);
     } finally {
       this.free(ah, hs);
       this.free(ap, pr);
+      this.free(ao, op);
     }
   }
 
@@ -681,6 +697,26 @@ export interface TetInfo {
   levels: number;
 }
 
+/**
+ * Conductors carrying currents through a heat study's mesh (TetModel, or TetHeats for parts that touch): each element's
+ * conductivity (currentSigma), each current between two sets of nodes (currentAdd), its potential with 1 V across it
+ * and the conductance between its ends (currentSolve, each from the last one found), the heat a potential makes in
+ * each element and how dense its current runs there (currentPower); and the heat made in each element set to
+ * q + qt·T (heatMade: a current's heat, which moves with its conductor's resistance as it warms).
+ */
+export interface Conductors {
+  readonly canCurrent: boolean;
+  /** S/mm an element (0 where it does not conduct) */
+  currentSigma(sigma: Float64Array): void;
+  /** its number, or null where no conductor joins the two sets of nodes */
+  currentAdd(from: Uint32Array, to: Uint32Array): number | null;
+  currentSolve(i: number, tol: number, max: number): { phi: Float64Array; conductance: number; iterations: number; converged: boolean };
+  /** W and A/mm² an element */
+  currentPower(phi: Float64Array): { power: Float64Array; density: Float64Array };
+  /** W/mm³ and W/(mm³·K) an element (qt null: none) */
+  heatMade(q: Float64Array, qt: Float64Array | null): void;
+}
+
 /** Radiation between faces that see one another (TetModel.heatRadiate): its patches, the rays traced, and the share of the radiating faces' view that falls on other faces. */
 export interface Radiating {
   patches: number;
@@ -796,7 +832,7 @@ let tetsLive = 0;
 /** How many tetrahedral models are not given back yet (for the tests: none once a run has ended). */
 export const tetModelsLive = () => tetsLive;
 
-export class TetModel {
+export class TetModel implements Conductors {
   private dropped = false;
   readonly info: TetInfo;
 
@@ -1133,6 +1169,68 @@ export class TetModel {
       return { made: o[0], film: o[1], radiation: o[2], held: o[3] };
     } finally {
       this.core.free(pt, temps);
+    }
+  }
+
+  /** Whether the core carries currents through the part (Conductors). */
+  get canCurrent(): boolean {
+    const x = this.core.x;
+    return !!x.tet_current_sigma && !!x.tet_current_add && !!x.tet_current_solve && !!x.tet_current_power && !!x.tet_heat_made;
+  }
+
+  /** Conductors.currentSigma: S/mm an element. */
+  currentSigma(sigma: Float64Array) {
+    this.live();
+    const p = this.core.put(sigma);
+    try {
+      if (!this.core.x.tet_current_sigma!(this.handle, p)) throw new Error("the finite element core no longer holds this model");
+    } finally {
+      this.core.free(p, sigma);
+    }
+  }
+
+  /** Conductors.currentAdd: the current's number, or null where no conductor joins the nodes `from` to the nodes `to`. */
+  currentAdd(from: Uint32Array, to: Uint32Array): number | null {
+    this.live();
+    const [pf, pt] = [this.core.put(from), this.core.put(to)];
+    try {
+      const i = this.core.x.tet_current_add!(this.handle, pf, from.length, pt, to.length);
+      if (i < -1) throw new Error("the finite element core no longer holds this model, or its conductivities are not set");
+      return i < 0 ? null : i;
+    } finally {
+      this.core.free(pf, from);
+      this.core.free(pt, to);
+    }
+  }
+
+  /** Conductors.currentSolve: current i's potential with 1 V across it (one a node, V), and the conductance between its ends (S). */
+  currentSolve(i: number, tol: number, max: number): { phi: Float64Array; conductance: number; iterations: number; converged: boolean } {
+    const n = this.info.nodes;
+    const o = this.f64(n + 3, (at) => this.core.x.tet_current_solve!(this.handle, i, tol, max, at, at + 8 * n));
+    return { phi: o.subarray(0, n), conductance: o[n], iterations: o[n + 1], converged: o[n + 2] === 1 };
+  }
+
+  /** Conductors.currentPower: the heat the potential phi (one a node, V) makes in each element (W), and how dense its current runs there (A/mm²). */
+  currentPower(phi: Float64Array): { power: Float64Array; density: Float64Array } {
+    const ne = this.info.elements;
+    const pp = this.core.put(phi);
+    try {
+      const o = this.f64(2 * ne, (at) => this.core.x.tet_current_power!(this.handle, pp, at, at + 8 * ne));
+      return { power: o.subarray(0, ne), density: o.subarray(ne) };
+    } finally {
+      this.core.free(pp, phi);
+    }
+  }
+
+  /** Conductors.heatMade: the heat made in each element as q + qt·T (W/mm³ and W/(mm³·K); qt null: none), heatSet first. */
+  heatMade(q: Float64Array, qt: Float64Array | null) {
+    this.live();
+    const [pq, pt] = [this.core.put(q), this.core.put(qt)];
+    try {
+      if (!this.core.x.tet_heat_made!(this.handle, pq, pt)) throw new Error("the finite element core no longer holds this model, or its heat problem is not set");
+    } finally {
+      this.core.free(pq, q);
+      this.core.free(pt, qt);
     }
   }
 
@@ -1530,7 +1628,7 @@ export interface JoinTies {
 }
 
 /** Parts that touch, as one mesh for heat (FeCore.heats): numbers a node, face or part over all the parts' in turn. */
-export class TetHeats {
+export class TetHeats implements Conductors {
   private dropped = false;
   /** each part's first node and first boundary face over all of them (parts + 1 numbers each) */
   readonly first: number[];
@@ -1641,6 +1739,70 @@ export class TetHeats {
       return { made: o[0], film: o[1], radiation: o[2], held: o[3] };
     } finally {
       this.core.free(pt, temps);
+    }
+  }
+
+  /** Whether the core carries currents through the parts (Conductors; current passes where they touch, made with `open`). */
+  get canCurrent(): boolean {
+    const x = this.core.x;
+    return !!x.tet_heats_current_sigma && !!x.tet_heats_current_add && !!x.tet_heats_current_solve && !!x.tet_heats_current_power && !!x.tet_heats_made;
+  }
+
+  /** Conductors.currentSigma: S/mm an element over the parts in turn. */
+  currentSigma(sigma: Float64Array) {
+    this.live();
+    const p = this.core.put(sigma);
+    try {
+      if (!this.core.x.tet_heats_current_sigma!(this.handle, p)) throw new Error("the finite element core no longer holds this model of parts for heat");
+    } finally {
+      this.core.free(p, sigma);
+    }
+  }
+
+  /** Conductors.currentAdd (nodes in turn over the parts'). */
+  currentAdd(from: Uint32Array, to: Uint32Array): number | null {
+    this.live();
+    const [pf, pt] = [this.core.put(from), this.core.put(to)];
+    try {
+      const i = this.core.x.tet_heats_current_add!(this.handle, pf, from.length, pt, to.length);
+      if (i < -1) throw new Error("the finite element core no longer holds this model of parts for heat, or its conductivities are not set");
+      return i < 0 ? null : i;
+    } finally {
+      this.core.free(pf, from);
+      this.core.free(pt, to);
+    }
+  }
+
+  /** Conductors.currentSolve (the potential one a node in turn). */
+  currentSolve(i: number, tol: number, max: number): { phi: Float64Array; conductance: number; iterations: number; converged: boolean } {
+    this.live();
+    const n = this.nodes;
+    const o = this.f64(n + 3, (at) => this.core.x.tet_heats_current_solve!(this.handle, i, tol, max, at, at + 8 * n));
+    return { phi: o.subarray(0, n), conductance: o[n], iterations: o[n + 1], converged: o[n + 2] === 1 };
+  }
+
+  /** Conductors.currentPower (phi one a node in turn; one an element over the parts in turn). */
+  currentPower(phi: Float64Array): { power: Float64Array; density: Float64Array } {
+    this.live();
+    const ne = this.elements;
+    const pp = this.core.put(phi);
+    try {
+      const o = this.f64(2 * ne, (at) => this.core.x.tet_heats_current_power!(this.handle, pp, at, at + 8 * ne));
+      return { power: o.subarray(0, ne), density: o.subarray(ne) };
+    } finally {
+      this.core.free(pp, phi);
+    }
+  }
+
+  /** Conductors.heatMade (one an element over the parts in turn), set first. */
+  heatMade(q: Float64Array, qt: Float64Array | null) {
+    this.live();
+    const [pq, pt] = [this.core.put(q), this.core.put(qt)];
+    try {
+      if (!this.core.x.tet_heats_made!(this.handle, pq, pt)) throw new Error("the finite element core no longer holds this model of parts for heat, or its heat problem is not set");
+    } finally {
+      this.core.free(pq, q);
+      this.core.free(pt, qt);
     }
   }
 

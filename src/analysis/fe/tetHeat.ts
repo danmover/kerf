@@ -6,14 +6,15 @@
 // of varying order and step, each step's error kept to a thousandth of how far the temperatures have moved. An
 // assembly's parts are each meshed so and solved as one mesh (kerf_fe::tet::heat_parts), heat passing where they touch
 // as through one piece, or through the contact conductance a joint() gives (paste, a pad, bare metal pressed together).
-// The voxels (structural.ts runHeat) still take printed parts, walls, current and the stresses temperatures cause;
-// tetHeatCannot says which.
+// Current through the parts' conductors makes its heat where it runs, more as they warm (tetCurrent.ts). The voxels
+// (structural.ts runHeat) still take printed parts, walls and the stresses temperatures cause; tetHeatCannot says which.
 
 import { allowableStress, type MechMaterial } from "../materials";
 import { describeRegion, type JointSpec, type RegionSpec } from "../spec";
 import { tempLimit } from "../thermalMaterials";
 import type { FeCore, TetHeats, TetModel } from "./core";
 import { FeaError, type FeaPart, type PartField, type Progress, type StructuralInput, type StructuralResult, type ThermalResult } from "./structural";
+import { sureError, TetJoule, type JouleAt } from "./tetCurrent";
 import {
   FACE_ANGLE,
   LATTICE_PER_SIZE,
@@ -78,7 +79,6 @@ export function tetHeatCannot(inp: StructuralInput): string | null {
   if (!inp.parts.length) return "no parts";
   if (inp.printed || inp.parts.some((p) => p.print)) return "a printed part";
   if (inp.parts.some((p) => p.beam || p.shell)) return "a frame member or wall";
-  if (inp.thermal?.currents?.length) return "current through the parts";
   return null;
 }
 
@@ -172,6 +172,7 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
   if (!m.canHeat) return null;
   const part = inp.parts[0];
   const th = inp.thermal!;
+  if (th.currents?.length && !m.canCurrent) return null;
   const tm = inp.thermalMaterials![part.material];
   const X = m.nodes();
   const F = m.faces();
@@ -241,9 +242,14 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
     if (all) hF[k] = epsF[k] = 0;
   }
   const q = made / info.volume;
-  // in a steady state, heat made in a piece of the part with no way out has no answer
-  const trapped = trappedHeat(E, ne, nn, X, F, nf, q, fluxF, fArea, hF, epsF, fixed);
   const warm = th.time !== undefined && th.time > 0;
+  const start = warm ? (th.start ?? th.ambient) : th.ambient;
+  // current through the part (current() in heat:): what it does at 20 °C, and at the temperature the part starts at
+  const joule = th.currents?.length ? new TetJoule({ c: m, E, X, ne, nn, partOfElement: () => 0, partOfNode: () => 0, select, insulated: false }, inp) : null;
+  const cold = joule ? joule.at(null, 20) : null;
+  let jl: JouleAt | null = joule ? (start === 20 ? cold : joule.at(null, start)) : null;
+  // in a steady state, heat made in a piece of the part with no way out has no answer
+  const trapped = trappedHeat(E, ne, nn, X, F, nf, q, fluxF, fArea, hF, epsF, fixed, jl?.p);
   if (trapped > 1e-9 && !warm)
     throw new FeaError(
       `The ${fmt(trapped, 2)} W made in ${part.name} has nowhere to go: no cooling, film or held temperature reaches it, so it would heat up without limit. ` +
@@ -258,11 +264,17 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
   }
   // W/(m·K) to W/(mm·K); g/cm³ to g/mm³, times J/(g·K)
   m.heatSet(tm.k / 1000, (tm.density / 1000) * tm.cp, q, th.ambient, faces, fixed);
+  // the current's heat in each element on top, at the temperatures the part starts at; and the films' cooling over
+  // all, W/K, where nothing is held and nothing radiates (a current whose heat rises faster as it warms runs away)
+  const base = new Float64Array(joule ? ne : 0).fill(q);
+  if (joule) joule.heat(jl!, base);
+  const films = filmsAlone(hF, fArea, fixed, eps);
   // radiation between faces that see one another (none where every face looks away from the rest of the part)
   const tRad = now();
   const seen = eps > 0 && radBudget.rays > 0 ? m.heatRadiate(radBudget.patches, radBudget.rays) : null;
   const radiation = seen ? { ...seen, ms: now() - tRad } : undefined;
   const tSetup = now();
+  let cur: ReturnType<TetJoule["report"]> | null = null;
 
   const limit = tempLimit(tm, th.maxTemp);
   let T: Float64Array;
@@ -286,6 +298,11 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
       const st = m.warmState(true);
       times.push(st.t);
       maxs.push(largest(st.temps!));
+      // the current's heat for the next step, at the temperatures this one reached
+      if (joule) {
+        jl = joule.at(st.temps!, 0);
+        joule.heat(jl, base);
+      }
       progress("Heat: warming up", 0.25 + 0.6 * Math.min(1, st.t / time));
     }
     const st = m.warmState(true);
@@ -296,25 +313,53 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
       converged = false;
       warnings.push(`The warm-up stopped after ${WARM_STEPS} steps at ${fmt(st.t, 1)} s of the ${fmt(time, 1)} s asked for.`);
     }
+    // what the currents did at the end, before working out where it settles moves them on
+    if (joule) cur = joule.report(jl!, cold!, sources, warnings);
     let settles: number | null = null;
+    let runsAway = false;
     if (trapped <= 1e-9) {
       progress("Heat: where it settles", 0.87);
-      const ss = m.heatSteady(T, HEAT_TOL, HEAT_ITERATIONS);
-      iterations += ss.iterations;
-      settles = largest(ss.temps);
+      if (joule) {
+        const ss = joule.settle((x) => m.heatSteady(x, HEAT_TOL, HEAT_ITERATIONS), T, jl!, base, { cold: cold!.total, cooling: films, radiates: eps > 0, max: HEAT_ITERATIONS }, () => undefined);
+        if (ss.runaway === null) {
+          iterations += ss.iterations;
+          settles = largest(ss.T);
+        } else {
+          runsAway = true;
+          warnings.push(ss.runaway);
+        }
+      } else {
+        const ss = m.heatSteady(T, HEAT_TOL, HEAT_ITERATIONS);
+        iterations += ss.iterations;
+        settles = largest(ss.temps);
+      }
     }
     // the moment it first passes its limit, between the steps either side
     let overLimit: { part: string; time: number } | null = null;
     const i = maxs.findIndex((v) => v > limit.limit);
     if (i >= 0) overLimit = { part: part.name, time: i === 0 ? 0 : times[i - 1] + ((limit.limit - maxs[i - 1]) / Math.max(maxs[i] - maxs[i - 1], 1e-12)) * (times[i] - times[i - 1]) };
-    transient = { time, start, times, max: maxs, parts: [{ name: part.name, max: maxs }], settles, overLimit };
+    transient = { time, start, times, max: maxs, parts: [{ name: part.name, max: maxs }], settles, ...(runsAway ? { runsAway } : {}), overLimit };
   } else {
     progress("Heat: solving", 0.3);
-    const s = m.heatSteady(new Float64Array(nn).fill(th.ambient), HEAT_TOL, HEAT_ITERATIONS);
-    T = Float64Array.from(s.temps);
-    iterations = s.iterations;
-    residual = s.residual;
-    converged = s.converged;
+    const T0 = new Float64Array(nn).fill(th.ambient);
+    if (joule) {
+      // the current's heat and the temperatures it brings, together
+      const st = joule.settle((x) => m.heatSteady(x, HEAT_TOL, HEAT_ITERATIONS), T0, jl!, base, { cold: cold!.total, cooling: films, radiates: eps > 0, max: HEAT_ITERATIONS }, (k) => progress("Heat: current and temperature", Math.min(0.85, 0.3 + 0.05 * k)));
+      if (st.runaway !== null) throw sureError(st.runaway);
+      T = Float64Array.from(st.T);
+      jl = st.j;
+      iterations = st.iterations;
+      residual = st.residual;
+      converged = st.converged;
+      if (!st.settled) warnings.push(`The current's heat and the temperatures it makes had not quite settled after ${st.passes} passes; the temperatures may be off by a degree or two.`);
+      cur = joule.report(jl, cold!, sources, warnings);
+    } else {
+      const s = m.heatSteady(T0, HEAT_TOL, HEAT_ITERATIONS);
+      T = Float64Array.from(s.temps);
+      iterations = s.iterations;
+      residual = s.residual;
+      converged = s.converged;
+    }
     balance = m.heatBalance(T);
   }
   const tSolve = now();
@@ -342,6 +387,15 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
   }
   const inside = new Float32Array(nGrid);
   for (let g = 0; g < nGrid; g++) if (Number.isFinite(atGrid[g])) inside[g] = atGrid[g];
+  // how dense the current runs, on the surface and through the grid (none outside the conductors)
+  let current: Float32Array | undefined;
+  let currentIn: Float32Array | undefined;
+  const ranges: StructuralResult["ranges"] = { stress: [0, 0], disp: [0, 0], strain: [0, 0], safety: [1e6, 1e6], temp: range };
+  if (cur) {
+    current = densityOn(m.scalarAt(cur.J, Float64Array.from(PF)));
+    currentIn = densityOn(m.scalarOutside(cur.J, gp, 1).values);
+    ranges.current = [0, Math.max(largest(current), cur.peak?.value ?? 0)];
+  }
   const result: ThermalResult = {
     ambient: th.ambient,
     ...(th.ambientWhy ? { ambientWhy: th.ambientWhy } : {}),
@@ -354,6 +408,7 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
     ...(transient ? { transient } : {}),
     hotSpots: stats.spots.map((n) => ({ at: pos(n), temp: T[n], part: part.name })),
     ...(radiation ? { radiation } : {}),
+    ...(cur ? { currents: cur.currents, ...(cur.peak ? { currentPeak: cur.peak } : {}) } : {}),
     solve: { iterations, residual, converged, ms: tSolve - tSetup },
   };
   const fields: PartField = {
@@ -367,6 +422,7 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
     strain: new Float32Array(nv),
     safety: new Float32Array(nv).fill(1e6),
     temp,
+    ...(current ? { current } : {}),
   };
   let free = 0;
   for (let n = 0; n < nn; n++) if (!Number.isFinite(fixed[n])) free++;
@@ -375,7 +431,7 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
   progress("Done", 1);
   return {
     label: inp.label,
-    interior: { origin: grid.origin, step: grid.step, n: grid.n, temp: inside },
+    interior: { origin: grid.origin, step: grid.step, n: grid.n, temp: inside, ...(currentIn ? { current: currentIn } : {}) },
     // h: the element size this stands for, as a heat study's resolution takes it
     mesh: {
       h: h / (LATTICE_PER_SIZE * HEAT_COARSER),
@@ -404,7 +460,7 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
     supports: [],
     gravity: null,
     parts: [fields],
-    ranges: { stress: [0, 0], disp: [0, 0], strain: [0, 0], safety: [1e6, 1e6], temp: range },
+    ranges,
     warnings,
     materials: inp.materials.map((mm) => {
       const a = allowableStress(mm, inp.cycles);
@@ -456,10 +512,14 @@ function runTetHeatParts(inp: StructuralInput, core: FeCore, progress: Progress)
       tets += got.m.info.elements;
     }
     if (!models[0].canHeat) return null;
-    const hp = core.heats(models, jointPairs(inp.thermal!.joints, parts));
+    // (with currents, the pairs a pad or paste lies between, which carry none)
+    const currents = !!inp.thermal!.currents?.length;
+    const jp = jointPairs(inp.thermal!.joints, parts);
+    const hp = core.heats(models, jp.pairs, currents ? jp.open : undefined);
     if (!hp) return null;
     try {
-      return heatParts(hp, models, hs, inp, t0, lo, hi, diag, progress);
+      if (currents && !hp.canCurrent) return null;
+      return heatParts(hp, models, hs, inp, t0, lo, hi, diag, progress, jp.open.length > 0);
     } finally {
       hp.drop();
     }
@@ -470,28 +530,34 @@ function runTetHeatParts(inp: StructuralInput, core: FeCore, progress: Progress)
 
 /**
  * The pairs of parts (by their places) that pass heat through a contact conductance, W/(mm²·K): each pair a joint()
- * names (every copy of each), else joint("all", …)'s; bonded pairs (as one piece) are left out.
+ * names (every copy of each), else joint("all", …)'s; bonded pairs (as one piece) are left out. And the pairs whose
+ * joint insulates (a thermal pad or paste), which pass no current.
  */
-function jointPairs(joints: JointSpec[] | undefined, parts: StructuralInput["parts"]): { a: number; b: number; hc: number }[] {
-  if (!joints?.length) return [];
+function jointPairs(joints: JointSpec[] | undefined, parts: StructuralInput["parts"]): { pairs: { a: number; b: number; hc: number }[]; open: { a: number; b: number }[] } {
+  const out: { pairs: { a: number; b: number; hc: number }[]; open: { a: number; b: number }[] } = { pairs: [], open: [] };
+  if (!joints?.length) return out;
   const all = joints.find((j) => j.a === "all");
   const named = (n: string) => parts.flatMap((p, i) => (p.name === n || (p.group && p.group !== p.name && p.group === n) ? [i] : []));
-  const given = new Map<string, number>();
+  const given = new Map<string, JointSpec>();
   for (const j of joints) {
     if (j.a === "all") continue;
-    for (const a of named(j.a)) for (const b of named(j.b)) if (a !== b) given.set(`${Math.min(a, b)} ${Math.max(a, b)}`, j.h);
+    for (const a of named(j.a)) for (const b of named(j.b)) if (a !== b) given.set(`${Math.min(a, b)} ${Math.max(a, b)}`, j);
   }
-  const out: { a: number; b: number; hc: number }[] = [];
   for (let a = 0; a < parts.length; a++)
     for (let b = a + 1; b < parts.length; b++) {
-      const h = given.get(`${a} ${b}`) ?? all?.h ?? Infinity;
-      if (Number.isFinite(h) && h > 0) out.push({ a, b, hc: h / 1e6 });
+      const j = given.get(`${a} ${b}`) ?? all;
+      const h = j?.h ?? Infinity;
+      if (Number.isFinite(h) && h > 0) out.pairs.push({ a, b, hc: h / 1e6 });
+      if (j?.insulates) out.open.push({ a, b });
     }
   return out;
 }
 
-/** The heat study on an assembly's meshes (models, lattice spacings hs), solved as one (hp). */
-function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: StructuralInput, t0: number, lo: V3, hi: V3, diag: number, progress: Progress): StructuralResult | null {
+/**
+ * The heat study on an assembly's meshes (models, lattice spacings hs), solved as one (hp); insulated: a pad or paste
+ * lies between some of them, which carries no current.
+ */
+function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: StructuralInput, t0: number, lo: V3, hi: V3, diag: number, progress: Progress, insulated: boolean): StructuralResult | null {
   const parts = inp.parts;
   const np = parts.length;
   const th = inp.thermal!;
@@ -593,10 +659,28 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
     for (let q = 0; q < 6 && all; q++) all = Number.isFinite(fixed[F[8 * k + q]]);
     if (all) hF[k] = epsF[k] = 0;
   }
+  const warm = th.time !== undefined && th.time > 0;
+  const start = warm ? (th.start ?? th.ambient) : th.ambient;
+  // each part's first element over all of them
+  const eFirst = [0];
+  for (const m of models) eFirst.push(eFirst[eFirst.length - 1] + m.info.elements);
+  const partOfElement = (e: number) => {
+    let a = 0,
+      b = np - 1;
+    while (a < b) {
+      const m = (a + b + 1) >> 1;
+      if (eFirst[m] <= e) a = m;
+      else b = m - 1;
+    }
+    return a;
+  };
+  // current through the parts (current() in heat:): what it does at 20 °C, and at the temperature they start at
+  const joule = th.currents?.length ? new TetJoule({ c: hp, E, X, ne, nn, partOfElement, partOfNode: partOf, select, insulated }, inp) : null;
+  const cold = joule ? joule.at(null, 20) : null;
+  let jl: JouleAt | null = joule ? (start === 20 ? cold : joule.at(null, start)) : null;
   // in a steady state, heat made in a piece of the assembly with no way out has no answer (parts that touch conduct)
   const qOf = (n: number) => made[partOf(n)] / models[partOf(n)].info.volume;
-  const trapped = trappedParts(E, ne, nn, X, F, nf, qOf, fluxF, fArea, hF, epsF, fixed, hp.pairs.map((p) => [hp.first[p.to], hp.first[p.from]]), partOf);
-  const warm = th.time !== undefined && th.time > 0;
+  const trapped = trappedParts(E, ne, nn, X, F, nf, qOf, fluxF, fArea, hF, epsF, fixed, hp.pairs.map((p) => [hp.first[p.to], hp.first[p.from]]), partOf, jl?.p);
   if (trapped.watts > 1e-9 && !warm) {
     const names = [...new Set(trapped.parts.map((k) => parts[k].name))];
     throw new FeaError(
@@ -620,11 +704,20 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
     mats[3 * k + 2] = made[k] / models[k].info.volume;
   });
   hp.set(th.ambient, mats, faces, fixed);
+  // the currents' heat in each element on top, at the temperatures the parts start at; and the films' cooling over
+  // all, W/K, where nothing is held and nothing radiates (a current whose heat rises faster as it warms runs away)
+  const base = new Float64Array(joule ? ne : 0);
+  if (joule) {
+    for (let e = 0; e < ne; e++) base[e] = mats[3 * partOfElement(e) + 2];
+    joule.heat(jl!, base);
+  }
+  const films = filmsAlone(hF, fArea, fixed, eps);
   // radiation between faces that see one another, of one part or of different ones
   const tRad = now();
   const seen = eps > 0 && radBudget.rays > 0 ? hp.radiate(radBudget.patches, radBudget.rays) : null;
   const radiation = seen ? { ...seen, ms: now() - tRad } : undefined;
   const tSetup = now();
+  let cur: ReturnType<TetJoule["report"]> | null = null;
 
   // the parts by name (copies of a component together), each with its limit
   const names = [...new Set(parts.map((p) => p.name))];
@@ -662,6 +755,11 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
       const m = maxByName(st.temps!);
       m.forEach((v, g) => per[g].push(v));
       maxs.push(Math.max(...m));
+      // the currents' heat for the next step, at the temperatures this one reached
+      if (joule) {
+        jl = joule.at(st.temps!, 0);
+        joule.heat(jl, base);
+      }
       progress("Heat: warming up", 0.25 + 0.6 * Math.min(1, st.t / time));
     }
     const st = hp.warmState(true);
@@ -672,12 +770,26 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
       converged = false;
       warnings.push(`The warm-up stopped after ${WARM_STEPS} steps at ${fmt(st.t, 1)} s of the ${fmt(time, 1)} s asked for.`);
     }
+    // what the currents did at the end, before working out where it settles moves them on
+    if (joule) cur = joule.report(jl!, cold!, sources, warnings);
     let settles: number | null = null;
+    let runsAway = false;
     if (trapped.watts <= 1e-9) {
       progress("Heat: where it settles", 0.87);
-      const ss = hp.steady(T, HEAT_TOL, HEAT_ITERATIONS);
-      iterations += ss.iterations;
-      settles = largest(ss.temps);
+      if (joule) {
+        const ss = joule.settle((x) => hp.steady(x, HEAT_TOL, HEAT_ITERATIONS), T, jl!, base, { cold: cold!.total, cooling: films, radiates: eps > 0, max: HEAT_ITERATIONS }, () => undefined);
+        if (ss.runaway === null) {
+          iterations += ss.iterations;
+          settles = largest(ss.T);
+        } else {
+          runsAway = true;
+          warnings.push(ss.runaway);
+        }
+      } else {
+        const ss = hp.steady(T, HEAT_TOL, HEAT_ITERATIONS);
+        iterations += ss.iterations;
+        settles = largest(ss.temps);
+      }
     }
     // the first part to pass its limit, between the steps either side
     let overLimit: { part: string; time: number } | null = null;
@@ -688,14 +800,28 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
       const at = i === 0 ? 0 : times[i - 1] + ((limits[g].limit - mx[i - 1]) / Math.max(mx[i] - mx[i - 1], 1e-12)) * (times[i] - times[i - 1]);
       if (!overLimit || at < overLimit.time) overLimit = { part: nm, time: at };
     });
-    transient = { time, start, times, max: maxs, parts: names.map((nm, g) => ({ name: nm, max: per[g] })), settles, overLimit };
+    transient = { time, start, times, max: maxs, parts: names.map((nm, g) => ({ name: nm, max: per[g] })), settles, ...(runsAway ? { runsAway } : {}), overLimit };
   } else {
     progress("Heat: solving", 0.3);
-    const s = hp.steady(new Float64Array(nn).fill(th.ambient), HEAT_TOL, HEAT_ITERATIONS);
-    T = Float64Array.from(s.temps);
-    iterations = s.iterations;
-    residual = s.residual;
-    converged = s.converged;
+    const T0 = new Float64Array(nn).fill(th.ambient);
+    if (joule) {
+      // the currents' heat and the temperatures it brings, together
+      const st = joule.settle((x) => hp.steady(x, HEAT_TOL, HEAT_ITERATIONS), T0, jl!, base, { cold: cold!.total, cooling: films, radiates: eps > 0, max: HEAT_ITERATIONS }, (k) => progress("Heat: current and temperature", Math.min(0.85, 0.3 + 0.05 * k)));
+      if (st.runaway !== null) throw sureError(st.runaway);
+      T = Float64Array.from(st.T);
+      jl = st.j;
+      iterations = st.iterations;
+      residual = st.residual;
+      converged = st.converged;
+      if (!st.settled) warnings.push(`The current's heat and the temperatures it makes had not quite settled after ${st.passes} passes; the temperatures may be off by a degree or two.`);
+      cur = joule.report(jl, cold!, sources, warnings);
+    } else {
+      const s = hp.steady(T0, HEAT_TOL, HEAT_ITERATIONS);
+      T = Float64Array.from(s.temps);
+      iterations = s.iterations;
+      residual = s.residual;
+      converged = s.converged;
+    }
     balance = hp.balance(T);
   }
   const tSolve = now();
@@ -712,7 +838,10 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
   gridPoints(gp, 0, grid);
   const inside = new Float32Array(nGrid);
   const best = new Float64Array(nGrid).fill(Infinity);
+  // (each point's part, for the current through the grid)
+  const owner = new Int32Array(nGrid).fill(-1);
   const temps: Float32Array[] = [];
+  const currents: Float32Array[] = [];
   const range: [number, number] = [Infinity, -Infinity];
   for (let n = 0; n < nn; n++) {
     range[0] = Math.min(range[0], T[n]);
@@ -733,15 +862,33 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
       range[1] = Math.max(range[1], x);
     }
     temps.push(temp);
+    if (cur) currents.push(densityOn(m.scalarAt(cur.J.subarray(hp.first[k], hp.first[k + 1]), Float64Array.from(PF))));
     const g = m.scalarOutside(Tk, gp, 1);
     for (let i = 0; i < nGrid; i++) {
       const o = g.outside[i];
       if (Number.isFinite(g.values[i]) && o < best[i]) {
         best[i] = o;
         inside[i] = g.values[i];
+        owner[i] = k;
       }
     }
   });
+  // how dense the current runs through the grid, each point from the part its temperature came from
+  let currentIn: Float32Array | undefined;
+  const ranges: StructuralResult["ranges"] = { stress: [0, 0], disp: [0, 0], strain: [0, 0], safety: [1e6, 1e6], temp: range };
+  if (cur) {
+    currentIn = new Float32Array(nGrid);
+    models.forEach((m, k) => {
+      const at: number[] = [];
+      for (let i = 0; i < nGrid; i++) if (owner[i] === k) at.push(i);
+      if (!at.length) return;
+      const pts = new Float64Array(3 * at.length);
+      at.forEach((i, j) => pts.set(gp.subarray(3 * i, 3 * i + 3), 3 * j));
+      const v = densityOn(m.scalarOutside(cur!.J.subarray(hp.first[k], hp.first[k + 1]), pts, 1).values);
+      at.forEach((i, j) => (currentIn![i] = v[j]));
+    });
+    ranges.current = [0, Math.max(...currents.map((c) => largest(c)), cur.peak?.value ?? 0)];
+  }
   const stats = partStats(T, X, E, ne, F, nf, buried, nameOf, names.length, hMin, diag, th.ambient, partOf, pos);
   const result: ThermalResult = {
     ambient: th.ambient,
@@ -758,6 +905,7 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
     ...(transient ? { transient } : {}),
     hotSpots: stats.spots.map((n) => ({ at: pos(n), temp: T[n], part: parts[partOf(n)].name })),
     ...(radiation ? { radiation } : {}),
+    ...(cur ? { currents: cur.currents, ...(cur.peak ? { currentPeak: cur.peak } : {}) } : {}),
     solve: { iterations, residual, converged, ms: tSolve - tSetup },
   };
   const fields: PartField[] = parts.map((part, k) => {
@@ -773,6 +921,7 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
       strain: new Float32Array(nv),
       safety: new Float32Array(nv).fill(1e6),
       temp: temps[k],
+      ...(cur ? { current: currents[k] } : {}),
     };
   });
   let free = 0;
@@ -785,7 +934,7 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
   const hMax = Math.max(...hs);
   return {
     label: inp.label,
-    interior: { origin: grid.origin, step: grid.step, n: grid.n, temp: inside },
+    interior: { origin: grid.origin, step: grid.step, n: grid.n, temp: inside, ...(currentIn ? { current: currentIn } : {}) },
     mesh: {
       h: hMax / (LATTICE_PER_SIZE * HEAT_COARSER),
       cell: [hMax, hMax, hMax],
@@ -820,7 +969,7 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
     supports: [],
     gravity: null,
     parts: fields,
-    ranges: { stress: [0, 0], disp: [0, 0], strain: [0, 0], safety: [1e6, 1e6], temp: range },
+    ranges,
     warnings,
     materials: inp.materials.map((mm) => {
       const a = allowableStress(mm, inp.cycles);
@@ -833,10 +982,10 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
 
 /**
  * trappedHeat over an assembly: the parts' elements (E, over all their nodes), heat made at qOf(node) W/mm³ in the
- * elements a node heads, and the pairs of parts that touch (a node of each), which conduct as one: the heat made in
- * pieces nothing takes heat from, W, and the parts (partOf a node) those pieces hold.
+ * elements a node heads (and extra W in each element), and the pairs of parts that touch (a node of each), which
+ * conduct as one: the heat made in pieces nothing takes heat from, W, and the parts (partOf a node) those pieces hold.
  */
-function trappedParts(E: Uint32Array, ne: number, nn: number, X: Float64Array, F: Uint32Array, nf: number, qOf: (n: number) => number, flux: Float64Array, fArea: Float64Array, hF: Float64Array, epsF: Float64Array, fixed: Float64Array, touch: number[][], partOf: (n: number) => number): { watts: number; parts: number[] } {
+function trappedParts(E: Uint32Array, ne: number, nn: number, X: Float64Array, F: Uint32Array, nf: number, qOf: (n: number) => number, flux: Float64Array, fArea: Float64Array, hF: Float64Array, epsF: Float64Array, fixed: Float64Array, touch: number[][], partOf: (n: number) => number, extra?: Float64Array): { watts: number; parts: number[] } {
   const up = new Int32Array(nn);
   for (let n = 0; n < nn; n++) up[n] = n;
   const find = (a: number) => {
@@ -854,6 +1003,7 @@ function trappedParts(E: Uint32Array, ne: number, nn: number, X: Float64Array, F
   for (let e = 0; e < ne; e++) {
     const q = qOf(E[10 * e]);
     if (q > 0) watts[find(E[10 * e])] += q * tetVolume(X, E[10 * e], E[10 * e + 1], E[10 * e + 2], E[10 * e + 3]);
+    if (extra) watts[find(E[10 * e])] += extra[e];
   }
   for (let k = 0; k < nf; k++) {
     const r = find(F[8 * k]);
@@ -916,9 +1066,9 @@ function partStats(T: Float64Array, X: Float64Array, E: Uint32Array, ne: number,
 
 /**
  * The heat made in the pieces of the mesh heat cannot cross between (elements sharing a node conduct) that nothing
- * takes heat from (no film, radiation or held node), W.
+ * takes heat from (no film, radiation or held node), W; extra: more made in each element, W (a current's).
  */
-function trappedHeat(E: Uint32Array, ne: number, nn: number, X: Float64Array, F: Uint32Array, nf: number, q: number, flux: Float64Array, fArea: Float64Array, hF: Float64Array, epsF: Float64Array, fixed: Float64Array): number {
+function trappedHeat(E: Uint32Array, ne: number, nn: number, X: Float64Array, F: Uint32Array, nf: number, q: number, flux: Float64Array, fArea: Float64Array, hF: Float64Array, epsF: Float64Array, fixed: Float64Array, extra?: Float64Array): number {
   const up = new Int32Array(nn);
   for (let n = 0; n < nn; n++) up[n] = n;
   const find = (a: number) => {
@@ -935,6 +1085,7 @@ function trappedHeat(E: Uint32Array, ne: number, nn: number, X: Float64Array, F:
   const watts = new Float64Array(nn);
   const out = new Uint8Array(nn);
   if (q > 0) for (let e = 0; e < ne; e++) watts[find(E[10 * e])] += q * tetVolume(X, E[10 * e], E[10 * e + 1], E[10 * e + 2], E[10 * e + 3]);
+  if (extra) for (let e = 0; e < ne; e++) watts[find(E[10 * e])] += extra[e];
   for (let k = 0; k < nf; k++) {
     const r = find(F[8 * k]);
     watts[r] += flux[k] * fArea[k];
@@ -979,6 +1130,17 @@ function tempStats(T: Float64Array, X: Float64Array, E: Uint32Array, ne: number,
   }
   return { hi: { n: hiN, value: maxT }, lo: { n: loN, value: T[loN] }, mean: vol > 0 ? sum / vol : maxT, spots };
 }
+
+/** The films' cooling over all the faces, W/K; null where a node is held or the faces radiate. */
+function filmsAlone(hF: Float64Array, fArea: Float64Array, fixed: Float64Array, eps: number): number | null {
+  if (eps > 0 || fixed.some((x) => Number.isFinite(x))) return null;
+  let g = 0;
+  for (let k = 0; k < hF.length; k++) g += hF[k] * fArea[k];
+  return g;
+}
+
+/** A density read at points (NaN where none was found), 0 there and where it is below nothing. */
+const densityOn = (a: Float64Array) => Float32Array.from(a, (x) => (x > 0 ? x : 0));
 
 function largest(v: ArrayLike<number>): number {
   let m = -Infinity;

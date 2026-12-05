@@ -70,10 +70,12 @@ const FIRST_SOLVE: f64 = 1e-6;
 
 /// The heat problem on a mesh: what its elements, boundary faces and nodes have, and its solve's preconditioner.
 pub struct Heat {
-    /// per element: conductivity, W/(mm·K); heat capacity, J/(mm³·K); heat made, W/mm³
+    /// per element: conductivity, W/(mm·K); heat capacity, J/(mm³·K); heat made, W/mm³, and as much more each kelvin
+    /// warmer, W/(mm³·K) (a current's, as its conductor's resistance changes: set_made; empty: none)
     pub k: Vec<f64>,
     pub rc: Vec<f64>,
     pub q: Vec<f64>,
+    pub qt: Vec<f64>,
     /// per boundary face (Tet10::faces): film coefficient, W/(mm²·K), and its air's temperature, °C; emissivity; heat let
     /// in, W/mm²; the radiation it takes in from all it sees, W/mm² (σ·T⁴ of the surroundings where it sees only them);
     /// and its area, mm²
@@ -336,7 +338,7 @@ impl Heat {
         let fsh = FACE7.map(|(l, _)| face_shapes(l));
         let skip = held.clone();
         let e0 = SIGMA * (amb + K0).powi(4);
-        Heat { k, rc, q, h, ta, eps, flux, g, area, fixed, held, ffirst, flist, fplace, rfirst, round, cfirst, fround, afirst, adj, fsh, rd, alpha: 0.0, pre: None, made: 0, join: None, skip, full: Mutex::new(Vec::new()), encl: None, tau: Vec::new(), e0 }
+        Heat { k, rc, q, qt: Vec::new(), h, ta, eps, flux, g, area, fixed, held, ffirst, flist, fplace, rfirst, round, cfirst, fround, afirst, adj, fsh, rd, alpha: 0.0, pre: None, made: 0, join: None, skip, full: Mutex::new(Vec::new()), encl: None, tau: Vec::new(), e0 }
     }
 
     /// The heat problem of parts that touch, meshed as one (Tet10::join), passing heat between them as `j` says (no
@@ -422,12 +424,33 @@ impl Heat {
         }
     }
 
-    /// Element k's share of the operator (conduction, the capacity at its weight, its boundary faces' films and
-    /// radiation tangent) on its nodes' values xe. A quadratic element's temperature gradient is linear, so with the
+    /// Element k's share of the operator (conduction, the capacity at its weight less the heat made more as it warms,
+    /// its boundary faces' films and radiation tangent) on its nodes' values xe.
+    #[inline]
+    fn element(&self, t: &Tet10, k: usize, xe: &[f64; 10]) -> [f64; 10] {
+        let mut y = self.conduct(t, k, xe);
+        // the capacity at its weight, less the heat made more as it warms (∫NᵢNⱼ dV over V/420 both)
+        let c = (self.alpha * self.rc[k] - self.made_more(k)) * t.vol[k] / 420.0;
+        if c != 0.0 {
+            for i in 0..10 {
+                let mut v = 0.0;
+                for j in 0..10 {
+                    v += MASS[i][j] * xe[j];
+                }
+                y[i] += c * v;
+            }
+        }
+        for &fc in &self.flist[self.ffirst[k] as usize..self.ffirst[k + 1] as usize] {
+            self.face_term(fc as usize, xe, &mut y);
+        }
+        y
+    }
+
+    /// Element k's conduction on its nodes' values xe. A quadratic element's temperature gradient is linear, so with the
     /// flux k·∇T at its corners it sums in closed form as Tet10::element_forces does the stresses: (V/20)·(4f_n − Σf)·g_n
     /// at corner n, (V/5)·((f_i + Σf)·g_j + (f_j + Σf)·g_i) at the middle of edge ij.
     #[inline]
-    fn element(&self, t: &Tet10, k: usize, xe: &[f64; 10]) -> [f64; 10] {
+    fn conduct(&self, t: &Tet10, k: usize, xe: &[f64; 10]) -> [f64; 10] {
         let g = &t.grad[k];
         let kk = self.k[k];
         let mut s = [0.0; 3];
@@ -461,22 +484,83 @@ impl Heat {
             let b = dot3([f[j][0] + tot[0], f[j][1] + tot[1], f[j][2] + tot[2]], g[i]);
             y[4 + e] = 4.0 * w * (a + b);
         }
-        if self.alpha > 0.0 {
-            let c = self.alpha * self.rc[k] * t.vol[k] / 420.0;
-            if c != 0.0 {
-                for i in 0..10 {
-                    let mut v = 0.0;
-                    for j in 0..10 {
-                        v += MASS[i][j] * xe[j];
-                    }
-                    y[i] += c * v;
-                }
-            }
-        }
-        for &fc in &self.flist[self.ffirst[k] as usize..self.ffirst[k + 1] as usize] {
-            self.face_term(fc as usize, xe, &mut y);
-        }
         y
+    }
+
+    /// The heat element k makes more each kelvin warmer, W/(mm³·K).
+    #[inline]
+    fn made_more(&self, k: usize) -> f64 {
+        if self.qt.is_empty() { 0.0 } else { self.qt[k] }
+    }
+
+    /// Sets the heat made in each element to q + qt·T (W/mm³ and W/(mm³·K), T in °C where it is made): heat that moves
+    /// with the temperature, as a current's does with its conductor's resistance (qt empty: none). Newton's method
+    /// takes the qt part in each solve, so a warm-up's step takes it as it goes.
+    pub fn set_made(&mut self, q: Vec<f64>, qt: Vec<f64>) {
+        assert_eq!(q.len(), self.k.len(), "one heat made an element");
+        assert!(qt.is_empty() || qt.len() == self.k.len(), "one change of heat made an element, or none");
+        self.q = q;
+        self.qt = qt;
+    }
+
+    /// Sets each element's conductivity (the preconditioner made again where one has moved by more than half or a
+    /// third).
+    pub fn set_k(&mut self, k: Vec<f64>) {
+        assert_eq!(k.len(), self.k.len(), "one conductivity an element");
+        let far = self.k.iter().zip(&k).any(|(&a, &b)| if a > 0.0 { !(2.0 / 3.0..=1.5).contains(&(b / a)) } else { b > 0.0 });
+        if far {
+            self.pre = None;
+        }
+        self.k = k;
+    }
+
+    /// The size of the residual the values x leave where nothing but held values loads the problem: |A·x| over the
+    /// free nodes, x's held entries at their values and the followers' filled in. (A solve from nothing measures its
+    /// residual against its first one, so one started from a last answer would go on to round-off: judged against the
+    /// first's, it stops at once.)
+    pub fn held_residual(&self, t: &Tet10, x: &[f64]) -> f64 {
+        let mut u: Vec<f64> = x.iter().zip(&self.fixed).zip(&self.held).map(|((&v, &f), &h)| if h { f } else { v }).collect();
+        self.spread(&mut u);
+        let mut y = vec![0.0; u.len()];
+        self.apply(t, &u, &mut y);
+        y.iter().zip(&self.skip).filter(|(_, &s)| !s).map(|(v, _)| v * v).sum::<f64>().sqrt()
+    }
+
+    /// Each element's ∫k·|∇x|² dV for the values x (every node's; the followers' filled in): with temperatures, what
+    /// conduction carries through it times the gradient; with a current's potential and σ for k, its heat (J·E).
+    pub fn energy(&self, t: &Tet10, x: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0; t.el.len()];
+        par::chunks(&mut out, &|o, c| {
+            for (i, v) in c.iter_mut().enumerate() {
+                let k = o + i;
+                let xe = t.el[k].map(|n| x[n as usize]);
+                let y = self.conduct(t, k, &xe);
+                *v = (0..10).map(|n| xe[n] * y[n]).sum();
+            }
+        });
+        out
+    }
+
+    /// Each element's |k·∇x| at its middle for the values x (every node's): with a current's potential and σ for k, how
+    /// dense the current runs there, A/mm². (At an element's middle the corners' shapes are flat, and the middle of
+    /// edge ij's slopes along gᵢ + gⱼ.)
+    pub fn density(&self, t: &Tet10, x: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0; t.el.len()];
+        par::chunks(&mut out, &|o, c| {
+            for (i, v) in c.iter_mut().enumerate() {
+                let k = o + i;
+                let (q, g) = (&t.el[k], &t.grad[k]);
+                let mut d = [0.0; 3];
+                for (e, &(a, b)) in EDGES.iter().enumerate() {
+                    let xm = x[q[4 + e] as usize];
+                    for (s, dd) in d.iter_mut().enumerate() {
+                        *dd += xm * (g[a][s] + g[b][s]);
+                    }
+                }
+                *v = self.k[k] * dot3(d, d).sqrt();
+            }
+        });
+        out
     }
 
     /// Face f's film and radiation tangent on its element's values xe, added into y.
@@ -595,8 +679,8 @@ impl Heat {
                     de[n] += w * dot3(dn[n], dn[n]);
                 }
             }
-            if alpha > 0.0 {
-                let c = alpha * self.rc[k] * t.vol[k] / 420.0;
+            let c = (alpha * self.rc[k] - self.made_more(k)) * t.vol[k] / 420.0;
+            if c != 0.0 {
                 for n in 0..10 {
                     de[n] += c * MASS[n][n];
                 }
@@ -713,7 +797,8 @@ impl Heat {
     }
 
     /// The linear (corner) model's matrix over the free corners (dof1: each corner's number among them, or MAX): each
-    /// term's four-node form, P1 conduction k·V·gᵢ·gⱼ, capacity α·ρc·V·(1 + δᵢⱼ)/20, and on the boundary faces
+    /// term's four-node form, P1 conduction k·V·gᵢ·gⱼ, capacity α·ρc·V·(1 + δᵢⱼ)/20 (less the heat made more as it warms,
+    /// likewise), and on the boundary faces
     /// (h + the radiation tangent)·∫λᵢλⱼ dA, which is the quadratic matrix on temperatures linear over each element.
     fn coarse(&self, t: &Tet10, dof1: &[u32], n1: usize) -> Csr {
         let nc = t.corners;
@@ -771,7 +856,7 @@ impl Heat {
                         let g = &t.grad[k];
                         let vol = t.vol[k];
                         let i = q[..4].iter().position(|&x| x as usize == v).unwrap();
-                        let cap = self.alpha * self.rc[k] * vol / 20.0;
+                        let cap = (self.alpha * self.rc[k] - self.made_more(k)) * vol / 20.0;
                         for j in 0..4 {
                             let at = nb.binary_search(&q[j]).expect("an element's corners are neighbours");
                             row[at] += self.k[k] * vol * dot3(g[i], g[j]) + if i == j { 2.0 * cap } else { cap };
@@ -911,20 +996,21 @@ impl Heat {
     /// The preconditioner, made again where the operator has moved far from the one it was made for: the capacity's
     /// weight up by more than twice (shorter steps: its smoothing would not bear more) or down by more than four times
     /// (longer steps: it is only a little weaker), or, where the parts radiate, the rest of its diagonal by a fifth (the
-    /// radiation's tangent).
+    /// radiation's tangent), or the heat made more as the parts warm by a fifth.
     fn ready(&mut self, t: &Tet10) {
         let rest = |me: &Heat| -> f64 { me.diagonal_with(t, 0.0).iter().zip(&me.skip).filter(|(_, &h)| !h).map(|(v, _)| v).sum() };
+        let more = self.qt.iter().zip(&t.vol).map(|(q, v)| q * v).sum::<f64>();
         let again = match &self.pre {
             None => true,
             Some(p) => {
                 let ratio = if p.alpha > 0.0 && self.alpha > 0.0 { self.alpha / p.alpha } else if p.alpha == self.alpha { 1.0 } else { f64::INFINITY };
-                !(0.25..=2.0).contains(&ratio) || (self.radiates() && (rest(self) - p.rest).abs() > 0.2 * p.rest)
+                !(0.25..=2.0).contains(&ratio) || (self.radiates() && (rest(self) - p.rest).abs() > 0.2 * p.rest) || (more - p.more).abs() > 0.2 * p.more.abs()
             }
         };
         if again {
             let dg = self.diagonal(t);
             let r = if self.radiates() { rest(self) } else { 0.0 };
-            self.pre = Some(Pre::new(t, self, &dg, r));
+            self.pre = Some(Pre::new(t, self, &dg, r, more));
             self.made += 1;
         }
     }
@@ -1134,6 +1220,13 @@ impl Heat {
         let mut made = 0.0;
         for k in 0..t.el.len() {
             made += self.q[k] * t.vol[k];
+            let qt = self.made_more(k);
+            if qt != 0.0 {
+                // ∫T dV over a quadratic element: −V/20 at each corner, V/5 at each middle
+                let q = &t.el[k];
+                let s: f64 = (0..10).map(|n| temps[q[n] as usize] * if n < 4 { -0.05 } else { 0.2 }).sum();
+                made += qt * s * t.vol[k];
+            }
         }
         let (mut film, mut rad) = (0.0, 0.0);
         // (what reaches the faces that see one another, at these temperatures)
@@ -1224,14 +1317,15 @@ struct Pre {
     r1: Vec<f64>,
     x1: Vec<f64>,
     full: Vec<f64>,
-    /// the capacity's weight it was made for, and (where the parts radiate) the sum of the free nodes' diagonal less
-    /// the capacity's
+    /// the capacity's weight it was made for, (where the parts radiate) the sum of the free nodes' diagonal less the
+    /// capacity's, and the heat made more each kelvin warmer, W/K
     alpha: f64,
     rest: f64,
+    more: f64,
 }
 
 impl Pre {
-    fn new(t: &Tet10, heat: &Heat, d: &[f64], rest: f64) -> Pre {
+    fn new(t: &Tet10, heat: &Heat, d: &[f64], rest: f64, more: f64) -> Pre {
         let nn = t.nodes();
         // (held, or following others)
         let held = &heat.skip;
@@ -1259,7 +1353,7 @@ impl Pre {
         } else {
             None
         };
-        Pre { dinv, top: tp, corners: nc, mid_first, mid_list, free1, dof1, amg, work: Work::default(), res: vec![0.0; nn], r1: vec![0.0; n1], x1: vec![0.0; n1], full: vec![0.0; nc], alpha: heat.alpha, rest }
+        Pre { dinv, top: tp, corners: nc, mid_first, mid_list, free1, dof1, amg, work: Work::default(), res: vec![0.0; nn], r1: vec![0.0; n1], x1: vec![0.0; n1], full: vec![0.0; nc], alpha: heat.alpha, rest, more }
     }
 
     /// z ≈ A⁻¹·r: smoothing, the linear model's correction, smoothing.

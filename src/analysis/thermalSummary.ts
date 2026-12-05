@@ -59,7 +59,12 @@ export function temperatureText(r: StructuralResult): { detail: string; fix?: st
     const tr = t.transient;
     const end = tr.max.at(-1) ?? t.maxTemp.value;
     detail = `After ${duration(tr.time)} from ${degC(tr.start)}, the hottest point is ${degC(end)} on ${t.maxTemp.part} near ${p3(t.maxTemp.at)}.`;
-    detail += tr.settles !== null ? ` Left running it would settle at about ${degC(tr.settles)}.` : " Nothing takes the heat away, so it keeps heating for as long as it runs.";
+    detail +=
+      tr.settles !== null
+        ? ` Left running it would settle at about ${degC(tr.settles)}.`
+        : tr.runsAway
+          ? " Left running it would never settle: its current's heat grows faster as it warms than the cooling can take it away, so it heats until it fuses."
+          : " Nothing takes the heat away, so it keeps heating for as long as it runs.";
     if (tr.overLimit) detail += ` ${tr.overLimit.part} passes its limit after ${duration(tr.overLimit.time)}.`;
   } else detail = `Hottest point ${degC(t.maxTemp.value)} on ${t.maxTemp.part} near ${p3(t.maxTemp.at)}.`;
   detail += ` Closest to its limit: ${v.worst.name} at ${degC(v.worst.max)}, limit ${degC(v.worst.limit)} (${v.worst.limitWhy}).`;

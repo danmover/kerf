@@ -13,6 +13,7 @@ use super::large::{LargeRun, LargeState};
 use crate::path::PathModel;
 
 use super::features::{snap, SnapReport};
+use super::current::Currents;
 use super::heat::{Heat, HeatSolve, Warm};
 use super::solve::{Multigrid, Pcg};
 use super::stuff::{dihedrals, stuff, stuff_in, NONE};
@@ -56,9 +57,11 @@ pub struct Model {
     drawn: Option<Vec<[f64; 3]>>,
     /// a search for natural frequencies or buckling loads (modes_start, buckle_start)
     eig: Option<EigRun>,
-    /// heat through the part (heat.rs): the problem set (heat_set), and a warm-up under way (warm_begin)
+    /// heat through the part (heat.rs): the problem set (heat_set), and a warm-up under way (warm_begin); currents
+    /// through it (current.rs: current_sigma, current_add)
     pub heat: Option<Heat>,
     pub warm: Option<Warm>,
+    pub currents: Option<Currents>,
     find: Option<Locator>,
     /// the nodal stresses of the last after() (stress_rows reads them)
     last: Vec<[f64; 6]>,
@@ -358,7 +361,7 @@ impl Model {
         let volume = t.vol.iter().sum();
         let nn = t.nodes();
         let surface_volume = s.volume() + smooth::bulge(&s, &normals);
-        Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume, volume, held: vec![false; 3 * nn], mg: None, run: None, large: None, run_large: false, bent: None, path: None, drawn: None, eig: None, heat: None, warm: None, find: None, last: Vec::new(), surf: s, sface, orig, normals })
+        Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume, volume, held: vec![false; 3 * nn], mg: None, run: None, large: None, run_large: false, bent: None, path: None, drawn: None, eig: None, heat: None, warm: None, currents: None, find: None, last: Vec::new(), surf: s, sface, orig, normals })
     }
 
     /// Holds the unknowns marked (3 a node) and readies the preconditioner for them: Chebyshev smoothing of degree two
@@ -766,6 +769,41 @@ impl Model {
         let heat = self.heat.as_mut()?;
         let en = heat.radiate_between(&self.t, patches, rays)?;
         Some((en.patches(), en.rays, en.shared()))
+    }
+
+    /// Sets the heat made in each element to q + qt·T (W/mm³ and W/(mm³·K), T in °C; qt empty: none), heat_set first:
+    /// a current's, which moves with its conductor's resistance as it warms. False before heat_set.
+    pub fn heat_made(&mut self, q: Vec<f64>, qt: Vec<f64>) -> bool {
+        let Some(heat) = self.heat.as_mut() else { return false };
+        heat.set_made(q, qt);
+        true
+    }
+
+    /// Each element's conductivity for currents through the part (S/mm; 0 where it does not conduct), every current's.
+    pub fn current_sigma(&mut self, sigma: Vec<f64>) {
+        match &mut self.currents {
+            Some(c) => c.set_sigma(sigma),
+            None => self.currents = Some(Currents::new(sigma)),
+        }
+    }
+
+    /// A current from the nodes `from` to the nodes `to` (current_sigma first): its number, or None where no conductor
+    /// joins them (or before current_sigma).
+    pub fn current_add(&mut self, from: &[u32], to: &[u32]) -> Option<usize> {
+        self.currents.as_mut()?.add(&self.t, from, to, &[], &[])
+    }
+
+    /// Current i's potential with 1 V across it (each node's), the conductance between its ends (S), the iterations
+    /// and whether it converged.
+    pub fn current_solve(&mut self, i: usize, tol: f64, max: usize) -> Option<(Vec<f64>, f64, usize, bool)> {
+        let c = self.currents.as_mut()?;
+        (i < c.len()).then(|| c.solve(&self.t, i, tol, max))
+    }
+
+    /// The heat a potential (each node's, V) makes in each element (W), and how dense its current runs there (A/mm²).
+    pub fn current_power(&self, phi: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+        let c = self.currents.as_ref()?;
+        Some((c.power(&self.t, phi), c.density(&self.t, phi)))
     }
 
     /// The steady temperatures from `start` (heat_set first; None before).

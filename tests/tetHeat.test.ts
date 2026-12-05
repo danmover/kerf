@@ -13,7 +13,6 @@ import { radiationBudget } from "../src/analysis/fe/tetHeat";
 import { FeaError, runStructural, useTetMesh, type FeaPart, type StructuralInput, type StructuralResult } from "../src/analysis/fe/structural";
 import type { ThermalInput } from "../src/analysis/fe/thermal";
 import type { V3 } from "../src/analysis/fe/voxel";
-import { electricMaterial } from "../src/analysis/electricMaterials";
 import { mechMaterial } from "../src/analysis/materials";
 import { thermalMaterial } from "../src/analysis/thermalMaterials";
 import { stripPlate } from "../src/analysis/verify/shapes";
@@ -390,18 +389,5 @@ describe("heat on the part's own shape", () => {
     const t = on(threadedCore(3), inp);
     expect(Array.from(t.parts[1].temp!)).toEqual(Array.from(r.parts[1].temp!));
     expect(tetHeatsLive()).toBe(0);
-  });
-
-  it("leaves current to the voxels, which say they leave the joints out", { timeout: 60_000 }, () => {
-    const r = on(
-      FeCore.of(mod),
-      two({
-        electricMaterials: [electricMaterial("Aluminum 6061"), electricMaterial("Steel")],
-        thermal: heat({ cooling: 10, coolingText: "still air", currents: [{ from: face([-1, 0, 0], "a"), to: face([1, 0, 0], "b"), amps: 20, label: "feed" }], joints: [{ a: "a", b: "b", h: 2000, text: "dry" }] }),
-      }),
-    );
-    expect(r.mesh.tets).toBeUndefined();
-    expect(r.warnings.some((w) => w.includes("contact resistance (dry) is left out"))).toBe(true);
-    expect(tetModelsLive()).toBe(0);
   });
 });

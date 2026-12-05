@@ -11,6 +11,7 @@ import { JOINT_DAMPING } from "../fe/vibration";
 import type { V3 } from "../fe/voxel";
 import { mechMaterial, type MechMaterial } from "../materials";
 import { JOINTS, thermalMaterial } from "../thermalMaterials";
+import { electricMaterial } from "../electricMaterials";
 import { RESOLUTION_TARGET, type RegionSpec } from "../spec";
 import { MechSystem } from "../../sim/mech/system";
 import { FRAME, type MechModel } from "../../sim/mech/model";
@@ -249,6 +250,16 @@ const OBERST = { L: 300, w: 20, h1: 4, h2: 8, E2: 7000, loss: 0.4 };
 
 /** the moments the bar cooling over time is read at, as Fourier numbers αt/L² */
 const WARM_FO = [0.1, 0.3, 1];
+/**
+ * the steel wire warming by its own current: 3 A through its R₂₀ = ρL/A, its heat rising α·P₂₀ a degree, still air over
+ * its sides' 400 mm²; where it settles, and its time constant ρc·V over what the air takes beyond that rise (s)
+ */
+const WIRE = (() => {
+  const tm = thermalMaterial("Steel");
+  const p20 = 9 * ((1.6e-7 * 0.1) / 1e-6);
+  const net = 10 * 400e-6 - 0.0045 * p20;
+  return { rise: p20 / net, tau: ((tm.density / 1000) * tm.cp * 100) / net, at: [1, 2, 3] };
+})();
 /**
  * How far the sealed end of a slab has gone from its start towards the temperature its other face is held at, at
  * Fourier number αt/L²: 1 − Σ 4(−1)ⁿ/((2n+1)π)·exp(−((2n+1)π/2)²·Fo).
@@ -986,6 +997,65 @@ export const CASES: VerifyCase[] = [
       let s = 0;
       for (let v = 0; v < t.length; v++) s += t[v];
       return { values: [s / t.length - 20], size: size(r) };
+    },
+  },
+  {
+    id: "joule-bar",
+    title: "Current through a copper bar",
+    solver: "heat",
+    source: "Ohm's and Joule's laws, R = ρL/A and P = I²R, with copper's resistivity rising as it warms, ρ = ρ₂₀·(1 + α·θ) (1.72 µΩ·cm and 0.00393/K)",
+    setup:
+      "100 A along a copper bar 100 × 10 × 2 mm, in at one end and out at the other, in still air at 20 °C (10 W/m²K over all of it). Read: its resistance at 20 °C, and how much it warms as its resistance rises with it, h·A·θ = I²·R₂₀·(1 + α·θ).",
+    quantities: (() => {
+      const r20 = (1.72e-8 * 0.1) / 20e-6;
+      const p20 = 100 * 100 * r20;
+      return [
+        { name: "resistance at 20 °C", unit: "µΩ", reference: r20 * 1e6, target: 0.005 },
+        { name: "temperature rise", unit: "K", reference: p20 / (10 * 2440e-6 - 0.00393 * p20) },
+      ];
+    })(),
+    plan: 0.01,
+    target: 0.01,
+    run: () => {
+      const r = solve({
+        parts: [{ id: "bar", name: "bar", mesh: gridBox([0, 0, 0], [100, 10, 2], [20, 4, 2]), material: 0 }],
+        materials: [mechMaterial("Copper")],
+        thermalMaterials: [thermalMaterial("Copper")],
+        electricMaterials: [electricMaterial("Copper")],
+        thermal: heat({ cooling: 10, coolingText: "still air", currents: [{ from: sideOf("bar", [-1, 0, 0]), to: sideOf("bar", [1, 0, 0]), amps: 100, label: "busbar" }] }),
+      });
+      return { values: [r.thermal!.currents![0].cold.ohms * 1e6, r.thermal!.parts[0].mean - 20], size: size(r) };
+    },
+  },
+  {
+    id: "joule-warm-up",
+    title: "A wire warming by its own current",
+    solver: "heat",
+    source: "The heat balance of a wire whose resistance rises as it warms, ρc·V·θ′ = I²·R₂₀·(1 + α·θ) − h·A·θ: its exact exponential",
+    setup:
+      "3 A along a steel wire 100 × 1 × 1 mm from 20 °C, in still air at 20 °C along it (10 W/m²K over its sides; its ends, where the current goes in and out, sealed). Read: how much it has warmed after one, two and three of its time constants τ = ρc·V/(h·A − α·I²·R₂₀) (each a warm-up of its own, read at its end).",
+    quantities: WIRE.at.map((n) => ({ name: `rise after ${n}τ`, unit: "K", reference: WIRE.rise * (1 - Math.exp(-n)) })),
+    plan: 0.01,
+    target: 0.01,
+    run: () => {
+      let elements = 0;
+      const values = WIRE.at.map((n) => {
+        const r = solve({
+          parts: [{ id: "wire", name: "wire", mesh: gridBox([0, 0, 0], [100, 1, 1], [40, 2, 2]), material: 0 }],
+          materials: [mechMaterial("Steel")],
+          thermalMaterials: [thermalMaterial("Steel")],
+          electricMaterials: [electricMaterial("Steel")],
+          thermal: heat({
+            films: ([[0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as V3[]).map((d) => ({ region: sideOf("wire", d), h: 10 })),
+            coolingText: "still air along it",
+            time: n * WIRE.tau,
+            currents: [{ from: sideOf("wire", [-1, 0, 0]), to: sideOf("wire", [1, 0, 0]), amps: 3, label: "wire" }],
+          }),
+        });
+        elements = r.mesh.elements;
+        return r.thermal!.parts[0].mean - 20;
+      });
+      return { values, size: `${elements.toLocaleString("en")} elements` };
     },
   },
   {

@@ -746,6 +746,90 @@ pub extern "C" fn tet_drop(handle: u32) {
     });
 }
 
+// ---------- current (kerf_fe::tet::current) ----------
+
+/// Each element's conductivity for currents through the part, S/mm (0 where it does not conduct), every current's.
+/// Returns 1 (0: no such model).
+///
+/// # Safety
+/// sigma one number an element.
+#[no_mangle]
+pub unsafe extern "C" fn tet_current_sigma(handle: u32, sigma: *const f64) -> u32 {
+    with_tet(handle, |m| {
+        let s = std::slice::from_raw_parts(sigma, m.t.el.len()).to_vec();
+        m.current_sigma(s);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// A current from the `nf` nodes `from` to the `nt` nodes `to` (tet_current_sigma first): its number, or -1 where no
+/// conductor joins them (-2: no such model, or no conductivities set).
+///
+/// # Safety
+/// from has nf numbers, to nt.
+#[no_mangle]
+pub unsafe extern "C" fn tet_current_add(handle: u32, from: *const u32, nf: u32, to: *const u32, nt: u32) -> i32 {
+    with_tet(handle, |m| {
+        if m.currents.is_none() {
+            return -2;
+        }
+        let (f, t) = (std::slice::from_raw_parts(from, nf as usize), std::slice::from_raw_parts(to, nt as usize));
+        m.current_add(f, t).map_or(-1, |i| i as i32)
+    })
+    .unwrap_or(-2)
+}
+
+/// Current i's potential with 1 V across it into `phi` (one a node, V), from the last one found; into `info` (3
+/// numbers) the conductance between its ends (S), the iterations and whether it converged (1). Returns 1 (0: no such
+/// model or current).
+///
+/// # Safety
+/// phi room for one a node, info for 3.
+#[no_mangle]
+pub unsafe extern "C" fn tet_current_solve(handle: u32, i: u32, tol: f64, max: u32, phi: *mut f64, info: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let Some((p, g, it, ok)) = m.current_solve(i as usize, tol, max as usize) else { return 0 };
+        std::slice::from_raw_parts_mut(phi, p.len()).copy_from_slice(&p);
+        std::slice::from_raw_parts_mut(info, 3).copy_from_slice(&[g, it as f64, ok as u32 as f64]);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The heat the potential `phi` (one a node, V) makes in each element into `power` (W), and how dense its current runs
+/// at each element's middle into `density` (A/mm²). Returns 1 (0: no such model or no currents).
+///
+/// # Safety
+/// phi one number a node, power and density room for one an element.
+#[no_mangle]
+pub unsafe extern "C" fn tet_current_power(handle: u32, phi: *const f64, power: *mut f64, density: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let ne = m.t.el.len();
+        let Some((p, d)) = m.current_power(std::slice::from_raw_parts(phi, m.t.nodes())) else { return 0 };
+        std::slice::from_raw_parts_mut(power, ne).copy_from_slice(&p);
+        std::slice::from_raw_parts_mut(density, ne).copy_from_slice(&d);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Sets the heat made in each element to q + qt·T (W/mm³ and W/(mm³·K), T in °C; qt null: none), tet_heat_set first.
+/// Returns 1 (0: no such model or no heat problem).
+///
+/// # Safety
+/// q one number an element, qt too (or null).
+#[no_mangle]
+pub unsafe extern "C" fn tet_heat_made(handle: u32, q: *const f64, qt: *const f64) -> u32 {
+    with_tet(handle, |m| {
+        let ne = m.t.el.len();
+        let qv = std::slice::from_raw_parts(q, ne).to_vec();
+        let qtv = if qt.is_null() { Vec::new() } else { std::slice::from_raw_parts(qt, ne).to_vec() };
+        m.heat_made(qv, qtv) as u32
+    })
+    .unwrap_or(0)
+}
+
 // ---------- heat (kerf_fe::tet::heat) ----------
 
 /// Sets the part's heat problem. `head` holds 4 numbers: conductivity (W/(mm·K)), heat capacity (J/(mm³·K)), heat made
@@ -928,6 +1012,122 @@ pub unsafe extern "C" fn tet_heats_new(handles: *const u32, n: u32, pairs: *cons
             }
         }
     })
+}
+
+/// As tet_heats_new, current passing between two parts that touch as through one piece, except for the k pairs given
+/// in `open` (2 numbers each: the two parts' places among the handles), between which it does not pass at all (a
+/// thermal pad or paste between them). Returns a handle, or -1 for a handle that holds no model.
+///
+/// # Safety
+/// `handles` has n numbers, `pairs` 3 m, `open` 2 k (either may be null when its count is 0).
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_new_with(handles: *const u32, n: u32, pairs: *const f64, m: u32, open: *const f64, k: u32) -> i32 {
+    let hs = std::slice::from_raw_parts(handles, n as usize);
+    let pr: Vec<(u32, u32, f64)> = if m > 0 && !pairs.is_null() { std::slice::from_raw_parts(pairs, 3 * m as usize).chunks(3).map(|c| (c[0] as u32, c[1] as u32, c[2])).collect() } else { Vec::new() };
+    let op: Vec<(u32, u32)> = if k > 0 && !open.is_null() { std::slice::from_raw_parts(open, 2 * k as usize).chunks(2).map(|c| (c[0] as u32, c[1] as u32)).collect() } else { Vec::new() };
+    let hc = |a: u32, b: u32| pr.iter().find(|p| (p.0 == a && p.1 == b) || (p.0 == b && p.1 == a)).map_or(f64::INFINITY, |p| p.2);
+    let ec = |a: u32, b: u32| if op.iter().any(|p| (p.0 == a && p.1 == b) || (p.0 == b && p.1 == a)) { 0.0 } else { f64::INFINITY };
+    let made = TETS.with(|ts| {
+        let ts = ts.borrow();
+        let models: Option<Vec<&Model>> = hs.iter().map(|&p| ts.get(p as usize).and_then(|m| m.as_ref())).collect();
+        models.map(|ms| {
+            let parts: Vec<&Tet10> = ms.iter().map(|m| &m.t).collect();
+            let h: Vec<f64> = ms.iter().map(|m| m.h).collect();
+            HeatParts::new_with(&parts, &h, &hc, Some(&ec))
+        })
+    });
+    let Some(j) = made else { return -1 };
+    HEATS.with(|all| {
+        let mut all = all.borrow_mut();
+        match all.iter().position(|s| s.is_none()) {
+            Some(i) => {
+                all[i] = Some(j);
+                i as i32
+            }
+            None => {
+                all.push(Some(j));
+                all.len() as i32 - 1
+            }
+        }
+    })
+}
+
+/// tet_current_sigma for parts that touch (one an element over the parts in turn). Returns 1 (0: no such parts).
+///
+/// # Safety
+/// sigma one number an element.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_current_sigma(handle: u32, sigma: *const f64) -> u32 {
+    with_heats(handle, |j| {
+        let s = std::slice::from_raw_parts(sigma, j.t.el.len()).to_vec();
+        j.current_sigma(s);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// tet_current_add for parts that touch (nodes in turn over the parts'). Returns the current's number, or -1 where no
+/// conductor joins its ends (-2: no such parts, or no conductivities set).
+///
+/// # Safety
+/// from has nf numbers, to nt.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_current_add(handle: u32, from: *const u32, nf: u32, to: *const u32, nt: u32) -> i32 {
+    with_heats(handle, |j| {
+        if j.currents.is_none() {
+            return -2;
+        }
+        let (f, t) = (std::slice::from_raw_parts(from, nf as usize), std::slice::from_raw_parts(to, nt as usize));
+        j.current_add(f, t).map_or(-1, |i| i as i32)
+    })
+    .unwrap_or(-2)
+}
+
+/// tet_current_solve for parts that touch (the potential one a node in turn). Returns 1 (0: no such parts or current).
+///
+/// # Safety
+/// phi room for one a node, info for 3.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_current_solve(handle: u32, i: u32, tol: f64, max: u32, phi: *mut f64, info: *mut f64) -> u32 {
+    with_heats(handle, |j| {
+        let Some((p, g, it, ok)) = j.current_solve(i as usize, tol, max as usize) else { return 0 };
+        std::slice::from_raw_parts_mut(phi, p.len()).copy_from_slice(&p);
+        std::slice::from_raw_parts_mut(info, 3).copy_from_slice(&[g, it as f64, ok as u32 as f64]);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// tet_current_power for parts that touch. Returns 1 (0: no such parts or no currents).
+///
+/// # Safety
+/// phi one number a node, power and density room for one an element.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_current_power(handle: u32, phi: *const f64, power: *mut f64, density: *mut f64) -> u32 {
+    with_heats(handle, |j| {
+        let ne = j.t.el.len();
+        let Some((p, d)) = j.current_power(std::slice::from_raw_parts(phi, j.nodes())) else { return 0 };
+        std::slice::from_raw_parts_mut(power, ne).copy_from_slice(&p);
+        std::slice::from_raw_parts_mut(density, ne).copy_from_slice(&d);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// tet_heat_made for parts that touch (one an element over the parts in turn). Returns 1 (0: no such parts or no heat
+/// problem).
+///
+/// # Safety
+/// q one number an element, qt too (or null).
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_made(handle: u32, q: *const f64, qt: *const f64) -> u32 {
+    with_heats(handle, |j| {
+        let ne = j.t.el.len();
+        let qv = std::slice::from_raw_parts(q, ne).to_vec();
+        let qtv = if qt.is_null() { Vec::new() } else { std::slice::from_raw_parts(qt, ne).to_vec() };
+        j.heat_made(qv, qtv) as u32
+    })
+    .unwrap_or(0)
 }
 
 /// What the parts are, into `out` (6 numbers): all their nodes, boundary faces and elements, the nodes that follow

@@ -191,6 +191,23 @@
       "size": "11,573 elements",
       "seconds": 0.9
     },
+    "joule-bar": {
+      "values": [
+        85.99999999999945,
+        40.91402304664129
+      ],
+      "size": "10,535 elements",
+      "seconds": 0.5
+    },
+    "joule-warm-up": {
+      "values": [
+        27.13551928942728,
+        37.07829780989712,
+        40.757659133029534
+      ],
+      "size": "12,880 elements",
+      "seconds": 2.8
+    },
     "pendulum": {
       "values": [
         1.4302565472984734,
