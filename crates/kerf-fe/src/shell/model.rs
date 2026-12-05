@@ -7,6 +7,7 @@
 
 use super::element::{Section, Shell, V3};
 use super::sparse::{factor, node_links, Factor, Structure};
+use crate::path::{LargeRun, PathModel};
 use crate::pool::{each, threads, Out};
 
 /// One entry added to the equations: k at (row freedom r of node a, column freedom c of node b) and its mirror.
@@ -39,6 +40,13 @@ pub struct ShellModel {
     kval: Vec<f64>,
     fac: Option<Factor>,
     kg: Vec<f64>,
+    /// large deflection: the walls drawn off true by these movements (6 a node; empty: as drawn), a path under way
+    /// (large_begin), and the movements its tangent was last asked at with that tangent factored (None: not yet;
+    /// Some(None): it is not positive there)
+    drawn: Vec<f64>,
+    pub path: Option<LargeRun>,
+    at: Vec<f64>,
+    tangent: Option<Option<Factor>>,
 }
 
 /// The study's rows of each triangle's strains: at its three corners, then its centre.
@@ -112,7 +120,25 @@ impl ShellModel {
             }
         }
         let scale = if cnt > 0 { sum / cnt as f64 } else if bcnt > 0 { bsum / bcnt as f64 } else { 1.0 };
-        ShellModel { nodes, tris: tris.to_vec(), els, bars: bars.to_vec(), kb: kb.to_vec(), st, diag, scale, fixed: vec![false; 6 * nodes], entries: Vec::new(), kval: Vec::new(), fac: None, kg: Vec::new() }
+        ShellModel {
+            nodes,
+            tris: tris.to_vec(),
+            els,
+            bars: bars.to_vec(),
+            kb: kb.to_vec(),
+            st,
+            diag,
+            scale,
+            fixed: vec![false; 6 * nodes],
+            entries: Vec::new(),
+            kval: Vec::new(),
+            fac: None,
+            kg: Vec::new(),
+            drawn: Vec::new(),
+            path: None,
+            at: Vec::new(),
+            tangent: None,
+        }
     }
 
     /// Each member's stiffness, 144 numbers a bar.
@@ -135,10 +161,21 @@ impl ShellModel {
     /// stop it, 6·node + freedom).
     pub fn hold(&mut self, fixed: &[bool], entries: &[Entry]) -> Result<(), usize> {
         self.fixed = fixed.to_vec();
+        self.entries = entries.to_vec();
+        let val = self.held_matrix(&|e| self.els[e].k.clone());
+        self.fac = None;
+        self.fac = Some(factor(&self.st, &val)?);
+        self.kval = val;
+        Ok(())
+    }
+
+    /// The equations as hold() holds them, with each triangle's stiffness (world, at its corners given) from tri_k:
+    /// the held freedoms' rows and columns out and the scale on their diagonals, the members and hold()'s entries in.
+    fn held_matrix(&self, tri_k: &dyn Fn(usize) -> Vec<f64>) -> Vec<f64> {
+        let fixed = &self.fixed;
         let mut val = self.st.zeros();
-        let mut kc = vec![0.0; 324];
         for (e, t) in self.tris.iter().enumerate() {
-            kc.copy_from_slice(&self.els[e].k);
+            let mut kc = tri_k(e);
             for i in 0..18 {
                 if fixed[6 * t[i / 6] as usize + i % 6] {
                     for j in 0..18 {
@@ -168,17 +205,13 @@ impl ShellModel {
                 self.st.add_entry(&mut val, n, g % 6, n, g % 6, self.scale);
             }
         }
-        for en in entries {
+        for en in &self.entries {
             if fixed[6 * en.a as usize + en.r as usize] || fixed[6 * en.b as usize + en.c as usize] {
                 continue;
             }
             self.st.add_entry(&mut val, en.a, en.r as usize, en.b, en.c as usize, en.k);
         }
-        self.entries = entries.to_vec();
-        self.fac = None;
-        self.fac = Some(factor(&self.st, &val)?);
-        self.kval = val;
-        Ok(())
+        val
     }
 
     /// −K·u over the free rows for the held freedoms' values `vals` (0 on the held rows): what holding them at those
@@ -353,5 +386,165 @@ impl ShellModel {
             return;
         }
         self.st.mul(&self.kg, x, y);
+    }
+
+    /// Draws the walls off true by amp times shape (6 a node: its moves and turns), strain-free, for a path past their
+    /// buckling load (large()); amp 0 draws them as they were.
+    pub fn imperfect(&mut self, shape: &[f64], amp: f64) {
+        assert_eq!(shape.len(), 6 * self.nodes);
+        self.drawn = if amp == 0.0 { Vec::new() } else { shape.iter().map(|v| amp * v).collect() };
+        self.tangent = None;
+    }
+
+    /// A triangle's freedoms (world, at its corners) from a vector of 6 a node; zeros from an empty one.
+    fn gather(&self, e: usize, v: &[f64]) -> [f64; 18] {
+        let mut w = [0.0; 18];
+        if !v.is_empty() {
+            let t = self.tris[e];
+            for i in 0..18 {
+                w[i] = v[6 * t[i / 6] as usize + i % 6];
+            }
+        }
+        w
+    }
+
+    /// Large deflection (Shell::large): the forces the walls carry at the movements u, bent far from where they are
+    /// drawn (imperfect), with the members' and hold()'s entries' (straight, as hold() takes them), every freedom.
+    pub fn large_forces(&self, u: &[f64]) -> Vec<f64> {
+        let ne = self.tris.len();
+        let mut fe = vec![0.0; 18 * ne];
+        {
+            let nt = threads().max(1);
+            let out = Out(fe.as_mut_ptr());
+            let chunk = ne.div_ceil(nt);
+            each(nt, &|th| {
+                let o = out;
+                for e in th * chunk..((th + 1) * chunk).min(ne) {
+                    let (f, _) = self.els[e].large(&self.gather(e, u), &self.gather(e, &self.drawn), false);
+                    // SAFETY: each thread writes its own triangles' rows
+                    unsafe { std::ptr::copy_nonoverlapping(f.as_ptr(), o.at().add(18 * e), 18) };
+                }
+            });
+        }
+        let mut f = vec![0.0; 6 * self.nodes];
+        for (e, t) in self.tris.iter().enumerate() {
+            for i in 0..18 {
+                f[6 * t[i / 6] as usize + i % 6] += fe[18 * e + i];
+            }
+        }
+        let mut w = [0.0; 12];
+        for (e, b) in self.bars.iter().enumerate() {
+            for i in 0..12 {
+                w[i] = u[6 * b[i / 6] as usize + i % 6];
+            }
+            let k = &self.kb[144 * e..144 * (e + 1)];
+            for i in 0..12 {
+                let mut s = 0.0;
+                for j in 0..12 {
+                    s += k[12 * i + j] * w[j];
+                }
+                f[6 * b[i / 6] as usize + i % 6] += s;
+            }
+        }
+        for en in &self.entries {
+            let (ga, gb) = (6 * en.a as usize + en.r as usize, 6 * en.b as usize + en.c as usize);
+            f[ga] += en.k * u[gb];
+            if ga != gb {
+                f[gb] += en.k * u[ga];
+            }
+        }
+        f
+    }
+
+    /// The tangent at the movements u, held as hold() holds the equations, factored; None where it is not positive
+    /// (past a load the walls can carry, or loose).
+    pub fn large_tangent(&self, u: &[f64]) -> Option<Factor> {
+        let ne = self.tris.len();
+        let mut ke = vec![0.0; 324 * ne];
+        {
+            let nt = threads().max(1);
+            let out = Out(ke.as_mut_ptr());
+            let chunk = ne.div_ceil(nt);
+            each(nt, &|th| {
+                let o = out;
+                for e in th * chunk..((th + 1) * chunk).min(ne) {
+                    let (_, k) = self.els[e].large(&self.gather(e, u), &self.gather(e, &self.drawn), true);
+                    let k = k.expect("asked for");
+                    // SAFETY: each thread writes its own triangles' blocks
+                    unsafe { std::ptr::copy_nonoverlapping(k.as_ptr(), o.at().add(324 * e), 324) };
+                }
+            });
+        }
+        let val = self.held_matrix(&|e| ke[324 * e..324 * (e + 1)].to_vec());
+        factor(&self.st, &val).ok()
+    }
+
+    /// Each triangle's strains bent far (Shell::large_strains) at the movements u, as strains() lays them out.
+    pub fn large_strains(&self, u: &[f64]) -> Vec<f64> {
+        let ne = self.tris.len();
+        let mut out = vec![0.0; 24 * ne];
+        for e in 0..ne {
+            let (w, w0) = (self.gather(e, u), self.gather(e, &self.drawn));
+            for (k, l) in POINTS.iter().enumerate() {
+                out[24 * e + 6 * k..24 * e + 6 * k + 6].copy_from_slice(&self.els[e].large_strains(*l, &w, &w0));
+            }
+        }
+        out
+    }
+
+    /// Begins a large-deflection path (crate::path) under the loads b (6 a node; held entries ignored), held as
+    /// hold() held the equations, from the walls as drawn now (imperfect) with nothing moved: a first step by the
+    /// load to the factor `first`, then steps in how far node `ctrl` moves along `dir` (a unit), each found with its
+    /// load factor; to the factor `upto`, or until that node has moved `far` (mm), or past a collapse. Steps settle
+    /// to a residual of tol of the loads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn large_begin(&mut self, b: &[f64], ctrl: usize, dir: [f64; 3], first: f64, upto: f64, far: f64, tol: f64) {
+        assert_eq!(b.len(), 6 * self.nodes);
+        self.path = Some(LargeRun::new(b, &self.fixed, ctrl, 6, dir, first, upto, far, tol));
+        self.tangent = None;
+    }
+
+    /// One Newton iteration of the path's step under way (a step settled starts the next); false once it has ended.
+    pub fn large_step(&mut self) -> bool {
+        let Some(mut r) = self.path.take() else { return false };
+        let going = r.step(self);
+        self.path = Some(r);
+        going
+    }
+
+    /// Ends the path: its memory back (the walls stay drawn as imperfect() last drew them).
+    pub fn large_drop(&mut self) {
+        self.path = None;
+        self.at = Vec::new();
+        self.tangent = None;
+    }
+}
+
+/// The walls as crate::path follows them: the tangent factored at each Newton iteration (once for both its solves).
+impl PathModel for ShellModel {
+    fn held(&self) -> &[bool] {
+        &self.fixed
+    }
+
+    fn forces(&mut self, u: &[f64]) -> Vec<f64> {
+        self.at.clear();
+        self.at.extend_from_slice(u);
+        self.tangent = None;
+        self.large_forces(u)
+    }
+
+    fn tangent_solve(&mut self, b: &[f64], _x0: &[f64], _tol: f64) -> (Vec<f64>, usize, bool) {
+        if self.tangent.is_none() {
+            self.tangent = Some(self.large_tangent(&self.at));
+        }
+        let Some(Some(fac)) = self.tangent.as_ref() else { return (vec![0.0; b.len()], 0, true) };
+        let mut x: Vec<f64> = b.iter().zip(&self.fixed).map(|(&v, &h)| if h { 0.0 } else { v }).collect();
+        fac.solve(&self.st, &mut x);
+        (x, 1, false)
+    }
+
+    /// Left to the study, which knows the walls' materials and plies (large_strains).
+    fn peak(&self, _u: &[f64]) -> (f64, [f64; 3]) {
+        (0.0, [0.0; 3])
     }
 }

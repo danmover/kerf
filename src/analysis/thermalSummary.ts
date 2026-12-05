@@ -151,10 +151,10 @@ export function imperfectCarries(r: StructuralResult): number | null {
   return Number.isFinite(c) ? c : null;
 }
 
-/** The part drawn a little off true and loaded on past its buckling load (nonlinear buckling), in words. */
 /** A load as a share of the buckling load, in percent: to a tenth near all of it (99.8 %), else whole (87 %). */
 export const ofBuckling = (x: number) => `${fmtNum(100 * x, x > 0.995 && x < 1.005 ? 1 : 0)} % of its buckling load`;
 
+/** The part drawn a little off true and loaded on past its buckling load (nonlinear buckling), in words. */
 export function largeBucklingWords(r: StructuralResult): string {
   const b = r.buckling!;
   const lg = b.large!;
@@ -174,6 +174,8 @@ export function largeBucklingWords(r: StructuralResult): string {
   else s += " Its stress stays under the allowable along the way.";
   if (lg.growth !== null && lg.growth >= 0.005) s += ` Under the loads as given, the bow raises its peak stress ${pct(lg.growth)}.`;
   if (lg.southwell !== null) s += ` Southwell's estimate of its buckling load from how it bows on the way up, ${fmtNum(lg.southwell, 2)}×, ${Math.abs(lg.southwell / lcr - 1) < 0.03 ? "agrees with" : "differs from"} the buckling search's.`;
+  // (thin walls: read off as a plate's bow grows, which Southwell's line does not follow as the plate stiffens)
+  if (lg.readOff != null) s += ` Its buckling load read off how it bows on the way up, ${fmtNum(lg.readOff, 2)}×, ${Math.abs(lg.readOff / lcr - 1) < 0.03 ? "agrees with" : "differs from"} the buckling search's.`;
   return s;
 }
 

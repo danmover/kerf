@@ -994,7 +994,7 @@ function tetBuckling(m: EigenTarget, u: Float64Array, wanted: number, most: numb
 }
 
 /** nonlinear buckling runs unasked where the lowest buckling factor is under this (where an imperfect part's answer matters) */
-const LARGE_BELOW = 10;
+export const LARGE_BELOW = 10;
 /**
  * the elements nonlinear buckling's own mesh aims at (largeMesh): its answers are shares of the buckling load, which a
  * coarse mesh finds as well as a fine one (the bending both get a little stiff alike), so it need be no finer than this
@@ -1002,18 +1002,18 @@ const LARGE_BELOW = 10;
  */
 const LARGE_ELEMENTS = 6000;
 /** the imperfection when none is given: this share of the part's longest side, a straightness tolerance */
-const IMPERFECTION_SHARE = 1e-3;
+export const IMPERFECTION_SHARE = 1e-3;
 /**
  * the path: by the load to LARGE_FIRST of the buckling load, then by how far the buckled shape's peak bows, up to
  * LARGE_UPTO times the buckling load or until it has bowed LARGE_FAR of the part's longest side (far past what a part is
  * any use at: a column bowed a tenth of its length carries about its buckling load and no more)
  */
-const LARGE_FIRST = 0.25;
-const LARGE_UPTO = 2;
-const LARGE_FAR = 0.1;
+export const LARGE_FIRST = 0.25;
+export const LARGE_UPTO = 2;
+export const LARGE_FAR = 0.1;
 /** each step settles to this residual of the loads; the path takes at most this many Newton iterations in all */
-const LARGE_TOL = 1e-6;
-const LARGE_NEWTONS = 150;
+export const LARGE_TOL = 1e-6;
+export const LARGE_NEWTONS = 150;
 
 /**
  * Nonlinear buckling (stage 5.7): the part (its eigen searches' mesh M, held as its study's loads b are) drawn `given`
@@ -1106,7 +1106,7 @@ function largeMesh(m: TetModel, region: RegionCtx, lo: V3, hi: V3, hP: number, m
 }
 
 /** The path's largest stress at the load factor lam, straight between its points (its last past them). */
-function peakAt(pts: { lam: number; peak: number }[], lam: number): number {
+export function peakAt(pts: { lam: number; peak: number }[], lam: number): number {
   for (let k = 1; k < pts.length; k++) {
     const [a, b] = [pts[k - 1], pts[k]];
     if (b.lam >= lam) return b.lam > a.lam ? a.peak + ((lam - a.lam) / (b.lam - a.lam)) * (b.peak - a.peak) : b.peak;

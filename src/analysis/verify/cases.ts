@@ -94,6 +94,27 @@ function solve(over: Partial<StructuralInput> & Pick<StructuralInput, "parts">):
   return runStructural({ label: "verification", materials: [NAFEMS_STEEL], supports: [], loads: [], target: elementTarget, printed: false, buildDir: [0, 0, 1], safety: 2, ...over });
 }
 const size = (r: StructuralResult) => `${r.mesh.elements.toLocaleString("en")} elements`;
+/** the square plate's buckling load factor (simply supported, k = 4): 4π²D/b² per mm of its 200 mm edge over its 1000 N */
+const SQUARE_PLATE = ((4 * Math.PI ** 2 * ((70000 * 8) / (12 * (1 - 0.09)))) / 200 ** 2) * (200 / 1000);
+/** an aluminium plate 200 × 200 × 2 mm as a thin wall, simply supported all round, pushed on two opposite edges with 1000 N */
+function squarePlate(buckling: StructuralInput["buckling"]): Partial<StructuralInput> & Pick<StructuralInput, "parts"> {
+  const a = 200,
+    t = 2;
+  const AL: MechMaterial = { ...NAFEMS_STEEL, name: "aluminium", E: 70000, nu: 0.3 };
+  const held = (dir: V3) => ({ region: sideOf("plate", dir), dir: [0, 0, 1] as V3 });
+  const pin = (at: V3, dir: V3) => ({ region: { t: "sphere", at, r: 1 } as RegionSpec, dir });
+  return {
+    parts: [{ id: "plate", name: "plate", mesh: quadBox([0, 0, 0], [a, a, t]), material: 0, shell: { kind: "sheet", t } }],
+    materials: [AL],
+    elements: "shells",
+    supports: [held([-1, 0, 0]), held([1, 0, 0]), held([0, -1, 0]), held([0, 1, 0]), pin([a / 2, a / 2, t], [1, 0, 0]), pin([a / 2, a / 2, t], [0, 1, 0]), pin([a / 2 + 40, a / 2, t], [0, 1, 0])],
+    loads: [
+      { t: "force", region: sideOf("plate", [1, 0, 0]), f: [-1000, 0, 0] },
+      { t: "force", region: sideOf("plate", [-1, 0, 0]), f: [1000, 0, 0] },
+    ],
+    buckling,
+  };
+}
 /** a study's size, and where its buckling loads or frequencies were found on a coarser mesh of their own, that one's */
 const eigSize = (r: StructuralResult, what: string, of?: { elements?: number }) => (of?.elements ? `${size(r)}; ${what} on ${of.elements.toLocaleString("en")}` : size(r));
 function probe(r: StructuralResult, i = 0) {
@@ -465,27 +486,39 @@ export const CASES: VerifyCase[] = [
     solver: "buckling",
     source: "Timoshenko and Gere, Theory of Elastic Stability (1961): N = kπ²D / b², k = 4",
     setup: "An aluminium plate 200 × 200 × 2 mm, simply supported all round, pushed on two opposite edges with 1000 N. Read: the load factor it buckles at (as a thin wall).",
-    quantities: [{ name: "buckling factor", unit: "", reference: ((4 * Math.PI ** 2 * ((70000 * 8) / (12 * (1 - 0.09)))) / 200 ** 2) * (200 / 1000) }],
+    quantities: [{ name: "buckling factor", unit: "", reference: SQUARE_PLATE }],
     plan: 0.03,
     target: 0.01,
     run: () => {
-      const a = 200,
-        t = 2;
-      const AL: MechMaterial = { ...NAFEMS_STEEL, name: "aluminium", E: 70000, nu: 0.3 };
-      const held = (dir: V3) => ({ region: sideOf("plate", dir), dir: [0, 0, 1] as V3 });
-      const pin = (at: V3, dir: V3) => ({ region: { t: "sphere", at, r: 1 } as RegionSpec, dir });
-      const r = solve({
-        parts: [{ id: "plate", name: "plate", mesh: quadBox([0, 0, 0], [a, a, t]), material: 0, shell: { kind: "sheet", t } }],
-        materials: [AL],
-        elements: "shells",
-        supports: [held([-1, 0, 0]), held([1, 0, 0]), held([0, -1, 0]), held([0, 1, 0]), pin([a / 2, a / 2, t], [1, 0, 0]), pin([a / 2, a / 2, t], [0, 1, 0]), pin([a / 2 + 40, a / 2, t], [0, 1, 0])],
-        loads: [
-          { t: "force", region: sideOf("plate", [1, 0, 0]), f: [-1000, 0, 0] },
-          { t: "force", region: sideOf("plate", [-1, 0, 0]), f: [1000, 0, 0] },
-        ],
-        buckling: { modes: 1 },
-      });
+      const r = solve(squarePlate({ modes: 1 }));
       return { values: [r.buckling!.factors[0]], size: eigSize(r, "buckling", r.buckling) };
+    },
+  },
+  {
+    id: "imperfect-plate",
+    title: "Square plate drawn a hundredth of its thickness off true",
+    solver: "buckling",
+    source:
+      "Timoshenko and Gere (1961) for λcr (k = 4); von Kármán's plate drawn W₀ off true in its buckled shape bows a further W₀·λ/(λcr − λ) while its bow W is small beside its thickness t, and with Marguerre's one term λ/λcr = 1 − W₀/W + β·(W² − W₀²)/t² as it stiffens, which the read-off fits (Southwell's line, β = 0, reads a plate's buckling load high)",
+    setup:
+      "The square plate (aluminium, 200 × 200 × 2 mm, simply supported all round, pushed on two opposite edges with 1000 N) drawn 0.02 mm off true in its first buckled shape and loaded on past its buckling load as a thin wall, its bending followed as it grows. Read: its buckling load factor read off the path up to a bow of its thickness, and the load factor at which it has bowed as far again as it was drawn off (half its buckling load).",
+    quantities: [
+      { name: "buckling factor read off its path", unit: "", reference: SQUARE_PLATE },
+      { name: "load factor at a further bow of 0.02 mm", unit: "", reference: SQUARE_PLATE / 2 },
+    ],
+    plan: 0.03,
+    target: 0.01,
+    run: () => {
+      const r = solve(squarePlate({ modes: 1, imperfection: 0.02 }));
+      const lg = r.buckling?.large;
+      if (!lg?.readOff) throw new Error("the plate's path past its buckling load was not followed");
+      // the load at a further bow of 0.02 mm, between the path's points round it along Southwell's line (bow / load
+      // straight against bow), which a plate's small bow follows
+      const k = lg.path.findIndex((p) => p.along >= 0.02);
+      if (k < 2) throw new Error("the plate's path did not bow 0.02 mm");
+      const [a, b] = [lg.path[k - 1], lg.path[k]];
+      const q = a.along / a.lam + ((0.02 - a.along) / (b.along - a.along)) * (b.along / b.lam - a.along / a.lam);
+      return { values: [lg.readOff, 0.02 / q], size: `${eigSize(r, "buckling", r.buckling)}; its path on ${lg.elements.toLocaleString("en")}, ${lg.steps} steps past it` };
     },
   },
   {

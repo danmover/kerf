@@ -12,14 +12,14 @@
 import { allowableStress, type MechMaterial } from "../materials";
 import { describeRegion, type RegionSpec } from "../spec";
 import { principal, vonMises } from "./element";
-import { SHELL_SECTION, type ShellBars, type ShellCore, type WallSpot } from "./core";
+import { SHELL_SECTION, type LargePath, type ShellBars, type ShellCore, type WallSpot } from "./core";
 import { feCoreNow } from "./solver";
 import { BlockSystem, factorBlocks, nodeLinks, type BlockMatrix } from "./sparse";
 import { planeQ, shellFrame, shellLocalK, shellLocalKg, shellStrains, toLocal18, toWorld18, type ShellFrame, type ShellLocal } from "./shellElement";
 import { findPatches, ontoSmooth, remesh, sizeField, subSurface, TriBVH, wallSide, weld, type SurfaceMesh } from "./shellMesh";
 import { failureStrength, fibreField, laminate, newPlyCheck, plyCheck, PLY_FAILURES, qBar, type FibreField, type FibreRule, type Laminate, type PlyFailure, type PlyMaterial } from "./laminate";
-import { FeaError, type Band, type BucklingResult, type ModalResult, type ModeResult, type PartField, type Progress, type SafetyAt, type StructuralInput, type StructuralResult } from "./structural";
-import { bandOf, NearSet, singular } from "./tetStructural";
+import { FeaError, type Band, type BucklingResult, type LargeBucklingResult, type ModalResult, type ModeResult, type PartField, type Progress, type SafetyAt, type StructuralInput, type StructuralResult } from "./structural";
+import { bandOf, firstYieldOf, IMPERFECTION_SHARE, LARGE_BELOW, LARGE_FAR, LARGE_FIRST, LARGE_NEWTONS, LARGE_TOL, LARGE_UPTO, NearSet, peakAt, singular } from "./tetStructural";
 import { dampModes } from "./vibration";
 import type { V3 } from "./voxel";
 
@@ -333,6 +333,14 @@ export function runShells(inp: StructuralInput, progress: Progress = () => undef
   }
 }
 
+/**
+ * Nonlinear buckling of walls whose study has more triangles than one and a half times this follows them on a mesh of
+ * their own of about this many (coarseLarge): the path factors the walls' tangent at each of its Newton iterations
+ */
+const LARGE_TRIANGLES = 3000;
+/** a coarser study for nonlinear buckling under way (coarseLarge): it follows the walls on its own mesh */
+let largeHere = false;
+
 /** Where a wall's surface normal turns by more than this between two triangles, each side keeps its own. */
 const FOLD_COS = Math.cos((35 * Math.PI) / 180);
 /** Where a wall's outline turns by more than this at a corner, the corner keeps the averaged stress (no one way along). */
@@ -533,7 +541,8 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
   for (const s of look ? [] : surfs) {
     const tMin = Math.min(...s.sideT);
     s.h = inp.h ?? Math.min(hAll, s.size / 8);
-    const hMin = Math.max(0.6 * tMin, s.h / 12);
+    // (nonlinear buckling's own coarser mesh, coarseLarge: its bends and curves no finer than a third of its size)
+    const hMin = Math.max(0.6 * tMin, s.h / (largeHere ? 3 : 12));
     // (the core lays the same triangles, to the bit, in a fraction of the time)
     s.mesh = feCoreNow()?.remesh(s.side, s.h, Math.min(hMin, s.h)) ?? remesh(s.side, sizeField(s.side, s.h, Math.min(hMin, s.h)));
     // off the display's flat facets onto the curved surface they stand for, where the kernel gives its normals
@@ -2295,6 +2304,173 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
     warnings.push(`The wall turns up to ${fmt((maxTurn * 180) / Math.PI, 0)}° under these loads, which is past what a small-deflection solve follows; treat the stresses and deflection as rough.`);
   const tPost = now();
 
+  // ---- nonlinear buckling: the walls bent far (von Kármán's strains in each triangle's own plane, in the core) ----
+  /**
+   * The walls' most used point at the strains s (24 numbers a triangle, as the core lays them out): at each triangle's
+   * corners and centre, von Mises on both faces over its material's allowable (plied walls: each ply's check on both its
+   * faces, as the study checks them), measured alike on the walls drawn true and along the path; where, and the
+   * allowable there.
+   */
+  const wallUse = (s: Float64Array): { use: number; at: V3; allow: number } => {
+    let use = 0,
+      at: V3 = [0, 0, 0],
+      al = allow[inp.parts[els[0]?.part ?? 0]?.material ?? 0]?.value ?? 1;
+    const Qs = mats.map((m) => planeQ(m.E, m.nu));
+    els.forEach((e, ei) => {
+      const a = allow[inp.parts[e.part].material].value;
+      const lam = e.lam;
+      for (let p = 0; p < 4; p++) {
+        const o = 24 * ei + 6 * p;
+        let u = 0;
+        if (lam)
+          for (let k = 0; k < lam.m.length; k++)
+            for (let side = 0; side < 2; side++) {
+              const z = lam.L.z[k + side];
+              plyCheck(lam.m[k], s[o] + z * s[o + 3], s[o + 1] + z * s[o + 4], s[o + 2] + z * s[o + 5], lam.a[k], pc);
+              u = Math.max(u, pc.u);
+            }
+        else
+          for (let face = 0; face < 2; face++) {
+            const z = face ? -e.t : 0;
+            const ex = s[o] + z * s[o + 3],
+              ey = s[o + 1] + z * s[o + 4],
+              g = s[o + 2] + z * s[o + 5];
+            const q = Qs[e.part];
+            const sx = q[0] * ex + q[1] * ey + q[2] * g,
+              sy = q[3] * ex + q[4] * ey + q[5] * g,
+              txy = q[6] * ex + q[7] * ey + q[8] * g;
+            u = Math.max(u, Math.sqrt(Math.max(0, sx * sx - sx * sy + sy * sy + 3 * txy * txy)) / a);
+          }
+        if (u > use) {
+          use = u;
+          al = a;
+          at = p < 3 ? posOf(e.n[p]) : [cen[3 * ei], cen[3 * ei + 1], cen[3 * ei + 2]];
+        }
+      }
+    });
+    return { use, at, allow: al };
+  };
+  /**
+   * Nonlinear buckling of the walls (stage 5.7): drawn `given` mm off true in their first buckled shape sh (at its peak,
+   * node pn; unset, a thousandth of their longest side), strain-free, and their large-deflection path followed under the
+   * loads from nothing (ShellCore.largePath: by the load to a quarter of the buckling load lcr, then by how far that
+   * peak bows, so past the buckling load and any collapse alike), the walls drawn true again after. Its stresses are the
+   * walls' most used point's (wallUse), as the material where the true walls are most used under the loads judges
+   * them (MPa); the load that first yields them is filled in once the study's safety factor is known. Null where the
+   * path found nothing.
+   */
+  /** the walls' longest side, which the imperfection is a share of when none is given */
+  const wallsSize = () => {
+    const lo: V3 = [Infinity, Infinity, Infinity],
+      hi: V3 = [-Infinity, -Infinity, -Infinity];
+    for (let n = 0; n < nn; n++)
+      for (let k = 0; k < 3; k++) {
+        lo[k] = Math.min(lo[k], nodeP[3 * n + k]);
+        hi[k] = Math.max(hi[k], nodeP[3 * n + k]);
+      }
+    return Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+  };
+  const wallLarge = (core: ShellCore, sh: Float64Array, pn: number, lcr: number, given: number | undefined): LargeBucklingResult | null => {
+    const what = "Shells: following the walls past their buckling load";
+    progress(what, 0.76);
+    const t0 = now();
+    const top0 = Math.hypot(sh[6 * pn], sh[6 * pn + 1], sh[6 * pn + 2]);
+    const size = wallsSize();
+    if (!(top0 > 0) || !(size > 0) || !strainsAll) return null;
+    // the shape a unit at its peak, and the way that peak moves
+    const shape = sh.map((v) => v / top0);
+    const dir: V3 = [sh[6 * pn] / top0, sh[6 * pn + 1] / top0, sh[6 * pn + 2] / top0];
+    const amp = given ?? IMPERFECTION_SHARE * size;
+    const lin = wallUse(strainsAll);
+    const linearPeak = lin.use * lin.allow;
+    const bm = F.map((v, i) => (isFixed[i] ? 0 : v));
+    const far = LARGE_FAR * size;
+    const upto = LARGE_UPTO * lcr;
+    core.imperfect(shape, amp);
+    let path: LargePath;
+    try {
+      path = core.largePath(bm, {
+        ctrl: pn,
+        dir,
+        first: LARGE_FIRST * lcr,
+        upto,
+        far,
+        tol: LARGE_TOL,
+        maxNewton: LARGE_NEWTONS,
+        onStep: (p, u) => {
+          progress(what, 0.76 + 0.04 * Math.min(1, Math.max(p.lam / upto, Math.abs(p.along) / far)));
+          const w = wallUse(core.largeStrains(u));
+          return { value: w.use * lin.allow, at: w.at };
+        },
+      });
+    } finally {
+      core.imperfect(shape, 0);
+    }
+    // its bow: how far the peak has moved along its buckled way past what the loads move the true walls there anyway
+    const l0 = U[6 * pn] * dir[0] + U[6 * pn + 1] * dir[1] + U[6 * pn + 2] * dir[2];
+    const pts = path.points.map((p) => ({ lam: p.lam, along: p.along - p.lam * l0, peak: p.peak }));
+    if (pts.length < 2) {
+      warnings.push("Nonlinear buckling could not take its first step: these are the perfect walls' buckling loads.");
+      return null;
+    }
+    const top = pts.reduce((a, p) => Math.max(a, p.lam), 0);
+    if (path.end === "stuck" || path.end === "cut")
+      warnings.push(`Nonlinear buckling stopped at ${fmt(pts[pts.length - 1].lam, 2)}× the loads, short of a collapse or of bowing far (${path.end === "cut" ? "out of the iterations it is given" : "its steps would not settle"}): its answers hold up to there.`);
+    return {
+      imperfection: amp,
+      given: given !== undefined,
+      end: path.end,
+      top,
+      firstYield: null,
+      southwell: null,
+      readOff: readOffOf(pts, amp, nT[pn]),
+      growth: linearPeak > 0 && top >= 1 ? peakAt(pts, 1) / linearPeak - 1 : null,
+      at: posOf(pn),
+      dir,
+      path: pts,
+      linearPeak,
+      elements: ne,
+      steps: path.steps,
+      newtons: path.newtons,
+      cgs: path.cgs,
+      ms: now() - t0,
+    };
+  };
+
+  /**
+   * The walls' nonlinear buckling (wallLarge) on a mesh of their own of about LARGE_TRIANGLES triangles: its answers are
+   * shares of the buckling load, which a coarser mesh finds about as well, so its load factors are put as this study's
+   * finer mesh finds the buckling load lcr. Null where that mesh finds another buckling load (a tenth off) or no path.
+   */
+  const coarseLarge = (lcr: number, given: number | undefined): LargeBucklingResult | null => {
+    const t0 = now();
+    const amp = given ?? IMPERFECTION_SHARE * wallsSize();
+    const h = Math.sqrt((4 * areaAll) / (Math.sqrt(3) * LARGE_TRIANGLES));
+    let sub: StructuralResult;
+    largeHere = true;
+    try {
+      sub = runShells({ ...inp, h, band: false, modes: undefined, prestress: undefined, converge: undefined, probes: undefined, buckling: { modes: 1, imperfection: amp } }, (what, f) =>
+        progress("Shells: following the walls past their buckling load", 0.76 + 0.04 * f),
+      );
+    } catch {
+      return null;
+    } finally {
+      largeHere = false;
+    }
+    const lg = sub.buckling?.large;
+    const lcrC = sub.buckling?.factors[0];
+    if (!lg || !lcrC || Math.abs(lcrC / lcr - 1) > 0.1) return null;
+    const k = lcr / lcrC;
+    for (const p of lg.path) p.lam *= k;
+    lg.top *= k;
+    if (lg.readOff != null) lg.readOff *= k;
+    lg.growth = lg.linearPeak > 0 && lg.top >= 1 ? peakAt(lg.path, 1) / lg.linearPeak - 1 : null;
+    lg.given = given !== undefined;
+    lg.ms = now() - t0;
+    warnings.push(...sub.warnings.filter((w) => w.startsWith("Nonlinear buckling")));
+    return lg;
+  };
+
   // ---- buckling: K + λ·Kg singular, Kg from the walls' in-plane forces ----
   let buckling: BucklingResult | undefined;
   let shellBuckling: ShellResult["buckling"];
@@ -2353,19 +2529,23 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
       const reversed = neg.length ? 1 / -Math.min(...neg) : null;
       const shapes = res.X.slice(0, factors.length);
       const peaks: V3[] = [];
+      const peakNodes: number[] = [];
       for (const sh of shapes) {
         let best = 0,
           at: V3 = [0, 0, 0],
-          bp = "";
+          bp = "",
+          bn = -1;
         for (let n = 0; n < nn; n++) {
           const dm = Math.hypot(sh[6 * n], sh[6 * n + 1], sh[6 * n + 2]);
           if (dm > best) {
             best = dm;
             at = posOf(n);
             bp = inp.parts[nodePart[n]].name;
+            bn = n;
           }
         }
         peaks.push(at);
+        peakNodes.push(bn);
         if (!shellBuckling && factors.length) shellBuckling = { factor: factors[0], part: bp };
       }
       if (inp.buckling) {
@@ -2383,6 +2563,19 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
             return out;
           });
         });
+        // nonlinear buckling: the walls drawn a little off true in their first buckled shape and loaded on past their
+        // buckling load, as a solid part is (tetStructural.ts tetLarge); unasked where they buckle under 10× the loads
+        const imp = inp.buckling.imperfection;
+        const lcr = factors[0];
+        if (imp !== 0 && lcr !== undefined && (imp !== undefined || lcr < LARGE_BELOW) && !look) {
+          if (mix) warnings.push("Nonlinear buckling is not followed for walls joined to solid parts yet: these are the perfect walls' buckling loads.");
+          else if (inp.supports.some((s) => s.move && s.move.some((v) => v !== 0))) warnings.push("Nonlinear buckling is not followed where a support moves the part a set distance (displace): these are the perfect part's buckling loads.");
+          else if (sc?.canLarge && strainsAll) {
+            // on a coarser mesh of their own where this one is fine (the path factors the walls' tangent at every step)
+            const lg = (ne > 1.5 * LARGE_TRIANGLES && !largeHere ? coarseLarge(lcr, imp) : null) ?? wallLarge(sc, shapes[0], peakNodes[0], lcr, imp);
+            if (lg) buckling.large = lg;
+          }
+        }
       } else if (shellBuckling && shellBuckling.factor < 3)
         warnings.push(
           `${shellBuckling.part} would buckle at ${shellBuckling.factor.toFixed(2)}× these loads: thin walls that are pushed or sheared ripple and fold long before the material gives. Add buckling to the analysis to see the shape, and stiffen the wall there (a bend, a rib or a thicker wall).`,
@@ -2588,6 +2781,13 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
   if (inp.parts.some((p) => p.print)) warnings.push("Printed layers are not modelled in shells: the walls are taken as solid material.");
   const tEnd = now();
   progress("Shells: done", 1);
+  const safetyOut = {
+    ...(iF >= 0 ? safetyOf(iF, minSafety) : minSafety),
+    ...(Number.isFinite(minSafety.value) ? {} : { value: 1e6 }),
+    nearBoundary: iF >= 0 && !!nearBC[iF],
+    away: iF >= 0 && nearBC[iF] && iFA >= 0 ? safetyOf(iFA, safetyAtNode(iFA)) : null,
+  };
+  if (buckling?.large) buckling.large.firstYield = firstYieldOf(buckling.large, (safetyOut.away ?? safetyOut).value);
   return {
     label: inp.label,
     // the size asked for (the largest triangles): curved and narrow places are finer; an accuracy check refines from it
@@ -2596,12 +2796,7 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
     maxDisp: { ...maxDisp, ...(dispBand ? { band: dispBand } : {}) },
     maxStress: { ...(iS >= 0 ? stressOf(iS, maxStress) : maxStress), nearBoundary: iS >= 0 && !!nearBC[iS], away: iA >= 0 ? stressOf(iA, { value: vmAt(iA), at: faceAt(iA) }) : null },
     maxStrain,
-    minSafety: {
-      ...(iF >= 0 ? safetyOf(iF, minSafety) : minSafety),
-      ...(Number.isFinite(minSafety.value) ? {} : { value: 1e6 }),
-      nearBoundary: iF >= 0 && !!nearBC[iF],
-      away: iF >= 0 && nearBC[iF] && iFA >= 0 ? safetyOf(iFA, safetyAtNode(iFA)) : null,
-    },
+    minSafety: safetyOut,
     layer: null,
     hotSpots,
     applied,
@@ -2621,6 +2816,37 @@ function* wallSteps(inp: StructuralInput, progress: Progress, kept: { core: Shel
     ...(glued.length ? { glued } : {}),
     shells: { parts: partOut, elements: ne, nodes: nn, ties: ties.length, ...(shellBuckling ? { buckling: shellBuckling } : {}), notes },
   };
+}
+
+/**
+ * The walls' buckling load factor read off their path as a plate's bow grows: λ = λcr·(1 − W₀/W) + β·(W² − W₀²), W
+ * the whole bow (W₀ as drawn, plus the path's), least squares over the path's points up to a bow of the wall's thickness
+ * t. A plate stiffens as it ripples, so Southwell's line (β = 0) bends up below its buckling load and reads it high (a
+ * square plate drawn a thousandth of its side off true: by a tenth); with β, von Kármán's form follows it (Marguerre's
+ * one term). Null with fewer than three points there, or no load from them.
+ */
+export function readOffOf(pts: { lam: number; along: number }[], w0: number, t: number): number | null {
+  let s11 = 0,
+    s12 = 0,
+    s22 = 0,
+    r1 = 0,
+    r2 = 0,
+    n = 0;
+  for (const p of pts) {
+    const w = w0 + p.along;
+    if (!(p.lam > 0) || !(p.along > 0) || w > t) continue;
+    const [x1, x2] = [1 - w0 / w, w * w - w0 * w0];
+    s11 += x1 * x1;
+    s12 += x1 * x2;
+    s22 += x2 * x2;
+    r1 += x1 * p.lam;
+    r2 += x2 * p.lam;
+    n++;
+  }
+  const det = s11 * s22 - s12 * s12;
+  if (n < 3 || !(det > 1e-12 * s11 * s22)) return null;
+  const lcr = (r1 * s22 - r2 * s12) / det;
+  return lcr > 0 ? lcr : null;
 }
 
 // ---------- the bands ----------

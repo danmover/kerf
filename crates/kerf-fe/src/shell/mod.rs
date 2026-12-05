@@ -7,4 +7,6 @@ pub mod remesh;
 pub mod sparse;
 
 #[cfg(test)]
+mod large_tests;
+#[cfg(test)]
 mod tests;

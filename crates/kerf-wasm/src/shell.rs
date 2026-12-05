@@ -275,6 +275,118 @@ pub unsafe extern "C" fn shell_buckling_mul(handle: u32, x: *const f64, y: *mut 
     .unwrap_or(0)
 }
 
+// ---------- large deflection: imperfect walls' path past their buckling load (kerf_fe::shell, kerf_fe::path) ----------
+
+/// Draws the walls off true by amp times `shape` (6 a node: moves and turns), strain-free (ShellModel::imperfect); amp
+/// 0 draws them as they were. Returns 1 (0: no such model).
+///
+/// # Safety
+/// shape is 6 × nodes numbers.
+#[no_mangle]
+pub unsafe extern "C" fn shell_imperfect(handle: u32, shape: *const f64, amp: f64) -> u32 {
+    with_shell(handle, |m| {
+        let n = 6 * m.nodes;
+        m.imperfect(std::slice::from_raw_parts(shape, n), amp);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Begins a large-deflection path under the loads b (6 a node; ShellModel::large_begin), held as shell_hold holds the
+/// walls: by the load to the factor `first`, then in how far node `ctrl` moves along `dir` (3 numbers, a unit), to the
+/// factor `upto`, until that node has moved `far` (mm), or past a collapse; each step settled to a residual of tol of
+/// the loads. Returns 1 (0: no such model, or not held yet).
+///
+/// # Safety
+/// b is 6 × nodes numbers, dir 3.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn shell_large_begin(handle: u32, b: *const f64, ctrl: u32, dir: *const f64, first: f64, upto: f64, far: f64, tol: f64) -> u32 {
+    with_shell(handle, |m| {
+        if !m.held() || ctrl as usize >= m.nodes {
+            return 0;
+        }
+        let n = 6 * m.nodes;
+        let d = std::slice::from_raw_parts(dir, 3);
+        m.large_begin(std::slice::from_raw_parts(b, n), ctrl as usize, [d[0], d[1], d[2]], first, upto, far, tol);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Up to n Newton iterations of the path, stopping where a step settles (so its stresses can be read there): 0 once
+/// the path has ended, 2 where a step has just settled and it goes on, 1 otherwise.
+#[no_mangle]
+pub extern "C" fn shell_large_step(handle: u32, n: u32) -> u32 {
+    with_shell(handle, |m| {
+        let was = m.path.as_ref().map_or(0, |r| r.steps);
+        for _ in 0..n.max(1) {
+            if !m.large_step() {
+                return 0;
+            }
+            if m.path.as_ref().is_some_and(|r| r.steps > was) {
+                return 2;
+            }
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// The path so far, as tet_large_state lays it out (the stresses 0: the study reads them, shell_large_strains); its
+/// last settled movements into `u` (6 a node) unless u is null. Returns how many points (0: no path).
+///
+/// # Safety
+/// out has room for `room` numbers, u (when not null) for 6 × nodes.
+#[no_mangle]
+pub unsafe extern "C" fn shell_large_state(handle: u32, out: *mut f64, room: u32, u: *mut f64) -> u32 {
+    use kerf_fe::path::PathEnd;
+    with_shell(handle, |m| {
+        let Some(r) = m.path.as_ref() else { return 0 };
+        let o = std::slice::from_raw_parts_mut(out, room as usize);
+        let end = match r.end {
+            None => 0.0,
+            Some(PathEnd::Reached) => 1.0,
+            Some(PathEnd::Collapsed) => 2.0,
+            Some(PathEnd::Far) => 3.0,
+            Some(PathEnd::Stuck) => 4.0,
+        };
+        let head = [end, r.steps as f64, r.rejected as f64, r.newtons as f64, r.cgs as f64, r.lam, r.path.len() as f64, r.redrawn as f64];
+        let pts = r.path.iter().flat_map(|q| {
+            [q.lam, q.along, q.moved[0], q.moved[1], q.moved[2], q.peak, q.peak_at[0], q.peak_at[1], q.peak_at[2], q.newtons as f64, q.cgs as f64]
+        });
+        for (i, v) in head.into_iter().chain(pts).enumerate().take(o.len()) {
+            o[i] = v;
+        }
+        if !u.is_null() {
+            std::slice::from_raw_parts_mut(u, r.last.0.len()).copy_from_slice(&r.last.0);
+        }
+        r.path.len() as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Each triangle's strains bent far at the movements u (ShellModel::large_strains; 24 numbers a triangle, as
+/// shell_strains gives them). Returns 1.
+///
+/// # Safety
+/// `u` is 6 × nodes numbers; `out` has room for 24 × triangles.
+#[no_mangle]
+pub unsafe extern "C" fn shell_large_strains(handle: u32, u: *const f64, out: *mut f64) -> u32 {
+    with_shell(handle, |m| {
+        let s = m.large_strains(std::slice::from_raw_parts(u, 6 * m.nodes));
+        std::slice::from_raw_parts_mut(out, s.len()).copy_from_slice(&s);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Ends the path (its memory back; the walls stay drawn as shell_imperfect last drew them).
+#[no_mangle]
+pub extern "C" fn shell_large_drop(handle: u32) {
+    with_shell(handle, |m| m.large_drop());
+}
+
 #[no_mangle]
 pub extern "C" fn shell_drop(handle: u32) {
     SHELLS.with(|all| {

@@ -242,6 +242,11 @@ pub struct Shell {
     off: [V3; 3],
     /// how far the middle lies from the surface given along the normal
     pub moff: f64,
+    /// the section about the middle surface (6 × 6: [A B; B D]), and the tie of the corners' mean turn about the normal
+    /// to the membrane's rotation (its row and stiffness), for large deflection (large())
+    c: [f64; 36],
+    gd: [f64; 18],
+    kd: f64,
 }
 
 /// L (18 × 18): local freedoms at the middle corners from world freedoms at the corners given; per corner
@@ -374,7 +379,7 @@ impl Shell {
         }
         // the corners' mean turn about the normal held to the membrane's rotation at the centre: removes the one free
         // mode of Allman's field
-        {
+        let (gd, kd) = {
             let mut dx = [0.0; 6];
             let mut dy = [0.0; 6];
             dn6(&t, [1.0 / 3.0; 3], &mut dx, &mut dy);
@@ -394,9 +399,10 @@ impl Shell {
                     k[i * 18 + j] += kd * g[i] * g[j];
                 }
             }
-        }
+            (g, kd)
+        };
         let k = congruent(&k, &link(&r, &off));
-        Shell { k, r, tri: t, tm, sb, off, moff: sec.off }
+        Shell { k, r, tri: t, tm, sb, off, moff: sec.off, c, gd, kd }
     }
 
     /// The corners' freedoms in world axes (18) → local freedoms at the middle corners.
@@ -467,6 +473,216 @@ impl Shell {
             }
         }
         congruent(&kg, &link(&self.r, &self.off))
+    }
+
+    /// The DKT's slopes (∂w/∂x, ∂w/∂y) at area coordinates l over the 18 local freedoms (2 × 18), as kg() takes them.
+    fn slopes(&self, l: [f64; 3]) -> [f64; 36] {
+        let n6v = n6(l);
+        let mut s = [0.0; 36];
+        for a in 0..6 {
+            for c in 0..2 {
+                for q in 0..9 {
+                    s[c * 18 + BEND[q]] += n6v[a] * self.sb[(2 * a + c) * 9 + q];
+                }
+            }
+        }
+        s
+    }
+
+    /// The in-plane moves' gradients from their linear (corner) field, [∂u/∂x, ∂u/∂y, ∂v/∂x, ∂v/∂y], at local
+    /// freedoms q, as kg() takes them.
+    fn grads(&self, q: &[f64; 18]) -> [f64; 4] {
+        let t = &self.tri;
+        let mut g = [0.0; 4];
+        for a in 0..3 {
+            g[0] += t.bx[a] * q[6 * a];
+            g[1] += t.by[a] * q[6 * a];
+            g[2] += t.bx[a] * q[6 * a + 1];
+            g[3] += t.by[a] * q[6 * a + 1];
+        }
+        g
+    }
+
+    /// The membrane strains' share from the squares of the in-plane gradients g and the slopes s:
+    /// ½(u,x² + v,x² + s_x²), ½(u,y² + v,y² + s_y²), u,x·u,y + v,x·v,y + s_x·s_y.
+    fn squares(g: &[f64; 4], s: (f64, f64)) -> [f64; 3] {
+        [0.5 * (g[0] * g[0] + g[2] * g[2] + s.0 * s.0), 0.5 * (g[1] * g[1] + g[3] * g[3] + s.1 * s.1), g[0] * g[1] + g[2] * g[3] + s.0 * s.1]
+    }
+
+    /// The squares' share of the membrane strains at area coordinates l bent by local freedoms q from the triangle
+    /// drawn off true by q0 (past the drawn shape's own: that is strain-free), and the slopes at q + q0.
+    fn squares_at(&self, sl: &[f64; 36], gt: &[f64; 4], g0: &[f64; 4], qt: &[f64; 18], q0: &[f64; 18]) -> ([f64; 3], (f64, f64)) {
+        let row = |r: usize, v: &[f64; 18]| -> f64 {
+            let mut x = 0.0;
+            for j in 0..18 {
+                x += sl[r * 18 + j] * v[j];
+            }
+            x
+        };
+        let (st, s0) = ((row(0, qt), row(1, qt)), (row(0, q0), row(1, q0)));
+        let (a, b) = (Self::squares(gt, st), Self::squares(g0, s0));
+        ([a[0] - b[0], a[1] - b[1], a[2] - b[2]], st)
+    }
+
+    /// Bent far: the corners' forces (world freedoms at the corners given, 18) at the movements w of the triangle as
+    /// drawn off true by w0 (both world, at the corners given; the drawn shape strain-free), and with want_k their
+    /// tangent (18 × 18). Von Kármán's strains in the triangle's own plane: the membrane's takes half the squares of
+    /// the slopes (the DKT's own) and of the in-plane moves' gradients (from their linear field), as kg() takes them,
+    /// so where nothing has moved the tangent is k, and under in-plane forces N it grows by kg(N). Right while the
+    /// walls turn moderately (a plate rippled past its buckling load, its slopes a few tenths). On Dunavant's degree-4
+    /// rule, which sums k and kg exactly.
+    pub fn large(&self, w: &[f64], w0: &[f64], want_k: bool) -> ([f64; 18], Option<Vec<f64>>) {
+        let q = self.local(w);
+        let q0 = self.local(w0);
+        let mut qt = [0.0; 18];
+        for i in 0..18 {
+            qt[i] = q[i] + q0[i];
+        }
+        let (gt, g0) = (self.grads(&qt), self.grads(&q0));
+        let t = &self.tri;
+        let mut f = [0.0; 18];
+        let mut k = if want_k { vec![0.0; 324] } else { Vec::new() };
+        let mut bm = [0.0; 6 * 18];
+        let mut cb = [0.0; 6 * 18];
+        for [l1, l2, l3, wq] in GAUSS6 {
+            let l = [l1, l2, l3];
+            let wa = wq * t.area;
+            let g = strain_op(t, &self.tm, &self.sb, l);
+            let sl = self.slopes(l);
+            // the strains: the linear ones, and the squares' share
+            let (sq, st) = self.squares_at(&sl, &gt, &g0, &qt, &q0);
+            let mut e = [0.0; 6];
+            for r in 0..6 {
+                let mut x = 0.0;
+                for j in 0..18 {
+                    x += g[r * 18 + j] * q[j];
+                }
+                e[r] = x;
+            }
+            for r in 0..3 {
+                e[r] += sq[r];
+            }
+            let mut sr = [0.0; 6];
+            for r in 0..6 {
+                let mut x = 0.0;
+                for c in 0..6 {
+                    x += self.c[r * 6 + c] * e[c];
+                }
+                sr[r] = x;
+            }
+            // the strains' change with each freedom: the linear rows, and the squares' at the shape bent and drawn
+            bm.copy_from_slice(&g);
+            for j in 0..18 {
+                bm[j] += st.0 * sl[j];
+                bm[18 + j] += st.1 * sl[18 + j];
+                bm[36 + j] += st.0 * sl[18 + j] + st.1 * sl[j];
+            }
+            for a in 0..3 {
+                let (u, v) = (6 * a, 6 * a + 1);
+                bm[u] += gt[0] * t.bx[a];
+                bm[18 + u] += gt[1] * t.by[a];
+                bm[36 + u] += gt[0] * t.by[a] + gt[1] * t.bx[a];
+                bm[v] += gt[2] * t.bx[a];
+                bm[18 + v] += gt[3] * t.by[a];
+                bm[36 + v] += gt[2] * t.by[a] + gt[3] * t.bx[a];
+            }
+            for i in 0..18 {
+                let mut x = 0.0;
+                for r in 0..6 {
+                    x += bm[r * 18 + i] * sr[r];
+                }
+                f[i] += wa * x;
+            }
+            if want_k {
+                cb.fill(0.0);
+                for r in 0..6 {
+                    for c in 0..6 {
+                        let cv = self.c[r * 6 + c];
+                        if cv == 0.0 {
+                            continue;
+                        }
+                        for j in 0..18 {
+                            cb[r * 18 + j] += cv * bm[c * 18 + j];
+                        }
+                    }
+                }
+                for r in 0..6 {
+                    for i in 0..18 {
+                        let bv = bm[r * 18 + i];
+                        if bv == 0.0 {
+                            continue;
+                        }
+                        for j in 0..18 {
+                            k[i * 18 + j] += wa * bv * cb[r * 18 + j];
+                        }
+                    }
+                }
+                // the stresses' own share: kg's, under the in-plane forces here
+                let [nx, ny, nxy] = [sr[0], sr[1], sr[2]];
+                for i in 0..18 {
+                    let (ax, ay) = (sl[i], sl[18 + i]);
+                    if ax == 0.0 && ay == 0.0 {
+                        continue;
+                    }
+                    let (px, py) = (nx * ax + nxy * ay, nxy * ax + ny * ay);
+                    for j in 0..18 {
+                        k[i * 18 + j] += wa * (px * sl[j] + py * sl[18 + j]);
+                    }
+                }
+                for comp in 0..2 {
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            let v = t.bx[a] * (nx * t.bx[b] + nxy * t.by[b]) + t.by[a] * (nxy * t.bx[b] + ny * t.by[b]);
+                            k[(6 * a + comp) * 18 + 6 * b + comp] += wa * v;
+                        }
+                    }
+                }
+            }
+        }
+        // the corners' mean turn held to the membrane's rotation, as k holds it
+        let dq: f64 = (0..18).map(|j| self.gd[j] * q[j]).sum();
+        for i in 0..18 {
+            f[i] += self.kd * self.gd[i] * dq;
+        }
+        if want_k {
+            for i in 0..18 {
+                for j in 0..18 {
+                    k[i * 18 + j] += self.kd * self.gd[i] * self.gd[j];
+                }
+            }
+        }
+        // to the world freedoms at the corners given: Lᵀ·f and Lᵀ·K·L
+        let lk = link(&self.r, &self.off);
+        let mut fw = [0.0; 18];
+        for j in 0..18 {
+            let mut x = 0.0;
+            for i in 0..18 {
+                x += lk[i * 18 + j] * f[i];
+            }
+            fw[j] = x;
+        }
+        (fw, if want_k { Some(congruent(&k, &lk)) } else { None })
+    }
+
+    /// [ε_x ε_y γ_xy κ_x κ_y κ_xy] at area coordinates l bent far (large()'s strains: the squares' share on the
+    /// membrane), at world movements w of the triangle drawn off true by w0, on the surface the section was given
+    /// about, as strains() gives them.
+    pub fn large_strains(&self, l: [f64; 3], w: &[f64], w0: &[f64]) -> [f64; 6] {
+        let q = self.local(w);
+        let q0 = self.local(w0);
+        let mut qt = [0.0; 18];
+        for i in 0..18 {
+            qt[i] = q[i] + q0[i];
+        }
+        let (gt, g0) = (self.grads(&qt), self.grads(&q0));
+        let sl = self.slopes(l);
+        let (sq, _) = self.squares_at(&sl, &gt, &g0, &qt, &q0);
+        let mut s = self.strains(l, &q);
+        // the squares' share is the middle surface's stretch, and so the face's too (the shift there is off·κ)
+        for r in 0..3 {
+            s[r] += sq[r];
+        }
+        s
     }
 }
 

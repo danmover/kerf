@@ -366,10 +366,11 @@ export interface BucklingResult {
 }
 
 /**
- * Nonlinear buckling with a small imperfection (tetStructural.ts tetLarge): the part drawn a little off true in its first
- * buckled shape and its loads stepped up past its buckling load, its bending and turning followed as they grow (large
- * deflection on the quadratic elements, the loads keeping their direction): where it collapses or how far it bows, the
- * load that first brings its stress to the allowable, and the load against how far it bows.
+ * Nonlinear buckling with a small imperfection (tetStructural.ts tetLarge, and for thin walls shells.ts wallLarge): the
+ * part drawn a little off true in its first buckled shape and its loads stepped up past its buckling load, its bending and
+ * turning followed as they grow (large deflection on the quadratic elements, or von Kármán's on the walls' triangles; the
+ * loads keeping their direction): where it collapses or how far it bows, the load that first brings its stress to the
+ * allowable, and the load against how far it bows.
  */
 export interface LargeBucklingResult {
   /** how far off true it was drawn, mm (at the buckled shape's peak), and whether that was given (imperfection:) or a thousandth of the part's longest side */
@@ -390,6 +391,12 @@ export interface LargeBucklingResult {
   firstYield: number | null;
   /** Southwell's estimate of the buckling load factor, from how it bows on the way up to it (null: too few steps there) */
   southwell: number | null;
+  /**
+   * thin walls: the buckling load factor read off the path as a plate's bow grows, λ = λcr·(1 − W₀/W) + β·(W² − W₀²)
+   * up to a bow of the wall's thickness (W its whole bow, W₀ as drawn), where Southwell's line bends with the stiffening
+   * a plate gains as it ripples (null: too few steps there); Southwell's is then null
+   */
+  readOff?: number | null;
   /** the imperfect part's peak stress under the loads as given over the perfect part's, less one (null where the path does not reach them) */
   growth: number | null;
   /** the buckled shape's peak, the point followed, and the way it moves there */
@@ -399,7 +406,7 @@ export interface LargeBucklingResult {
   path: { lam: number; along: number; peak: number }[];
   /** the perfect part's largest stress under the loads as given, measured as the path measures it (MPa) */
   linearPeak: number;
-  /** the elements it was followed on, its steps, Newton and conjugate gradient iterations, and how long it took */
+  /** the elements it was followed on, its steps, Newton and conjugate gradient iterations (walls: solves), and how long it took */
   elements: number;
   steps: number;
   newtons: number;
@@ -439,50 +446,6 @@ export interface ModalResult {
   ms: number;
   /** the elements they were found on, where that was a mesh of their own (coarser than the study's: tetStructural.ts) */
   elements?: number;
-  /** the part drawn a little off true in its first buckled shape and loaded on past its buckling load (tetStructural.ts tetLarge) */
-  large?: LargeBucklingResult;
-}
-
-/**
- * Nonlinear buckling with a small imperfection (tetStructural.ts tetLarge): the part drawn a little off true in its first
- * buckled shape and its loads stepped up past its buckling load, its bending and turning followed as they grow (large
- * deflection on the quadratic elements, the loads keeping their direction): where it collapses or how far it bows, the
- * load that first brings its stress to the allowable, and the load against how far it bows.
- */
-export interface LargeBucklingResult {
-  /** how far off true it was drawn, mm (at the buckled shape's peak), and whether that was given (imperfection:) or a thousandth of the part's longest side */
-  imperfection: number;
-  given: boolean;
-  /**
-   * how the path ended: past a collapse (the load it carries fell from its largest), bowed as far as it is followed (a
-   * tenth of the part's longest side), at the load it is followed to (twice the buckling load), or short of them (its
-   * steps would not settle, or it ran out of the iterations it is given)
-   */
-  end: "collapsed" | "far" | "reached" | "stuck" | "cut";
-  /** the largest load factor it carried on the path: its collapse load where it collapsed */
-  top: number;
-  /**
-   * the load factor at which its stress first reaches the allowable, judged as the study judges it (the study's own
-   * safety factor, the peak stress grown as the path's grows): null where the path does not get there
-   */
-  firstYield: number | null;
-  /** Southwell's estimate of the buckling load factor, from how it bows on the way up to it (null: too few steps there) */
-  southwell: number | null;
-  /** the imperfect part's peak stress under the loads as given over the perfect part's, less one (null where the path does not reach them) */
-  growth: number | null;
-  /** the buckled shape's peak, the point followed, and the way it moves there */
-  at: V3;
-  dir: V3;
-  /** the path from nothing loaded: load factor, how far that point has moved along its way (mm), and the largest stress anywhere (MPa) */
-  path: { lam: number; along: number; peak: number }[];
-  /** the perfect part's largest stress under the loads as given, measured as the path measures it (MPa) */
-  linearPeak: number;
-  /** the elements it was followed on, its steps, Newton and conjugate gradient iterations, and how long it took */
-  elements: number;
-  steps: number;
-  newtons: number;
-  cgs: number;
-  ms: number;
 }
 
 export interface DropResult {

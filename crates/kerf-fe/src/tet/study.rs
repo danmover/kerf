@@ -9,7 +9,8 @@ use super::eigen::{mass_solve, Lobpcg};
 use super::error;
 use super::smooth;
 use super::fx::FxMap;
-use super::large::{LargeRun, LargeState, PathEnd, PathPoint};
+use super::large::{LargeRun, LargeState};
+use crate::path::PathModel;
 
 use super::features::{snap, SnapReport};
 use super::solve::{Multigrid, Pcg};
@@ -450,194 +451,24 @@ impl Model {
         (run.x, run.it, broke)
     }
 
-    /// Begins a large-deflection path (large.rs LargeRun) under the loads b (3 a node; held entries ignored), from the
+    /// Begins a large-deflection path (crate::path) under the loads b (3 a node; held entries ignored), from the
     /// part as drawn now (imperfect, for a buckling path) with nothing moved: a first step by the load to the factor
     /// `first`, then steps in how far node `ctrl` moves along `dir` (a unit), each found with its load factor, doubling
     /// while they settle quickly; to the factor `upto`, or until that node has moved `far` (mm), or past a collapse.
     /// Steps settle to a residual of tol of the loads.
     #[allow(clippy::too_many_arguments)]
     pub fn large_begin(&mut self, b: &[f64], ctrl: usize, dir: [f64; 3], first: f64, upto: f64, far: f64, tol: f64) {
-        let n = 3 * self.t.nodes();
-        assert_eq!(b.len(), n);
-        let b: Vec<f64> = (0..n).map(|i| if self.held[i] { 0.0 } else { b[i] }).collect();
-        self.path = Some(LargeRun {
-            b,
-            ctrl,
-            dir,
-            upto,
-            far,
-            tol,
-            u: vec![0.0; n],
-            lam: first.min(upto),
-            last: (vec![0.0; n], 0.0),
-            before: None,
-            step: 0.0,
-            least: 0.0,
-            sense: 1.0,
-            target: None,
-            newton: 0,
-            last_res: f64::INFINITY,
-            c: vec![0.0; n],
-            path: vec![PathPoint { lam: 0.0, along: 0.0, moved: [0.0; 3], peak: 0.0, peak_at: [0.0; 3], newtons: 0, cgs: 0 }],
-            end: None,
-            steps: 0,
-            rejected: 0,
-            newtons: 0,
-            cgs: 0,
-            cgs_b: 0,
-            redrawn: 0,
-        });
+        assert_eq!(b.len(), 3 * self.t.nodes());
+        self.path = Some(LargeRun::new(b, &self.held, ctrl, 3, dir, first, upto, far, tol));
         self.bent = None;
     }
 
     /// One Newton iteration of the path's step under way (a step settled starts the next); false once it has ended.
     pub fn large_step(&mut self) -> bool {
         let Some(mut r) = self.path.take() else { return false };
-        if r.end.is_some() {
-            self.path = Some(r);
-            return false;
-        }
-        let n = r.u.len();
-        let f = self.large_at(&r.u);
-        let res: Vec<f64> = (0..n).map(|i| if self.held[i] { 0.0 } else { r.lam * r.b[i] - f[i] }).collect();
-        let bn = r.lam.abs().max(1e-300) * par::norm(&r.b);
-        let rel = par::norm(&res) / bn;
-        if rel <= r.tol {
-            self.large_settled(&mut r);
-        } else if r.newton >= 10 || (r.newton >= 3 && rel > 2.0 * r.last_res) || !rel.is_finite() {
-            self.large_back(&mut r, false);
-        } else {
-            let most = 4 * n.min(5000);
-            let (a, ka, broke_a) = self.large_solve(&res, &vec![0.0; n], 1e-4, most);
-            r.cgs += ka;
-            let mut broke = broke_a;
-            match r.target {
-                Some(want) => {
-                    let (c, kc, broke_c) = self.large_solve(&r.b, &r.c, (100.0 * r.tol).clamp(1e-6, 1e-4), most);
-                    r.cgs += kc;
-                    r.cgs_b += kc;
-                    broke |= broke_c;
-                    let ec = r.along(&c);
-                    if !broke && ec.abs() > 1e-300 {
-                        let dl = (want - r.along(&r.u) - r.along(&a)) / ec;
-                        for i in 0..n {
-                            r.u[i] += a[i] + dl * c[i];
-                        }
-                        r.lam += dl;
-                        r.c = c;
-                    } else {
-                        broke = true;
-                    }
-                }
-                None => {
-                    for i in 0..n {
-                        r.u[i] += a[i];
-                    }
-                }
-            }
-            r.newton += 1;
-            r.newtons += 1;
-            r.last_res = rel;
-            if broke {
-                self.large_back(&mut r, true);
-            }
-        }
-        let going = r.end.is_none();
+        let going = r.step(self);
         self.path = Some(r);
         going
-    }
-
-    /// A step settled: kept on the path, and the next begun (or the path ended).
-    fn large_settled(&mut self, r: &mut LargeRun) {
-        r.steps += 1;
-        let along = r.along(&r.u);
-        let b = 3 * r.ctrl;
-        let (peak, peak_at) = self.t.large_peak(&r.u);
-        let was = r.path.last().map_or(0.0, |p| p.lam);
-        r.path.push(PathPoint { lam: r.lam, along, moved: [r.u[b], r.u[b + 1], r.u[b + 2]], peak, peak_at, newtons: r.newtons, cgs: r.cgs });
-        let quick = r.newton;
-        r.before = Some(std::mem::replace(&mut r.last, (r.u.clone(), r.lam)));
-        r.newton = 0;
-        r.last_res = f64::INFINITY;
-        if r.target.is_none() && r.lam >= r.upto * (1.0 - 1e-12) {
-            r.end = Some(PathEnd::Reached);
-            return;
-        }
-        if r.target.is_some() && r.lam < was {
-            r.end = Some(PathEnd::Collapsed);
-            return;
-        }
-        if along.abs() >= r.far {
-            r.end = Some(PathEnd::Far);
-            return;
-        }
-        if r.target.is_none() {
-            // the first step, by the load: the steps in the movement begin at the movement it made
-            r.step = along.abs().max(1e-12 * r.far);
-            r.least = 1e-4 * r.step;
-            r.sense = if along < 0.0 { -1.0 } else { 1.0 };
-        } else {
-            r.step *= if quick <= 2 { 2.0 } else if quick <= 4 { 1.25 } else { 0.7 };
-        }
-        // the part turned far since its preconditioner was drawn: drawn again where it is now (hold()'s multigrid is of
-        // the part as drawn, and serves less well the further its elements turn from that)
-        let since = match self.bent.as_ref() {
-            Some(b) => self.t.large_turn(&b.2, &r.u),
-            None => self.t.large_turn(&vec![0.0; r.u.len()], &r.u),
-        };
-        if since > REDRAW_TURN.to_radians().sin() {
-            let tb = self.t.moved_by(&r.u);
-            let mg = Multigrid::new(&tb, &self.held, 2);
-            self.bent = Some((tb, mg, r.u.clone()));
-            r.redrawn += 1;
-        }
-        self.large_next(r);
-    }
-
-    /// A step that would not settle: back to the last settled state, the step halved; the path ends where it cannot
-    /// shrink further (a collapse where the tangent stopped being positive).
-    fn large_back(&mut self, r: &mut LargeRun, broke: bool) {
-        r.rejected += 1;
-        r.newton = 0;
-        r.last_res = f64::INFINITY;
-        if r.before.is_none() {
-            // the first step, by the load: half as far
-            r.u.copy_from_slice(&r.last.0);
-            r.lam *= 0.5;
-            if r.rejected > 30 {
-                r.end = Some(PathEnd::Stuck);
-            }
-            return;
-        }
-        r.step /= 2.0;
-        if r.step < r.least {
-            r.u.copy_from_slice(&r.last.0);
-            r.lam = r.last.1;
-            r.end = Some(if broke { PathEnd::Collapsed } else { PathEnd::Stuck });
-            return;
-        }
-        self.large_next(r);
-    }
-
-    /// The next step's start: the last two settled states' secant carried on to the next movement (or, where it
-    /// would carry the load factor past upto, to upto by the load).
-    fn large_next(&mut self, r: &mut LargeRun) {
-        let Some((u0, l0)) = r.before.as_ref() else { return };
-        let l0 = *l0;
-        let (u1, l1) = (&r.last.0, r.last.1);
-        let (d0, d1) = (r.along(u0), r.along(u1));
-        let s = if (d1 - d0).abs() > 1e-300 { r.sense * r.step / (d1 - d0) } else { 1.0 };
-        let lp = l1 + s * (l1 - l0);
-        if lp >= r.upto && l1 > l0 {
-            let s = (r.upto - l1) / (l1 - l0);
-            r.u = u1.iter().zip(u0).map(|(a, b)| a + s * (a - b)).collect();
-            r.lam = r.upto;
-            r.target = None;
-        } else {
-            r.u = u1.iter().zip(u0).map(|(a, b)| a + s * (a - b)).collect();
-            r.lam = lp;
-            r.target = Some(d1 + r.sense * r.step);
-        }
     }
 
     /// Draws the part imperfect: its corners moved off where they are drawn by amp times shape (3 a node, over every
@@ -1129,4 +960,40 @@ impl Locator {
 
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// The part as crate::path follows it: the tangent solved by conjugate gradients, preconditioned by the multigrid
+/// drawn on the part as bent where it has turned far (else hold()'s).
+impl PathModel for Model {
+    fn held(&self) -> &[bool] {
+        &self.held
+    }
+
+    fn forces(&mut self, u: &[f64]) -> Vec<f64> {
+        self.large_at(u)
+    }
+
+    fn tangent_solve(&mut self, b: &[f64], x0: &[f64], tol: f64) -> (Vec<f64>, usize, bool) {
+        let most = 4 * b.len().min(5000);
+        self.large_solve(b, x0, tol, most)
+    }
+
+    fn peak(&self, u: &[f64]) -> (f64, [f64; 3]) {
+        self.t.large_peak(u)
+    }
+
+    /// The part turned far since its preconditioner was drawn: drawn again where it is now (hold()'s multigrid is of
+    /// the part as drawn, and serves less well the further its elements turn from that).
+    fn settled(&mut self, r: &mut LargeRun) {
+        let since = match self.bent.as_ref() {
+            Some(b) => self.t.large_turn(&b.2, &r.u),
+            None => self.t.large_turn(&vec![0.0; r.u.len()], &r.u),
+        };
+        if since > REDRAW_TURN.to_radians().sin() {
+            let tb = self.t.moved_by(&r.u);
+            let mg = Multigrid::new(&tb, &self.held, 2);
+            self.bent = Some((tb, mg, r.u.clone()));
+            r.redrawn += 1;
+        }
+    }
 }

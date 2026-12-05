@@ -116,6 +116,12 @@ interface Exports {
   shell_buckling_mul(h: number, x: number, y: number): number;
   shell_stands?(h: number, lambda: number): number;
   shell_drop(h: number): void;
+  shell_imperfect?(h: number, shape: number, amp: number): number;
+  shell_large_begin?(h: number, b: number, ctrl: number, dir: number, first: number, upto: number, far: number, tol: number): number;
+  shell_large_step?(h: number, n: number): number;
+  shell_large_state?(h: number, out: number, room: number, u: number): number;
+  shell_large_strains?(h: number, u: number, out: number): number;
+  shell_large_drop?(h: number): void;
   remesh_new?(head: number, pos: number, tris: number, patch: number): number;
   remesh_info?(h: number, out: number): number;
   remesh_take?(h: number, pos: number, tris: number, patch: number): number;
@@ -2057,6 +2063,103 @@ export class ShellCore {
   bucklingMul(x: Float64Array, y: Float64Array) {
     this.live();
     y.set(this.with(x, (p) => this.f64(6 * this.nodes, (at) => this.core.x.shell_buckling_mul(this.handle, p, at))));
+  }
+
+  /** Whether the core can follow the walls' large-deflection path (imperfect, largePath, largeStrains). */
+  get canLarge(): boolean {
+    const x = this.core.x;
+    return !!x.shell_imperfect && !!x.shell_large_begin && !!x.shell_large_step && !!x.shell_large_state && !!x.shell_large_strains && !!x.shell_large_drop;
+  }
+
+  /** Draws the walls off true by amp × shape (6 a node: moves and turns), strain-free; amp 0 draws them as they were. */
+  imperfect(shape: Float64Array, amp: number) {
+    this.live();
+    this.with(shape, (p) => {
+      if (!this.core.x.shell_imperfect!(this.handle, p, amp)) throw new Error("the finite element core no longer holds this shell model");
+    });
+  }
+
+  /** each triangle's strains bent far at the movements u (the slopes' squares on the membrane), as strains() lays them out */
+  largeStrains(u: Float64Array): Float64Array {
+    this.live();
+    return this.with(u, (p) => this.f64(24 * this.triangles, (at) => this.core.x.shell_large_strains!(this.handle, p, at)));
+  }
+
+  /**
+   * The walls' large-deflection path under the loads b (6 a node; held as hold() holds them), from the walls as drawn
+   * now (imperfect): by the load to the factor `first`, then in how far node `ctrl` moves along `dir` (a unit), each
+   * step's load factor found with it; to the factor `upto`, until that node has moved `far` mm, or past a collapse.
+   * Each step settles to a residual of tol of the loads; at most maxNewton Newton iterations in all (then "cut").
+   * onStep after each settled step with its movements (6 a node), for the study to read its stresses; the points'
+   * peak and peakAt are what it returns.
+   */
+  largePath(
+    b: Float64Array,
+    o: { ctrl: number; dir: V3; first: number; upto: number; far: number; tol?: number; maxNewton?: number; onStep?: (p: LargePoint, u: Float64Array, steps: number) => { value: number; at: V3 } | void },
+  ): LargePath {
+    this.live();
+    const x = this.core.x;
+    const t0 = Date.now();
+    const dir = Float64Array.from(o.dir);
+    const [pb, pd] = [this.core.put(b), this.core.put(dir)];
+    let room = LARGE_HEAD + LARGE_POINT * 256;
+    let out = x.kerf_alloc(8 * room);
+    const n6 = 6 * this.nodes;
+    const read = (u = 0) => {
+      x.shell_large_state!(this.handle, out, room, u);
+      return new Float64Array(x.memory.buffer, out, room).slice();
+    };
+    const pointOf = (s: Float64Array, k: number): LargePoint => {
+      const a = LARGE_HEAD + LARGE_POINT * k;
+      return { lam: s[a], along: s[a + 1], moved: [s[a + 2], s[a + 3], s[a + 4]], peak: s[a + 5], peakAt: [s[a + 6], s[a + 7], s[a + 8]] };
+    };
+    const peaks: { value: number; at: V3 }[] = [{ value: 0, at: [0, 0, 0] }];
+    try {
+      if (!x.shell_large_begin!(this.handle, pb, o.ctrl, pd, o.first, o.upto, o.far, o.tol ?? 1e-6)) throw new Error("the shell model is not held yet, or is gone");
+      let cut = false;
+      for (;;) {
+        const more = x.shell_large_step!(this.handle, 1);
+        let s = read();
+        const n = s[6];
+        if (n > (room - LARGE_HEAD) / LARGE_POINT) {
+          x.kerf_free(out, 8 * room);
+          room = LARGE_HEAD + LARGE_POINT * 2 * n;
+          out = x.kerf_alloc(8 * room);
+          s = read();
+        }
+        if (n > peaks.length) {
+          // a step settled: its movements, for its stresses
+          const u = this.f64(n6, (at) => x.shell_large_state!(this.handle, out, room, at));
+          const pt = pointOf(s, n - 1);
+          const pk = o.onStep?.(pt, u, s[1]);
+          peaks.push(pk ?? { value: 0, at: [0, 0, 0] });
+        }
+        if (!more) break;
+        if (s[3] >= (o.maxNewton ?? 300)) {
+          cut = true;
+          break;
+        }
+      }
+      const s = read();
+      const u = this.f64(n6, (at) => x.shell_large_state!(this.handle, out, room, at));
+      const n = s[6];
+      return {
+        end: cut ? "cut" : (LARGE_ENDS[s[0]] ?? "stuck"),
+        points: Array.from({ length: n }, (_, k) => ({ ...pointOf(s, k), peak: peaks[k]?.value ?? 0, peakAt: peaks[k]?.at ?? [0, 0, 0] })),
+        u,
+        steps: s[1],
+        rejected: s[2],
+        newtons: s[3],
+        cgs: s[4],
+        redrawn: s[7],
+        ms: Date.now() - t0,
+      };
+    } finally {
+      x.kerf_free(out, 8 * room);
+      this.core.free(pb, b);
+      this.core.free(pd, dir);
+      x.shell_large_drop!(this.handle);
+    }
   }
 
   drop() {

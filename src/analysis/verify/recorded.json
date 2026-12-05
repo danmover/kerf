@@ -67,6 +67,14 @@
       "size": "4,946 elements",
       "seconds": 0.9
     },
+    "imperfect-plate": {
+      "values": [
+        10.123416179412299,
+        5.061448608344334
+      ],
+      "size": "4,946 elements; its path on 3,160, 13 steps past it",
+      "seconds": 4.2
+    },
     "scordelis-lo": {
       "values": [
         0.30052217841148376
