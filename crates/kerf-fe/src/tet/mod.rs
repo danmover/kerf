@@ -12,6 +12,7 @@ pub mod fx;
 pub mod joined;
 pub mod large;
 pub mod par;
+pub mod radiation;
 pub mod smooth;
 pub mod solve;
 pub mod study;
@@ -30,6 +31,8 @@ mod heat_parts_tests;
 mod heat_tests;
 #[cfg(test)]
 mod large_tests;
+#[cfg(test)]
+mod radiation_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

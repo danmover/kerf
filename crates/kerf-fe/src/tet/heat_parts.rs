@@ -102,6 +102,15 @@ impl HeatParts {
         self.warm = None;
     }
 
+    /// Radiation between the faces that see one another, of one part or of different parts (heat_set first), in about
+    /// `patches` patches from about `rays` rays: its patches, the rays traced, and the share of the radiating faces'
+    /// view that falls on other faces; None where no face sees another (each then radiating to the surroundings alone).
+    pub fn heat_radiate(&mut self, patches: usize, rays: usize) -> Option<(usize, usize, f64)> {
+        let heat = self.heat.as_mut()?;
+        let en = heat.radiate_between(&self.t, patches, rays)?;
+        Some((en.patches(), en.rays, en.shared()))
+    }
+
     /// The steady temperatures (one a node in turn) from `start` (heat_set first; None before).
     pub fn heat_steady(&mut self, start: &[f64], tol: f64, max: usize) -> Option<HeatSolve> {
         let start = self.to_whole(start);

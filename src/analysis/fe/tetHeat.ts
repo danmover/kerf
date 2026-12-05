@@ -59,6 +59,18 @@ const HEAT_GRID = 1.5;
 /** a mesh is taken for the part when its volume is within this share of the surface's, and the area of its outside too */
 const VOLUME_OFF = 0.02;
 const AREA_OFF = 0.03;
+/**
+ * radiation between faces that see one another: about this many patches (pieces of surface sharing one radiosity),
+ * and rays traced from them in all for their view factors (kerf_fe::tet::radiation)
+ */
+const RAD_PATCHES = 800;
+const RAD_RAYS = 200_000;
+let radBudget = { patches: RAD_PATCHES, rays: RAD_RAYS };
+
+/** Sets radiation between faces' patches and rays (0 rays: each face radiates to the surroundings alone); for tests. */
+export function radiationBudget(patches = RAD_PATCHES, rays = RAD_RAYS) {
+  radBudget = { patches, rays };
+}
 
 /** Why the tetrahedra cannot take this heat study (null: they can). */
 export function tetHeatCannot(inp: StructuralInput): string | null {
@@ -246,6 +258,10 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
   }
   // W/(m·K) to W/(mm·K); g/cm³ to g/mm³, times J/(g·K)
   m.heatSet(tm.k / 1000, (tm.density / 1000) * tm.cp, q, th.ambient, faces, fixed);
+  // radiation between faces that see one another (none where every face looks away from the rest of the part)
+  const tRad = now();
+  const seen = eps > 0 && radBudget.rays > 0 ? m.heatRadiate(radBudget.patches, radBudget.rays) : null;
+  const radiation = seen ? { ...seen, ms: now() - tRad } : undefined;
   const tSetup = now();
 
   const limit = tempLimit(tm, th.maxTemp);
@@ -337,6 +353,7 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
     balance,
     ...(transient ? { transient } : {}),
     hotSpots: stats.spots.map((n) => ({ at: pos(n), temp: T[n], part: part.name })),
+    ...(radiation ? { radiation } : {}),
     solve: { iterations, residual, converged, ms: tSolve - tSetup },
   };
   const fields: PartField = {
@@ -603,6 +620,10 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
     mats[3 * k + 2] = made[k] / models[k].info.volume;
   });
   hp.set(th.ambient, mats, faces, fixed);
+  // radiation between faces that see one another, of one part or of different ones
+  const tRad = now();
+  const seen = eps > 0 && radBudget.rays > 0 ? hp.radiate(radBudget.patches, radBudget.rays) : null;
+  const radiation = seen ? { ...seen, ms: now() - tRad } : undefined;
   const tSetup = now();
 
   // the parts by name (copies of a component together), each with its limit
@@ -736,6 +757,7 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
     balance,
     ...(transient ? { transient } : {}),
     hotSpots: stats.spots.map((n) => ({ at: pos(n), temp: T[n], part: parts[partOf(n)].name })),
+    ...(radiation ? { radiation } : {}),
     solve: { iterations, residual, converged, ms: tSolve - tSetup },
   };
   const fields: PartField[] = parts.map((part, k) => {

@@ -769,6 +769,22 @@ pub unsafe extern "C" fn tet_heat_set(handle: u32, head: *const f64, faces: *con
     .unwrap_or(0)
 }
 
+/// Radiation between the part's faces that see one another (tet_heat_set first), in about `patches` patches from
+/// about `rays` rays: into `out` (3 numbers) its patches, the rays traced, and the share of the radiating faces' view
+/// that falls on other faces. Returns 1, or 0 where no face sees another (or no such model or heat problem).
+///
+/// # Safety
+/// out room for 3.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heat_radiate(handle: u32, patches: u32, rays: u32, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let Some((np, traced, shared)) = m.heat_radiate(patches as usize, rays as usize) else { return 0 };
+        std::slice::from_raw_parts_mut(out, 3).copy_from_slice(&[np as f64, traced as f64, shared]);
+        1
+    })
+    .unwrap_or(0)
+}
+
 /// The steady temperatures (one a node, °C) from `start` (one a node), into `temps`; into `info` (4 numbers): conjugate
 /// gradient iterations, the last relative residual, Newton's passes and whether it converged (1). Returns 1 (0: no such
 /// model or no heat problem set).
@@ -970,6 +986,21 @@ pub unsafe extern "C" fn tet_heats_set(handle: u32, amb: f64, mats: *const f64, 
         let mc = |c: usize| -> Vec<f64> { (0..np).map(|i| m[3 * i + c]).collect() };
         let fixed = std::slice::from_raw_parts(fixed, j.nodes());
         j.heat_set(&mc(0), &mc(1), &mc(2), col(0), col(1), col(2), col(3), amb, fixed);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Radiation between the parts' faces that see one another as tet_heat_radiate, into `out` (3 numbers). Returns 1, or
+/// 0 where no face sees another (or no such parts or heat problem).
+///
+/// # Safety
+/// out room for 3.
+#[no_mangle]
+pub unsafe extern "C" fn tet_heats_radiate(handle: u32, patches: u32, rays: u32, out: *mut f64) -> u32 {
+    with_heats(handle, |j| {
+        let Some((np, traced, shared)) = j.heat_radiate(patches as usize, rays as usize) else { return 0 };
+        std::slice::from_raw_parts_mut(out, 3).copy_from_slice(&[np as f64, traced as f64, shared]);
         1
     })
     .unwrap_or(0)

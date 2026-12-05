@@ -327,3 +327,55 @@ export function rod(R: number, L: number, nRound: number, nLen: number): { mesh:
   }
   return { mesh: { positions: new Float64Array(P), indices: new Uint32Array(T) }, normals: new Float32Array(N) };
 }
+
+/**
+ * A sphere's surface about the origin, radius R, in nLat rings from pole to pole of nLon points, facing out (or in:
+ * the inside of a hollow), with the sphere's own normals at its points (the smooth face the elements are laid on).
+ */
+function sphereSurface(R: number, nLat: number, nLon: number, inward: boolean, P: number[], N: number[], T: number[]) {
+  const s = inward ? -1 : 1;
+  const add = (d: number[]) => {
+    P.push(R * d[0], R * d[1], R * d[2]);
+    N.push(s * d[0], s * d[1], s * d[2]);
+    return P.length / 3 - 1;
+  };
+  const tri = (a: number, b: number, c: number) => (inward ? T.push(a, c, b) : T.push(a, b, c));
+  const south = add([0, 0, -1]);
+  const ring: number[][] = [];
+  for (let k = 1; k < nLat; k++) {
+    const t = Math.PI * (k / nLat) - Math.PI / 2;
+    ring.push(Array.from({ length: nLon }, (_, i) => add([Math.cos(t) * Math.cos((2 * Math.PI * i) / nLon), Math.cos(t) * Math.sin((2 * Math.PI * i) / nLon), Math.sin(t)])));
+  }
+  const north = add([0, 0, 1]);
+  // (counter-clockwise seen from outside: round the south pole from below, the rings' quads, round the north pole)
+  for (let i = 0; i < nLon; i++) tri(south, ring[0][(i + 1) % nLon], ring[0][i]);
+  for (let k = 0; k + 1 < ring.length; k++)
+    for (let i = 0; i < nLon; i++) {
+      const j = (i + 1) % nLon;
+      tri(ring[k][i], ring[k][j], ring[k + 1][j]);
+      tri(ring[k][i], ring[k + 1][j], ring[k + 1][i]);
+    }
+  const top = ring[ring.length - 1];
+  for (let i = 0; i < nLon; i++) tri(north, top[i], top[(i + 1) % nLon]);
+}
+
+/** A ball about the origin, radius R (sphereSurface's rings and points), with its normals. */
+export function ball(R: number, nLat: number, nLon: number): { mesh: TriMesh; normals: Float32Array } {
+  const [P, N, T]: number[][] = [[], [], []];
+  sphereSurface(R, nLat, nLon, false, P, N, T);
+  return { mesh: { positions: new Float64Array(P), indices: new Uint32Array(T) }, normals: new Float32Array(N) };
+}
+
+/** A hollow ball about the origin, inside radius r and outside R, with its normals; its faces "outside" and "inside". */
+export function hollowBall(r: number, R: number, nLat: number, nLon: number): Shape & { normals: Float32Array } {
+  const [P, N, T]: number[][] = [[], [], []];
+  sphereSurface(R, nLat, nLon, false, P, N, T);
+  const out = T.length / 3;
+  sphereSurface(r, nLat, nLon, true, P, N, T);
+  const all = T.length / 3;
+  return {
+    mesh: { positions: new Float64Array(P), indices: new Uint32Array(T) },
+    normals: new Float32Array(N),
+    faces: { outside: Array.from({ length: out }, (_, i) => i), inside: Array.from({ length: all - out }, (_, i) => out + i) },
+  };
+}

@@ -67,6 +67,7 @@ interface Exports {
   tet_energy?(h: number, u: number): number;
   tet_heat_set?(h: number, head: number, faces: number, fixed: number): number;
   tet_heat_steady?(h: number, start: number, tol: number, max: number, temps: number, info: number): number;
+  tet_heat_radiate?(h: number, patches: number, rays: number, out: number): number;
   tet_heat_balance?(h: number, temps: number, out: number): number;
   tet_warm_begin?(h: number, end: number, start: number, rtol: number, stops: number, n: number): number;
   tet_warm_step?(h: number, n: number, tol: number, max: number): number;
@@ -77,6 +78,7 @@ interface Exports {
   tet_heats_pairs(h: number, out: number, buried: number): number;
   tet_heats_set(h: number, amb: number, mats: number, faces: number, fixed: number): number;
   tet_heats_steady(h: number, start: number, tol: number, max: number, temps: number, info: number): number;
+  tet_heats_radiate?(h: number, patches: number, rays: number, out: number): number;
   tet_heats_balance(h: number, temps: number, out: number): number;
   tet_heats_warm_begin(h: number, end: number, start: number, rtol: number, stops: number, n: number): number;
   tet_heats_warm_step(h: number, n: number, tol: number, max: number): number;
@@ -679,6 +681,13 @@ export interface TetInfo {
   levels: number;
 }
 
+/** Radiation between faces that see one another (TetModel.heatRadiate): its patches, the rays traced, and the share of the radiating faces' view that falls on other faces. */
+export interface Radiating {
+  patches: number;
+  rays: number;
+  shared: number;
+}
+
 /** How many of the nodes moving within a few parts in 10⁹ of the most TetModel.after names (MOVED_FIRST in kerf_fe::tet::after). */
 const MOVED_FIRST = 64;
 
@@ -1080,6 +1089,25 @@ export class TetModel {
       this.core.free(ph, head);
       this.core.free(pf, faces);
       this.core.free(px, fixed);
+    }
+  }
+
+  /**
+   * Radiation between the part's faces that see one another (heatSet first), in about `patches` patches from about
+   * `rays` rays: its patches, the rays traced, and the share of the radiating faces' view that falls on other faces;
+   * null where no face sees another (each then radiating to the surroundings alone).
+   */
+  heatRadiate(patches: number, rays: number): Radiating | null {
+    this.live();
+    const x = this.core.x;
+    if (!x.tet_heat_radiate) return null;
+    const at = x.kerf_alloc(8 * 3);
+    try {
+      if (!x.tet_heat_radiate(this.handle, patches, rays, at)) return null;
+      const o = new Float64Array(x.memory.buffer, at, 3);
+      return { patches: o[0], rays: o[1], shared: o[2] };
+    } finally {
+      x.kerf_free(at, 8 * 3);
     }
   }
 
@@ -1573,6 +1601,21 @@ export class TetHeats {
       this.core.free(pm, mats);
       this.core.free(pf, faces);
       this.core.free(px, fixed);
+    }
+  }
+
+  /** Radiation between the parts' faces that see one another (set first), as TetModel.heatRadiate. */
+  radiate(patches: number, rays: number): Radiating | null {
+    this.live();
+    const x = this.core.x;
+    if (!x.tet_heats_radiate) return null;
+    const at = x.kerf_alloc(8 * 3);
+    try {
+      if (!x.tet_heats_radiate(this.handle, patches, rays, at)) return null;
+      const o = new Float64Array(x.memory.buffer, at, 3);
+      return { patches: o[0], rays: o[1], shared: o[2] };
+    } finally {
+      x.kerf_free(at, 8 * 3);
     }
   }
 

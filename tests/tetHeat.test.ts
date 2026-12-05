@@ -1,19 +1,22 @@
 // Heat in quadratic tetrahedra on the part's own shape (src/analysis/fe/tetHeat.ts, the core's kerf_fe::tet::heat)
-// against the textbook: Fourier's law along a bar, a cooling fin, a block cooled by radiation alone, a bar cooling from
-// a held end at every step of its warm-up against the exact series, heating with no way out, and a part passing its
-// limit on the way; and through an assembly of two bars meshed apart, as one piece and through a joint's contact
-// resistance, steady and warming up.
+// against the textbook: Fourier's law along a bar, a cooling fin, a block cooled by radiation alone, a channel whose
+// faces see one another (kerf_fe::tet::radiation), a bar cooling from a held end at every step of its warm-up against
+// the exact series, heating with no way out, and a part passing its limit on the way; and through an assembly of two
+// bars meshed apart, as one piece and through a joint's contact resistance, steady and warming up, and of two plates
+// facing each other across a gap.
 
 import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FeCore, tetHeatsLive, tetModelsLive } from "../src/analysis/fe/core";
 import { useFeCore } from "../src/analysis/fe/solver";
+import { radiationBudget } from "../src/analysis/fe/tetHeat";
 import { FeaError, runStructural, useTetMesh, type FeaPart, type StructuralInput, type StructuralResult } from "../src/analysis/fe/structural";
 import type { ThermalInput } from "../src/analysis/fe/thermal";
 import type { V3 } from "../src/analysis/fe/voxel";
 import { electricMaterial } from "../src/analysis/electricMaterials";
 import { mechMaterial } from "../src/analysis/materials";
 import { thermalMaterial } from "../src/analysis/thermalMaterials";
+import { stripPlate } from "../src/analysis/verify/shapes";
 import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
 
 const mod = new WebAssembly.Module(readFileSync(new URL("../src/geom/kerf_geom.wasm", import.meta.url)));
@@ -101,6 +104,26 @@ function tempAt(r: StructuralResult, p: V3, name?: string): number {
   return f.temp![best];
 }
 
+/** Aligned parallel rectangles x by y, l apart: the share of one's view the other takes (Incropera, Table 13.2). */
+function facing(x: number, y: number, l: number): number {
+  const [a, b] = [x / l, y / l];
+  const [a2, b2] = [a * a, b * b];
+  const s = Math.log(Math.sqrt(((1 + a2) * (1 + b2)) / (1 + a2 + b2))) + a * Math.sqrt(1 + b2) * Math.atan(a / Math.sqrt(1 + b2)) + b * Math.sqrt(1 + a2) * Math.atan(b / Math.sqrt(1 + a2)) - a * Math.atan(a) - b * Math.atan(b);
+  return (2 / (Math.PI * a * b)) * s;
+}
+
+/**
+ * Rectangles at a right angle with a common edge x long, the first y across it and the second z: the share of the
+ * first's view the second takes (Incropera, Table 13.2).
+ */
+function corner(x: number, y: number, z: number): number {
+  const [h, w] = [z / x, y / x];
+  const [h2, w2] = [h * h, w * w];
+  const d = Math.sqrt(h2 + w2);
+  const log = Math.log(((1 + w2) * (1 + h2)) / (1 + w2 + h2)) + w2 * Math.log((w2 * (1 + w2 + h2)) / ((1 + w2) * (w2 + h2))) + h2 * Math.log((h2 * (1 + h2 + w2)) / ((1 + h2) * (h2 + w2)));
+  return (w * Math.atan(1 / w) + h * Math.atan(1 / h) - d * Math.atan(1 / d) + log / 4) / (Math.PI * w);
+}
+
 /** How far a slab's sealed face has gone towards the temperature its other face is held at, at Fourier number Fo. */
 function sealedEnd(fo: number): number {
   let s = 0;
@@ -171,6 +194,40 @@ describe("heat on the part's own shape", () => {
     expect(b.radiation).toBeCloseTo(10, 6);
     expect(b.film).toBe(0);
     expect(r.thermal!.parts[0]).toMatchObject({ name: "block", limit: thermalMaterial("Copper").maxC });
+    // (a block's faces see none of one another: nothing traced between them)
+    expect(r.thermal!.radiation).toBeUndefined();
+  });
+
+  it("sends heat between faces that see one another: a black channel keeps what its cavity's view factors say", { timeout: 120_000 }, () => {
+    // a copper U 60 × 50 mm across and 100 long, its walls 10 thick, black, 10 W in it and nothing but radiation to
+    // take it away; its cavity's three faces, 40 × 100 each, see one another: each wall the other (aligned rectangles)
+    // and the floor (at a right angle, a common edge), so near one temperature all over it loses σ·(T⁴ − T∞⁴) over
+    // its 32800 mm² less what of them the cavity's faces see of one another
+    const s = stripPlate([[10, 50], [10, 10], [50, 10], [50, 50]], [[0, 50], [0, 0], [60, 0], [60, 50]], 0, 100);
+    const inp = input("Copper", { parts: [{ id: "u", name: "u", mesh: s.mesh, material: 0 }], thermal: heat({ emissivity: 1, coolingText: "radiation only", heat: [{ part: "u", watts: 10, label: "chip" }] }) });
+    const seen = 4000 * (2 * facing(40, 100, 40) + 4 * corner(100, 40, 40));
+    const rise = (area: number) => (10 / (5.670374e-14 * area) + 293.15 ** 4) ** 0.25 - 293.15;
+    const r = on(FeCore.of(mod), inp);
+    expect(r.mesh.tets).toBeDefined();
+    const rad = r.thermal!.radiation!;
+    expect(rad.patches).toBeGreaterThan(100);
+    expect(rel(rad.shared, seen / 32800)).toBeLessThan(0.005);
+    expect(rel(r.thermal!.parts[0].mean - 20, rise(32800 - seen))).toBeLessThan(0.002);
+    expect(r.thermal!.balance!.radiation).toBeCloseTo(10, 6);
+    // each face radiating to the surroundings alone, as though it saw nothing of the rest: over all 32800 mm²
+    radiationBudget(0, 0);
+    let alone: StructuralResult;
+    try {
+      alone = on(FeCore.of(mod), inp);
+    } finally {
+      radiationBudget();
+    }
+    expect(alone.thermal!.radiation).toBeUndefined();
+    expect(rel(alone.thermal!.parts[0].mean - 20, rise(32800))).toBeLessThan(5e-4);
+    // the same to the last digit on threads
+    const t = on(threadedCore(3), inp);
+    expect(Array.from(t.parts[0].temp!)).toEqual(Array.from(r.parts[0].temp!));
+    expect(tetModelsLive()).toBe(0);
   });
 
   it("cools a bar from its held end as the exact series says, at every step of the way", { timeout: 60_000 }, () => {
@@ -296,6 +353,42 @@ describe("heat on the part's own shape", () => {
     expect(() => on(FeCore.of(mod), three(1))).toThrow(/1 W made in c has nowhere to go/);
     // without it, b's watt goes through a
     expect(on(FeCore.of(mod), three(0)).thermal!.balance!.held).toBeCloseTo(1, 6);
+    expect(tetHeatsLive()).toBe(0);
+  });
+
+  it("warms a plate by what a heated one facing it across a gap sends it, as the view factor between them says", { timeout: 120_000 }, () => {
+    // two copper plates 100 × 100 × 5 mm, one over the other 50 mm apart, black, 5 W in the lower and nothing but
+    // radiation: the faces between them see each other by Hottel's view factor and nothing else sees anything (their
+    // sides lie in one plane), so near one temperature each, with u and v their σ·T⁴ over the surroundings':
+    // 22000·u − x·v = 5 W and 22000·v − x·u = 0, x the faces' exchange area
+    const inp = input("Copper", {
+      parts: [part("a", [0, 0, 0], [100, 100, 5]), part("b", [0, 0, 55], [100, 100, 60])],
+      thermal: heat({ emissivity: 1, coolingText: "radiation only", heat: [{ part: "a", watts: 5, label: "lamp" }] }),
+    });
+    const x = 10000 * facing(100, 100, 50);
+    const u = 5 / (22000 - (x * x) / 22000);
+    const above = (s: number) => (s / 5.670374e-14 + 293.15 ** 4) ** 0.25 - 293.15;
+    const r = on(FeCore.of(mod), inp);
+    expect(r.mesh.tets).toBeDefined();
+    const rad = r.thermal!.radiation!;
+    expect(rad.patches).toBeGreaterThan(100);
+    expect(rel(rad.shared, (2 * x) / 44000)).toBeLessThan(0.005);
+    const [a, b] = r.thermal!.parts;
+    expect(rel(a.mean - 20, above(u))).toBeLessThan(0.002);
+    expect(rel(b.mean - 20, above((x * u) / 22000))).toBeLessThan(0.002);
+    expect(r.thermal!.balance!.radiation).toBeCloseTo(5, 6);
+    // each radiating to the surroundings alone, b stays at the air's 20 °C
+    radiationBudget(0, 0);
+    let alone: StructuralResult;
+    try {
+      alone = on(FeCore.of(mod), inp);
+    } finally {
+      radiationBudget();
+    }
+    expect(alone.thermal!.radiation).toBeUndefined();
+    expect(alone.thermal!.parts[1].max).toBeCloseTo(20, 9);
+    const t = on(threadedCore(3), inp);
+    expect(Array.from(t.parts[1].temp!)).toEqual(Array.from(r.parts[1].temp!));
     expect(tetHeatsLive()).toBe(0);
   });
 

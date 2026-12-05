@@ -14,6 +14,7 @@ use super::amg::{chebyshev, top, Amg, Csr, Work, RATIO};
 use super::fx::FxMap;
 use super::joined::{face_shapes, HeatFace, Ties};
 use super::par;
+use super::radiation::Enclosure;
 use super::solve::pcg;
 use super::tet10::{shape_grads, Tet10, CORNER_EDGES, EDGES, GAUSS, MASS};
 use crate::pool::Out;
@@ -112,6 +113,12 @@ pub struct Heat {
     join: Option<Joins>,
     skip: Vec<bool>,
     full: Mutex<Vec<f64>>,
+    /// the radiating faces that see one another (radiate_between): what reaches each is worked out from all their
+    /// temperatures before each of Newton's passes (g), and the exchange's tangent taken into the operator with each
+    /// patch's emission tangent 4σT³ there (tau; empty: none); and the surroundings' emissive power σT⁴, W/mm²
+    encl: Option<Enclosure>,
+    tau: Vec<f64>,
+    e0: f64,
 }
 
 /// What passes heat between parts that touch, meshed as one (Tet10::join; heat_parts.rs), over its nodes: the nodes
@@ -328,7 +335,8 @@ impl Heat {
         let rd = if eps.iter().any(|&e| e > 0.0) { vec![[0.0; 7]; nf] } else { Vec::new() };
         let fsh = FACE7.map(|(l, _)| face_shapes(l));
         let skip = held.clone();
-        Heat { k, rc, q, h, ta, eps, flux, g, area, fixed, held, ffirst, flist, fplace, rfirst, round, cfirst, fround, afirst, adj, fsh, rd, alpha: 0.0, pre: None, made: 0, join: None, skip, full: Mutex::new(Vec::new()) }
+        let e0 = SIGMA * (amb + K0).powi(4);
+        Heat { k, rc, q, h, ta, eps, flux, g, area, fixed, held, ffirst, flist, fplace, rfirst, round, cfirst, fround, afirst, adj, fsh, rd, alpha: 0.0, pre: None, made: 0, join: None, skip, full: Mutex::new(Vec::new()), encl: None, tau: Vec::new(), e0 }
     }
 
     /// The heat problem of parts that touch, meshed as one (Tet10::join), passing heat between them as `j` says (no
@@ -360,6 +368,58 @@ impl Heat {
     /// Whether any face radiates.
     pub fn radiates(&self) -> bool {
         !self.rd.is_empty()
+    }
+
+    /// Radiation between the faces that see one another (radiation.rs), in about `patches` patches from about `rays`
+    /// rays; None (and every face radiating to the surroundings alone) where no face sees another.
+    pub fn radiate_between(&mut self, t: &Tet10, patches: usize, rays: usize) -> Option<&Enclosure> {
+        self.encl = if self.radiates() { Enclosure::new(t, &self.area, &self.eps, patches, rays) } else { None };
+        self.tau.clear();
+        self.encl.as_ref()
+    }
+
+    /// The radiating faces that see one another, if any.
+    pub fn enclosure(&self) -> Option<&Enclosure> {
+        self.encl.as_ref()
+    }
+
+    /// Each radiating face's emissive power at the temperatures `at`, σT⁴ over it (on the face rule), W/mm², and its
+    /// tangent there, 4σT³ over it, W/(mm²·K).
+    fn emission(&self, t: &Tet10, at: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let nf = t.faces.len();
+        let mut e = vec![[0.0; 2]; nf];
+        par::chunks(&mut e, &|o, c| {
+            for (i, v) in c.iter_mut().enumerate() {
+                let f = o + i;
+                if self.eps[f] <= 0.0 {
+                    continue;
+                }
+                let xf = t.faces[f].map(|n| at[n as usize]);
+                let (mut s4, mut s3) = (0.0, 0.0);
+                for (p, &(_, w)) in FACE7.iter().enumerate() {
+                    let tq: f64 = (0..6).map(|j| self.fsh[p][j] * xf[j]).sum();
+                    let tk = (tq + K0).max(0.0);
+                    s3 += w * tk * tk * tk;
+                    s4 += w * tk * tk * tk * tk;
+                }
+                *v = [SIGMA * s4, 4.0 * SIGMA * s3];
+            }
+        });
+        (e.iter().map(|v| v[0]).collect(), e.iter().map(|v| v[1]).collect())
+    }
+
+    /// What reaches each face (g) worked out again from the temperatures `at`, where faces see one another, and the
+    /// patches' emission tangents there for the exchange's share of the operator.
+    fn irradiate(&mut self, t: &Tet10, at: &[f64]) {
+        if self.encl.is_none() {
+            return;
+        }
+        let (e, tg) = self.emission(t, at);
+        if let Some(en) = &self.encl {
+            let gp = en.reach(&e, self.e0);
+            en.spread(&gp, &mut self.g);
+            self.tau = en.mean(&tg);
+        }
     }
 
     /// Element k's share of the operator (conduction, the capacity at its weight, its boundary faces' films and
@@ -456,18 +516,28 @@ impl Heat {
     /// parts that touch, Tᵀ·A·T·x (T filling in the followers' temperatures), with the contact conductances: the
     /// followers' entries of y nothing.
     pub fn apply(&self, t: &Tet10, x: &[f64], y: &mut [f64]) {
-        let Some(j) = &self.join else { return self.apply_own(t, x, y) };
+        self.apply_with(t, x, y, true);
+    }
+
+    /// y = A·x without the exchange between faces that see one another (the preconditioner's operator: the exchange
+    /// is small beside the rest, and costs a few products with its exchange areas each time).
+    fn apply_local(&self, t: &Tet10, x: &[f64], y: &mut [f64]) {
+        self.apply_with(t, x, y, false);
+    }
+
+    fn apply_with(&self, t: &Tet10, x: &[f64], y: &mut [f64], exchange: bool) {
+        let Some(j) = &self.join else { return self.apply_own(t, x, y, exchange) };
         let mut u = self.full.lock().unwrap_or_else(|e| e.into_inner());
         u.resize(x.len(), 0.0);
         par::chunks(&mut u, &|o, c| c.copy_from_slice(&x[o..o + c.len()]));
         j.ties.spread(&mut u);
-        self.apply_own(t, &u, y);
+        self.apply_own(t, &u, y, exchange);
         j.contact(t, &self.area, &u, y);
         j.ties.gather(y);
     }
 
-    /// y = A·x over the mesh's own elements and faces.
-    fn apply_own(&self, t: &Tet10, x: &[f64], y: &mut [f64]) {
+    /// y = A·x over the mesh's own elements and faces (and the exchange between faces that see one another).
+    fn apply_own(&self, t: &Tet10, x: &[f64], y: &mut [f64], exchange: bool) {
         par::chunks(y, &|_, c| c.fill(0.0));
         let yo = Out(y.as_mut_ptr());
         t.each_slab(&|k| {
@@ -479,6 +549,9 @@ impl Heat {
                 unsafe { *yo.at().add(q[n] as usize) += ye[n] };
             }
         });
+        if let (Some(en), false, true) = (&self.encl, self.tau.is_empty(), exchange) {
+            en.tangent(t, &self.tau, x, y);
+        }
     }
 
     /// y = C·x: the heat capacity alone (J/K per kelvin), every node.
@@ -629,6 +702,14 @@ impl Heat {
                 unsafe { *bo.at().add(q[n] as usize) += be[n] };
             }
         });
+        // the exchange's tangent taken into the operator (apply) is taken out of the load at `at`: the two cancel there
+        if let (Some(en), false) = (&self.encl, self.tau.is_empty()) {
+            let mut nt = vec![0.0; b.len()];
+            en.tangent(t, &self.tau, at, &mut nt);
+            for (bi, v) in b.iter_mut().zip(&nt) {
+                *bi += v;
+            }
+        }
     }
 
     /// The linear (corner) model's matrix over the free corners (dof1: each corner's number among them, or MAX): each
@@ -877,6 +958,7 @@ impl Heat {
         let passes = if self.radiates() { 40 } else { 1 };
         let mut settled = !self.radiates();
         for _ in 0..passes {
+            self.irradiate(t, &temps);
             self.linearise(t, &temps, &mut b);
             self.fold(&mut b);
             let goal = if passes > 1 {
@@ -982,6 +1064,7 @@ impl Heat {
             self.spread(&mut temps);
             let passes = if self.radiates() { 12 } else { 1 };
             for _ in 0..passes {
+                self.irradiate(t, &temps);
                 self.linearise(t, &temps, &mut b);
                 for i in 0..nn {
                     b[i] += cx[i];
@@ -1053,6 +1136,11 @@ impl Heat {
             made += self.q[k] * t.vol[k];
         }
         let (mut film, mut rad) = (0.0, 0.0);
+        // (what reaches the faces that see one another, at these temperatures)
+        let mut g = self.g.clone();
+        if let Some(en) = &self.encl {
+            en.irradiation(&self.emission(t, temps).0, self.e0, &mut g);
+        }
         for (f, fc) in t.faces.iter().enumerate() {
             let a = self.area[f];
             made += self.flux[f] * a;
@@ -1067,7 +1155,7 @@ impl Heat {
                     let tq: f64 = (0..6).map(|j| self.fsh[p][j] * xf[j]).sum();
                     e += w * (tq + K0).max(0.0).powi(4);
                 }
-                rad += self.eps[f] * a * (SIGMA * e - self.g[f]);
+                rad += self.eps[f] * a * (SIGMA * e - g[f]);
             }
         }
         [made, film, rad, made - film - rad]
@@ -1148,7 +1236,7 @@ impl Pre {
         // (held, or following others)
         let held = &heat.skip;
         let dinv: Vec<f64> = (0..nn).map(|i| if held[i] || d[i] <= 0.0 { 0.0 } else { 1.0 / d[i] }).collect();
-        let a2 = |u: &[f64], y: &mut [f64]| heat.apply(t, u, y);
+        let a2 = |u: &[f64], y: &mut [f64]| heat.apply_local(t, u, y);
         let tp = top(&a2, &dinv, Some(held), 12);
         let nc = t.corners;
         let (mid_first, mid_list) = lists(nc, nn - nc, &|m, add| {
@@ -1177,7 +1265,7 @@ impl Pre {
     /// z ≈ A⁻¹·r: smoothing, the linear model's correction, smoothing.
     fn apply(&mut self, t: &Tet10, heat: &Heat, r: &[f64], z: &mut [f64]) {
         let held = &heat.skip;
-        let a2 = |u: &[f64], y: &mut [f64]| heat.apply(t, u, y);
+        let a2 = |u: &[f64], y: &mut [f64]| heat.apply_local(t, u, y);
         chebyshev(&a2, &self.dinv, (self.top / RATIO, self.top), DEGREE, r, z, true, Some(held), &mut self.work);
         let Some(amg) = self.amg.as_mut() else { return };
         a2(z, &mut self.res);

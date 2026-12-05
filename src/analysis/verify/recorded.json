@@ -184,6 +184,13 @@
       "size": "9,088 elements",
       "seconds": 0.3
     },
+    "radiation-spheres": {
+      "values": [
+        124.18893148411894
+      ],
+      "size": "11,573 elements",
+      "seconds": 0.9
+    },
     "pendulum": {
       "values": [
         1.4302565472984734,

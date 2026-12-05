@@ -321,6 +321,11 @@ export interface ThermalResult {
     overLimit: { part: string; time: number } | null;
   };
   hotSpots: { at: V3; temp: number; part: string }[];
+  /**
+   * radiation between faces that see one another (on the parts' own shapes): its patches, the rays traced for their view
+   * factors, the share of the radiating faces' view that is the parts themselves, and how long it took to trace, ms
+   */
+  radiation?: { patches: number; rays: number; shared: number; ms: number };
   solve: { iterations: number; residual: number; converged: boolean; ms: number };
   /** thermal stress: the temperature the parts carry no thermal stress at */
   refTemp?: number;
@@ -4326,6 +4331,8 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
     }
     // (a joint's contact conductance is taken only on the parts' own shapes; the voxels pass heat as through one piece)
     if (inp.parts.length > 1 && th.joints?.some((j) => Number.isFinite(j.h))) warnings.push(`Heat passes between touching parts here as through one piece: the joints' contact resistance (${[...new Set(th.joints.filter((j) => Number.isFinite(j.h)).map((j) => j.text))].join(", ")}) is left out, so the hot side of each joint comes out somewhat cooler than it is.`);
+    // (radiation between faces that see one another is traced only on the parts' own shapes)
+    if (th.emissivity !== undefined && th.emissivity > 0) warnings.push(`Each surface radiates to the surroundings alone here: what faces that look at each other (fins, a part inside another) send one another is left out, so where they face each other they come out somewhat cooler than they are.`);
 
     // current through conductors: its Joule heat, worked out from the potential across them at each pass's temperatures
     const qBase = Float64Array.from(q);

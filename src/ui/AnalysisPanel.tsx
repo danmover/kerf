@@ -768,6 +768,7 @@ function HeatBox({ spec, r }: { spec: StructuralSpec; r: StructuralResult }) {
         <span className="dim mono">
           surroundings {degC(t.ambient)}
           {t.cooling ? ` · ${t.cooling}` : ""}
+          {t.radiation ? ` · radiation between faces (${fmtNum(100 * t.radiation.shared, 0)} % of their view)` : ""}
           {!r.heatOnly && t.refTemp !== undefined ? ` · no thermal stress at ${degC(t.refTemp)}` : ""}
         </span>
         <div className="grow" />

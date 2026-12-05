@@ -14,7 +14,7 @@ import { JOINTS, thermalMaterial } from "../thermalMaterials";
 import { RESOLUTION_TARGET, type RegionSpec } from "../spec";
 import { MechSystem } from "../../sim/mech/system";
 import { FRAME, type MechModel } from "../../sim/mech/model";
-import { alongPath, domeMesh, quarterBall, quarterEllipse, rod, roofMesh, stripPlate, turned, type Shape, type V2 } from "./shapes";
+import { alongPath, ball, domeMesh, hollowBall, quarterBall, quarterEllipse, rod, roofMesh, stripPlate, turned, type Shape, type V2 } from "./shapes";
 
 export type VerifySolver = "stress" | "shells" | "contact" | "buckling" | "modes" | "heat" | "flow" | "airflow" | "motion";
 
@@ -262,6 +262,24 @@ function sealedEnd(fo: number): number {
   }
   return 1 - s;
 }
+
+/**
+ * The ball inside the hollow ball (mm, W, emissivity): the hollow's inside from conduction through it (its outside at
+ * 20 °C), then the ball's surface from the radiation across the gap, in kelvin; its rise above 20 °C.
+ */
+const SPHERES = {
+  r1: 20,
+  r2: 40,
+  r3: 46,
+  q: 5,
+  e: 0.8,
+  rise(): number {
+    const { r1, r2, r3, q, e } = SPHERES;
+    const t2 = 293.15 + (q / (4 * Math.PI * (thermalMaterial("Aluminum 6061").k / 1000))) * (1 / r2 - 1 / r3);
+    const t1 = (t2 ** 4 + (q * (1 / e + ((1 - e) / e) * (r1 / r2) ** 2)) / (5.670374e-14 * 4 * Math.PI * r1 * r1)) ** 0.25;
+    return t1 - 293.15;
+  },
+};
 
 function heat(over: Partial<ThermalInput>): ThermalInput {
   return { heat: [], fixed: [], cooling: 0, coolingText: "none", films: [], ambient: 20, ...over };
@@ -937,15 +955,38 @@ export const CASES: VerifyCase[] = [
     },
   },
   {
-    id: "radiation-plates",
-    title: "Radiation between two plates",
+    id: "radiation-spheres",
+    title: "Radiation across the gap round a ball",
     solver: "heat",
-    source: "Incropera et al., Fundamentals of Heat and Mass Transfer: large parallel plates, q = σ(T₁⁴ − T₂⁴) / (1/ε₁ + 1/ε₂ − 1)",
-    setup: "Two large parallel plates at 400 K and 300 K, both of emissivity 0.8. Read: the heat flux between them.",
-    quantities: [{ name: "heat flux", unit: "W/m²", reference: (5.670374e-8 * (400 ** 4 - 300 ** 4)) / (1 / 0.8 + 1 / 0.8 - 1) }],
+    source: "Incropera et al., Fundamentals of Heat and Mass Transfer, Table 13.3: concentric spheres, q = σA₁(T₁⁴ − T₂⁴) / (1/ε₁ + (1 − ε₂)/ε₂·(r₁/r₂)²)",
+    setup:
+      "A copper ball 40 mm across making 5 W, inside an aluminium hollow ball 80 mm across inside and 92 mm outside, whose outside is held at 20 °C; the gap between them empty and both surfaces of emissivity 0.8, so the heat crosses by radiation alone, the hollow's inside seeing itself as well as the ball. Read: how much the ball's surface rises above 20 °C.",
+    quantities: [{ name: "the ball's rise", unit: "K", reference: SPHERES.rise() }],
     plan: 0.01,
     target: 0.005,
-    pending: { stage: "5.8", why: "radiation between surfaces with view factors. Today's heat solver radiates only to its surroundings." },
+    run: () => {
+      const { r1, r2, r3, q, e } = SPHERES;
+      const inner = ball(r1, 24, 48);
+      const outer = hollowBall(r2, r3, 32, 64);
+      const r = solve({
+        parts: [
+          { id: "ball", name: "ball", mesh: inner.mesh, normals: inner.normals, material: 0 },
+          { id: "hollow", name: "hollow", mesh: outer.mesh, normals: outer.normals, material: 1 },
+        ],
+        materials: [mechMaterial("Copper"), mechMaterial("Aluminum 6061")],
+        thermalMaterials: [thermalMaterial("Copper"), thermalMaterial("Aluminum 6061")],
+        thermal: heat({
+          heat: [{ part: "ball", watts: q, label: "heater" }],
+          fixed: [{ region: faceOf("hollow", outer, "outside"), temp: 20 }],
+          emissivity: e,
+        }),
+      });
+      // the ball's surface: its points all on the sphere, all at one temperature but for a few hundredths of a kelvin
+      const t = r.parts[0].temp!;
+      let s = 0;
+      for (let v = 0; v < t.length; v++) s += t[v];
+      return { values: [s / t.length - 20], size: size(r) };
+    },
   },
   {
     id: "backward-step",
