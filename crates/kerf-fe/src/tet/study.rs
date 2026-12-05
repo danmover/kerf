@@ -157,26 +157,32 @@ enum Eig {
     Buckle { g: Geo },
 }
 
-/// Meshes of up to this many elements keep their geometric stiffness element by element (180 bytes each).
-const GEO_KEEP: usize = 600_000;
+/// Meshes of up to this many elements (all an assembly's parts together) keep their geometric stiffness element by
+/// element (180 bytes each).
+pub(crate) const GEO_KEEP: usize = 600_000;
 
 /// A solve's loads' geometric stiffness: kept element by element (Tet10::geometric_blocks), or where the mesh is too
 /// big for that, its elements' corner stresses, from which it is worked out each time.
-enum Geo {
+pub(crate) enum Geo {
     Blocks(Vec<[f32; 45]>),
     Stresses(Vec<[[f64; 6]; 4]>),
 }
 
 impl Geo {
     fn of(t: &Tet10, sig: Vec<[[f64; 6]; 4]>) -> Geo {
-        if t.el.len() <= GEO_KEEP {
+        Geo::with(t, sig, t.el.len() <= GEO_KEEP)
+    }
+
+    /// Kept element by element where `keep`, else from the corner stresses each time.
+    pub(crate) fn with(t: &Tet10, sig: Vec<[[f64; 6]; 4]>, keep: bool) -> Geo {
+        if keep {
             Geo::Blocks(t.geometric_blocks(&sig))
         } else {
             Geo::Stresses(sig)
         }
     }
 
-    fn apply(&self, t: &Tet10, x: &[f64], y: &mut [f64]) {
+    pub(crate) fn apply(&self, t: &Tet10, x: &[f64], y: &mut [f64]) {
         match self {
             Geo::Blocks(g) => t.geometric_apply_blocks(g, x, y),
             Geo::Stresses(s) => t.geometric_apply(s, x, y),

@@ -53,6 +53,7 @@ interface Exports {
   tet_eig_at?(h: number, points: number, n: number, out: number): number;
   tet_mass_along?(h: number, rho: number, mr: number, along: number): number;
   tet_mass_apply?(h: number, rho: number, x: number, y: number): number;
+  tet_disp_many?(h: number, us: number, nu: number, points: number, n: number, out: number): number;
   tet_shrink?(h: number, head: number): number;
   tet_shrink_load?(h: number, out: number): number;
   tet_section?(h: number, u: number, head: number, out: number): number;
@@ -86,6 +87,14 @@ interface Exports {
   tet_join_wall_moves?(h: number, u: number, out: number): number;
   tet_join_unwalls?(h: number): number;
   tet_join_probe?(h: number, pts: number, ways: number, n: number, out: number): number;
+  tet_join_modes_start?(h: number, rho: number, under: number, k: number, start: number, ns: number, tol: number, max: number): number;
+  tet_join_buckle_start?(h: number, u: number, reversed: number, k: number, start: number, ns: number, tol: number, max: number, most: number): number;
+  tet_join_eig_step?(h: number, n: number): number;
+  tet_join_eig_state?(h: number, out: number, room: number): number;
+  tet_join_eig_vector?(h: number, j: number, out: number): number;
+  tet_join_eig_drop?(h: number): void;
+  tet_join_mass_along?(h: number, rho: number, mr: number, along: number): number;
+  tet_join_mass_apply?(h: number, rho: number, x: number, y: number): number;
   shell_new(head: number, pos: number, tris: number, dirs: number, secs: number, links: number): number;
   shell_new_bars?(head: number, pos: number, tris: number, dirs: number, secs: number, links: number, bars: number, kb: number): number;
   shell_info(h: number, out: number): number;
@@ -666,6 +675,12 @@ export interface EigenSolve {
   at?: Float64Array[];
 }
 
+/** A joined eigen search's options: as EigenOpts, but the points each part's shapes are read at, part by part (null: none). */
+export type JoinedEigenOpts = Omit<EigenOpts, "at"> & { at?: (Float64Array | null)[] };
+
+/** A joined eigen search's answer: as EigenSolve, each part's shapes at its points (one array a shape) for atParts. */
+export type JoinedEigenSolve = Omit<EigenSolve, "at"> & { atParts?: Float64Array[][] };
+
 /** Shapes one after another in one array, for the core (null for none). */
 function shapesIn(start: Float64Array[] | undefined, n: number): Float64Array | null {
   if (!start?.length) return null;
@@ -1121,6 +1136,22 @@ export class TetModel {
     }
   }
 
+  /** dispAt for several movement fields at once, the points located once: each field's movements at the points. */
+  dispMany(fields: Float64Array[], points: Float64Array): Float64Array[] {
+    this.live();
+    const n = points.length / 3;
+    if (!n || !fields.length) return fields.map(() => new Float64Array(0));
+    const all = shapesIn(fields, 3 * this.info.nodes)!;
+    const [pu, pp] = [this.core.put(all), this.core.put(points)];
+    try {
+      const out = this.f64(3 * n * fields.length, (o) => this.core.x.tet_disp_many!(this.handle, pu, fields.length, pp, n, o));
+      return fields.map((_, j) => out.subarray(3 * n * j, 3 * n * (j + 1)));
+    } finally {
+      this.core.free(pu, all);
+      this.core.free(pp, points);
+    }
+  }
+
   drop() {
     if (this.dropped) return;
     this.dropped = true;
@@ -1399,6 +1430,113 @@ export class JoinedTets {
       if (!x.tet_join_contact_fix!(this.handle, pl, l.length)) throw new Error("the finite element core no longer holds this joined model");
     } finally {
       this.core.free(pl, l);
+    }
+  }
+
+  /** Whether the core can find the glued parts' natural frequencies and buckling loads (and each part's shapes at points: dispMany). */
+  get canEigen(): boolean {
+    const x = this.core.x;
+    return !!x.tet_join_modes_start && !!x.tet_join_buckle_start && !!x.tet_join_eig_step && !!x.tet_join_eig_state && !!x.tet_join_eig_vector && !!x.tet_join_eig_drop && !!x.tet_join_mass_along && !!x.tet_join_mass_apply && !!x.tet_disp_many;
+  }
+
+  /** M·x over all the parts' nodes, each part's own (rho: a density an element over all the parts' elements in turn, t/mm³). */
+  massApply(rho: Float64Array, v: Float64Array): Float64Array {
+    this.live();
+    const [pr, pv] = [this.core.put(rho), this.core.put(v)];
+    try {
+      return this.f64(v.length, (at) => this.core.x.tet_join_mass_apply!(this.handle, pr, pv, at));
+    } finally {
+      this.core.free(pr, rho);
+      this.core.free(pv, v);
+    }
+  }
+
+  /**
+   * The k lowest natural frequencies of the parts glued and held as hold() holds them (TetModel.modes over all of them:
+   * rho a density an element over all the parts' elements in turn, the shapes and `under` 3 × all the parts' nodes,
+   * the tied nodes' movements filled in). With `at`, each part's shapes at its points (null: none), as atParts.
+   */
+  modes(rho: Float64Array, k: number, opts: JoinedEigenOpts & { under?: Float64Array | null } = {}): JoinedEigenSolve {
+    this.live();
+    const x = this.core.x;
+    const st = shapesIn(opts.start, 3 * this.nodes);
+    const [pr, pu, ps] = [this.core.put(rho), this.core.put(opts.under ?? null), this.core.put(st)];
+    try {
+      return this.eigen(() => x.tet_join_modes_start!(this.handle, pr, pu, k, ps, opts.start?.length ?? 0, opts.tol ?? 1e-3, opts.maxIter ?? 200), k, opts);
+    } finally {
+      this.core.free(pr, rho);
+      this.core.free(pu, opts.under ?? null);
+      this.core.free(ps, st);
+    }
+  }
+
+  /** The k lowest buckling load factors of the loads whose solve left the whole movement u (TetModel.buckling over all the parts). */
+  buckling(u: Float64Array, k: number, most: number, opts: JoinedEigenOpts & { reversed?: boolean } = {}): JoinedEigenSolve {
+    this.live();
+    const x = this.core.x;
+    const st = shapesIn(opts.start, 3 * this.nodes);
+    const [pu, ps] = [this.core.put(u), this.core.put(st)];
+    try {
+      return this.eigen(() => x.tet_join_buckle_start!(this.handle, pu, opts.reversed ? 1 : 0, k, ps, opts.start?.length ?? 0, opts.tol ?? 1e-3, opts.maxIter ?? 200, most), k, opts);
+    } finally {
+      this.core.free(pu, u);
+      this.core.free(ps, st);
+    }
+  }
+
+  private eigen(begin: () => number, k: number, opts: JoinedEigenOpts): JoinedEigenSolve {
+    const x = this.core.x;
+    const room = 3 + k;
+    const out = x.kerf_alloc(8 * room);
+    try {
+      if (!begin()) throw new Error("the joined model has no supports set (hold), has walls joined, or is gone");
+      const state = () => {
+        x.tet_join_eig_state!(this.handle, out, room);
+        const o = new Float64Array(x.memory.buffer, out, room);
+        return { it: o[0], res: o[1], converged: o[2] === 1, theta: Array.from(o.subarray(3, room)) };
+      };
+      let seen = 0;
+      for (;;) {
+        const more = x.tet_join_eig_step!(this.handle, 1);
+        const s = state();
+        if (s.it > seen) {
+          seen = s.it;
+          opts.onIter?.(s.it, s.res);
+        }
+        if (!more) break;
+      }
+      const s = state();
+      const shapes = s.theta.map((_, j) => this.f64(3 * this.nodes, (at) => x.tet_join_eig_vector!(this.handle, j, at)));
+      const res: JoinedEigenSolve = { theta: s.theta, shapes, iterations: s.it, residual: s.res, converged: s.converged };
+      if (opts.at)
+        res.atParts = this.parts.map((m, p) => {
+          const pts = opts.at![p];
+          return pts?.length ? m.dispMany(shapes.map((v) => v.subarray(3 * this.first[p], 3 * this.first[p + 1])), pts) : [];
+        });
+      return res;
+    } finally {
+      x.kerf_free(out, 8 * room);
+      x.tet_join_eig_drop!(this.handle);
+    }
+  }
+
+  /**
+   * What shaking the supports puts on the parts glued and held as hold() holds them, and the mass that moves with them
+   * (TetModel.massAlong over all the parts: M·r each part's own, so a whole movement's participation is φᵀ·M·r).
+   */
+  massAlong(rho: Float64Array): { mr: [Float64Array, Float64Array, Float64Array]; along: V3 } {
+    this.live();
+    const x = this.core.x;
+    const n = 3 * this.nodes;
+    const pr = this.core.put(rho);
+    const pa = x.kerf_alloc(24);
+    try {
+      const all = this.f64(3 * n, (at) => x.tet_join_mass_along!(this.handle, pr, at, pa));
+      const a = new Float64Array(x.memory.buffer, pa, 3);
+      return { mr: [all.subarray(0, n), all.subarray(n, 2 * n), all.subarray(2 * n)], along: [a[0], a[1], a[2]] };
+    } finally {
+      this.core.free(pr, rho);
+      x.kerf_free(pa, 24);
     }
   }
 

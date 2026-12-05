@@ -368,6 +368,113 @@ fn an_euler_column_buckles_forward_and_not_pulled() {
 }
 
 #[test]
+fn a_bar_glued_from_two_pieces_rings_and_buckles_as_one() {
+    // the cantilever of a_cantilever_rings_at_its_beam_frequencies in two halves meshed apart (the outer half finer,
+    // so its nodes on the joint follow the inner half's faces), glued: its modes and its moving mass as the one-piece
+    // bar's, and pushed at its end, its buckling load Euler's and its first frequency under that push lowered as the
+    // load's share of the buckling load says (f² ≈ f0²·(1 − P/Pcr))
+    use super::joined::Joined;
+    use super::tet10::Tet10;
+    let (len, a, p): (f64, f64, f64) = (200.0, 10.0, 1000.0);
+    let rho_of = |m: &Model| vec![RHO; m.t.el.len()];
+    let freqs = |th: &[f64]| th.iter().map(|&w2| w2.max(0.0).sqrt() / (2.0 * std::f64::consts::PI)).collect::<Vec<f64>>();
+    // the bar in one piece
+    let mut one = cantilever(len, a, 2.5);
+    let t1 = std::time::Instant::now();
+    one.modes_start(rho_of(&one), None, 6, &[], 1e-4, 300);
+    while one.eig_step(1) {}
+    let (it1, _, _, th1) = one.eig_state().unwrap();
+    let f1 = freqs(&th1);
+    println!("one piece: {} elements, {it1} steps ({:.2} s)", one.t.el.len(), t1.elapsed().as_secs_f64());
+    // in two
+    let pa = box_model([0.0, 0.0, 0.0], [len / 2.0, a, a], 2.5, E, NU);
+    let pb = box_model([len / 2.0, 0.0, 0.0], [len, a, a], 1.9, E, NU);
+    let ts: Vec<&Tet10> = vec![&pa.t, &pb.t];
+    let mut j = Joined::new(&ts, &[pa.h, pb.h]);
+    assert_eq!(j.pairs.len(), 1);
+    let (na, n) = (pa.t.nodes(), pa.t.nodes() + pb.t.nodes());
+    let mut held = vec![false; 3 * n];
+    for (k, f) in pa.t.faces.iter().enumerate() {
+        if pa.face[k] != NONE && f[..3].iter().all(|&v| pa.t.x[v as usize][0].abs() < 1e-9) {
+            for &v in f {
+                for c in 0..3 {
+                    held[3 * v as usize + c] = true;
+                }
+            }
+        }
+    }
+    j.hold(&ts, held);
+    let rho = vec![rho_of(&pa), rho_of(&pb)];
+    let t0 = std::time::Instant::now();
+    j.modes_start(&ts, rho.clone(), None, 6, &[], 1e-4, 300);
+    while j.eig_step(&ts, 1) {}
+    let (it, res, ok, th) = j.eig_state().unwrap();
+    assert!(ok, "{it} steps, residual {res}");
+    let f2 = freqs(&th);
+    let start: Vec<Vec<f64>> = (0..6).map(|q| j.eig_vector(q).unwrap()).collect();
+    println!("glued bar: {} + {} elements, {it} steps ({:.2} s); frequencies {f2:.3?} against one piece's {f1:.3?}", pa.t.el.len(), pb.t.el.len(), t0.elapsed().as_secs_f64());
+    for (x, y) in f2.iter().zip(&f1) {
+        assert!((x / y - 1.0).abs() < 0.003, "{x} against {y}");
+    }
+    // the shapes whole (the tied nodes filled in) and mass-normal; the moving mass all the bar's but what the support
+    // holds; the bending pairs' mass shares as the one piece's
+    let (mr, along) = j.mass_along(&ts, &rho);
+    let total = RHO * len * a * a;
+    println!("  moving mass along x, y, z: {:.6}, {:.6}, {:.6} of the bar's", along[0] / total, along[1] / total, along[2] / total);
+    let (mr1, along1) = one.mass_along(&rho_of(&one));
+    let n1 = 3 * one.t.nodes();
+    for d in 0..3 {
+        assert!(along[d] / total > 0.98 && along[d] / total < 1.0, "axis {d}: {}", along[d] / total);
+        // the shares of the first bending pair (modes 1 and 2) across d, summed: as the one piece's
+        let share = |phi: &[f64], mr: &[f64], al: f64| {
+            let g: f64 = phi.iter().zip(mr).map(|(x, y)| x * y).sum();
+            g * g / al
+        };
+        let s2: f64 = (0..2).map(|q| share(&j.eig_vector(q).unwrap(), &mr[3 * n * d..3 * n * (d + 1)], along[d])).sum();
+        let s1: f64 = (0..2).map(|q| share(&one.eig_vector(q).unwrap(), &mr1[n1 * d..n1 * (d + 1)], along1[d])).sum();
+        println!("  axis {d}: the first pair's share {s2:.4} (one piece {s1:.4})");
+        assert!((s2 - s1).abs() < 0.005, "axis {d}: {s2} against {s1}");
+    }
+    let phi = j.eig_vector(0).unwrap();
+    let mut mphi = vec![0.0; 3 * n];
+    j.mass_apply(&ts, &rho, &phi, &mut mphi);
+    let norm: f64 = phi.iter().zip(&mphi).map(|(x, y)| x * y).sum();
+    assert!((norm - 1.0).abs() < 1e-8, "φᵀ·M·φ {norm}");
+    // pushed at its end (the outer half's face at x = len)
+    let mut b = vec![0.0; 3 * n];
+    for (k, f) in pb.t.faces.iter().enumerate() {
+        if pb.face[k] != NONE && f[..3].iter().all(|&v| (pb.t.x[v as usize][0] - len).abs() < 1e-9) {
+            let (q0, q1, q2) = (pb.t.x[f[0] as usize], pb.t.x[f[1] as usize], pb.t.x[f[2] as usize]);
+            let area = 0.5 * ((q1[1] - q0[1]) * (q2[2] - q0[2]) - (q1[2] - q0[2]) * (q2[1] - q0[1])).abs();
+            for &v in &f[3..] {
+                b[3 * (na + v as usize)] -= p / (a * a) * area / 3.0;
+            }
+        }
+    }
+    j.start(&ts, &b, &vec![0.0; 3 * n], 1e-10, 2000);
+    while j.step(&ts, 20) {}
+    let u = j.state().unwrap().3;
+    let want = std::f64::consts::PI.powi(2) * E * a.powi(4) / 12.0 / (4.0 * len * len) / p;
+    j.buckle_start(&ts, &u, false, 2, &[], 1e-4, 200, 1000.0);
+    while j.eig_step(&ts, 1) {}
+    let (it, res, ok, th) = j.eig_state().unwrap();
+    let lam: Vec<f64> = th.iter().map(|&t| -1.0 / t).collect();
+    println!("  pushed: factors {lam:.4?} against {want:.4} ({it} steps, residual {res:.1e})");
+    assert!(ok);
+    for &l in &lam {
+        assert!((l / want - 1.0).abs() < 0.005, "{l} against {want}");
+    }
+    // under the push, from the unloaded shapes
+    j.modes_start(&ts, rho.clone(), Some(&u), 6, &start, 1e-4, 300);
+    while j.eig_step(&ts, 1) {}
+    let (it, _, ok, th) = j.eig_state().unwrap();
+    let fu = freqs(&th);
+    let ratio = (fu[0] / f2[0]).powi(2);
+    println!("  under the push: {fu:.3?} ({it} steps), the first's square {ratio:.4} of unloaded's, 1 − P/Pcr {:.4}", 1.0 - 1.0 / lam[0]);
+    assert!(ok && (ratio - (1.0 - 1.0 / lam[0])).abs() < 0.01, "{ratio}");
+}
+
+#[test]
 #[ignore]
 fn modes_perf() {
     use super::solve::Multigrid;

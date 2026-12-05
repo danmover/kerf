@@ -91,6 +91,25 @@ pub unsafe extern "C" fn tet_disp_at(handle: u32, u: *const f64, points: *const 
     .unwrap_or(0)
 }
 
+/// tet_disp_at for nu movement fields at once (`us`: 3 × nodes numbers each, one after another), the points located
+/// once (Model::disp_many): into `out` one field's movements at all n points after another's. Returns 1 (0: no such
+/// model).
+///
+/// # Safety
+/// us is nu × 3 × nodes numbers, points 3 n, out room for nu × 3 n.
+#[no_mangle]
+pub unsafe extern "C" fn tet_disp_many(handle: u32, us: *const f64, nu: u32, points: *const f64, n: usize, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let nn = 3 * m.t.nodes();
+        let all = std::slice::from_raw_parts(us, nu as usize * nn);
+        let fields: Vec<&[f64]> = all.chunks_exact(nn.max(1)).collect();
+        let v = m.disp_many(std::slice::from_raw_parts(points, 3 * n), &fields);
+        std::slice::from_raw_parts_mut(out, v.len()).copy_from_slice(&v);
+        1
+    })
+    .unwrap_or(0)
+}
+
 /// What the mesh is, into `out` (16 numbers): nodes, corner nodes, elements, boundary faces, h, the smallest dihedral
 /// angle (degrees), the surface's open edges, the surface's volume and the mesh's, the corners kept sharp and
 /// missed, the nodes moved onto edges, the boundary edges still across an edge, the slabs the elements are in, and
@@ -817,6 +836,148 @@ pub unsafe extern "C" fn tet_join_state(handle: u32, out: *mut f64, u: *mut f64)
         if !u.is_null() {
             std::slice::from_raw_parts_mut(u, x.len()).copy_from_slice(&x);
         }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// rho (a number an element over all the parts' elements in turn) split part by part.
+fn per_part(parts: &[&Tet10], rho: &[f64]) -> Vec<Vec<f64>> {
+    let mut o = 0;
+    parts
+        .iter()
+        .map(|t| {
+            let r = rho[o..o + t.el.len()].to_vec();
+            o += t.el.len();
+            r
+        })
+        .collect()
+}
+
+/// The elements of all the parts.
+fn all_elements(parts: &[&Tet10]) -> usize {
+    parts.iter().map(|t| t.el.len()).sum()
+}
+
+/// Starts the search for the k lowest natural frequencies of the parts glued and held as tet_join_hold holds them
+/// (Joined::modes_start; as tet_modes_start, over all the parts: rho a number an element over all the parts' elements
+/// in turn, `under` and `start` 3 × all the parts' nodes each). Returns 1 (0: no such model, no tet_join_hold yet, or
+/// walls joined).
+///
+/// # Safety
+/// As said (`under` and `start` may be null).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tet_join_modes_start(handle: u32, rho: *const f64, under: *const f64, k: u32, start: *const f64, ns: u32, tol: f64, max: u32) -> u32 {
+    with_join(handle, |j, parts| {
+        if j.levels().is_empty() || j.walls().is_some() {
+            return 0;
+        }
+        let n = 3 * j.nodes();
+        let rho = per_part(parts, std::slice::from_raw_parts(rho, all_elements(parts)));
+        let under = if under.is_null() { None } else { Some(std::slice::from_raw_parts(under, n)) };
+        let st = shapes_at(start, ns, n);
+        j.modes_start(parts, rho, under, k as usize, &st, tol, max as usize);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Starts the search for the k lowest buckling load factors of the loads whose solve left the whole movement u (3 × all
+/// the parts' nodes, as tet_join_state gives it) of the parts glued and held as tet_join_hold holds them
+/// (Joined::buckle_start; as tet_buckle_start). Returns 1 (0: no such model, no tet_join_hold yet, or walls joined).
+///
+/// # Safety
+/// u is 3 × all the parts' nodes numbers, start (when not null) ns × that.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tet_join_buckle_start(handle: u32, u: *const f64, reversed: u32, k: u32, start: *const f64, ns: u32, tol: f64, max: u32, most: f64) -> u32 {
+    with_join(handle, |j, parts| {
+        if j.levels().is_empty() || j.walls().is_some() {
+            return 0;
+        }
+        let n = 3 * j.nodes();
+        let st = shapes_at(start, ns, n);
+        j.buckle_start(parts, std::slice::from_raw_parts(u, n), reversed != 0, k as usize, &st, tol, max as usize, most);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Up to n steps of the joined eigen search; 1 while it has more to do, 0 once it is over.
+#[no_mangle]
+pub extern "C" fn tet_join_eig_step(handle: u32, n: u32) -> u32 {
+    with_join(handle, |j, parts| j.eig_step(parts, n as usize) as u32).unwrap_or(0)
+}
+
+/// The joined eigen search so far into `out`, as tet_eig_state. Returns k (0: no search).
+///
+/// # Safety
+/// out has room for `room` numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_eig_state(handle: u32, out: *mut f64, room: u32) -> u32 {
+    with_join(handle, |j, _| {
+        let Some((it, res, ok, th)) = j.eig_state() else { return 0 };
+        let o = std::slice::from_raw_parts_mut(out, room as usize);
+        let head = [it as f64, res, ok as u32 as f64];
+        for (i, v) in head.iter().chain(th.iter()).enumerate().take(o.len()) {
+            o[i] = *v;
+        }
+        th.len() as u32
+    })
+    .unwrap_or(0)
+}
+
+/// The joined eigen search's j-th shape into `out`, the tied nodes' movements filled in (3 × all the parts' nodes;
+/// Joined::eig_vector). Returns 1 (0: no such shape).
+///
+/// # Safety
+/// out has room for 3 × all the parts' nodes numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_eig_vector(handle: u32, j: u32, out: *mut f64) -> u32 {
+    with_join(handle, |jm, _| {
+        let Some(v) = jm.eig_vector(j as usize) else { return 0 };
+        std::slice::from_raw_parts_mut(out, v.len()).copy_from_slice(&v);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Ends the joined eigen search (its vectors' memory back).
+#[no_mangle]
+pub extern "C" fn tet_join_eig_drop(handle: u32) {
+    with_join(handle, |j, _| j.eig_drop());
+}
+
+/// What shaking the supports puts on the parts glued and held as tet_join_hold holds them, and the mass that moves with
+/// them (Joined::mass_along; as tet_mass_along over all the parts: rho a number an element over all the parts' elements,
+/// mr 9 × all the parts' nodes). Returns 1 (0: no such model).
+///
+/// # Safety
+/// rho has a number an element of all the parts, mr room for 9 × all the parts' nodes, along for 3.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_mass_along(handle: u32, rho: *const f64, mr: *mut f64, along: *mut f64) -> u32 {
+    with_join(handle, |j, parts| {
+        let rho = per_part(parts, std::slice::from_raw_parts(rho, all_elements(parts)));
+        let (v, a) = j.mass_along(parts, &rho);
+        std::slice::from_raw_parts_mut(mr, v.len()).copy_from_slice(&v);
+        std::slice::from_raw_parts_mut(along, 3).copy_from_slice(&a);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// y = M·x over all the parts' nodes, each part's own (Joined::mass_apply: whole movements, the ties not taken).
+/// Returns 1 (0: no such model).
+///
+/// # Safety
+/// rho has a number an element of all the parts, x and y 3 × all the parts' nodes each.
+#[no_mangle]
+pub unsafe extern "C" fn tet_join_mass_apply(handle: u32, rho: *const f64, x: *const f64, y: *mut f64) -> u32 {
+    with_join(handle, |j, parts| {
+        let n = 3 * j.nodes();
+        let rho = per_part(parts, std::slice::from_raw_parts(rho, all_elements(parts)));
+        j.mass_apply(parts, &rho, std::slice::from_raw_parts(x, n), std::slice::from_raw_parts_mut(y, n));
         1
     })
     .unwrap_or(0)

@@ -13,10 +13,11 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 use super::amg::{chebyshev, chebyshev_by, rigid, top, top_by, Amg, Csr, Outside, Work, RATIO};
+use super::eigen::{mass_solve, Lobpcg};
 use super::fx::FxMap;
 use super::par;
 use super::solve::{linear_stiffness, Pcg};
-use super::study::Locator;
+use super::study::{eig_block, Geo, Locator, BUCKLE_STEPS, GEO_KEEP};
 use super::tet10::{shapes, Tet10};
 use super::walls::Walls;
 use crate::pool::Out;
@@ -2028,6 +2029,8 @@ pub struct Joined {
     cturn: Vec<f64>,
     cback: Vec<u8>,
     cswing: Vec<bool>,
+    /// an eigen search of the parts glued (natural frequencies or buckling: modes_start, buckle_start)
+    eig: Option<JEigRun>,
 }
 
 impl Joined {
@@ -2076,6 +2079,7 @@ impl Joined {
             cturn: Vec::new(),
             cback: Vec::new(),
             cswing: Vec::new(),
+            eig: None,
         }
     }
 
@@ -3064,6 +3068,145 @@ impl Joined {
         out
     }
 
+    /// Starts the search for the k lowest natural frequencies of the parts glued and held as hold() holds them
+    /// (study::Model::modes_start, through the ties: K·φ = ω²·M·φ on the free unknowns, Tᵀ·K·T and Tᵀ·M·T), rho[k]
+    /// part k's elements' densities (t/mm³); with `under` (the whole movement of a solve, 3 a node over all the parts'
+    /// nodes, as state() gives it), under that solve's loads. From the shapes given (as eig_vector gives them), the rest
+    /// random; to a residual of tol, in at most max steps. The parts alone: not with walls joined.
+    #[allow(clippy::too_many_arguments)]
+    pub fn modes_start(&mut self, parts: &[&Tet10], rho: Vec<Vec<f64>>, under: Option<&[f64]>, k: usize, start: &[Vec<f64>], tol: f64, max: usize) {
+        assert!(rho.len() == parts.len() && rho.iter().zip(parts).all(|(r, t)| r.len() == t.el.len()));
+        let under = under.map(|u| self.geo_of(parts, u, false));
+        self.eig_begin(parts, JEig::Modes { rho, under }, k, start, tol, max);
+    }
+
+    /// Starts the search for the k lowest buckling load factors of the loads whose solve left the whole movement u (as
+    /// state() gives it) of the parts glued and held as hold() holds them (study::Model::buckle_start, through the
+    /// ties: each part's K_G of its own stresses): of the loads reversed where `reversed`; up to the factor `most`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn buckle_start(&mut self, parts: &[&Tet10], u: &[f64], reversed: bool, k: usize, start: &[Vec<f64>], tol: f64, max: usize, most: f64) {
+        let g = self.geo_of(parts, u, reversed);
+        self.eig_begin(parts, JEig::Buckle { g }, k, start, tol, max);
+        let l = &mut self.eig.as_mut().unwrap().l;
+        l.below = Some(-1.0 / most);
+        l.min_steps = BUCKLE_STEPS;
+    }
+
+    /// Each part's geometric stiffness of its stresses under the whole movement u (reversed: of the loads reversed),
+    /// kept element by element where all the parts' elements together are few enough (study::GEO_KEEP).
+    fn geo_of(&self, parts: &[&Tet10], u: &[f64], reversed: bool) -> Vec<Geo> {
+        let keep = parts.iter().map(|t| t.el.len()).sum::<usize>() <= GEO_KEEP;
+        parts
+            .iter()
+            .enumerate()
+            .map(|(k, t)| {
+                let mut sig = t.corner_stresses(&u[3 * self.first[k]..3 * self.first[k + 1]]);
+                if reversed {
+                    sig.iter_mut().for_each(|e| e.iter_mut().for_each(|c| c.iter_mut().for_each(|v| *v = -*v)));
+                }
+                Geo::with(t, sig, keep)
+            })
+            .collect()
+    }
+
+    fn eig_begin(&mut self, parts: &[&Tet10], what: JEig, k: usize, start: &[Vec<f64>], tol: f64, max: usize) {
+        assert!(self.walls.is_none(), "an eigen search of parts with walls joined");
+        assert!(!self.stale, "hold() before an eigen search, the contacts changed");
+        let (first, cfirst, held, ties) = (&self.first, &self.cfirst, &self.held, &self.ties);
+        let op = Op { parts, first, ties, full: &self.full, walls: None, shift: false };
+        let f = |x: &[f64], y: &mut [f64]| op.apply(x, y);
+        let mg = self.mg.as_mut().expect("hold() before an eigen search");
+        let mut p = |r: &[f64], z: &mut [f64]| mg.apply(first, cfirst, &f, held, r, z);
+        let l = {
+            let (mut a, mut b) = jeig_ops(parts, first, ties, &what);
+            Lobpcg::start(held.len(), k, eig_block(k), start, &mut a, &mut b, &mut p, held, tol, max, matches!(what, JEig::Buckle { .. }))
+        };
+        self.eig = Some(JEigRun { what, l });
+    }
+
+    /// Up to n steps of the eigen search; false once it is over.
+    pub fn eig_step(&mut self, parts: &[&Tet10], n: usize) -> bool {
+        let (first, cfirst, held, ties) = (&self.first, &self.cfirst, &self.held, &self.ties);
+        let op = Op { parts, first, ties, full: &self.full, walls: None, shift: false };
+        let f = |x: &[f64], y: &mut [f64]| op.apply(x, y);
+        let (Some(mg), Some(run)) = (self.mg.as_mut(), self.eig.as_mut()) else { return false };
+        let JEigRun { what, l } = run;
+        let mut p = |r: &[f64], z: &mut [f64]| mg.apply(first, cfirst, &f, held, r, z);
+        let (mut a, mut b) = jeig_ops(parts, first, ties, what);
+        for _ in 0..n {
+            if !l.step(&mut a, &mut b, &mut p, held) {
+                return false;
+            }
+        }
+        !(l.converged() || l.broke || l.it >= l.max)
+    }
+
+    /// The eigen search so far (study::Model::eig_state).
+    pub fn eig_state(&self) -> Option<(usize, f64, bool, Vec<f64>)> {
+        self.eig.as_ref().map(|r| {
+            let l = &r.l;
+            let worst = l.res[..l.k].iter().cloned().fold(0.0, f64::max);
+            (l.it, worst, l.converged() && !l.broke, l.theta[..l.k].to_vec())
+        })
+    }
+
+    /// The eigen search's j-th shape, the tied nodes' movements from those they follow (3 a node over all the parts'
+    /// nodes; M-normal for the frequencies, K-normal for buckling).
+    pub fn eig_vector(&self, j: usize) -> Option<Vec<f64>> {
+        self.eig.as_ref().filter(|r| j < r.l.k).map(|r| {
+            let mut v = r.l.vector(j);
+            self.ties.spread(&mut v);
+            v
+        })
+    }
+
+    /// Ends the eigen search (its vectors' memory back).
+    pub fn eig_drop(&mut self) {
+        self.eig = None;
+    }
+
+    /// y = M·x over all the parts' nodes, each part's own (densities rho[k], t/mm³), the ties not taken: for whole
+    /// movements, as eig_vector gives them (φᵀ·M·ψ of two of those is that of the search's own).
+    pub fn mass_apply(&self, parts: &[&Tet10], rho: &[Vec<f64>], x: &[f64], y: &mut [f64]) {
+        for (k, t) in parts.iter().enumerate() {
+            let (a, b) = (3 * self.first[k], 3 * self.first[k + 1]);
+            t.mass_apply(&rho[k], &x[a..b], &mut y[a..b]);
+        }
+    }
+
+    /// What shaking the supports along x, y and z puts on the parts glued and held as hold() holds them, and the mass
+    /// that moves with them (study::Model::mass_along, through the ties): M·r for r the unit movement along each (3
+    /// vectors of 3 a node over all the parts' nodes, each part's own, not handed on: a whole movement's participation
+    /// is φᵀ·M·r), and the moving mass along each, t: bᵀ·(Tᵀ·M·T)⁻¹·b over the free unknowns, b = Tᵀ·M·r.
+    pub fn mass_along(&self, parts: &[&Tet10], rho: &[Vec<f64>]) -> (Vec<f64>, [f64; 3]) {
+        let n = self.held.len();
+        // Jacobi's diagonal: Tᵀ·diag(M)·T's, each tied unknown's own handed to those it follows by its weight squared
+        let mut dg = vec![0.0; n];
+        for (k, t) in parts.iter().enumerate() {
+            dg[3 * self.first[k]..3 * self.first[k + 1]].copy_from_slice(&t.mass_diagonal(&rho[k]));
+        }
+        for i in 0..self.ties.len() {
+            let ds = dg[self.ties.dof[i] as usize];
+            let (to, w) = self.ties.row(i);
+            for (&j, &wj) in to.iter().zip(w) {
+                dg[j as usize] += wj * wj * ds;
+            }
+        }
+        let mut mr = vec![0.0; 3 * n];
+        let mut along = [0.0; 3];
+        let mut u = Vec::new();
+        for d in 0..3 {
+            let r: Vec<f64> = (0..n).map(|i| if i % 3 == d { 1.0 } else { 0.0 }).collect();
+            let out = &mut mr[d * n..(d + 1) * n];
+            self.mass_apply(parts, rho, &r, out);
+            let mut b = out.to_vec();
+            self.ties.gather(&mut b);
+            let mut m = |x: &[f64], y: &mut [f64]| tied_apply(parts, &self.first, &self.ties, x, y, &mut u, &|k, t, uk, yk| t.mass_apply(&rho[k], uk, yk));
+            along[d] = mass_solve(&mut m, &dg, &self.held, &b, 1e-6, 500).1;
+        }
+        (mr, along)
+    }
+
     /// The preconditioner's levels (unknowns on each).
     pub fn levels(&self) -> Vec<usize> {
         self.mg.as_ref().filter(|_| !self.stale).map_or(Vec::new(), |m| {
@@ -3071,5 +3214,61 @@ impl Joined {
             l.extend(m.amg.sizes());
             l
         })
+    }
+}
+
+/// What a joined eigen search is of (as study's Eig, each part its own): the natural frequencies (each part's
+/// elements' densities, t/mm³; under a solve's loads, each part's K_G of its stresses), or the buckling loads of a
+/// solve's loads (each part's K_G).
+enum JEig {
+    Modes { rho: Vec<Vec<f64>>, under: Option<Vec<Geo>> },
+    Buckle { g: Vec<Geo> },
+}
+
+struct JEigRun {
+    what: JEig,
+    l: Lobpcg,
+}
+
+/// y = Tᵀ·(each part's op)·T·x: x's tied unknowns filled in from those they follow (into u), each part's op on its own
+/// unknowns, then the forces on the tied ones handed to those they follow (theirs then nothing).
+fn tied_apply(parts: &[&Tet10], first: &[usize], ties: &Ties, x: &[f64], y: &mut [f64], u: &mut Vec<f64>, op: &dyn Fn(usize, &Tet10, &[f64], &mut [f64])) {
+    u.resize(x.len(), 0.0);
+    par::chunks(u, &|o, c| c.copy_from_slice(&x[o..o + c.len()]));
+    ties.spread(u);
+    for (k, t) in parts.iter().enumerate() {
+        let (a, b) = (3 * first[k], 3 * first[k + 1]);
+        op(k, t, &u[a..b], &mut y[a..b]);
+    }
+    ties.gather(y);
+}
+
+/// The joined eigen search's A and B, through the ties (tied_apply): K (+ K_G under loads) and M for the frequencies,
+/// K_G and K for buckling.
+#[allow(clippy::type_complexity)]
+fn jeig_ops<'a>(parts: &'a [&'a Tet10], first: &'a [usize], ties: &'a Ties, what: &'a JEig) -> (Box<dyn FnMut(&[f64], &mut [f64]) + 'a>, Box<dyn FnMut(&[f64], &mut [f64]) + 'a>) {
+    let (mut ua, mut ub, mut z) = (Vec::new(), Vec::new(), Vec::new());
+    match what {
+        JEig::Modes { rho, under } => {
+            let a = move |x: &[f64], y: &mut [f64]| {
+                tied_apply(parts, first, ties, x, y, &mut ua, &|_, t, uk, yk| t.apply(uk, yk));
+                if let Some(g) = under {
+                    z.resize(x.len(), 0.0);
+                    tied_apply(parts, first, ties, x, &mut z, &mut ua, &|k, t, uk, zk| g[k].apply(t, uk, zk));
+                    par::chunks(y, &|o, c| {
+                        for (i, v) in c.iter_mut().enumerate() {
+                            *v += z[o + i];
+                        }
+                    });
+                }
+            };
+            let b = move |x: &[f64], y: &mut [f64]| tied_apply(parts, first, ties, x, y, &mut ub, &|k, t, uk, yk| t.mass_apply(&rho[k], uk, yk));
+            (Box::new(a), Box::new(b))
+        }
+        JEig::Buckle { g } => {
+            let a = move |x: &[f64], y: &mut [f64]| tied_apply(parts, first, ties, x, y, &mut ua, &|k, t, uk, yk| g[k].apply(t, uk, yk));
+            let b = move |x: &[f64], y: &mut [f64]| tied_apply(parts, first, ties, x, y, &mut ub, &|_, t, uk, yk| t.apply(uk, yk));
+            (Box::new(a), Box::new(b))
+        }
     }
 }
