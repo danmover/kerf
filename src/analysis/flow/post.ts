@@ -3,7 +3,7 @@
 
 import * as grid from "./grid";
 import type { Grid } from "./grid";
-import type { FlowSolver } from "./flow";
+import type { FlowFields } from "./flow";
 import type { Section } from "./section";
 import type { FlowBody, FlowField, FlowLines, PartTemp, SurfaceTemps, V3 } from "./types";
 
@@ -93,7 +93,7 @@ export function surfaceTemps(g: Grid, T: Float64Array, bodies: FlowBody[], mean:
 }
 
 /** Flow (m³/s) through a cross-section along its way, and the flow-weighted air temperature there. */
-export function sectionFlow(flow: FlowSolver, T: Float64Array, s: Section): { flow: number; temp: number } {
+export function sectionFlow(flow: FlowFields, T: Float64Array, s: Section): { flow: number; temp: number } {
   const area = flow.g.h * flow.g.h;
   let q = 0;
   let qt = 0;
@@ -111,7 +111,7 @@ export function sectionFlow(flow: FlowSolver, T: Float64Array, s: Section): { fl
 }
 
 /** Air leaving to the surroundings: m³/s, and its mean temperature rise over the ambient. */
-export function throughFlow(flow: FlowSolver, T: Float64Array, ambient: number): { flow: number; rise: number } {
+export function throughFlow(flow: FlowFields, T: Float64Array, ambient: number): { flow: number; rise: number } {
   const { g } = flow;
   const { nx, ny } = g;
   const area = g.h * g.h;
@@ -142,7 +142,7 @@ export function throughFlow(flow: FlowSolver, T: Float64Array, ambient: number):
 }
 
 /** Velocity (m/s) and temperature at a point (mm), trilinear between cell centres; solids and the surroundings read as still. */
-function sample(flow: FlowSolver, T: Float64Array, vel: Float32Array, p: V3, out: Float64Array): boolean {
+function sample(flow: FlowFields, T: Float64Array, vel: Float32Array, p: V3, out: Float64Array): boolean {
   const g = flow.g;
   const { nx, ny, nz } = g;
   const x = (p[0] - g.origin[0]) / g.hmm - 0.5;
@@ -177,7 +177,7 @@ function sample(flow: FlowSolver, T: Float64Array, vel: Float32Array, p: V3, out
 }
 
 /** Streamlines from seed points (mm), traced both ways through the cell-centre velocities. */
-export function streamlines(flow: FlowSolver, T: Float64Array, seeds: V3[], maxLines = 220): FlowLines {
+export function streamlines(flow: FlowFields, T: Float64Array, seeds: V3[], maxLines = 220): FlowLines {
   const g = flow.g;
   const N = g.nx * g.ny * g.nz;
   const vel = new Float32Array(3 * N);
@@ -233,7 +233,7 @@ export function streamlines(flow: FlowSolver, T: Float64Array, seeds: V3[], maxL
 }
 
 /** Seeds for streamlines: across each fan's outlet and each set flow, then the fastest openings to the surroundings. */
-export function seedPoints(flow: FlowSolver, extra: V3[][], count = 160): V3[] {
+export function seedPoints(flow: FlowFields, extra: V3[][], count = 160): V3[] {
   const g = flow.g;
   const seeds: V3[] = [];
   for (const group of extra) {
@@ -254,7 +254,7 @@ export function seedPoints(flow: FlowSolver, extra: V3[][], count = 160): V3[] {
 }
 
 /** The field to draw: per cell velocity, temperature and pressure, every cell. */
-export function fieldOf(flow: FlowSolver, T: Float64Array): FlowField {
+export function fieldOf(flow: FlowFields, T: Float64Array): FlowField {
   const g = flow.g;
   const N = g.nx * g.ny * g.nz;
   const data = new Float32Array(5 * N);

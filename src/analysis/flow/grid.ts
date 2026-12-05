@@ -37,13 +37,24 @@ export interface Grid {
   frames: number[];
   /** a body mesh that was not closed (an odd number of crossings on some rays) */
   leaky: string[];
+  /**
+   * The faces between air and a solid whose surface there is slanted or curved, each its axis, its face (on that axis,
+   * faces numbered as the flow numbers them) and the surface's true area over the face's: a staircase of faces
+   * standing for a slanted surface has more area than it, each face's share 1/(|nx| + |ny| + |nz|) for the surface's
+   * normal where the ray along the face's axis crosses it. Every other face's share is 1.
+   */
+  walls: { axes: Uint8Array; faces: Uint32Array; shares: Float64Array };
 }
 
 const EPS_B = 1.3e-4 * (Math.SQRT2 - 1);
 const EPS_C = 1.7e-4 * ((Math.sqrt(5) - 1) / 2);
 
-/** Mark the cells inside one mesh (rays along each axis), calling mark for each. Returns false when a ray crossed it an odd number of times. */
-function voxelize(P: Float32Array, I: Uint32Array, D: V3, o: V3, h: number, mark: (c: number) => void): boolean {
+/**
+ * Mark the cells inside one mesh (rays along each axis), calling mark for each, and share for each crossing with the
+ * face on the ray's axis it is nearest and the share of that face's area the surface there has (see Grid.walls).
+ * Returns false when a ray crossed it an odd number of times.
+ */
+function voxelize(P: Float32Array, I: Uint32Array, D: V3, o: V3, h: number, mark: (c: number) => void, share?: (a: number, face: number, phi: number) => void): boolean {
   let closed = true;
   const nt = I.length / 3;
   const strides: V3 = [1, D[0], D[0] * D[1]];
@@ -78,6 +89,10 @@ function voxelize(P: Float32Array, I: Uint32Array, D: V3, o: V3, h: number, mark
     const fill = count.slice(0, nb * nc);
     for (let t = 0; t < nt; t++) for (let j = range[4 * t + 2]; j <= range[4 * t + 3]; j++) for (let i = range[4 * t]; i <= range[4 * t + 1]; i++) tris[fill[i + nb * j]++] = t;
     const hits: number[] = [];
+    // the faces on axis a: D with one more along a
+    const F: V3 = [D[0], D[1], D[2]];
+    F[a]++;
+    const fstride: V3 = [1, F[0], F[0] * F[1]];
     for (let j = 0; j < nc; j++)
       for (let i = 0; i < nb; i++) {
         const col = i + nb * j;
@@ -101,7 +116,21 @@ function voxelize(P: Float32Array, I: Uint32Array, D: V3, o: V3, h: number, mark
           const u = (qb * bc - qc * bb) / det;
           const v = (ab * qc - ac * qb) / det;
           if (u < 0 || v < 0 || u + v > 1) continue;
-          hits.push(P[p0 + a] + u * (P[p1 + a] - P[p0 + a]) + v * (P[p2 + a] - P[p0 + a]));
+          const at = P[p0 + a] + u * (P[p1 + a] - P[p0 + a]) + v * (P[p2 + a] - P[p0 + a]);
+          hits.push(at);
+          if (share) {
+            // the face between the centres either side of the crossing, and the triangle's normal's share
+            const k = Math.floor((at - o[a]) / h - 0.5) + 1;
+            if (k >= 0 && k <= D[a]) {
+              const e1 = [P[p1] - P[p0], P[p1 + 1] - P[p0 + 1], P[p1 + 2] - P[p0 + 2]];
+              const e2 = [P[p2] - P[p0], P[p2 + 1] - P[p0 + 1], P[p2 + 2] - P[p0 + 2]];
+              const nx = Math.abs(e1[1] * e2[2] - e1[2] * e2[1]);
+              const ny = Math.abs(e1[2] * e2[0] - e1[0] * e2[2]);
+              const nz = Math.abs(e1[0] * e2[1] - e1[1] * e2[0]);
+              const l1 = nx + ny + nz;
+              if (l1 > 0) share(a, k * fstride[a] + i * fstride[b] + j * fstride[c], Math.hypot(nx, ny, nz) / l1);
+            }
+          }
         }
         if (hits.length < 2) {
           if (hits.length) closed = false;
@@ -216,16 +245,29 @@ export function buildGrid(bodies: FlowBody[], fans: FlowFan[], hmm: number, marg
   const prio = new Int8Array(N).fill(-1);
   const all = [...bodies];
   const leaky: string[] = [];
+  // each crossed face's share of its area the surface has, by axis·2³² + face
+  const shares = new Map<number, number>();
+  const share = (a: number, f: number, phi: number) => {
+    if (phi < 0.995) shares.set(a * 4294967296 + f, phi);
+  };
   bodies.forEach((b, bi) => {
     if (!b.indices.length) return;
     const pr = (b.watts > 0 ? 2 : 0) + (b.component ? 1 : 0);
-    const ok = voxelize(b.positions, b.indices, D, origin, hmm, (c) => {
-      if (pr > prio[c]) {
-        prio[c] = pr;
-        body[c] = bi;
-        kind[c] = SOLID;
-      }
-    });
+    const ok = voxelize(
+      b.positions,
+      b.indices,
+      D,
+      origin,
+      hmm,
+      (c) => {
+        if (pr > prio[c]) {
+          prio[c] = pr;
+          body[c] = bi;
+          kind[c] = SOLID;
+        }
+      },
+      share,
+    );
     if (!ok) leaky.push(b.name);
   });
   // fans: hub and frame solid, the annulus air the fan drives
@@ -329,7 +371,32 @@ export function buildGrid(bodies: FlowBody[], fans: FlowFan[], hmm: number, marg
       queue[qt++] = c;
       flood(label);
     }
-  return { nx, ny, nz, hmm, h, origin, kind, body, fan, wall, pockets, pocket, bodyCells, bodies: all, frames, leaky };
+  return { nx, ny, nz, hmm, h, origin, kind, body, fan, wall, pockets, pocket, bodyCells, bodies: all, frames, leaky, walls: wallShares(shares, kind, D) };
+}
+
+/** Of the crossed faces' shares, those between air and a solid (Grid.walls). */
+function wallShares(shares: Map<number, number>, kind: Uint8Array, D: V3): Grid["walls"] {
+  const axes: number[] = [];
+  const faces: number[] = [];
+  const out: number[] = [];
+  const cs: V3 = [1, D[0], D[0] * D[1]];
+  for (const [key, phi] of shares) {
+    const a = Math.floor(key / 4294967296);
+    const f = key - a * 4294967296;
+    const F: V3 = [D[0], D[1], D[2]];
+    F[a]++;
+    const x: V3 = [f % F[0], Math.floor(f / F[0]) % F[1], Math.floor(f / (F[0] * F[1]))];
+    if (x[a] < 1 || x[a] >= D[a]) continue;
+    const up = x[0] + D[0] * (x[1] + D[1] * x[2]);
+    const lo = up - cs[a];
+    const [kl, ku] = [kind[lo], kind[up]];
+    if ((kl === FLUID && ku === SOLID) || (kl === SOLID && ku === FLUID)) {
+      axes.push(a);
+      faces.push(f);
+      out.push(phi);
+    }
+  }
+  return { axes: Uint8Array.from(axes), faces: Uint32Array.from(faces), shares: Float64Array.from(out) };
 }
 
 /** The cell a point (mm) is in, or −1 outside the grid. */

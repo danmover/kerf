@@ -1,7 +1,11 @@
 // One flow and cooling run, start to finish: the grid, the flow to a steady state (with warm air rising when gravity
-// is on, the heat solved along the way), the temperatures, and the results.
+// is on, the heat solved along the way), the temperatures, and the results. On the core in Rust where the worker has
+// it (core.ts: k-ω SST, walls at their true area), else on the TypeScript solver (flow.ts, LVEL).
 
-import { AMBIENT, FLUID, buildGrid, cellCentre } from "./grid";
+import type { FeCore } from "../fe/core";
+import { AMBIENT, FLUID, buildGrid, cellCentre, type Grid } from "./grid";
+import { CoreFlow, CoreHeat, hasCoreFlow } from "./core";
+
 import { FlowSolver } from "./flow";
 import { HeatSolver, cellKinds } from "./energy";
 import { crossSection, type Section } from "./section";
@@ -22,18 +26,31 @@ const fmt = (x: number, d = 1) => (Math.round(x * 10 ** d) / 10 ** d).toString()
 /** An axial fan's curve is unsteady to the left of about this share of its free flow. */
 const STALL_SHARE = 0.3;
 
-export function solveFlow(input: FlowInput, onProgress?: (p: FlowProgress) => void, shouldStop?: () => boolean): FlowResult {
+/**
+ * Solves one run. `core`: the core in Rust to solve on (where it has the cooling flow), else the TypeScript solver.
+ */
+export function solveFlow(input: FlowInput, onProgress?: (p: FlowProgress) => void, shouldStop?: () => boolean, core: FeCore | null = null): FlowResult {
+  const g = (onProgress?.({ stage: "Building the grid", frac: 0 }), buildGrid(input.bodies, input.fans, input.h, input.margin));
+  const fl = input.fluid;
+  const opt = { rho: fl.rho, nu: fl.nu, gravity: input.gravity, beta: fl.beta, ambient: input.ambient };
+  const flow = hasCoreFlow(core) ? new CoreFlow(core, g, opt) : new FlowSolver(g, opt);
+  try {
+    return solveOn(input, g, flow, onProgress, shouldStop);
+  } finally {
+    if (flow instanceof CoreFlow) flow.drop();
+  }
+}
+
+function solveOn(input: FlowInput, g: Grid, flow: CoreFlow | FlowSolver, onProgress?: (p: FlowProgress) => void, shouldStop?: () => boolean): FlowResult {
   const t0 = Date.now();
   const deadline = t0 + input.maxMinutes * 60_000;
   const warnings: string[] = [];
   const assumptions: string[] = [];
   const fl = input.fluid;
-  onProgress?.({ stage: "Building the grid", frac: 0 });
-  const g = buildGrid(input.bodies, input.fans, input.h, input.margin);
+  const onCore = flow instanceof CoreFlow;
   const N = g.nx * g.ny * g.nz;
   if (g.leaky.length) warnings.push(`${g.leaky.slice(0, 4).join(", ")}${g.leaky.length > 4 ? ` and ${g.leaky.length - 4} more` : ""}: the mesh is not closed, so some rays could not tell inside from outside; check the parts' shapes there.`);
   const kinds = cellKinds(g);
-  const flow = new FlowSolver(g, { rho: fl.rho, nu: fl.nu, gravity: input.gravity, beta: fl.beta, ambient: input.ambient });
 
   // fans: push their annulus along their curves
   input.fans.forEach((f, fi) => {
@@ -61,7 +78,7 @@ export function solveFlow(input: FlowInput, onProgress?: (p: FlowProgress) => vo
     if (typeof s === "string") warnings.push(`${input.sections[i].label}: ${s}; its flow is not reported.`);
   });
 
-  const heat = new HeatSolver(g, fl, input.ambient);
+  const heat = flow instanceof CoreFlow ? new CoreHeat(flow, fl, input.ambient) : new HeatSolver(g, fl, input.ambient);
   const centres = bodyCentres(g);
   if (input.heat) {
     warnings.push(...heat.placeHeat(centres));
@@ -81,16 +98,33 @@ export function solveFlow(input: FlowInput, onProgress?: (p: FlowProgress) => vo
   let residual = 0;
   let converged = !moving;
   const history: number[][] = [];
+  // the heat solved along the way every 8 iterations; on the core, half as often (to every 32) while it barely moves
+  let heatEvery = 8;
+  let nextHeat = 8;
   if (moving) {
-    flow.updateTurbulence();
+    if (flow instanceof CoreFlow) {
+      // turbulence to start from: a twentieth of a typical speed through the pushes (or of warm air rising), its eddy
+      // viscosity ten times the air's own; the surroundings' a hundredth, as much as the air's own
+      const pushSpeed = flow.pushes.reduce((m, ps) => Math.max(m, (ps.target ?? 0.5 * (ps.curve?.[ps.curve.length - 1][0] ?? 0)) / Math.max(ps.area, 1e-12)), 0);
+      const speed = Math.max(0.05, pushSpeed, buoyant ? Math.sqrt(9.81 * fl.beta * 10 * L) : 0);
+      flow.start({ speed, intensity: 0.05, ratio: 10, ambientIntensity: 0.01, ambientRatio: 1 });
+    } else flow.updateTurbulence();
     for (it = 1; it <= maxIt; it++) {
-      if (it % 4 === 1) flow.updateTurbulence();
+      if (flow instanceof FlowSolver && it % 4 === 1) flow.updateTurbulence();
       const imb = flow.iterate();
       residual = imb / (fl.rho * qRef);
       if (!Number.isFinite(residual) || flow.maxSpeed() > 400) throw new FlowSetupError("The flow solve blew up (the speeds ran away). Try a finer resolution, or check the fans point the way the air can go.");
-      if (buoyant && it % 8 === 0) {
-        heat.solve(flow, { tol: 1e-5, maxIter: 40, radiation: true });
-        for (let c = 0; c < N; c++) flow.T[c] += 0.8 * (heat.T[c] - flow.T[c]);
+      if (buoyant && it >= nextHeat) {
+        if (heat instanceof CoreHeat) {
+          // the core's heat only as far as the next flow update needs (the same temperatures, half the time)
+          const st = heat.solve(flow, { tol: 1e-2, maxIter: 40, radiation: true, relax: 0.8 });
+          const rise = Math.max(maxOf(flow.T) - input.ambient, 1);
+          heatEvery = st.moved < 0.01 * rise ? Math.min(32, 2 * heatEvery) : st.moved > 0.05 * rise ? 8 : heatEvery;
+        } else {
+          heat.solve(flow, { tol: 1e-5, maxIter: 40, radiation: true });
+          for (let c = 0; c < N; c++) flow.T[c] += 0.8 * (heat.T[c] - flow.T[c]);
+        }
+        nextHeat = it + heatEvery;
       }
       history.push(flow.pushes.map((p) => p.flow));
       if (it > 60 && residual < 1e-3) {
@@ -111,11 +145,15 @@ export function solveFlow(input: FlowInput, onProgress?: (p: FlowProgress) => vo
     }
     if (!converged && it > maxIt) warnings.push(`The flow had not fully settled after ${maxIt} iterations (mass imbalance ${fmt(residual * 100, 2)} % of the flow through); treat the numbers as close, not exact.`);
   }
-  // the temperatures for the settled flow, radiation worked out from them
+  // the air made to add up in every cell (each correction was solved only roughly along the way), so the heat it
+  // carries adds up too; then the temperatures for the settled flow, radiation worked out from them
+  if (moving && flow instanceof CoreFlow) flow.project(1e-6);
   if (input.heat) {
     onProgress?.({ stage: "Solving the temperatures", frac: 0.88 });
-    for (let r = 0; r < 4; r++) heat.solve(flow, { tol: 1e-9, maxIter: 300, radiation: true });
+    if (heat instanceof CoreHeat) heat.solve(flow, { tol: 1e-9, maxIter: 300, radiation: true, rounds: 4 });
+    else for (let r = 0; r < 4; r++) heat.solve(flow, { tol: 1e-9, maxIter: 300, radiation: true });
   }
+  if (flow instanceof CoreFlow) flow.sync();
   const T = heat.T;
   onProgress?.({ stage: "Gathering the results", frac: 0.95 });
 
@@ -161,7 +199,9 @@ export function solveFlow(input: FlowInput, onProgress?: (p: FlowProgress) => vo
   const ambientCells = g.kind.reduce((s, k) => s + (k === AMBIENT ? 1 : 0), 0);
   void ambientCells;
   assumptions.push(
-    `Steady flow on ${fmt(input.h, 1)} mm cells (${(N / 1e6).toFixed(2)} million, ${(kinds.air / 1e6).toFixed(2)} million of air), with LVEL turbulence and wall functions: the way electronics-cooling tools model it.`,
+    onCore
+      ? `Steady flow on ${fmt(input.h, 1)} mm cells (${(N / 1e6).toFixed(2)} million, ${(kinds.air / 1e6).toFixed(2)} million of air), with k-ω SST turbulence and a wall treatment that holds at any distance from a wall; slanted and curved walls count at their true area.`
+      : `Steady flow on ${fmt(input.h, 1)} mm cells (${(N / 1e6).toFixed(2)} million, ${(kinds.air / 1e6).toFixed(2)} million of air), with LVEL turbulence and wall functions: the way electronics-cooling tools model it.`,
     "Walls thinner than a cell are drawn a cell thick, so gaps narrower than about two cells pass less air than they would; a finer resolution resolves them.",
   );
   if (input.fans.length) assumptions.push("Fans push evenly over their annulus and add no swirl; their curves are for the fan alone at the rated voltage.");

@@ -87,7 +87,28 @@ export interface FlowOptions {
   ambient: number;
 }
 
-export class FlowSolver {
+/** The flow as it is, what the temperatures and the results are read from: FlowSolver's, or the core's (core.ts). */
+export interface FlowFields {
+  readonly g: Grid;
+  /** the face velocities per axis, m/s */
+  readonly U: [Float64Array, Float64Array, Float64Array];
+  readonly p: Float64Array;
+  /** each cell's viscosity with the turbulence's (m²/s) */
+  readonly nuEff: Float64Array;
+  /** cell temperatures, °C */
+  readonly T: Float64Array;
+  readonly pushes: Push[];
+  /** outer iterations so far */
+  readonly iterations: number;
+  faceBelow(a: number, c: number): number;
+  faceStride(a: number, along: number): number;
+  cellVelocity(c: number): V3;
+  cellSpeed(c: number): number;
+  pushFlow(ps: Push): number;
+  maxSpeed(): number;
+}
+
+export class FlowSolver implements FlowFields {
   readonly g: Grid;
   readonly D: V3;
   readonly U: [Float64Array, Float64Array, Float64Array];

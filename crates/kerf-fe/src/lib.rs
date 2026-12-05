@@ -7,6 +7,7 @@
 
 pub mod band;
 pub mod element;
+pub mod flow;
 pub mod grid;
 pub mod path;
 pub mod pool;

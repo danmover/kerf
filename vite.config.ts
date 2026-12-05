@@ -67,8 +67,11 @@ export const CABLES_CSP = "default-src 'none'; script-src 'self'";
 /** The airflow worker steps the flow on the GPU through WebGPU (or arithmetic on the CPU): no eval, no network. */
 export const AERO_CSP = "default-src 'none'; script-src 'self'";
 
-/** The flow and cooling worker solves the air and the heat on a grid of cells: no eval, no network. */
-export const FLOW_CSP = "default-src 'none'; script-src 'self'";
+/**
+ * The flow and cooling worker solves the air and the heat on a grid of cells with the core in Rust, as WebAssembly
+ * fetched from Kerf's own files (as the analysis worker does): no eval, no other network.
+ */
+export const FLOW_CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'";
 
 /** The CNC toolpath and sheet nesting workers: slicing, offsets and nesting on outlines, no eval, no network. */
 export const CAM_CSP = "default-src 'none'; script-src 'self'";

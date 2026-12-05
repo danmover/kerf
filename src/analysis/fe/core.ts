@@ -58,6 +58,22 @@ interface Exports {
   tet_large_step?(h: number, n: number): number;
   tet_large_state?(h: number, out: number, room: number, u: number): number;
   tet_large_drop?(h: number): void;
+  // the cooling flow (crates/kerf-wasm/src/flow.rs; absent from a module built before it)
+  flow_new?(head: number, kind: number): number;
+  flow_wall_areas?(h: number, n: number, axes: number, faces: number, shares: number): number;
+  flow_push?(h: number, head: number, axes: number, faces: number, weights: number, curve: number): number;
+  flow_start?(h: number, speed: number, intensity: number, ratio: number, ambIntensity: number, ambRatio: number): number;
+  flow_recycle?(h: number, axis: number, by: number): number;
+  flow_recycle_heat?(h: number, axis: number, by: number, bulk: number): number;
+  flow_project?(h: number, tol: number): number;
+  flow_iterate?(h: number, n: number, out: number): number;
+  flow_len?(h: number, what: number): number;
+  flow_get?(h: number, what: number, out: number): number;
+  flow_put?(h: number, what: number, from: number): number;
+  flow_heat?(h: number, head: number, kc: number, q: number, rad: number): number;
+  flow_heat_solve?(h: number, rounds: number, tol: number, max: number, relax: number, out: number): number;
+  flow_heat_balance?(h: number, out: number): number;
+  flow_drop?(h: number): void;
   tet_large_peak?(h: number, u: number, out: number): number;
   tet_mass_apply?(h: number, rho: number, x: number, y: number): number;
   tet_disp_many?(h: number, us: number, nu: number, points: number, n: number, out: number): number;
@@ -186,7 +202,7 @@ export interface FeInfo {
   free: number[];
 }
 
-type Numbers = Float64Array | Float32Array | Uint8Array | Int16Array | Uint32Array | Int32Array;
+export type Numbers = Float64Array | Float32Array | Uint8Array | Int16Array | Uint32Array | Int32Array;
 
 /** What stress recovery takes (the strength study's stress loop), a number a cell unless said. */
 export interface StressInput {

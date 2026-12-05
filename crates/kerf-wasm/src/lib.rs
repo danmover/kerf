@@ -2,11 +2,12 @@
 //!
 //! A plain C interface (numbers and pointers into the module's memory), so it needs no glue code: the page copies a
 //! part's mesh and faces in once, gets a handle back, and asks about pairs of handles. The finite element core is in
-//! the same module (fe.rs).
+//! the same module (fe.rs, shell.rs, tet.rs), and the cooling flow's (flow.rs).
 
 use std::cell::RefCell;
 
 mod fe;
+mod flow;
 mod shell;
 mod tet;
 

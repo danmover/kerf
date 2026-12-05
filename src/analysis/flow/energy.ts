@@ -7,7 +7,7 @@
 import * as grid from "./grid";
 import type { Grid } from "./grid";
 import { bicgstab, Multigrid, newStencil, type SolveStats, type Stencil } from "./linear";
-import type { FlowSolver } from "./flow";
+import type { FlowFields } from "./flow";
 import * as walls from "./walls";
 import type { FlowFluid } from "./types";
 
@@ -69,96 +69,19 @@ export class HeatSolver {
 
   /** Spread each body's heat through its cells; a body too small for the grid puts its heat in the cell it sits in. */
   placeHeat(centres: (number | null)[]): string[] {
-    const { g } = this;
-    const warn: string[] = [];
     this.q.fill(0);
-    const N = g.nx * g.ny * g.nz;
-    g.bodies.forEach((b, bi) => {
-      if (!(b.watts > 0)) return;
-      const n = g.bodyCells[bi];
-      if (n > 0) {
-        const each = b.watts / n;
-        for (let c = 0; c < N; c++) if (g.body[c] === bi) this.q[c] += each;
-      } else {
-        const c = centres[bi];
-        if (c !== null && c >= 0 && g.kind[c] !== AMBIENT) {
-          this.q[c] += b.watts;
-          warn.push(`${b.name} is smaller than a cell, so its ${b.watts.toFixed(2)} W goes into the cell it sits in.`);
-        } else warn.push(`${b.name} is outside the grid; its ${b.watts.toFixed(2)} W is left out.`);
-      }
-    });
-    return warn;
+    return placeHeat(this.g, this.q, centres);
   }
 
-  /**
-   * How much of the surroundings each exposed solid face sees: cosine-weighted rays from the face's middle, each one
-   * that leaves the grid without meeting a solid counts. Inside a closed box it is about nothing; on an open outside face about all.
-   */
+  /** How much of the surroundings each exposed solid face sees (viewShares), into view. */
   computeViews(rays = 12) {
-    const { g } = this;
-    const { nx, ny, nz } = g;
-    const N = nx * ny * nz;
-    const sxy = nx * ny;
-    // cosine-weighted directions on the +z hemisphere (a Fibonacci spiral over the disc)
-    const dirs: [number, number, number][] = [];
-    for (let i = 0; i < rays; i++) {
-      const r = Math.sqrt((i + 0.5) / rays);
-      const t = i * Math.PI * (3 - Math.sqrt(5));
-      dirs.push([r * Math.cos(t), r * Math.sin(t), Math.sqrt(Math.max(0, 1 - r * r))]);
-    }
-    const maxSteps = 2 * (nx + ny + nz);
-    for (let c = 0; c < N; c++) {
-      if (g.kind[c] !== SOLID || !(this.emis[c] > 0)) continue;
-      const i0 = c % nx;
-      const j0 = ((c - i0) / nx) % ny;
-      const k0 = (c - i0 - nx * j0) / sxy;
-      for (let side = 0; side < 6; side++) {
-        const a = side >> 1;
-        const sg = side & 1 ? 1 : -1;
-        const nb = c + sg * (a === 0 ? 1 : a === 1 ? nx : sxy);
-        if (g.kind[nb] === SOLID) continue;
-        let seen = 0;
-        for (const d of dirs) {
-          // the hemisphere's z goes along the face normal
-          const v = [0, 0, 0];
-          const b1 = (a + 1) % 3;
-          const b2 = (a + 2) % 3;
-          v[a] = sg * d[2];
-          v[b1] = d[0];
-          v[b2] = d[1];
-          let x = i0 + 0.5 + (a === 0 ? sg * 0.5 : 0);
-          let y = j0 + 0.5 + (a === 1 ? sg * 0.5 : 0);
-          let z = k0 + 0.5 + (a === 2 ? sg * 0.5 : 0);
-          let escaped = false;
-          for (let s = 0; s < maxSteps; s++) {
-            x += 0.5 * v[0];
-            y += 0.5 * v[1];
-            z += 0.5 * v[2];
-            const ii = Math.floor(x);
-            const jj = Math.floor(y);
-            const kk = Math.floor(z);
-            if (ii < 0 || jj < 0 || kk < 0 || ii >= nx || jj >= ny || kk >= nz) {
-              escaped = true;
-              break;
-            }
-            const cc = ii + nx * (jj + ny * kk);
-            if (cc === c) continue;
-            const kd = g.kind[cc];
-            if (kd === SOLID) break;
-            if (kd === AMBIENT) {
-              escaped = true;
-              break;
-            }
-          }
-          if (escaped) seen++;
-        }
-        this.view[6 * c + side] = seen / dirs.length;
-      }
-    }
+    viewShares(this.g, this.emis, rays, (c, side, share) => {
+      this.view[6 * c + side] = share;
+    });
   }
 
   /** the air's conductivity in a cell, with the turbulent part (W/(m·K)) */
-  private kAir(flow: FlowSolver | null, c: number): number {
+  private kAir(flow: FlowFields | null, c: number): number {
     const f = this.fluid;
     if (!flow) return f.k;
     const nut = Math.max(0, flow.nuEff[c] - f.nu);
@@ -166,7 +89,7 @@ export class HeatSolver {
   }
 
   /** Assemble the heat equations for the flow as it is and solve them from the temperatures there now. */
-  solve(flow: FlowSolver | null, opts: { tol: number; maxIter: number; radiation: boolean }): SolveStats {
+  solve(flow: FlowFields | null, opts: { tol: number; maxIter: number; radiation: boolean }): SolveStats {
     const { g, A, b, T } = this;
     const { nx, ny, nz } = g;
     const N = nx * ny * nz;
@@ -247,7 +170,7 @@ export class HeatSolver {
   }
 
   /** Where the heat goes: carried off through the surroundings' layer and radiated. */
-  balance(flow: FlowSolver | null): HeatBalance {
+  balance(flow: FlowFields | null): HeatBalance {
     const { g, T } = this;
     const { nx, ny, nz } = g;
     const N = nx * ny * nz;
@@ -287,6 +210,98 @@ export class HeatSolver {
       }
     }
     return { made, air, radiated };
+  }
+}
+
+/**
+ * Spread each body's heat through its cells (W a cell, added to q); a body too small for the grid puts its heat in the
+ * cell it sits in. Returns warnings.
+ */
+export function placeHeat(g: Grid, q: Float64Array, centres: (number | null)[]): string[] {
+  const warn: string[] = [];
+  const N = g.nx * g.ny * g.nz;
+  g.bodies.forEach((b, bi) => {
+    if (!(b.watts > 0)) return;
+    const n = g.bodyCells[bi];
+    if (n > 0) {
+      const each = b.watts / n;
+      for (let c = 0; c < N; c++) if (g.body[c] === bi) q[c] += each;
+    } else {
+      const c = centres[bi];
+      if (c !== null && c >= 0 && g.kind[c] !== AMBIENT) {
+        q[c] += b.watts;
+        warn.push(`${b.name} is smaller than a cell, so its ${b.watts.toFixed(2)} W goes into the cell it sits in.`);
+      } else warn.push(`${b.name} is outside the grid; its ${b.watts.toFixed(2)} W is left out.`);
+    }
+  });
+  return warn;
+}
+
+/**
+ * How much of the surroundings each exposed face of a solid that radiates (emis above 0) sees: cosine-weighted rays
+ * from the face's middle, each one that leaves the grid without meeting a solid counts. Inside a closed box it is
+ * about nothing; on an open outside face about all. Calls visit with the cell, its side (2·axis + 1 for the face
+ * above) and the share seen.
+ */
+export function viewShares(g: Grid, emis: Float64Array, rays: number, visit: (c: number, side: number, share: number) => void) {
+  const { nx, ny, nz } = g;
+  const N = nx * ny * nz;
+  const sxy = nx * ny;
+  // cosine-weighted directions on the +z hemisphere (a Fibonacci spiral over the disc)
+  const dirs: [number, number, number][] = [];
+  for (let i = 0; i < rays; i++) {
+    const r = Math.sqrt((i + 0.5) / rays);
+    const t = i * Math.PI * (3 - Math.sqrt(5));
+    dirs.push([r * Math.cos(t), r * Math.sin(t), Math.sqrt(Math.max(0, 1 - r * r))]);
+  }
+  const maxSteps = 2 * (nx + ny + nz);
+  for (let c = 0; c < N; c++) {
+    if (g.kind[c] !== SOLID || !(emis[c] > 0)) continue;
+    const i0 = c % nx;
+    const j0 = ((c - i0) / nx) % ny;
+    const k0 = (c - i0 - nx * j0) / sxy;
+    for (let side = 0; side < 6; side++) {
+      const a = side >> 1;
+      const sg = side & 1 ? 1 : -1;
+      const nb = c + sg * (a === 0 ? 1 : a === 1 ? nx : sxy);
+      if (g.kind[nb] === SOLID) continue;
+      let seen = 0;
+      for (const d of dirs) {
+        // the hemisphere's z goes along the face normal
+        const v = [0, 0, 0];
+        const b1 = (a + 1) % 3;
+        const b2 = (a + 2) % 3;
+        v[a] = sg * d[2];
+        v[b1] = d[0];
+        v[b2] = d[1];
+        let x = i0 + 0.5 + (a === 0 ? sg * 0.5 : 0);
+        let y = j0 + 0.5 + (a === 1 ? sg * 0.5 : 0);
+        let z = k0 + 0.5 + (a === 2 ? sg * 0.5 : 0);
+        let escaped = false;
+        for (let s = 0; s < maxSteps; s++) {
+          x += 0.5 * v[0];
+          y += 0.5 * v[1];
+          z += 0.5 * v[2];
+          const ii = Math.floor(x);
+          const jj = Math.floor(y);
+          const kk = Math.floor(z);
+          if (ii < 0 || jj < 0 || kk < 0 || ii >= nx || jj >= ny || kk >= nz) {
+            escaped = true;
+            break;
+          }
+          const cc = ii + nx * (jj + ny * kk);
+          if (cc === c) continue;
+          const kd = g.kind[cc];
+          if (kd === SOLID) break;
+          if (kd === AMBIENT) {
+            escaped = true;
+            break;
+          }
+        }
+        if (escaped) seen++;
+      }
+      visit(c, side, seen / dirs.length);
+    }
   }
 }
 

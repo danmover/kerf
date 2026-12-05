@@ -47,7 +47,7 @@
 
 # The flow and cooling worker: plain arithmetic on a grid of cells, no network.
 /assets/flow.worker-*
-  Content-Security-Policy: default-src 'none'; script-src 'self'
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'
 
 # The circuit simulation worker (Sound tab): plain arithmetic, no network.
 /assets/render.worker-*
