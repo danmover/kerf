@@ -152,15 +152,18 @@ fn inverses(diag: &[f64], inv: &mut Vec<f64>) {
 /// The work vectors of Acm::pcg.
 #[derive(Default)]
 pub struct Cg {
-    r: Vec<f64>,
-    z: Vec<f64>,
-    p: Vec<f64>,
-    q: Vec<f64>,
+    pub(super) r: Vec<f64>,
+    pub(super) z: Vec<f64>,
+    pub(super) p: Vec<f64>,
+    pub(super) q: Vec<f64>,
 }
 
 pub struct Acm {
     levels: Vec<Level>,
     lu: Option<(Vec<f64>, Vec<usize>)>,
+    /// the top level's coarse correction from two cycles of the next, as every coarser level's (for levels below a
+    /// finer one held elsewhere: the pressure's grid)
+    w_top: bool,
 }
 
 impl Acm {
@@ -188,9 +191,33 @@ impl Acm {
             a = c;
             at = cat;
         }
-        let mut m = Acm { levels, lu: None };
+        let mut m = Acm { levels, lu: None, w_top: false };
         m.finish();
         m
+    }
+
+    /// The hierarchy below a finer level held elsewhere (pressure.rs's grid): as new, its top level cycled as the
+    /// coarser levels are (top_b, cycle_top, top_x).
+    pub(super) fn below_grid(a: Rows, at: Vec<[u32; 3]>) -> Acm {
+        let mut m = Acm::new(a, at);
+        m.w_top = true;
+        m
+    }
+
+    /// The top level's right side, to be set before cycle_top.
+    pub(super) fn top_b(&mut self) -> &mut [f64] {
+        &mut self.levels[0].b
+    }
+
+    /// The top level's answer after cycle_top.
+    pub(super) fn top_x(&self) -> &[f64] {
+        &self.levels[0].x
+    }
+
+    /// A cycle from nothing on the top level's right side (top_b).
+    pub(super) fn cycle_top(&mut self) {
+        par::chunks(&mut self.levels[0].x, &|_, c| c.fill(0.0));
+        self.vcycle(0);
     }
 
     /// New values for the finest level's equations (the pattern it was made with), and the coarse levels' from them;
@@ -357,7 +384,7 @@ impl Acm {
         }
         // the finest level's coarse correction from one cycle of the next; each coarser level's from two (a W-cycle
         // below the finest: coarse levels' sweeps cost a sixth of the finest's, and a fifth fewer cycles are needed)
-        for _ in 0..if l == 0 { 1 } else { 2 } {
+        for _ in 0..if l == 0 && !self.w_top { 1 } else { 2 } {
             self.vcycle(l + 1);
         }
         let (fine, coarse) = self.levels.split_at_mut(l + 1);
@@ -405,7 +432,7 @@ fn sum_into(f: &Rows, slot: &[i64], members: &[u32], start: &[u32], c: &mut Rows
 
 /// Groups of rows in the same 2×2×2 block of `at`, joined where the tie is strong: each row's group, how many, and
 /// each group's block (halved).
-fn group(a: &Rows, at: &[[u32; 3]]) -> (Vec<u32>, usize, Vec<[u32; 3]>) {
+pub(super) fn group(a: &Rows, at: &[[u32; 3]]) -> (Vec<u32>, usize, Vec<[u32; 3]>) {
     let n = a.n;
     let mut parent: Vec<u32> = (0..n as u32).collect();
     fn find(p: &mut [u32], mut x: u32) -> u32 {
@@ -451,7 +478,7 @@ fn group(a: &Rows, at: &[[u32; 3]]) -> (Vec<u32>, usize, Vec<[u32; 3]>) {
 
 /// The coarse rows for the groups, where each fine tie lands in them (−1: inside a group), and the rows of each group
 /// in order (group g's are rows[start[g]..start[g + 1]]).
-fn galerkin(a: &Rows, map: &[u32], count: usize) -> (Rows, Vec<i64>, Vec<u32>, Vec<u32>) {
+pub(super) fn galerkin(a: &Rows, map: &[u32], count: usize) -> (Rows, Vec<i64>, Vec<u32>, Vec<u32>) {
     let n = a.n;
     let mut start = vec![0usize; count + 1];
     for &g in map {

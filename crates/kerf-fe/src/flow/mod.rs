@@ -3,7 +3,7 @@
 //! Momentum carried with the flow goes upwind, with a TVD correction (van Leer's limiter) put in as a source: second
 //! order where the flow is smooth, with no wiggles where it is not. Turbulence is k-ω SST (Menter 2003, sst.rs) with
 //! the wall treatment that holds at any distance from a wall (walls.rs). The pressure correction is solved by
-//! conjugate gradients with an additive correction multigrid (acm.rs).
+//! conjugate gradients with a multigrid on the grid itself (pressure.rs, its coarser levels acm.rs's).
 //!
 //! Each cell is air (FLUID), solid (SOLID: a wall), the still surroundings at zero pressure (AMBIENT: air is drawn in
 //! from rest and leaves freely), a symmetry plane (SLIP: no flow through it and no shear along it), or a set inflow
@@ -18,6 +18,7 @@ use crate::tet::par;
 
 pub mod acm;
 pub mod heat;
+mod pressure;
 pub mod sst;
 pub mod walls;
 #[cfg(test)]
@@ -125,7 +126,7 @@ pub(crate) fn layers(m: usize, per: usize, f: &(dyn Fn(usize) + Sync)) {
 /// order on a thread of its own: a layer's neighbours either side are of the other turn, so it sees them as that turn
 /// left them whichever thread does it and when (the same answers on any number of threads), and each sweep reads the
 /// equations once (sweeping by colours of a checkerboard reads them twice, and memory is what a sweep waits on).
-fn sweep_layers(co: &Coefs, d: [usize; 3], st: [usize; 3], mask: &[u8], want: u8, x: &mut [f64], sweeps: usize, fin: &(dyn Fn(f64) -> f64 + Sync)) {
+fn sweep_layers<F: Fn(f64) -> f64 + Sync>(co: &Coefs, d: [usize; 3], st: [usize; 3], mask: &[u8], want: u8, x: &mut [f64], sweeps: usize, fin: &F) {
     let xo = Out(x.as_mut_ptr());
     let per = d[0] * d[1];
     let (b, ap) = (&co.b, &co.ap);
@@ -178,15 +179,13 @@ struct Coefs {
     b: Vec<f64>,
 }
 
-/// The pressure correction: its equations over the air cells (a row each, in cell order, its ties in column order:
-/// −z, −y, −x, +x, +y, +z), their multigrid, and the sealed pockets of air.
+/// The pressure correction: its equations on the grid (pressure.rs: an unknown per cell, held at nothing where not
+/// air, its ties the faces'), their multigrid, and the sealed pockets of air.
 #[derive(Default)]
 struct Pressure {
-    /// each cell's row (u32::MAX: not air), and each row's cell
-    row: Vec<u32>,
-    cell: Vec<u32>,
-    a: acm::Rows,
-    acm: Option<acm::Acm>,
+    /// each cell's diagonal (its faces' ties summed; one where not air)
+    diag: Vec<f64>,
+    mg: Option<pressure::GridMg>,
     /// the outer iteration the multigrid was made at, and how many it is kept for (doubling each time it is made, as
     /// the flow settles and its equations change less; between, its levels' equations are summed again from the
     /// fine ones each iteration, its groups kept)
@@ -197,7 +196,7 @@ struct Pressure {
     b: Vec<f64>,
     x: Vec<f64>,
     cg: acm::Cg,
-    /// each row's sealed pocket (u32::MAX: open to the surroundings), and one row of each pocket
+    /// each cell's sealed pocket (u32::MAX: open to the surroundings, or not air), and one cell of each pocket
     pocket: Vec<u32>,
     pins: Vec<u32>,
 }
@@ -218,8 +217,9 @@ pub struct Flow {
     /// slanted or curved wall has more area than the wall: each face's share is 1/(|nx| + |ny| + |nz|) for the wall's
     /// normal there); 1 elsewhere
     pub wall_area: [Vec<f64>; 3],
-    /// SIMPLEC's velocity change per pressure difference across each face
-    d: [Vec<f64>; 3],
+    /// the pressure correction's tie across each face: SIMPLEC's velocity change per pressure difference across it
+    /// times ρh² (single precision: see pressure.rs); nothing on a face not solved
+    tie: [Vec<f32>; 3],
     /// per axis c, the viscosity on the edge along c at each cell's low corner (the two other axes' low faces meet
     /// there), over the four cells round it that are not solid (edge_viscosity)
     edges: [Vec<f64>; 3],
@@ -296,7 +296,7 @@ impl Flow {
         let held = [0, 1, 2].map(|a| held_faces(n, &kind, a));
         let simple = [0, 1, 2].map(|a| simple_faces(n, &held[a], a));
         let u = [0, 1, 2].map(|a| vec![0.0; held[a].len()]);
-        let d = [0, 1, 2].map(|a| vec![0.0; held[a].len()]);
+        let tie = [0, 1, 2].map(|a| vec![0.0f32; held[a].len()]);
         let wall_area = [0, 1, 2].map(|a| vec![1.0; held[a].len()]);
         let wall = sst::wall_distance(n, &kind, h);
         let most = held.iter().map(|v| v.len()).max().unwrap_or(0);
@@ -312,7 +312,7 @@ impl Flow {
             held,
             simple,
             wall_area,
-            d,
+            tie,
             edges: [vec![0.0; cells], vec![0.0; cells], vec![0.0; cells]],
             p: vec![0.0; cells],
             k: vec![k_amb; cells],
@@ -534,7 +534,7 @@ impl Flow {
     /// Assemble axis a's momentum equations (relaxed), then sweep them.
     fn momentum(&mut self, a: usize) {
         let mut co = std::mem::take(&mut self.co);
-        let mut da = std::mem::take(&mut self.d[a]);
+        let mut ta = std::mem::take(&mut self.tie[a]);
         let n = self.n;
         let fd = faces_on(n, a);
         let fs = [1, fd[0], fd[0] * fd[1]];
@@ -558,7 +558,7 @@ impl Flow {
         let apo = Out(co.ap.as_mut_ptr());
         let bo = Out(co.b.as_mut_ptr());
         let ao: [Out<f32>; 6] = std::array::from_fn(|s| Out(co.a[s].as_mut_ptr()));
-        let dout = Out(da.as_mut_ptr());
+        let tout = Out(ta.as_mut_ptr());
         // per axis across this one: the axis, its faces' dimensions, the step between its faces along it, and the step
         // from a cell's face on it to the cell's below on this axis
         let cross = [(a + 1) % 3, (a + 2) % 3].map(|b| {
@@ -574,13 +574,13 @@ impl Flow {
                 for i in 0..fd[0] {
                     let f = i + fd[0] * (j + fd[1] * kz);
                     // SAFETY: face f is this layer's own
-                    let put = |ap: f64, c6: [f64; 6], b: f64, d: f64| unsafe {
+                    let put = |ap: f64, c6: [f64; 6], b: f64, tie: f64| unsafe {
                         *apo.at().add(f) = ap;
                         for s in 0..6 {
                             *ao[s].at().add(f) = c6[s] as f32;
                         }
                         *bo.at().add(f) = b;
-                        *dout.at().add(f) = d;
+                        *tout.at().add(f) = tie as f32;
                     };
                     if held[f] != FREE {
                         put(1.0, [0.0; 6], ua[f], 0.0);
@@ -756,7 +756,7 @@ impl Flow {
                         let g = if s % 2 == 0 { f + st6[s / 2] } else { f - st6[s / 2] };
                         src += (c6[s] - c6[s] as f32 as f64) * ua[g];
                     }
-                    put(1.0 / apr, c6, src, area / (apr - free).max(1e-30));
+                    put(1.0 / apr, c6, src, ra * area / (apr - free).max(1e-30));
                 }
             }
         });
@@ -770,55 +770,30 @@ impl Flow {
         }
         sweep_layers(&co, fd, st6, held, FREE, &mut self.u[a], self.sweeps, &|v| v);
         self.co = co;
-        self.d[a] = da;
+        self.tie[a] = ta;
     }
 
-    /// The pressure correction's matrix pattern over the air cells, and the sealed pockets of air.
+    /// The pressure correction's sealed pockets of air.
     fn pressure_pattern(&self) -> Pressure {
         let n = self.n;
         let cells = self.kind.len();
         let cs = [1, n[0], n[0] * n[1]];
-        let mut row = vec![u32::MAX; cells];
-        let mut cell = Vec::new();
-        for c in 0..cells {
-            if self.kind[c] == FLUID {
-                row[c] = cell.len() as u32;
-                cell.push(c as u32);
-            }
-        }
-        let rows = cell.len();
-        let mut ptr = vec![0u32; rows + 1];
-        let mut col = Vec::with_capacity(rows * 6);
-        for (r, &c) in cell.iter().enumerate() {
-            let c = c as usize;
-            let x = self.coords(c);
-            for (b, sg) in [(2, -1), (1, -1), (0, -1), (0, 1), (1, 1), (2, 1)] {
-                let f = self.face_below(b, x) + if sg > 0 { self.face_step(b) } else { 0 };
-                let nb = if sg > 0 { c + cs[b] } else { c - cs[b] };
-                if self.held[b][f] == FREE && self.kind[nb] == FLUID {
-                    col.push(row[nb]);
-                }
-            }
-            ptr[r + 1] = col.len() as u32;
-        }
-        let val = vec![0.0; col.len()];
         // the pockets: air joined through faces that are solved, open where it reaches the surroundings
-        let mut pocket = vec![u32::MAX; rows];
+        let mut pocket = vec![u32::MAX; cells];
         let mut pins = Vec::new();
-        let mut seen = vec![false; rows];
+        let mut seen = vec![false; cells];
         let mut stack = Vec::new();
         let mut members = Vec::new();
-        for r0 in 0..rows {
-            if seen[r0] {
+        for c0 in 0..cells {
+            if self.kind[c0] != FLUID || seen[c0] {
                 continue;
             }
-            seen[r0] = true;
-            stack.push(r0);
+            seen[c0] = true;
+            stack.push(c0);
             members.clear();
             let mut open = false;
-            while let Some(r) = stack.pop() {
-                members.push(r);
-                let c = cell[r] as usize;
+            while let Some(c) = stack.pop() {
+                members.push(c);
                 let x = self.coords(c);
                 for b in 0..3 {
                     for sg in [-1i32, 1] {
@@ -829,9 +804,9 @@ impl Flow {
                         let nb = if sg > 0 { c + cs[b] } else { c - cs[b] };
                         if self.kind[nb] == AMBIENT {
                             open = true;
-                        } else if self.kind[nb] == FLUID && !seen[row[nb] as usize] {
-                            seen[row[nb] as usize] = true;
-                            stack.push(row[nb] as usize);
+                        } else if self.kind[nb] == FLUID && !seen[nb] {
+                            seen[nb] = true;
+                            stack.push(nb);
                         }
                     }
                 }
@@ -846,15 +821,13 @@ impl Flow {
             }
         }
         Pressure {
-            row,
-            cell,
-            a: acm::Rows { n: rows, diag: vec![0.0; rows], ptr, col, val },
-            acm: None,
+            diag: vec![1.0; cells],
+            mg: None,
             built: 0,
             every: 0,
             stale: false,
-            b: vec![0.0; rows],
-            x: vec![0.0; rows],
+            b: vec![0.0; cells],
+            x: vec![0.0; cells],
             cg: acm::Cg::default(),
             pocket,
             pins,
@@ -866,127 +839,110 @@ impl Flow {
     fn correct(&mut self) -> f64 {
         let mut pc = std::mem::take(&mut self.pc);
         let n = self.n;
-        let cs = [1, n[0], n[0] * n[1]];
+        let cells = self.kind.len();
+        let per = n[0] * n[1];
+        let cs = [1, n[0], per];
         let ra = self.rho * self.h * self.h;
-        let rows = pc.cell.len();
-        if rows == 0 {
-            self.pc = pc;
-            return 0.0;
-        }
-        let steps = [self.face_step(0), self.face_step(1), self.face_step(2)];
-        let fdn = [faces_on(n, 0), faces_on(n, 1), faces_on(n, 2)];
+        // each air cell's imbalance (what flows in less what flows out, kg/s) and diagonal (its faces' ties, those to
+        // the surroundings too)
         {
-            let (u, d, held, kind) = (&self.u, &self.d, &self.held, &self.kind);
-            let (cell, ptr) = (&pc.cell, &pc.a.ptr);
-            let (vo, dgo) = (Out(pc.a.val.as_mut_ptr()), Out(pc.a.diag.as_mut_ptr()));
-            par::chunks(&mut pc.b, &|o, chunk| {
-                for (q, bv) in chunk.iter_mut().enumerate() {
-                    let r = o + q;
-                    let c = cell[r] as usize;
-                    let x = [c % n[0], (c / n[0]) % n[1], c / (n[0] * n[1])];
-                    let mut kf = [0.0; 6];
-                    let mut sum = 0.0;
-                    let mut s = 0.0;
-                    for b in 0..3 {
-                        let f0 = x[0] + fdn[b][0] * (x[1] + fdn[b][1] * x[2]);
-                        let f1 = f0 + steps[b];
-                        s += u[b][f0] - u[b][f1];
-                        if held[b][f0] == FREE {
-                            kf[2 * b] = ra * d[b][f0];
+            let (u, tie, kind) = (&self.u, &self.tie, &self.kind);
+            let (bo, dgo) = (Out(pc.b.as_mut_ptr()), Out(pc.diag.as_mut_ptr()));
+            layers(n[2], per, &|k| {
+                for j in 0..n[1] {
+                    let c0 = n[0] * (j + n[1] * k);
+                    // the row's first faces on x and y (the cell at i has the faces at i and i + 1 on x, at i and
+                    // i + n0 on y; on z, its own number and one layer on)
+                    let (g0, g1) = (c0 + j + n[1] * k, c0 + n[0] * k);
+                    for i in 0..n[0] {
+                        let c = c0 + i;
+                        // SAFETY: cell c is this layer's own
+                        let put = |b: f64, d: f64| unsafe {
+                            *bo.at().add(c) = b;
+                            *dgo.at().add(c) = d;
+                        };
+                        if kind[c] != FLUID {
+                            put(0.0, 1.0);
+                            continue;
                         }
-                        if held[b][f1] == FREE {
-                            kf[2 * b + 1] = ra * d[b][f1];
-                        }
-                        sum += kf[2 * b] + kf[2 * b + 1];
-                    }
-                    *bv = ra * s;
-                    // SAFETY: row r's diagonal and ties are this row's own
-                    unsafe {
-                        *dgo.at().add(r) = if sum > 0.0 { sum } else { 1.0 };
-                        let mut e = ptr[r] as usize;
-                        for (b, side) in [(2usize, 0usize), (1, 0), (0, 0), (0, 1), (1, 1), (2, 1)] {
-                            let f = x[0] + fdn[b][0] * (x[1] + fdn[b][1] * x[2]) + side * steps[b];
-                            let nb = if side == 1 { c + cs[b] } else { c - cs[b] };
-                            if held[b][f] == FREE && kind[nb] == FLUID {
-                                *vo.at().add(e) = kf[2 * b + side];
-                                e += 1;
-                            }
-                        }
+                        let s = (u[0][g0 + i] - u[0][g0 + i + 1]) + (u[1][g1 + i] - u[1][g1 + i + n[0]]) + (u[2][c] - u[2][c + per]);
+                        let (t0, t1, t2) = (&tie[0], &tie[1], &tie[2]);
+                        let t = (t0[g0 + i] as f64 + t0[g0 + i + 1] as f64) + (t1[g1 + i] as f64 + t1[g1 + i + n[0]] as f64) + (t2[c] as f64 + t2[c + per] as f64);
+                        put(ra * s, if t > 0.0 { t } else { 1.0 });
                     }
                 }
             });
         }
         let imb = {
             let b = &pc.b;
-            par::sum(rows, &|s, e| b[s..e].iter().map(|v| v.abs()).sum())
+            par::sum(cells, &|s, e| b[s..e].iter().map(|v| v.abs()).sum())
         };
         // a sealed pocket has no level to its pressure: its corrections made to add up, and one cell pinned lightly
         if !pc.pins.is_empty() {
             let m = pc.pins.len();
             let (mut sum, mut cnt) = (vec![0.0; m], vec![0.0; m]);
-            for r in 0..rows {
-                let q = pc.pocket[r];
+            for c in 0..cells {
+                let q = pc.pocket[c];
                 if q != u32::MAX {
-                    sum[q as usize] += pc.b[r];
+                    sum[q as usize] += pc.b[c];
                     cnt[q as usize] += 1.0;
                 }
             }
-            for r in 0..rows {
-                let q = pc.pocket[r];
+            for c in 0..cells {
+                let q = pc.pocket[c];
                 if q != u32::MAX {
-                    pc.b[r] -= sum[q as usize] / cnt[q as usize];
+                    pc.b[c] -= sum[q as usize] / cnt[q as usize];
                 }
             }
-            for &r in &pc.pins {
-                pc.a.diag[r as usize] *= 1.0 + 1e-3;
+            for &c in &pc.pins {
+                pc.diag[c as usize] *= 1.0 + 1e-3;
             }
         }
         self.imbalance = imb;
         // the multigrid: its levels summed again from these equations, or made again (its groups follow the ties)
-        match pc.acm.as_mut() {
-            Some(m) if !pc.stale && self.iterations < pc.built + pc.every => m.refill_swap(&mut pc.a),
+        match pc.mg.as_mut() {
+            Some(m) if !pc.stale && self.iterations < pc.built + pc.every => m.refill(&self.kind, &self.tie, &pc.diag),
             _ => {
-                let at = pc.cell.iter().map(|&c| self.coords(c as usize).map(|v| v as u32)).collect();
-                pc.acm = Some(acm::Acm::new(pc.a.clone(), at));
+                pc.mg = Some(pressure::GridMg::new(n, &self.kind, &self.held, &self.tie, &pc.diag));
                 pc.built = self.iterations;
                 pc.every = if pc.every == 0 { self.amg_every.max(1) } else { (2 * pc.every).min(8 * self.amg_every.max(1)) };
             }
         }
         let its = {
-            let Pressure { acm: m, b, x, cg, .. } = &mut pc;
-            m.as_mut().expect("made above").pcg(b, x, self.p_tol, self.p_max, cg)
+            let Pressure { mg, diag, b, x, cg, .. } = &mut pc;
+            mg.as_mut().expect("made above").pcg(&self.kind, &self.tie, diag, b, x, self.p_tol, self.p_max, cg)
         };
         self.p_iterations += its;
         pc.stale = its >= self.p_max;
-        // the corrections
-        let (row, x) = (&pc.row, &pc.x);
-        let kind = &self.kind;
-        let pv = |c: usize| if kind[c] == FLUID { x[row[c] as usize] } else { 0.0 };
+        // the corrections: each solved face's speed by its tie over ρh² times the difference across it (nothing on a
+        // face not solved, whose tie is nothing; nothing at a cell not air)
+        let x = &pc.x;
+        let by = 1.0 / ra;
         for a in 0..3 {
-            let fd = fdn[a];
-            let (held, d) = (&self.held[a], &self.d[a]);
-            let uo = Out(self.u[a].as_mut_ptr());
+            let fd = faces_on(n, a);
+            let (tie, uo) = (&self.tie[a], Out(self.u[a].as_mut_ptr()));
             layers(fd[2], fd[0] * fd[1], &|kz| {
                 for j in 0..fd[1] {
                     for i in 0..fd[0] {
                         let f = i + fd[0] * (j + fd[1] * kz);
-                        if held[f] != FREE {
+                        let t = tie[f];
+                        if t == 0.0 {
                             continue;
                         }
                         let up = i + n[0] * (j + n[1] * kz);
                         let lo = up - cs[a];
                         // SAFETY: face f is this layer's own
-                        unsafe { *uo.at().add(f) += d[f] * (pv(lo) - pv(up)) };
+                        unsafe { *uo.at().add(f) += t as f64 * by * (x[lo] - x[up]) };
                     }
                 }
             });
         }
         let relax = self.relax_p;
-        let (cell, x, po) = (&pc.cell, &pc.x, Out(self.p.as_mut_ptr()));
-        par::ranges(rows, par::BLOCK, &|s, e| {
-            for r in s..e {
-                // SAFETY: each row's cell is its own
-                unsafe { *po.at().add(cell[r] as usize) += relax * x[r] };
+        let po = Out(self.p.as_mut_ptr());
+        par::ranges(cells, par::BLOCK, &|s, e| {
+            for c in s..e {
+                // SAFETY: each block's cells are its own
+                unsafe { *po.at().add(c) += relax * x[c] };
             }
         });
         self.pc = pc;
