@@ -40,3 +40,5 @@ mod radiation_tests;
 mod tests;
 #[cfg(test)]
 mod walls_tests;
+#[cfg(test)]
+mod warm_tests;

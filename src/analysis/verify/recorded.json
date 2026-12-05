@@ -208,6 +208,14 @@
       "size": "12,880 elements",
       "seconds": 2.8
     },
+    "bimetal-strip": {
+      "values": [
+        0.6164316088422698,
+        0.6164360791425738
+      ],
+      "size": "169,722 elements",
+      "seconds": 9.7
+    },
     "pendulum": {
       "values": [
         1.4302565472984734,

@@ -2,20 +2,22 @@
 // the core in Rust meshes the part's surface (crates/kerf-fe tet: a lattice stuffed to the surface, the part's edges
 // and corners kept sharp), the supports and loads go on the mesh's boundary faces (which lie on the part's faces, so
 // a load on a face covers all of it), the core solves, and the results are sampled back onto the part's surface. An
-// assembly's parts are each meshed so and solved as one, glued where they touch (runJoined, step 5.5). The voxel solve
-// (structural.ts) still takes what this does not cover yet: printed parts, thermal stress (a part's temperatures
-// alone are on tetrahedra: tetHeat.ts), touching parts' natural frequencies or buckling, pins, springs, fatigue,
-// large deflection; tetCannot says which. Parts that touch as contacts (touching:) are solved
-// here too, exactly on the meshes where they touch (settleTouch), and so are tightened bolts (preload:), each one's
-// free length made shorter than its grip (shrinkBolts) before the loads.
+// assembly's parts are each meshed so and solved as one, glued where they touch (runJoined, step 5.5). Their
+// temperatures load them too (thermal stress, step 5.8: a heat study solved first on its own meshes, tetHeat.ts, or a
+// temperature set for the whole model; Warmth below). The voxel solve (structural.ts) still takes what this does not
+// cover yet: printed parts, temperatures with natural frequencies, buckling, contacts or bolts, touching parts'
+// natural frequencies or buckling, pins, springs, fatigue, large deflection; tetCannot says which. Parts that touch
+// as contacts (touching:) are solved here too, exactly on the meshes where they touch (settleTouch), and so are
+// tightened bolts (preload:), each one's free length made shorter than its grip (shrinkBolts) before the loads.
 
 import { principalPeak, vonMises } from "./element";
 import { allowableStress } from "../materials";
+import { strengthAt as warmStrength, tempLimit, type ThermalMaterial } from "../thermalMaterials";
 import { describeRegion, UNRELIABLE_RESIDUAL, type BoltResult, type RegionSpec, type TouchingSpec, type TouchResult, type TouchSpec } from "../spec";
 import { tetBoltLayout, type TetBolt } from "./bolts";
 import type { ContactNodes, EigenOpts, EigenSolve, FeCore, JoinedEigenSolve, JoinedTets, LargePath, TetModel } from "./core";
 import { cyclesAt, snCurve, strengthAt as snStrengthAt, type SnCurve } from "./fatigue";
-import { FeaError, LARGE_TURN, shareTorque, turnOf, vibrationOf, type Band, type BucklingResult, type LargeBucklingResult, type Located, type ModalResult, type ModeResult, type PartField, type Progress, type StructuralInput, type StructuralResult } from "./structural";
+import { FeaError, LARGE_TURN, shareTorque, turnOf, vibrationOf, type Band, type BucklingResult, type LargeBucklingResult, type Located, type ModalResult, type ModeResult, type PartField, type Progress, type StructuralInput, type StructuralResult, type ThermalResult } from "./structural";
 import { JOINT_DAMPING, dampModes, shakeResponse, type ShakeAnswer } from "./vibration";
 import type { ResultVolume } from "./volume";
 import type { V3 } from "./voxel";
@@ -46,7 +48,8 @@ export function tetCannot(inp: StructuralInput): string | null {
   if (!inp.parts.length) return "no parts";
   if (inp.printed || inp.parts.some((p) => p.print)) return "a printed part";
   if (inp.parts.some((p) => p.beam || p.shell)) return "a frame member or wall";
-  if (inp.thermal || inp.uniformTemp !== undefined) return "temperatures";
+  // (temperatures: thermal stress, but not yet with the eigen searches' own meshes, contacts or tightened bolts)
+  if ((inp.thermal || inp.uniformTemp !== undefined) && (inp.modes || inp.buckling || shakes(inp) || inp.touching || inp.preload?.length)) return "temperatures with natural frequencies, buckling, shaking, touching parts or tightened bolts";
   if ((inp.modes || inp.buckling) && (inp.touching || inp.preload?.length)) return "natural frequencies or buckling of touching parts or tightened bolts";
   if (inp.drop) return "a drop";
   if (inp.fatigue) return "fatigue";
@@ -87,7 +90,7 @@ const norm = (a: V3): V3 => {
  * that element size, its surface is open, the solve did not converge, or it turns far enough that the voxel solve's
  * large-deflection check should look at it): the caller solves it with voxels then.
  */
-export function runTet(inp: StructuralInput, core: FeCore, progress: Progress): StructuralResult | null {
+export function runTet(inp: StructuralInput, core: FeCore, progress: Progress, warmth: Warmth | null = null): StructuralResult | null {
   const t0 = now();
   const part = inp.parts[0];
   const mat = inp.materials[part.material];
@@ -119,7 +122,8 @@ export function runTet(inp: StructuralInput, core: FeCore, progress: Progress): 
     if (!m) continue;
     const also: TetModel[] = [];
     try {
-      const r = solveOn(m, inp, t0, hm, lo, hi, diag, progress, hm === h ? hE : hm, also);
+      if (warmth && !m.canWarm) return null;
+      const r = solveOn(m, inp, t0, hm, lo, hi, diag, progress, hm === h ? hE : hm, also, warmth);
       if (r) return r;
     } finally {
       m.drop();
@@ -130,7 +134,7 @@ export function runTet(inp: StructuralInput, core: FeCore, progress: Progress): 
 }
 
 /** The study on the part's mesh m; hE: the eigen searches' lattice spacing; `also`: models made on the way, for the caller to give back. */
-function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3, hi: V3, diag: number, progress: Progress, hE: number, also: TetModel[]): StructuralResult | null {
+function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3, hi: V3, diag: number, progress: Progress, hE: number, also: TetModel[], warmth: Warmth | null): StructuralResult | null {
   const info = m.info;
   const part = inp.parts[0];
   const mat = inp.materials[part.material];
@@ -271,6 +275,10 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     const { cm, mt } = bodyForce(X, E, info.elements, g, rho, f);
     gravity = { vector: [mt * a[0] * G0, mt * a[1] * G0, mt * a[2] * G0], at: cm };
   }
+  // the temperatures: each element's free expansion (a plastic softened where it is warm), and what that puts on the
+  // nodes (each element's adds up to nothing, so what is applied stays the outside loads)
+  const wm = warmth ? warmPart(m, inp, 0, warmth) : null;
+  if (wm) for (let i = 0; i < f.length; i++) f[i] += wm.load[i];
   const applied = sum3(f, null);
   // ---------- solve ----------
   progress("Setting up the solve", 0.1);
@@ -345,8 +353,10 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const uShow = vib ? vib.u : u;
   /** shaking: the cycles its stresses are judged for (a count given in cycles:, the duration's, or for good) */
   const vibCycles = vib ? (inp.cycles ?? vib.cycles) : 0;
-  // a part that turns more than a degree may want large deflection: the voxel solve checks and solves it so
-  if (inp.large !== false && m.turn(u) > TURN_LOOK) return null;
+  // a part that turns more than a degree may want large deflection: the voxel solve checks and solves it so (warmed,
+  // it cannot solve that with temperatures either: the answer here, which says so past 10°)
+  const turned = warmth ? m.turn(u) : 0;
+  if (inp.large !== false && !warmth && m.turn(u) > TURN_LOOK) return null;
   // ---------- reactions ----------
   // (shaking: what the supports push with at the moment shown, as the voxels give it)
   const Ku = m.apply(uShow);
@@ -388,9 +398,11 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const from = Uint32Array.from(bc);
   const after = m.after(uShow, from, 2 * h, nearCell(X, from, 2 * h), allow.value, hooke, pts, vib?.S);
   const { vm, sf: sfN, near: nearBC, samples } = after;
-  const { iE, strainPeak } = largestStrain(after.size, after.big, (nodes) => m.stressRows(nodes), hooke);
+  // warm: each node's allowable at its temperature (the least found again), and its strain at its stiffness there
+  const warmLeast = wm?.strength ? warmSafety(sfN, wm.strength, nearBC) : null;
+  const { iE, strainPeak } = largestStrain(after.size, after.big, (nodes) => m.stressRows(nodes), hooke, wm?.soft ?? null);
   const { iD, dMax } = largestMove(uShow, after.moved, after.movedFirst, nn);
-  const [iS, iF, iA, iFA] = [after.top, after.least, after.topAway, after.leastAway];
+  const [iS, iF, iA, iFA] = [after.top, warmLeast ? warmLeast.least : after.least, after.topAway, warmLeast ? warmLeast.leastAway : after.leastAway];
   // hot spots: the highest-stress surface nodes, spread apart
   const cand = hotCandidates(F, nf, vm, 0.3 * vm[iS], nn);
   const spots: number[] = [];
@@ -399,12 +411,33 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     const p = pos(n);
     if (spots.every((s) => dist(pos(s), p) > Math.max(6 * h, 0.12 * diag))) spots.push(n);
   }
-  const safetyAt = (n: number) => ({ value: sfN[n], at: pos(n), mode: vib ? allow.basis : ("yield" as const), allowable: allow.value, material: mat.name });
-  const { disp, stress, strain, safety, ranges } = surfaceFields(samples, nv, allow.value, hooke);
+  /** each node's share of its strength at its temperature */
+  const strengthOf = (n: number) => wm?.strength?.[n] ?? 1;
+  const safetyAt = (n: number) => ({ value: sfN[n], at: pos(n), mode: vib ? allow.basis : ("yield" as const), allowable: allow.value * strengthOf(n), material: mat.name, ...(wm ? { tempC: wm.T[n] } : {}) });
+  const onSurface = surfaceFields(samples, nv, allow.value, hooke);
+  /** the temperatures on the part's surface */
+  const tSurf = wm ? readAll(wm.at(Float64Array.from(PF))) : null;
+  if (wm && tSurf) warmSurface(onSurface, wm.tm, tSurf);
+  const { disp, stress, strain, safety, ranges } = onSurface;
   // the node maxima are the reported values; keep the colour scale consistent with them (as structural.ts does)
   ranges.stress[1] = Math.max(ranges.stress[1], vm[iS]);
   ranges.disp[1] = Math.max(ranges.disp[1], dMax);
-  const parts: PartField[] = [{ id: part.id, name: part.name, positions: Float32Array.from(PF), normals: part.normals ?? null, indices: part.mesh.indices, disp, stress, strain, safety }];
+  const heatPart = warmth?.heat?.parts[0];
+  const parts: PartField[] = [
+    {
+      id: part.id,
+      name: part.name,
+      positions: Float32Array.from(PF),
+      normals: part.normals ?? null,
+      indices: part.mesh.indices,
+      disp,
+      stress,
+      strain,
+      safety,
+      ...(tSurf ? { temp: Float32Array.from(tSurf) } : {}),
+      ...(heatPart?.current ? { current: heatPart.current } : {}),
+    },
+  ];
   const probes: StructuralResult["probes"] = inp.probes?.map((_, k) => {
     const o = 10 * (nv + k);
     return samples[o] ? { stress: Array.from(samples.subarray(o + 4, o + 10)), disp: [samples[o + 1], samples[o + 2], samples[o + 3]] as V3 } : null;
@@ -470,7 +503,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const tBands = now();
   const bcAt = new Float64Array(3 * from.length);
   from.forEach((n, i) => bcAt.set(pos(n), 3 * i));
-  const look: Look = { m, u, h, diag, bcAt, part, P, E: mat.E, nu: mat.nu, allow: allow.value, hooke, tol, supports: subSupports, loads: subLoads, body };
+  const look: Look = { m, u, h, diag, bcAt, part, P, E: mat.E, nu: mat.nu, allow: allow.value, hooke, tol, supports: subSupports, loads: subLoads, body, warm: wm };
   // the peak that decides: the lowest safety factor, or where that sits at a support or load, the lowest a short way off
   const spot = nearBC[iF] ? iFA : iF;
   // (shaking's stresses are each node's own peak, not a field of the loads a finer look could solve again)
@@ -486,7 +519,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const stressAt = (n: number): Located => refined(n) ?? { value: vm[n], at: pos(n) };
   const safetyOf = (n: number) => {
     const r = refined(n);
-    return r ? { ...safetyAt(n), value: Math.min(allow.value / r.value, 1e6), at: r.at, band: r.band } : safetyAt(n);
+    return r ? { ...safetyAt(n), value: Math.min((allow.value * strengthOf(n)) / r.value, 1e6), at: r.at, band: r.band } : safetyAt(n);
   };
   if (peak && !peak.band.singular) ranges.stress[1] = Math.max(ranges.stress[1], peak.last[0]);
   // the movements' band: the share by which the solve's strain energy is off (Zienkiewicz and Zhu's estimate over the
@@ -496,9 +529,11 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const msBands = now() - tBands;
   // the fields inside, for a section through the result: each sample from the element it is in, or from the nearest
   // within a couple of elements, which carries them a little way past the surface so the cut face blends cleanly up to it
-  const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...insideFields(samples, 10 * (nv + probeAt.length), nGrid, allow.value, hooke) };
-  const warnings: string[] = [...eigWarnings];
+  const inside = insideFields(samples, 10 * (nv + probeAt.length), nGrid, allow.value, hooke);
+  const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...inside, ...(wm ? { temp: warmInside(m, wm, pts.subarray(3 * (nv + probeAt.length)), inside) } : {}) };
+  const warnings: string[] = [...(warmth?.heat?.warnings ?? []), ...eigWarnings];
   if (stats.residual > tol * 10) warnings.push(`The solve stopped at a residual of ${stats.residual.toExponential(1)}, short of the ${tol.toExponential(0)} asked for: the answers are rough.`);
+  if (turned > LARGE_TURN) warnings.push(turnWarning(turned, "temperatures"));
   if (shown.length) parts[0].modes = shown;
   if (info.missedCorners > 0) warnings.push(`${info.missedCorners} of the part's corners could not be kept sharp in the mesh without flattening an element; stresses right at them are rough.`);
   const freeDofs = countFree(held);
@@ -507,6 +542,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const safetyNearBC = !!nearBC[iF];
   const minSafety = { ...safetyOf(iF), nearBoundary: safetyNearBC, away: safetyNearBC && iFA >= 0 ? safetyOf(iFA) : null };
   if (buckling?.large) buckling.large.firstYield = firstYieldOf(buckling.large, (minSafety.nearBoundary && minSafety.away ? minSafety.away : minSafety).value);
+  if (warmth) warmRanges(ranges, warmth, [tSurf]);
   return {
     label: inp.label,
     ...(probes ? { probes } : {}),
@@ -556,6 +592,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
     ...(modal ? { modal } : {}),
     ...(vib ? { vibration: vibrationOf(vib, vibCycles) } : {}),
     ...(buckling ? { buckling } : {}),
+    ...(warmth ? warmResult(warmth, inp, pos(0)) : {}),
   };
 }
 
@@ -1199,8 +1236,8 @@ export interface Over {
  * The study of an assembly in quadratic tetrahedra, glued where its parts touch, or null where they do not do for it
  * (as runTet), or where a part is held by no support, itself or through the parts it is glued to (the voxels say so).
  */
-export function runJoined(inp: StructuralInput, core: FeCore, progress: Progress): StructuralResult | null {
-  const r = joinedSteps(inp, core, progress, null).next();
+export function runJoined(inp: StructuralInput, core: FeCore, progress: Progress, warmth: Warmth | null = null): StructuralResult | null {
+  const r = joinedSteps(inp, core, progress, null, warmth).next();
   if (!r.done) throw new Error("the solids' study asked for the walls joined to them, and it has none");
   return r.value;
 }
@@ -1232,7 +1269,7 @@ export type SolidAnswer = { shares: number[] } | { rests: Float64Array; by?: "wa
  * supports and loads that reach none of its parts hold and load nothing here, and whether every part is held is the
  * mixed study's to say.
  */
-export function* joinedSteps(inp: StructuralInput, core: FeCore, progress: Progress, mix: SolidMix | null): Generator<SolidAsk, StructuralResult | null, SolidAnswer> {
+export function* joinedSteps(inp: StructuralInput, core: FeCore, progress: Progress, mix: SolidMix | null, warmth: Warmth | null = null): Generator<SolidAsk, StructuralResult | null, SolidAnswer> {
   joinedWhy = "";
   if (!core.joins) return none("the core cannot join parts");
   const t0 = now();
@@ -1291,10 +1328,14 @@ export function* joinedSteps(inp: StructuralInput, core: FeCore, progress: Progr
       hs.push(hk);
       tets += got.info.elements;
     }
+    // warmed (thermal stress): each part's free expansion from its temperatures, a plastic softened where it is warm,
+    // before they are joined and held
+    if (warmth && !models.every((m) => m.canWarm)) return none("the core cannot warm the parts");
+    const warmed = warmth ? models.map((m, i) => warmPart(m, inp, ks[i], warmth)) : null;
     const j = core.join(models);
     if (!j) return none("the core could not join the parts");
     try {
-      return yield* solveJoined(core, j, models, ks, hs, inp, t0, h, lo, hi, diag, progress, mix, also);
+      return yield* solveJoined(core, j, models, ks, hs, inp, t0, h, lo, hi, diag, progress, mix, also, warmth, warmed);
     } finally {
       for (const a of also) a.drop();
       j.drop();
@@ -1319,6 +1360,8 @@ function* solveJoined(
   progress: Progress,
   mix: SolidMix | null,
   also: { drop(): void }[],
+  warmth: Warmth | null = null,
+  warmed: Warmed[] | null = null,
 ): Generator<SolidAsk, StructuralResult | null, SolidAnswer> {
   const pieces: Piece[] = [];
   let nn = 0;
@@ -1523,6 +1566,12 @@ function* solveJoined(
     }
     gravity = { vector: [mt * accel[0] * G0, mt * accel[1] * G0, mt * accel[2] * G0], at: [cm[0] / mt, cm[1] / mt, cm[2] / mt] };
   }
+  // the temperatures: what each part's free expansion puts on its nodes (each element's adds up to nothing)
+  if (warmed)
+    pieces.forEach((p, i) => {
+      const g = warmed[i].load;
+      for (let q = 0; q < g.length; q++) f[3 * p.node0 + q] += g[q];
+    });
   const applied = sum3(f, null);
   // ---------- solve ----------
   progress("Setting up the solve", 0.1);
@@ -1749,10 +1798,12 @@ function* solveJoined(
   // mixed: the walls' movement from the solids', while the walls are joined
   const us = pieces.map((p) => u.subarray(3 * p.node0, 3 * (p.node0 + p.m.info.nodes)));
   // (with walls, how far the parts turn is the mixed study's to weigh, with the walls' turns)
-  // (touching: the voxels cannot solve large deflection with touching faces either; past 10° the answer says so)
-  const turned = touchOn ? Math.max(0, ...pieces.map((p, i) => p.m.turn(us[i]))) : 0;
+  // (touching or warmed: the voxels cannot solve large deflection with touching faces or temperatures either; past 10°
+  // the answer says so)
+  const unturned = touchOn ? "touching faces" : warmth ? "temperatures" : null;
+  const turned = unturned ? Math.max(0, ...pieces.map((p, i) => p.m.turn(us[i]))) : 0;
   if (mix) yield { t: "solved", j, u, turn: Math.max(0, ...pieces.map((p, i) => p.m.turn(us[i]))) };
-  else if (!touchOn && inp.large !== false && pieces.some((p, i) => p.m.turn(us[i]) > TURN_LOOK)) return none("a part turns more than a degree (the voxels check large deflection)");
+  else if (!unturned && inp.large !== false && pieces.some((p, i) => p.m.turn(us[i]) > TURN_LOOK)) return none("a part turns more than a degree (the voxels check large deflection)");
   // ---------- shaking: a sine sweep or random vibration, answered from the modes (as solveOn does, every part's) ----------
   let vib: ShakeAnswer | undefined;
   let vibCurves: SnCurve[] | null = null;
@@ -1863,13 +1914,21 @@ function* solveJoined(
     if (a.topAway >= 0 && (iA < 0 || vm[o + a.topAway] > vm[iA])) iA = o + a.topAway;
     if (a.leastAway >= 0 && (iFA < 0 || sfN[o + a.leastAway] < sfN[iFA])) iFA = o + a.leastAway;
   });
+  // warm: each node's allowable at its temperature, the least found again over all the parts
+  if (warmed?.some((w) => w.strength)) {
+    const str = new Float64Array(nn).fill(1);
+    warmed.forEach((w, i) => {
+      if (w.strength) str.set(w.strength, pieces[i].node0);
+    });
+    ({ least: iF, leastAway: iFA } = warmSafety(sfN, str, nearBC));
+  }
   let iE = 0,
     strainPeak = 0,
     iD = 0,
     dMax = -1;
   post.forEach(({ after: a }, i) => {
     const p = pieces[i];
-    const s = largestStrain(a.size, a.big, (nodes) => p.m.stressRows(nodes), p.hooke);
+    const s = largestStrain(a.size, a.big, (nodes) => p.m.stressRows(nodes), p.hooke, warmed?.[i].soft ?? null);
     if (i === 0 || Math.abs(s.strainPeak) > Math.abs(strainPeak)) {
       strainPeak = s.strainPeak;
       iE = p.node0 + s.iE;
@@ -1890,18 +1949,29 @@ function* solveJoined(
     const p = pos(n);
     if (spots.every((s) => dist(pos(s), p) > Math.max(6 * h, 0.12 * diag))) spots.push(n);
   }
+  /** each node's share of its strength at its temperature */
+  const strengthOf = (n: number) => {
+    const p = pieceOf(n);
+    return warmed?.[p.k].strength?.[n - p.node0] ?? 1;
+  };
   const safetyAt = (n: number) => {
     const p = pieceOf(n);
-    return { value: sfN[n], at: pos(n), mode: shakeAllow ? shakeAllow[p.part.material].basis : ("yield" as const), allowable: p.allow, material: p.mat.name };
+    const w = warmed?.[p.k];
+    return { value: sfN[n], at: pos(n), mode: shakeAllow ? shakeAllow[p.part.material].basis : ("yield" as const), allowable: p.allow * strengthOf(n), material: p.mat.name, ...(w ? { tempC: w.T[n - p.node0] } : {}) };
   };
   const ranges: StructuralResult["ranges"] = { stress: [Infinity, -Infinity], disp: [0, 0], strain: [Infinity, -Infinity], safety: [Infinity, -Infinity] };
+  /** the temperatures on each part's surface */
+  const tSurf = pieces.map((p, i) => (warmed ? readAll(warmed[i].at(Float64Array.from(p.part.mesh.positions))) : null));
   const parts: PartField[] = post.map(({ nv, after: a }, i) => {
     const p = pieces[i];
     const s = surfaceFields(a.samples, nv, p.allow, p.hooke);
+    const ts = tSurf[i];
+    if (warmed && ts) warmSurface(s, warmed[i].tm, ts);
     for (const key of ["stress", "strain", "safety"] as const) ranges[key] = [Math.min(ranges[key][0], s.ranges[key][0]), Math.max(ranges[key][1], s.ranges[key][1])];
     ranges.disp[1] = Math.max(ranges.disp[1], s.ranges.disp[1]);
     const { id, name, normals, mesh } = p.part;
-    return { id, name, positions: Float32Array.from(mesh.positions), normals: normals ?? null, indices: mesh.indices, disp: s.disp, stress: s.stress, strain: s.strain, safety: s.safety };
+    const current = warmth?.heat?.parts[ks[i]]?.current;
+    return { id, name, positions: Float32Array.from(mesh.positions), normals: normals ?? null, indices: mesh.indices, disp: s.disp, stress: s.stress, strain: s.strain, safety: s.safety, ...(ts ? { temp: Float32Array.from(ts) } : {}), ...(current ? { current } : {}) };
   });
   ranges.stress[1] = Math.max(ranges.stress[1], vm[iS]);
   ranges.disp[1] = Math.max(ranges.disp[1], dMax);
@@ -1975,7 +2045,7 @@ function* solveJoined(
     : null;
   // (each look's bolts shrunk as the study's: where along them is by their places, the same on any mesh of them)
   const lookBolts: JLook["bolts"] = bolts.filter((bt) => bt.delta !== 0).map((bt) => ({ i: bt.piece, c: bt.c, axis: bt.axis, span: shrinkSpan(bt), delta: bt.delta }));
-  const look: JLook = { core, pieces, us, diag, bcAt, tol, supports: subSupports, loads: subLoads, accel, all: inp.parts, touching: lookTouching, bolts: lookBolts };
+  const look: JLook = { core, pieces, us, diag, bcAt, tol, supports: subSupports, loads: subLoads, accel, all: inp.parts, touching: lookTouching, bolts: lookBolts, warm: warmed };
   const spot = nearBC[iF] ? iFA : iF;
   // (mixed: a look round where the walls rest on the solids would miss what they put on them there)
   const nearRest = (p: V3, hp: number) => {
@@ -1995,7 +2065,7 @@ function* solveJoined(
   const stressAt = (n: number): Located => refined(n) ?? { value: vm[n], at: pos(n) };
   const safetyOf = (n: number) => {
     const r = refined(n);
-    return r ? { ...safetyAt(n), value: Math.min(pieceOf(n).allow / r.value, 1e6), at: r.at, band: r.band } : safetyAt(n);
+    return r ? { ...safetyAt(n), value: Math.min((pieceOf(n).allow * strengthOf(n)) / r.value, 1e6), at: r.at, band: r.band } : safetyAt(n);
   };
   if (peak && !peak.band.singular) ranges.stress[1] = Math.max(ranges.stress[1], peak.last[0]);
   // the movements' band: the energy error's share over all the parts
@@ -2012,8 +2082,9 @@ function* solveJoined(
   }
   const msBands = now() - tBands;
   // the fields inside, each sample from the part it is in, or the one it is least outside of
-  const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...insideOver(post, pieces, probeAt.length, nGrid) };
-  const warnings: string[] = [...eigWarnings];
+  const { owner, ...inside } = insideOver(post, pieces, probeAt.length, nGrid);
+  const interior: ResultVolume = { origin: grid.origin, step: grid.step, n: grid.n, ...inside, ...(warmed ? { temp: warmInsideOver(pieces, warmed, owner, gpts, inside) } : {}) };
+  const warnings: string[] = [...(warmth?.heat?.warnings ?? []), ...eigWarnings];
   shown.forEach((sh, k) => {
     if (sh.length) parts[k].modes = sh;
   });
@@ -2031,7 +2102,7 @@ function* solveJoined(
   warnings.push(...boltWarnings);
   if (touch) warnings.push(...touch.warnings);
   if (touchOn && !touchSettled) warnings.push(`Where the parts touch (what presses, parts and slides) had not quite settled after ${TOUCH_ROUNDS} rounds; the stress next to the contacts may be a little off.`);
-  if (turned > LARGE_TURN) warnings.push(`Parts turn up to ${Math.round((turned * 180) / Math.PI)}° under the loads, where a small-deflection answer is only rough; with touching faces Kerf cannot solve it for large deflection yet.`);
+  if (turned > LARGE_TURN) warnings.push(turnWarning(turned, unturned!));
   // what each contact carries (as the voxels' contact layer says it), the highest pressures of those pressed only
   // round their peaks (a ball on a flat, a pin's end) from finer looks round them (the highest few)
   const touching = touch ? touchResults(j, touch, u, b, held, pos, F, nf, touchRounds, touchSettled) : undefined;
@@ -2083,6 +2154,7 @@ function* solveJoined(
   progress("Done", 1);
   const safetyNearBC = !!nearBC[iF];
   const sum = (f: (p: Piece) => number) => pieces.reduce((s, p) => s + f(p), 0);
+  if (warmth) warmRanges(ranges, warmth, tSurf);
   return {
     label: inp.label,
     ...(probes ? { probes } : {}),
@@ -2138,6 +2210,7 @@ function* solveJoined(
     ...(modal ? { modal } : {}),
     ...(vib ? { vibration: vibrationOf(vib, vibCycles) } : {}),
     ...(buckling ? { buckling } : {}),
+    ...(warmth ? warmResult(warmth, inp, pos(0)) : {}),
     materials: inp.materials.map((mm, i) => {
       const a = shakeAllow?.[i] ?? allowableStress(mm, inp.cycles);
       return { name: mm.name, E: mm.E, yield: mm.yield, allowable: a.value, basis: a.basis, layerFactor: mm.layerFactor, assumed: !!mm.assumed };
@@ -2832,6 +2905,7 @@ function insideOver(post: { nv: number; gi: Uint32Array; after: { samples: Float
   const strain = new Float32Array(nGrid);
   const util = new Float32Array(nGrid);
   const flag = new Float64Array(nGrid).fill(Infinity);
+  const owner = new Int32Array(nGrid).fill(-1);
   post.forEach(({ nv, gi, after }, i) => {
     const p = pieces[i];
     const s = after.samples;
@@ -2841,6 +2915,7 @@ function insideOver(post: { nv: number; gi: Uint32Array; after: { samples: Float
       const g = gi[k];
       if (!(s[o] > 0) || s[o] >= flag[g]) continue;
       flag[g] = s[o];
+      owner[g] = i;
       for (let c = 0; c < 3; c++) disp[3 * g + c] = s[o + 1 + c];
       const v = vonMises(s, o + 4);
       stress[g] = v;
@@ -2848,7 +2923,7 @@ function insideOver(post: { nv: number; gi: Uint32Array; after: { samples: Float
       util[g] = p.allow > 0 ? v / p.allow : 0;
     }
   });
-  return { disp, stress, strain, util };
+  return { disp, stress, strain, util, owner };
 }
 
 /** What the looks round a peak of an assembly need of the study (as Look, part by part). */
@@ -2868,6 +2943,8 @@ interface JLook {
   touching: { spec: TouchingSpec; adjust: number } | null;
   /** the tightened bolts: each one's part (its place among the pieces) and its shrink (TetModel.shrink), as the study's */
   bolts: { i: number; c: V3; axis: V3; span: [number, number]; delta: number }[];
+  /** each part as warmed (thermal stress), or none */
+  warm?: Warmed[] | null;
 }
 
 /** A part's region in a look (or the whole part in the study): which of the study's parts it is of, its model and its movements. */
@@ -3018,6 +3095,12 @@ function lookJoined(L: JLook, parents: LookPart[], c: V3, R: number, scale: numb
         const o = over.parts[q];
         const g: V3 = [rho * L.accel![0] * G0, rho * L.accel![1] * G0, rho * L.accel![2] * G0];
         bodyForce(o.X, s.m.elements(), s.m.info.elements, g, 1, f.subarray(3 * o.node0, 3 * (o.node0 + s.m.info.nodes)));
+      });
+    // each part's region warmed as the study's part is
+    if (L.warm)
+      subs.forEach((s, q) => {
+        const o = over.parts[q].node0;
+        warmLook(s.m, L.warm![s.par.i], f.subarray(3 * o, 3 * (o + s.m.info.nodes)));
       });
     // a tightened bolt's region shrunk as the study's bolt is
     subs.forEach((s, q) => {
@@ -3316,6 +3399,8 @@ interface Look {
   loads: SubLoad[];
   /** the body force on each unit of volume (gravity or an acceleration), or none */
   body: V3 | null;
+  /** the part as warmed (thermal stress), or none */
+  warm?: Warmed | null;
 }
 
 /** The body force g on each unit of volume of the elements into f (−V/20 at each corner, V/5 at each middle), with the mass's middle and the mass (density rho). */
@@ -3465,6 +3550,7 @@ function lookAt(L: Look, parent: TetModel, pu: Float64Array, c: V3, R: number, h
     }
     for (let i = 0; i < x0.length; i++) if (!Number.isFinite(x0[i])) x0[i] = 0;
     const { f, bc } = boundaryOn(ctx, sm, L.supports, L.loads, L.body, held, x0);
+    if (L.warm) warmLook(sm, L.warm, f);
     sm.hold(held);
     const b = new Float64Array(3 * nn);
     for (let i = 0; i < 3 * nn; i++) b[i] = held[i] ? 0 : f[i];
@@ -3558,15 +3644,22 @@ function strainOf(s: ArrayLike<number>, o: number, k: Hooke): number {
  * by a ten-thousandth never holds the largest), the first of the largest as a pass over every node finds it. rows:
  * the nodes' stresses, 6 numbers each.
  */
-function largestStrain(size: Float64Array, big: number, rows: (nodes: number[]) => Float64Array, k: Hooke) {
-  const floor = Math.abs(Math.fround(strainOf(rows([big]), 0, k)));
+function largestStrain(size: Float64Array, big: number, rows: (nodes: number[]) => Float64Array, k: Hooke, soft: Float64Array | null = null) {
+  // (a plastic softened where it is warm: each node's strain at its own stiffness, soft its share of the cold one's)
+  if (soft) {
+    size = size.map((v, n) => v / soft[n]);
+    big = 0;
+    for (let n = 1; n < size.length; n++) if (size[n] > size[big]) big = n;
+  }
+  const at = (n: number) => (soft ? soft[n] : 1);
+  const floor = Math.abs(Math.fround(strainOf(rows([big]), 0, k) / at(big)));
   const cand = [0];
   for (let n = 1; n < size.length; n++) if (size[n] * 1.0001 >= floor) cand.push(n);
   const S = rows(cand);
   let iE = 0;
-  let peak = Math.fround(strainOf(S, 0, k));
+  let peak = Math.fround(strainOf(S, 0, k) / at(0));
   for (let i = 1; i < cand.length; i++) {
-    const e = Math.fround(strainOf(S, 6 * i, k));
+    const e = Math.fround(strainOf(S, 6 * i, k) / at(cand[i]));
     if (Math.abs(e) > Math.abs(peak)) {
       peak = e;
       iE = cand[i];
@@ -3873,4 +3966,280 @@ export function tetVolume(X: Float64Array, a: number, b: number, c: number, d: n
 }
 
 const dist = (a: V3, b: V3) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+/** What a study that turns its parts past 10° says, where it cannot be solved for large deflection with what (as the voxels say it). */
+const turnWarning = (turned: number, what: string) => `Parts turn up to ${Math.round((turned * 180) / Math.PI)}° under the loads, where a small-deflection answer is only rough; with ${what} Kerf cannot solve it for large deflection yet.`;
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+
+// ---------- temperatures: thermal stress (step 5.8) ----------
+// A study whose parts are warmed (heat: with fix:, or temperature: for the whole model) solves its heat first, on the
+// heat study's own coarser meshes (tetHeat.ts tetTemps), and reads each part's temperatures at its strength mesh's
+// nodes (part by part, so a joint's step stays where it is). Each element then expands α·(T − T₀) from its
+// temperature's linear part (TetModel.warm: exactly the load the whole quadratic field makes, and none at all from a
+// temperature linear through the part), a plastic is softer where it is warm (its elements' moduli at their mean
+// temperatures) and every material weaker past its limit (each node's allowable at its temperature), as the voxels
+// take them.
+
+/**
+ * How a study's temperatures load its parts: each part's temperature at any points (3 numbers each), °C, the
+ * temperature at which they carry no thermal stress, and the heat study they came from (none: a temperature set for
+ * the whole model, `set`).
+ */
+export interface Warmth {
+  at: (k: number, points: Float64Array) => Float64Array;
+  t0: number;
+  heat: StructuralResult | null;
+  set?: number;
+}
+
+/**
+ * A part's mesh as warmed (warmPart): its nodes' temperatures, °C; per node, the share of its strength it keeps where
+ * it is past its limit (null: all of it everywhere) and of its stiffness (a plastic softening; null: all of it); what
+ * the warmth puts on its nodes; and what a finer look's mesh of it needs (where its temperatures are read, its
+ * material, its modulus when cold and the temperature with no thermal stress).
+ */
+export interface Warmed {
+  T: Float64Array;
+  strength: Float64Array | null;
+  soft: Float64Array | null;
+  load: Float64Array;
+  at: (points: Float64Array) => Float64Array;
+  tm: ThermalMaterial;
+  E: number;
+  t0: number;
+}
+
+/** Part k's mesh m warmed as w says (warmOn), with each node's strength and stiffness at its temperature. */
+function warmPart(m: TetModel, inp: StructuralInput, k: number, w: Warmth): Warmed {
+  const part = inp.parts[k];
+  const tm = inp.thermalMaterials![part.material];
+  const E = inp.materials[part.material].E;
+  const at = (points: Float64Array) => w.at(k, points);
+  const T = warmOn(m, at, tm, E, w.t0);
+  const nn = m.info.nodes;
+  let strength: Float64Array | null = null;
+  let soft: Float64Array | null = null;
+  for (let n = 0; n < nn; n++) {
+    const d = warmStrength(tm, T[n]);
+    if (d >= 1) continue;
+    strength ??= new Float64Array(nn).fill(1);
+    strength[n] = d;
+    if (!tm.softens) continue;
+    soft ??= new Float64Array(nn).fill(1);
+    soft[n] = d;
+  }
+  return { T, strength, soft, load: m.warmLoad(), at, tm, E, t0: w.t0 };
+}
+
+/**
+ * Warms mesh m to the temperatures `at` reads at its nodes (a node read nowhere, far off the heat mesh, takes the mean
+ * of those it shares elements with): each element's free expansion α·(T − t0), and where its material softens as it
+ * warms (a plastic), each element's modulus at its mean temperature; before m is held. Its nodes' temperatures.
+ */
+function warmOn(m: TetModel, at: (points: Float64Array) => Float64Array, tm: ThermalMaterial, E0: number, t0: number): Float64Array {
+  const T = Float64Array.from(at(m.nodes()));
+  const E = m.elements();
+  const ne = m.info.elements;
+  fillUnread(T, E, ne);
+  m.warm(T, tm.alpha, t0);
+  if (tm.softens) {
+    const Ee = new Float64Array(ne);
+    let any = false;
+    for (let e = 0; e < ne; e++) {
+      const s = warmStrength(tm, elementMean(T, E, e));
+      Ee[e] = E0 * s;
+      if (s < 1) any = true;
+    }
+    if (any) m.moduli(Ee);
+  }
+  return T;
+}
+
+/** A quadratic element's mean of the nodal values v: a fifth of its middles' less a twentieth of its corners'. */
+function elementMean(v: Float64Array, E: Uint32Array, e: number): number {
+  const o = 10 * e;
+  let c = 0,
+    m = 0;
+  for (let i = 0; i < 4; i++) c += v[E[o + i]];
+  for (let i = 4; i < 10; i++) m += v[E[o + i]];
+  return m / 5 - c / 20;
+}
+
+/** Fills each NaN in v (per node) with the mean of the read values of the elements it is in, pass by pass; any left after that, with the mean of all read. */
+function fillUnread(v: Float64Array, E: Uint32Array, ne: number) {
+  let left = 0;
+  for (let n = 0; n < v.length; n++) if (!Number.isFinite(v[n])) left++;
+  for (let pass = 0; left > 0 && pass < 20; pass++) {
+    const sum = new Float64Array(v.length);
+    const cnt = new Uint32Array(v.length);
+    for (let e = 0; e < ne; e++) {
+      let s = 0,
+        c = 0;
+      for (let i = 0; i < 10; i++) {
+        const x = v[E[10 * e + i]];
+        if (Number.isFinite(x)) {
+          s += x;
+          c++;
+        }
+      }
+      if (c === 0 || c === 10) continue;
+      for (let i = 0; i < 10; i++) {
+        const n = E[10 * e + i];
+        if (Number.isFinite(v[n])) continue;
+        sum[n] += s / c;
+        cnt[n]++;
+      }
+    }
+    for (let n = 0; n < v.length; n++)
+      if (!Number.isFinite(v[n]) && cnt[n]) {
+        v[n] = sum[n] / cnt[n];
+        left--;
+      }
+  }
+  if (left > 0) {
+    let s = 0,
+      c = 0;
+    for (const x of v)
+      if (Number.isFinite(x)) {
+        s += x;
+        c++;
+      }
+    for (let n = 0; n < v.length; n++) if (!Number.isFinite(v[n])) v[n] = c ? s / c : 20;
+  }
+}
+
+/**
+ * Each node's safety factor with its allowable at its temperature (strength: each node's share of it; the factors
+ * kept as 32-bit numbers, capped at 1e6), and the nodes of the least, overall and away from the supports and loads
+ * (near), the first of the least as the core picks them.
+ */
+function warmSafety(sf: Float32Array, strength: Float64Array, near: Uint8Array): { least: number; leastAway: number } {
+  let least = -1,
+    leastAway = -1;
+  for (let n = 0; n < sf.length; n++) {
+    if (strength[n] < 1) sf[n] = Math.min(sf[n] * strength[n], 1e6);
+    if (Number.isNaN(sf[n])) continue;
+    if (least < 0 || sf[n] < sf[least]) least = n;
+    if (!near[n] && (leastAway < 0 || sf[n] < sf[leastAway])) leastAway = n;
+  }
+  return { least: Math.max(least, 0), leastAway };
+}
+
+/** A part's surface fields (surfaceFields) at its temperatures there (T, per vertex): its safety with its allowable at each, and its strain with its stiffness (a plastic softening). */
+function warmSurface(s: ReturnType<typeof surfaceFields>, tm: ThermalMaterial, T: Float64Array) {
+  const [f, e] = [s.ranges.safety, s.ranges.strain];
+  f[0] = e[0] = Infinity;
+  f[1] = e[1] = -Infinity;
+  for (let v = 0; v < s.safety.length; v++) {
+    const d = warmStrength(tm, T[v]);
+    if (d < 1) {
+      s.safety[v] = Math.min(s.safety[v] * d, 1e6);
+      if (tm.softens) s.strain[v] /= d;
+    }
+    f[0] = Math.min(f[0], s.safety[v]);
+    f[1] = Math.max(f[1], s.safety[v]);
+    e[0] = Math.min(e[0], s.strain[v]);
+    e[1] = Math.max(e[1], s.strain[v]);
+  }
+}
+
+/** The temperature read at each point (a part's surface's vertices), any read nowhere the hottest read. */
+function readAll(v: Float64Array): Float64Array {
+  let top = -Infinity;
+  for (const x of v) if (x > top) top = x;
+  return v.map((x) => (Number.isFinite(x) ? x : Number.isFinite(top) ? top : 20));
+}
+
+/** The thermal result of a temperature set for the whole model (temperature:), as the voxels give it: each part at it, against its limit. */
+function setThermal(t: number, t0: number, inp: StructuralInput, at: V3): ThermalResult {
+  const names = [...new Set(inp.parts.map((p) => p.name))];
+  const tmOf = (nm: string) => inp.thermalMaterials![inp.parts.find((p) => p.name === nm)!.material];
+  return {
+    ambient: t,
+    ambientWhy: "the temperature: set for the whole model",
+    cooling: "",
+    maxTemp: { value: t, at, part: names[0] },
+    minTemp: { value: t, at },
+    parts: names.map((name) => {
+      const tm = tmOf(name);
+      const lim = tempLimit(tm, undefined);
+      return { name, max: t, mean: t, at, limit: lim.limit, limitWhy: lim.why, material: tm.name, assumed: !!tm.assumed };
+    }),
+    hotSpots: [],
+    sources: [],
+    balance: null,
+    solve: { iterations: 0, residual: 0, converged: true, ms: 0 },
+    refTemp: t0,
+  };
+}
+
+/** A finer look's mesh sm warmed as the part is (warmOn: its temperatures read at its own nodes), and what that puts on its nodes added into f. */
+function warmLook(sm: TetModel, w: Warmed, f: Float64Array) {
+  warmOn(sm, w.at, w.tm, w.E, w.t0);
+  const g = sm.warmLoad();
+  for (let i = 0; i < f.length; i++) f[i] += g[i];
+}
+
+/**
+ * The temperatures through the inside (a grid's points, 3 numbers each), from the part's mesh m as warmed (w; 0 where
+ * none is read), with its utilisation and strain there (inside, as insideFields gives them) at its allowable and
+ * stiffness at each.
+ */
+function warmInside(m: TetModel, w: Warmed, points: Float64Array, inside: ReturnType<typeof insideFields>): Float32Array {
+  const T = m.scalarOutside(w.T, points, 1).values;
+  const out = new Float32Array(T.length);
+  for (let g = 0; g < T.length; g++) {
+    if (!Number.isFinite(T[g])) continue;
+    out[g] = T[g];
+    const d = warmStrength(w.tm, T[g]);
+    if (d >= 1) continue;
+    inside.util[g] /= d;
+    if (w.tm.softens) inside.strain[g] /= d;
+  }
+  return out;
+}
+
+/** What a warmed study's result says of its temperatures: their range on the surface and the thermal result (the heat study's, or the set temperature's), with the temperature at which there is no thermal stress. */
+function warmResult(w: Warmth, inp: StructuralInput, at: V3): Pick<StructuralResult, "thermal"> {
+  return { thermal: w.heat?.thermal ? { ...w.heat.thermal, refTemp: w.t0 } : setThermal(w.set ?? w.t0, w.t0, inp, at) };
+}
+
+/** A warmed study's ranges of temperature (the heat study's, or the temperatures read on the parts' surfaces: tSurf) and of the current's density (the heat study's). */
+function warmRanges(ranges: StructuralResult["ranges"], w: Warmth, tSurf: (Float64Array | null)[]) {
+  const t = w.heat?.ranges.temp;
+  if (t) ranges.temp = [t[0], t[1]];
+  else {
+    const r: [number, number] = [Infinity, -Infinity];
+    for (const ts of tSurf) if (ts) for (const x of ts) [r[0], r[1]] = [Math.min(r[0], x), Math.max(r[1], x)];
+    ranges.temp = Number.isFinite(r[0]) ? r : [w.set ?? w.t0, w.set ?? w.t0];
+  }
+  const c = w.heat?.ranges.current;
+  if (c) ranges.current = [c[0], c[1]];
+}
+
+/**
+ * An assembly's temperatures through the inside (each of the grid's points, 3 numbers each in gpts, read from the
+ * part its other fields are: owner; 0 where none is), with its utilisation and strain there at each part's allowable
+ * and stiffness at each.
+ */
+function warmInsideOver(pieces: Piece[], warmed: Warmed[], owner: Int32Array, gpts: Float64Array, inside: { util: Float32Array; strain: Float32Array }): Float32Array {
+  const out = new Float32Array(owner.length);
+  pieces.forEach((p, i) => {
+    const mine: number[] = [];
+    for (let g = 0; g < owner.length; g++) if (owner[g] === i) mine.push(g);
+    if (!mine.length) return;
+    const pts = new Float64Array(3 * mine.length);
+    mine.forEach((g, q) => pts.set(gpts.subarray(3 * g, 3 * g + 3), 3 * q));
+    const T = p.m.scalarOutside(warmed[i].T, pts, 1).values;
+    const tm = warmed[i].tm;
+    mine.forEach((g, q) => {
+      if (!Number.isFinite(T[q])) return;
+      out[g] = T[q];
+      const d = warmStrength(tm, T[q]);
+      if (d >= 1) return;
+      inside.util[g] /= d;
+      if (tm.softens) inside.strain[g] /= d;
+    });
+  });
+  return out;
+}

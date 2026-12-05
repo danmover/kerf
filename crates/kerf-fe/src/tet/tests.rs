@@ -1004,7 +1004,7 @@ pub(super) fn box_model(lo: [f64; 3], hi: [f64; 3], h: f64, e: f64, nu: f64) -> 
 }
 
 /// Solves parts tied together: supports (3 a node over all the parts' nodes in turn) and loads b; the movements.
-fn joined_solve(parts: &[&super::study::Model], held: Vec<bool>, b: &[f64], tol: f64) -> (super::joined::Joined, Vec<f64>, usize) {
+pub(super) fn joined_solve(parts: &[&super::study::Model], held: Vec<bool>, b: &[f64], tol: f64) -> (super::joined::Joined, Vec<f64>, usize) {
     use super::joined::Joined;
     let ts: Vec<&Tet10> = parts.iter().map(|m| &m.t).collect();
     let hs: Vec<f64> = parts.iter().map(|m| m.h).collect();

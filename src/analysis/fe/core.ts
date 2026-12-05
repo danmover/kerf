@@ -65,6 +65,9 @@ interface Exports {
   tet_shrink_load?(h: number, out: number): number;
   tet_section?(h: number, u: number, head: number, out: number): number;
   tet_energy?(h: number, u: number): number;
+  tet_warm?(h: number, temps: number, alpha: number, t0: number): number;
+  tet_warm_load?(h: number, out: number): number;
+  tet_moduli?(h: number, e: number): number;
   tet_heat_set?(h: number, head: number, faces: number, fixed: number): number;
   tet_heat_steady?(h: number, start: number, tol: number, max: number, temps: number, info: number): number;
   tet_heat_radiate?(h: number, patches: number, rays: number, out: number): number;
@@ -1532,6 +1535,42 @@ export class TetModel implements Conductors {
   /** What the shrink puts on the nodes (3 a node): add it to the loads, as what holds the part where it is drawn. */
   shrinkLoad(): Float64Array {
     return this.f64(3 * this.info.nodes, (at) => this.core.x.tet_shrink_load!(this.handle, at));
+  }
+
+  /** Whether the core can warm a part (thermal stress: warm, warmLoad, moduli). */
+  get canWarm(): boolean {
+    return !!this.core.x.tet_warm && !!this.core.x.tet_warm_load && !!this.core.x.tet_moduli;
+  }
+
+  /**
+   * Warms the part to T (every node's temperature, °C), expanding alpha (1/K) for each degree over t0: its stresses
+   * come from its strain less that from then on (each element taking its temperature's linear part, which makes
+   * exactly the load the whole does). null takes it off.
+   */
+  warm(T: Float64Array | null, alpha: number, t0: number) {
+    this.live();
+    const pt = this.core.put(T);
+    try {
+      if (!this.core.x.tet_warm!(this.handle, pt, alpha, t0)) throw new Error("the finite element core no longer holds this model");
+    } finally {
+      this.core.free(pt, T);
+    }
+  }
+
+  /** What the warmth puts on the nodes (3 a node), ∫Bᵀ·C·ε₀ dV: added to the loads, it moves a free part as its expansion does. */
+  warmLoad(): Float64Array {
+    return this.f64(3 * this.info.nodes, (at) => this.core.x.tet_warm_load!(this.handle, at));
+  }
+
+  /** Sets each element's modulus (MPa, in the order of elements()), as a hot plastic softens: before hold(). */
+  moduli(E: Float64Array) {
+    this.live();
+    const pe = this.core.put(E);
+    try {
+      if (!this.core.x.tet_moduli!(this.handle, pe)) throw new Error("the finite element core no longer holds this model");
+    } finally {
+      this.core.free(pe, E);
+    }
   }
 
   /** The force across the plane through c square to a (what the side a points from pulls on the other), N, and the area it cuts, mm², from the movements u. */

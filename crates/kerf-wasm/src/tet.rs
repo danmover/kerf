@@ -259,6 +259,58 @@ pub unsafe extern "C" fn tet_shrink_load(handle: u32, out: *mut f64) -> u32 {
     .unwrap_or(0)
 }
 
+/// Warms the part to `temps` (every node's temperature, °C), each element expanding alpha (1/K) for each degree over
+/// t0 (Tet10::set_warm: its free strain, from the temperature's linear part in it); null temps take it off. Its
+/// stresses come from its strain less that from then on. Returns 1 (0: no such model).
+///
+/// # Safety
+/// `temps` is null or has a number for each node.
+#[no_mangle]
+pub unsafe extern "C" fn tet_warm(handle: u32, temps: *const f64, alpha: f64, t0: f64) -> u32 {
+    with_tet(handle, |m| {
+        if temps.is_null() {
+            m.t.set_warm(&[], &[], t0);
+        } else {
+            let t = std::slice::from_raw_parts(temps, m.t.nodes());
+            let a = vec![alpha; m.t.el.len()];
+            m.t.set_warm(t, &a, t0);
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// What the part's free strain (tet_warm) puts on its nodes, ∫Bᵀ·C·ε₀ dV, into `out` (3 a node; nothing without
+/// one). Returns 1.
+///
+/// # Safety
+/// `out` has room for 3 × nodes numbers.
+#[no_mangle]
+pub unsafe extern "C" fn tet_warm_load(handle: u32, out: *mut f64) -> u32 {
+    with_tet(handle, |m| {
+        let o = std::slice::from_raw_parts_mut(out, 3 * m.t.nodes());
+        o.fill(0.0);
+        m.t.warm_load(o);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// Sets each element's modulus (MPa, in the order of tet_elements), as a hot plastic softens; before tet_hold, whose
+/// preconditioner is made for the stiffness then. Returns 1.
+///
+/// # Safety
+/// `e` has a number for each element.
+#[no_mangle]
+pub unsafe extern "C" fn tet_moduli(handle: u32, e: *const f64) -> u32 {
+    with_tet(handle, |m| {
+        let v = std::slice::from_raw_parts(e, m.t.el.len()).to_vec();
+        m.t.set_moduli(v);
+        1
+    })
+    .unwrap_or(0)
+}
+
 /// The force across the plane through c square to a (Tet10::section: what the side a points from pulls on the
 /// other), from the movements u, into `out` (4 numbers: the force (3), N, and the area cut, mm²). `head` holds c (3)
 /// and a (3, unit). Returns 1.

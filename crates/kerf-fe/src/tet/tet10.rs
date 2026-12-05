@@ -84,6 +84,9 @@ pub struct Tet10 {
     /// where the parts would sit unstressed (a tightened bolt drawn as long as it is once stretched, its head side made
     /// nearer its thread: shrink); none while empty
     pub misfit: Vec<f64>,
+    /// per element: its free strain at its four corners, the same every way (linear through it: a thermal expansion
+    /// α·(T − T₀), set_warm); its stresses come from its strain less it. None while empty
+    pub warm: Vec<[f64; 4]>,
     /// per corner node: how far it was moved off the smooth face it was laid on, out to the part's volume
     /// (smooth::secant); empty while none was
     pub moved: Vec<[f64; 3]>,
@@ -224,7 +227,7 @@ impl Tet10 {
             }
         }
         let lm = e.iter().zip(&nu).map(|(&e, &nu)| lame(e, nu)).collect();
-        Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs, ends, misfit: Vec::new(), moved: Vec::new() }
+        Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs, ends, misfit: Vec::new(), warm: Vec::new(), moved: Vec::new() }
     }
 
     /// f(k) for every element k, slab by slab: the slabs of one parity at once on the threads, then the other's. f may
@@ -303,7 +306,7 @@ impl Tet10 {
             o += t.nodes();
         }
         let tri = vec![NONE; nn];
-        (Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs, ends, misfit: Vec::new(), moved: Vec::new() }, perm)
+        (Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs, ends, misfit: Vec::new(), warm: Vec::new(), moved: Vec::new() }, perm)
     }
 
     /// y = K·u (3 numbers a node), for every element.
@@ -384,6 +387,14 @@ impl Tet10 {
                 tot[c] += sig[m][c];
             }
         }
+        self.forces_of(k, &sig, &tot)
+    }
+
+    /// Element k's nodal forces ∫Bᵀ·σ dV for a stress linear through it, σ = Σ λ_m·σ_m (sig: σ_m at its corners; tot:
+    /// their sum), in closed form (element_forces).
+    #[inline]
+    fn forces_of(&self, k: usize, sig: &[[f64; 6]; 4], tot: &[f64; 6]) -> [[f64; 3]; 10] {
+        let g = &self.grad[k];
         let w = self.vol[k] / 20.0;
         let mut f = [[0.0; 3]; 10];
         for n in 0..4 {
@@ -618,7 +629,8 @@ impl Tet10 {
         });
     }
 
-    /// Each element's stress (xx, yy, zz, xy, yz, zx) at barycentric point l: from the movements u, less the misfit.
+    /// Each element's stress (xx, yy, zz, xy, yz, zx) at barycentric point l: from the movements u, less the misfit and
+    /// the free strain (warm).
     pub fn stress_at(&self, k: usize, l: [f64; 4], u: &[f64]) -> [f64; 6] {
         let q = &self.el[k];
         let mut ue = [[0.0; 3]; 10];
@@ -632,7 +644,16 @@ impl Tet10 {
             }
         }
         let (lam, mu) = self.lm[k];
-        stress_of(&shape_grads(&self.grad[k], l), &ue, lam, mu)
+        let mut s = stress_of(&shape_grads(&self.grad[k], l), &ue, lam, mu);
+        if !self.warm.is_empty() {
+            // less what the free strain would make were it held: (3λ + 2μ)·ε₀ on each axis
+            let w = &self.warm[k];
+            let held = (3.0 * lam + 2.0 * mu) * (l[0] * w[0] + l[1] * w[1] + l[2] * w[2] + l[3] * w[3]);
+            for v in &mut s[..3] {
+                *v -= held;
+            }
+        }
+        s
     }
 
     /// Shrinks the length where (x − c)·a lies between t0 and t1 (a unit) by delta, mm, as a tightened bolt's free length
@@ -670,7 +691,79 @@ impl Tet10 {
         }
     }
 
-    /// The strain energy the movements u store in the part (mJ: N·mm), its misfit taken off: ½·wᵀ·K·w, w = u − misfit.
+    /// Sets each element's free strain to α·(T − t0), as its thermal expansion: temps, every node's temperature (°C,
+    /// quadratic through each element); alpha, each element's expansion (1/K). Each element takes its temperature's
+    /// linear part, the least squares fit T₁ (∫(T − T₁)·λᵢ dV = 0 for each barycentric λᵢ), since its strain is linear:
+    /// the load it makes is then exactly that of the whole (∇N is linear, so ∫T·∇N dV = ∫T₁·∇N dV), and a temperature
+    /// linear through the part leaves no stress. From then on its stresses come from its strain less it, and
+    /// warm_load gives what it puts on the nodes. alpha empty takes it off.
+    pub fn set_warm(&mut self, temps: &[f64], alpha: &[f64], t0: f64) {
+        self.warm.clear();
+        if alpha.is_empty() {
+            return;
+        }
+        assert_eq!(temps.len(), self.nodes(), "a temperature a node");
+        assert_eq!(alpha.len(), self.el.len(), "an expansion an element");
+        self.warm = vec![[0.0; 4]; self.el.len()];
+        par::chunks(&mut self.warm, &|o, c| {
+            for (i, w) in c.iter_mut().enumerate() {
+                let k = o + i;
+                let q = &self.el[k];
+                let t = q.map(|n| temps[n as usize]);
+                // ∫T·λₖ dV over V: −1/60 of each other corner, 1/15 of the middle of each edge k ends and 1/30 of the
+                // others (1/30 of each middle, and 1/30 more of k's own)
+                let corners = t[0] + t[1] + t[2] + t[3];
+                let mids: f64 = t[4..].iter().sum();
+                let mut b = [0.0; 4];
+                for (m, bm) in b.iter_mut().enumerate() {
+                    let own: f64 = CORNER_EDGES[m].iter().map(|&(e, _)| t[e]).sum();
+                    *bm = -(corners - t[m]) / 60.0 + (own + mids) / 30.0;
+                }
+                // the linear mass ∫λᵢλⱼ dV = V·(1 + δᵢⱼ)/20 undone: (20/V)·(I − 11ᵀ/5)
+                let sb = (b[0] + b[1] + b[2] + b[3]) / 5.0;
+                let a = alpha[k];
+                *w = [0, 1, 2, 3].map(|m| a * (20.0 * (b[m] - sb) - t0));
+            }
+        });
+    }
+
+    /// What the free strain (set_warm) puts on the nodes, added into b (3 a node): the forces that would hold every
+    /// element where it is with its free strain in it, ∫Bᵀ·C·ε₀ dV.
+    pub fn warm_load(&self, b: &mut [f64]) {
+        if self.warm.is_empty() {
+            return;
+        }
+        let bo = Out(b.as_mut_ptr());
+        self.each_slab(&|k| {
+            let (lam, mu) = self.lm[k];
+            let c = 3.0 * lam + 2.0 * mu;
+            let w = &self.warm[k];
+            let sig = [0, 1, 2, 3].map(|m| [c * w[m], c * w[m], c * w[m], 0.0, 0.0, 0.0]);
+            let s = c * (w[0] + w[1] + w[2] + w[3]);
+            let f = self.forces_of(k, &sig, &[s, s, s, 0.0, 0.0, 0.0]);
+            let q = &self.el[k];
+            for n in 0..10 {
+                let i = 3 * q[n] as usize;
+                // SAFETY: inside b; no other element run at once has this node (each_slab)
+                unsafe {
+                    *bo.at().add(i) += f[n][0];
+                    *bo.at().add(i + 1) += f[n][1];
+                    *bo.at().add(i + 2) += f[n][2];
+                }
+            }
+        });
+    }
+
+    /// Sets each element's modulus, MPa (as a hot plastic softens), keeping its Poisson's ratio. A solve's
+    /// preconditioner is made for the stiffness when its unknowns are held, so this goes before that.
+    pub fn set_moduli(&mut self, e: Vec<f64>) {
+        assert_eq!(e.len(), self.el.len(), "a modulus an element");
+        self.lm = e.iter().zip(&self.nu).map(|(&e, &nu)| lame(e, nu)).collect();
+        self.e = e;
+    }
+
+    /// The strain energy the movements u store in the part (mJ: N·mm), its misfit taken off: ½·wᵀ·K·w, w = u − misfit
+    /// (its free strain not: what a mode's shape stores, say).
     pub fn energy(&self, u: &[f64]) -> f64 {
         let w: Vec<f64> = if self.misfit.is_empty() { u.to_vec() } else { u.iter().zip(&self.misfit).map(|(a, b)| a - b).collect() };
         let mut y = vec![0.0; w.len()];

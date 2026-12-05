@@ -296,6 +296,44 @@ function heat(over: Partial<ThermalInput>): ThermalInput {
   return { heat: [], fixed: [], cooling: 0, coolingText: "none", films: [], ambient: 20, ...over };
 }
 
+/**
+ * The bimetal strip: steel under brass, 1 mm each, warmed 100 K; the two given one Poisson's ratio, as Timoshenko's
+ * strip has (unlike ones bend a strip several times wider than it is thick a few hundredths of a percent apart along
+ * and across); its curvature by his formula (1/mm), κ = 6(α₂ − α₁)ΔT(1 + m)² / (h·(3(1 + m)² + (1 + mn)(m² + 1/(mn)))).
+ */
+const BIMETAL = (() => {
+  const [steel, brass] = [mechMaterial("Steel"), mechMaterial("Brass")].map((m) => ({ ...m, nu: 0.3 }));
+  const [a1, a2] = [thermalMaterial("Steel").alpha, thermalMaterial("Brass").alpha];
+  const [m, n, h, dt] = [1, steel.E / brass.E, 2, 100];
+  return { steel, brass, dt, k: (6 * (a2 - a1) * dt * (1 + m) ** 2) / (h * (3 * (1 + m) ** 2 + (1 + m * n) * (m * m + 1 / (m * n)))) };
+})();
+
+/** The curvatures along and across (1/mm, bowing up in the middle) of part k's underside (z = 0) over x0..x1 × y0..y1: a quadratic fitted to how far its vertices move up. */
+function undersideBow(r: StructuralResult, k: number, x0: number, x1: number, y0: number, y1: number): [number, number] {
+  const f = r.parts[k];
+  const A = Array.from({ length: 6 }, () => new Array<number>(7).fill(0));
+  for (let v = 0; v < f.positions.length / 3; v++) {
+    const [x, y, z] = [f.positions[3 * v], f.positions[3 * v + 1], f.positions[3 * v + 2]];
+    if (Math.abs(z) > 1e-9 || x < x0 - 1e-9 || x > x1 + 1e-9 || y < y0 - 1e-9 || y > y1 + 1e-9) continue;
+    const row = [1, x, y, x * x, x * y, y * y];
+    for (let a = 0; a < 6; a++) {
+      for (let b = 0; b < 6; b++) A[a][b] += row[a] * row[b];
+      A[a][6] += row[a] * f.disp[3 * v + 2];
+    }
+  }
+  for (let c = 0; c < 6; c++) {
+    let p = c;
+    for (let q = c + 1; q < 6; q++) if (Math.abs(A[q][c]) > Math.abs(A[p][c])) p = q;
+    [A[c], A[p]] = [A[p], A[c]];
+    for (let q = 0; q < 6; q++)
+      if (q !== c) {
+        const g = A[q][c] / A[c][c];
+        for (let b = c; b < 7; b++) A[q][b] -= g * A[c][b];
+      }
+  }
+  return [(-2 * A[3][6]) / A[3][3], (-2 * A[5][6]) / A[5][5]];
+}
+
 export const CASES: VerifyCase[] = [
   {
     id: "nafems-le1",
@@ -1056,6 +1094,40 @@ export const CASES: VerifyCase[] = [
         return r.thermal!.parts[0].mean - 20;
       });
       return { values, size: `${elements.toLocaleString("en")} elements` };
+    },
+  },
+  {
+    id: "bimetal-strip",
+    title: "A bimetal strip warmed",
+    solver: "heat",
+    source: "Timoshenko's bimetal strip (1925): κ = 6(α₂ − α₁)ΔT(1 + m)² / (h·(3(1 + m)² + (1 + mn)(m² + 1/(mn)))), m and n the layers' ratios of thickness and modulus",
+    setup:
+      "A strip 60 × 12 mm of steel 1 mm thick under brass 1 mm thick (the two given one Poisson's ratio, 0.3, as his strip has), glued, warmed evenly by 100 K from 20 °C and held at three corners only, so it bends freely. Read: its curvature along it and across it, from the shape of its underside away from its ends and sides.",
+    quantities: [
+      { name: "curvature along it", unit: "1/m", reference: BIMETAL.k * 1000 },
+      { name: "curvature across it", unit: "1/m", reference: BIMETAL.k * 1000 },
+    ],
+    plan: 0.01,
+    target: 0.01,
+    run: () => {
+      const corner = (at: V3): RegionSpec => ({ t: "box", at, size: [0, 0, 0] });
+      const r = solve({
+        parts: [
+          { id: "steel", name: "steel", mesh: gridBox([0, 0, 0], [60, 12, 1], [30, 6, 1]), material: 0 },
+          { id: "brass", name: "brass", mesh: gridBox([0, 0, 1], [60, 12, 2], [30, 6, 1]), material: 1 },
+        ],
+        materials: [BIMETAL.steel, BIMETAL.brass],
+        thermalMaterials: [thermalMaterial("Steel"), thermalMaterial("Brass")],
+        supports: [
+          { region: corner([0, 0, 0]) },
+          { region: corner([60, 0, 0]), dir: [0, 1, 0] },
+          { region: corner([60, 0, 0]), dir: [0, 0, 1] },
+          { region: corner([0, 12, 0]), dir: [0, 0, 1] },
+        ],
+        uniformTemp: 20 + BIMETAL.dt,
+        refTemp: 20,
+      });
+      return { values: undersideBow(r, 0, 6, 54, 4, 8).map((k) => k * 1000), size: size(r) };
     },
   },
   {

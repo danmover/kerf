@@ -6,8 +6,10 @@
 // of varying order and step, each step's error kept to a thousandth of how far the temperatures have moved. An
 // assembly's parts are each meshed so and solved as one mesh (kerf_fe::tet::heat_parts), heat passing where they touch
 // as through one piece, or through the contact conductance a joint() gives (paste, a pad, bare metal pressed together).
-// Current through the parts' conductors makes its heat where it runs, more as they warm (tetCurrent.ts). The voxels
-// (structural.ts runHeat) still take printed parts, walls and the stresses temperatures cause; tetHeatCannot says which.
+// Current through the parts' conductors makes its heat where it runs, more as they warm (tetCurrent.ts). A study that
+// holds the parts solves this first and reads its temperatures on its own meshes for the stresses they cause
+// (tetTemps; tetStructural.ts Warmth). The voxels (structural.ts runHeat) still take printed parts and walls;
+// tetHeatCannot says which.
 
 import { allowableStress, type MechMaterial } from "../materials";
 import { describeRegion, type JointSpec, type RegionSpec } from "../spec";
@@ -86,8 +88,8 @@ export function tetHeatCannot(inp: StructuralInput): string | null {
  * The heat study (inp.thermal, nothing holding the part) in quadratic tetrahedra, or null where they do not do for it
  * (the part has no inside at that element size, its surface is open, or the core is too old): the voxels solve it then.
  */
-export function runTetHeat(inp: StructuralInput, core: FeCore, progress: Progress): StructuralResult | null {
-  if (inp.parts.length > 1) return runTetHeatParts(inp, core, progress);
+export function runTetHeat(inp: StructuralInput, core: FeCore, progress: Progress, keep?: Kept): StructuralResult | null {
+  if (inp.parts.length > 1) return runTetHeatParts(inp, core, progress, keep);
   const t0 = now();
   const part = inp.parts[0];
   const mat = inp.materials[part.material];
@@ -108,11 +110,56 @@ export function runTetHeat(inp: StructuralInput, core: FeCore, progress: Progres
   progress("Meshing the part in tetrahedra", 0.02);
   const got = heatMesh(core, part, mat, hS, vol, hS, MAX_TETS, 0);
   if (!got) return null;
+  let kept = false;
   try {
-    return heatOn(got.m, inp, t0, got.h, lo, hi, diag, progress);
+    const r = heatOn(got.m, inp, t0, got.h, lo, hi, diag, progress, keep);
+    if (r && keep?.T) {
+      keep.models = [got.m];
+      keep.first = [0, got.m.info.nodes];
+      kept = true;
+    }
+    return r;
   } finally {
-    got.m.drop();
+    if (!kept) got.m.drop();
   }
+}
+
+/** What a heat study hands on (keep): its meshes, each part's own, and their temperatures, °C (every node's, the parts' in turn from first). */
+interface Kept {
+  models?: TetModel[];
+  first?: number[];
+  T?: Float64Array;
+}
+
+/** The temperatures a study holding its parts puts on them (thermal stress), from a heat study solved first (tetTemps). */
+export interface TetTemps {
+  /** the heat study's own result */
+  result: StructuralResult;
+  /** part k's temperature at the points (3 numbers each), °C: through its own heat mesh's elements (NaN far off it) */
+  at(k: number, points: Float64Array): Float64Array;
+  /** gives the heat meshes back */
+  drop(): void;
+}
+
+/**
+ * The heat study for a study that holds its parts (heat: with fix:, the temperatures loading them), solved first on
+ * its own meshes as runTetHeat solves it (coarser than the strength study's: a temperature field is smooth, and
+ * quadratic elements follow it with far fewer), and each part's temperatures read at any points through them (part
+ * by part, so a joint's step in temperature stays where it is); null where the tetrahedra do not do for it.
+ */
+export function tetTemps(inp: StructuralInput, core: FeCore, progress: Progress): TetTemps | null {
+  const keep: Kept = {};
+  const result = runTetHeat(inp, core, progress, keep);
+  const { models, first, T } = keep;
+  if (!result || !models || !first || !T) {
+    models?.forEach((m) => m.drop());
+    return null;
+  }
+  return {
+    result,
+    at: (k, points) => models[k].scalarAt(T.subarray(first[k], first[k + 1]), points),
+    drop: () => models.forEach((m) => m.drop()),
+  };
 }
 
 /**
@@ -165,7 +212,7 @@ function outsideArea(m: TetModel): number {
 }
 
 /** The heat study on the part's mesh m (lattice spacing h). */
-function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3, hi: V3, diag: number, progress: Progress): StructuralResult | null {
+function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3, hi: V3, diag: number, progress: Progress, keep?: Kept): StructuralResult | null {
   const info = m.info;
   // an open surface fills wrongly; a mesh far off the surface's volume is not the part
   if (info.openEdges > 0 || Math.abs(info.volume - info.surfaceVolume) > 0.02 * info.surfaceVolume) return null;
@@ -429,6 +476,7 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
   const mat = inp.materials[part.material];
   const tEnd = now();
   progress("Done", 1);
+  if (keep) keep.T = T;
   return {
     label: inp.label,
     interior: { origin: grid.origin, step: grid.step, n: grid.n, temp: inside, ...(currentIn ? { current: currentIn } : {}) },
@@ -476,7 +524,7 @@ function heatOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V3
  * thin for it finer), the meshes solved as one with heat passing where the parts touch, as through one piece or through
  * the joints: asked for; or null where they do not do for it (as runTetHeat).
  */
-function runTetHeatParts(inp: StructuralInput, core: FeCore, progress: Progress): StructuralResult | null {
+function runTetHeatParts(inp: StructuralInput, core: FeCore, progress: Progress, keep?: Kept): StructuralResult | null {
   const t0 = now();
   if (!core.heatsParts) return null;
   const parts = inp.parts;
@@ -499,6 +547,7 @@ function runTetHeatParts(inp: StructuralInput, core: FeCore, progress: Progress)
   const hS = inp.h !== undefined ? inp.h * LATTICE_PER_SIZE : Math.cbrt((12 * vol) / Math.min(inp.target * TETS_PER_TARGET, MAX_TETS));
   const models: TetModel[] = [];
   const hs: number[] = [];
+  let kept = false;
   try {
     let tets = 0;
     for (let k = 0; k < np; k++) {
@@ -519,12 +568,18 @@ function runTetHeatParts(inp: StructuralInput, core: FeCore, progress: Progress)
     if (!hp) return null;
     try {
       if (currents && !hp.canCurrent) return null;
-      return heatParts(hp, models, hs, inp, t0, lo, hi, diag, progress, jp.open.length > 0);
+      const r = heatParts(hp, models, hs, inp, t0, lo, hi, diag, progress, jp.open.length > 0, keep);
+      if (r && keep?.T) {
+        keep.models = models;
+        keep.first = Array.from(hp.first);
+        kept = true;
+      }
+      return r;
     } finally {
       hp.drop();
     }
   } finally {
-    for (const m of models) m.drop();
+    if (!kept) for (const m of models) m.drop();
   }
 }
 
@@ -557,7 +612,7 @@ function jointPairs(joints: JointSpec[] | undefined, parts: StructuralInput["par
  * The heat study on an assembly's meshes (models, lattice spacings hs), solved as one (hp); insulated: a pad or paste
  * lies between some of them, which carries no current.
  */
-function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: StructuralInput, t0: number, lo: V3, hi: V3, diag: number, progress: Progress, insulated: boolean): StructuralResult | null {
+function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: StructuralInput, t0: number, lo: V3, hi: V3, diag: number, progress: Progress, insulated: boolean, keep?: Kept): StructuralResult | null {
   const parts = inp.parts;
   const np = parts.length;
   const th = inp.thermal!;
@@ -930,6 +985,7 @@ function heatParts(hp: TetHeats, models: TetModel[], hs: number[], inp: Structur
   const mass = models.reduce((s, m, k) => s + (m.info.volume / 1000) * inp.materials[parts[k].material].density, 0);
   const tEnd = now();
   progress("Done", 1);
+  if (keep) keep.T = T;
   const info0 = models.map((m) => m.info);
   const hMax = Math.max(...hs);
   return {

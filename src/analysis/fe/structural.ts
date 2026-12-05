@@ -6,8 +6,8 @@
 import { CORNERS, constitutive, principal, principalPeak, vonMises, elementMatrices, elementMatricesFor, layeredConstitutive, type ElementMatrices } from "./element";
 import { infillStiffness, infillStrength, layerStiffness, type InfillPattern } from "../../mfg/infill";
 import { applyK, applyKAt, buildHierarchy, coarseningPlan, coreStress, dropHierarchy, feCoreFailed, feCoreNow, makeLevel, pcg, restiffen, withFeModels, withFine, type Hierarchy, type NodeSprings } from "./solver";
-import { runJoined, runTet, tetCannot } from "./tetStructural";
-import { runTetHeat, tetHeatCannot } from "./tetHeat";
+import { runJoined, runTet, tetCannot, type Warmth } from "./tetStructural";
+import { runTetHeat, tetHeatCannot, tetTemps, type TetTemps } from "./tetHeat";
 import { AXES, frictionStress, holdLoose, OPEN, OPEN_E, SLIP_G, STICK, touchLayer, touchResults, touchStates, type TouchLayer } from "./touching";
 import { boltLayout, boltStress, type BoltInfo, type BoltWant } from "./bolts";
 import { jacobiEigen } from "./dense";
@@ -877,14 +877,33 @@ export function useTetMesh(on: boolean) {
   tetMesh = on;
 }
 
+/** a study the temperatures load (thermal stress): its share of the progress bar for the heat study, solved first */
+const HEAT_SHARE = 0.35;
+
 /** The study in tetrahedra, or null to solve it in voxels: they do not cover it, there is no core, or it did not do. */
 function tetStudy(inp: StructuralInput, progress: Progress): StructuralResult | null {
   // (a heat study with nothing holding the parts: temperatures alone, tetHeat.ts)
   const heat = !!inp.thermal && !inp.supports.length;
   const core = tetMesh && !(heat ? tetHeatCannot(inp) : tetCannot(inp)) ? feCoreNow() : null;
   if (!core) return null;
+  let temps: TetTemps | null = null;
   try {
-    return heat ? runTetHeat(inp, core, progress) : inp.parts.length > 1 ? runJoined(inp, core, progress) : runTet(inp, core, progress);
+    if (heat) return runTetHeat(inp, core, progress);
+    // the temperatures that load the parts (thermal stress): a heat study first, on its own coarser meshes
+    // (tetHeat.ts), each part's read at the strength study's nodes; or the one set for the whole model
+    let warmth: Warmth | null = null;
+    let sp = progress;
+    if (inp.thermal) {
+      temps = tetTemps(inp, core, (stage, frac, info) => progress(stage === "Done" ? "Heat: done" : stage, HEAT_SHARE * frac, info));
+      if (!temps) return null;
+      const t = temps;
+      warmth = { at: (k, pts) => t.at(k, pts), t0: inp.refTemp ?? inp.thermal.ambient, heat: t.result };
+      sp = (stage, frac, info) => progress(stage, HEAT_SHARE + (1 - HEAT_SHARE) * frac, info);
+    } else if (inp.uniformTemp !== undefined) {
+      const set = inp.uniformTemp;
+      warmth = { at: (_, pts) => new Float64Array(pts.length / 3).fill(set), t0: inp.refTemp ?? 20, heat: null, set };
+    }
+    return inp.parts.length > 1 ? runJoined(inp, core, sp, warmth) : runTet(inp, core, sp, warmth);
   } catch (e) {
     // the voxels then say what is wrong with the set-up, in their own words (unless it is what only the tetrahedra
     // see); a core that stopped (out of its memory, most likely) is no use for the rest of the run, so the TypeScript
@@ -892,6 +911,8 @@ function tetStudy(inp: StructuralInput, progress: Progress): StructuralResult | 
     if (e instanceof FeaError && e.sure) throw e;
     if (e instanceof WebAssembly.RuntimeError || e instanceof RangeError) feCoreFailed();
     return null;
+  } finally {
+    temps?.drop();
   }
 }
 
@@ -919,8 +940,10 @@ function mixedStudy(inp: StructuralInput, progress: Progress, fell: string[]): S
     // (and natural frequencies and buckling, in tetrahedra for solid parts alone so far)
     const cannot = alone
       ? null
-      : cur.touching
-        ? "touching parts"
+      : cur.thermal || cur.uniformTemp !== undefined
+        ? "temperatures"
+        : cur.touching
+          ? "touching parts"
         : cur.preload?.length
           ? "tightened bolts"
           : cur.modes || cur.buckling || cur.shake || cur.random
