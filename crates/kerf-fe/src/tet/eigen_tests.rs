@@ -600,3 +600,77 @@ fn buckle_perf() {
     println!("  K_G {} × {:.2} ms, K {} × {:.2} ms, preconditioner {} × {:.2} ms, the rest {:.2} s",
         na.get(), 1e3 * ta.get() / na.get() as f64, nb.get(), 1e3 * tb.get() / nb.get() as f64, nt.get(), 1e3 * tt.get() / nt.get() as f64, all - ta.get() - tb.get() - tt.get());
 }
+
+/// A round rod's surface along z (radius r, length len): its round face in rings of `round` points with the cylinder's
+/// normals, and its ends fanned from their middles with points of their own (their own normals).
+fn rod_surface(r: f64, len: f64, round: usize, rings: usize) -> (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<[f64; 3]>) {
+    let (mut p, mut t, mut nr) = (Vec::new(), Vec::new(), Vec::new());
+    let ring = |z: f64, n: Option<[f64; 3]>, p: &mut Vec<[f64; 3]>, nr: &mut Vec<[f64; 3]>| -> Vec<u32> {
+        (0..round)
+            .map(|i| {
+                let a = 2.0 * std::f64::consts::PI * i as f64 / round as f64;
+                p.push([r * a.cos(), r * a.sin(), z]);
+                nr.push(n.unwrap_or([a.cos(), a.sin(), 0.0]));
+                p.len() as u32 - 1
+            })
+            .collect()
+    };
+    let side: Vec<Vec<u32>> = (0..=rings).map(|k| ring(len * k as f64 / rings as f64, None, &mut p, &mut nr)).collect();
+    for k in 0..rings {
+        for i in 0..round {
+            let j = (i + 1) % round;
+            t.push([side[k][i], side[k][j], side[k + 1][j]]);
+            t.push([side[k][i], side[k + 1][j], side[k + 1][i]]);
+        }
+    }
+    p.push([0.0, 0.0, 0.0]);
+    nr.push([0.0, 0.0, -1.0]);
+    let foot = p.len() as u32 - 1;
+    let f = ring(0.0, Some([0.0, 0.0, -1.0]), &mut p, &mut nr);
+    p.push([0.0, 0.0, len]);
+    nr.push([0.0, 0.0, 1.0]);
+    let top = p.len() as u32 - 1;
+    let tp = ring(len, Some([0.0, 0.0, 1.0]), &mut p, &mut nr);
+    for i in 0..round {
+        let j = (i + 1) % round;
+        t.push([foot, f[j], f[i]]);
+        t.push([top, tp[i], tp[j]]);
+    }
+    (p, t, nr)
+}
+
+#[test]
+fn a_round_rod_keeps_its_volume_and_rings_at_its_beam_frequencies() {
+    // 10 across and 400 long, meshed with elements about a half and a quarter of its radius: the straight-sided
+    // elements' faces, chords of its round face, moved out by as much as they cut inside it (smooth::secant), keep its
+    // volume, and its bending pairs ring at a Timoshenko beam's (Cowper's shear coefficient for a circle,
+    // 6(1 + ν)/(7 + 6ν))
+    let (r, len) = (5.0, 400.0);
+    let (p, t, nr) = rod_surface(r, len, 64, 200);
+    let area = std::f64::consts::PI * r * r;
+    let beam = timoshenko(len, area, std::f64::consts::PI * r.powi(4) / 4.0, 6.0 * (1.0 + NU) / (7.0 + 6.0 * NU), 2);
+    for h in [2.16, 1.36] {
+        let mut m = Model::new(&p, &t, None, Some(&nr), 30.0, h, E, NU).unwrap();
+        let vol: f64 = m.t.vol.iter().sum();
+        let nn = m.t.nodes();
+        let mut held = vec![false; 3 * nn];
+        for (k, x) in m.t.x.iter().enumerate() {
+            if x[2].abs() < 1e-9 {
+                held[3 * k..3 * k + 3].iter_mut().for_each(|v| *v = true);
+            }
+        }
+        m.hold(held);
+        let rho = vec![RHO; m.t.el.len()];
+        m.modes_start(rho, None, 4, &[], 1e-4, 300);
+        while m.eig_step(1) {}
+        let (it, _, ok, th) = m.eig_state().unwrap();
+        assert!(ok);
+        let f: Vec<f64> = th.iter().map(|&w2| w2.max(0.0).sqrt() / (2.0 * std::f64::consts::PI)).collect();
+        let off = [(f[0] / beam[0] - 1.0) * 100.0, (f[1] / beam[0] - 1.0) * 100.0, (f[2] / beam[1] - 1.0) * 100.0, (f[3] / beam[1] - 1.0) * 100.0];
+        println!("rod at h {h}: {} elements, volume {:+.3}%, {it} steps; bending {:.3?} Hz against {:.3?} ({:+.3?}%)", m.t.el.len(), (vol / (area * len) - 1.0) * 100.0, f, beam, off);
+        assert!((vol / (area * len) - 1.0).abs() < 1e-3, "volume {vol}");
+        for o in off {
+            assert!(o.abs() < 0.2, "{off:?}");
+        }
+    }
+}

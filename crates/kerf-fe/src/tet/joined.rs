@@ -2149,6 +2149,20 @@ impl Joined {
             let k = part_of(g);
             parts[k].x[g as usize - first[k]]
         };
+        // how far a node was moved off where it was drawn (Tet10::moved; a middle node as its ends were)
+        let moved = |g: u32| {
+            let k = part_of(g);
+            let (p, v) = (parts[k], g as usize - first[k]);
+            if p.moved.is_empty() {
+                [0.0; 3]
+            } else if v < p.corners {
+                p.moved[v]
+            } else {
+                let (a, b) = p.ends[v - p.corners];
+                let (ma, mb) = (p.moved[a as usize], p.moved[b as usize]);
+                [0, 1, 2].map(|k| 0.5 * (ma[k] + mb[k]))
+            }
+        };
         let pair = |a: u32, b: u32| pairs.iter().find(|p| (p.0 == a && p.1 == b) || (p.0 == b && p.1 == a));
         // each part's boundary nodes' own faces, and how far each face stands off the round face it is laid on (made
         // when first wanted)
@@ -2245,7 +2259,18 @@ impl Joined {
             let mine = list[cnt[v] as usize..cnt[v + 1] as usize].iter().map(|&g| mb[g as usize]).fold(0.0, |w: f64, x| if x.abs() > w.abs() { x } else { w });
             let theirs = bows[t.part as usize].get_or_insert_with(|| face_bows(parts[t.part as usize]))[t.index as usize];
             let tol = adjust + if mine * theirs < 0.0 { mine.abs() + theirs.abs() } else { 0.0 };
-            let g0 = if g.min(t.gap) <= tol || !lift { 0.0 } else { g };
+            // The gap is judged as the two were drawn too, their corners on their round faces: less what moving each
+            // one's boundary out to the volume it has (smooth::secant) opened it by, the other's movement where it
+            // meets the node less the node's own. Within the tolerance either way is touching.
+            let mut dm = [0.0; 3];
+            for &(i, wi) in &w {
+                let d = moved(i);
+                for k in 0..3 {
+                    dm[k] += wi * d[k];
+                }
+            }
+            let gap = g.min(t.gap);
+            let g0 = if gap <= tol || gap - dot(n, sub(dm, moved(t.node))) <= tol || !lift { 0.0 } else { g };
             contact.push(Contact { node: t.node, part: t.part, touch: ti as u32, n, d, g0, w, ends, mortar, mu, lift });
         }
         self.cstate = contact.iter().map(|c| if c.g0 <= 0.0 || !c.lift { if c.mu > 0.0 { STICK } else { SLIP } } else { OPEN }).collect();

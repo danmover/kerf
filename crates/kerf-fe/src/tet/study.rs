@@ -31,7 +31,8 @@ pub struct Model {
     pub smallest: f64,
     /// the surface's edges not shared by exactly two triangles (0 for a closed surface)
     pub open_edges: usize,
-    /// the surface's volume and the mesh's, mm³
+    /// the surface's volume (its smooth faces': the triangles' and how far the faces bulge off them, smooth::bulge)
+    /// and the mesh's, mm³
     pub surface_volume: f64,
     pub volume: f64,
     pub held: Vec<bool>,
@@ -255,6 +256,13 @@ impl Model {
         }
         let (fset, report) = snap(&mut m, &s, &sface, 5.0);
         smooth::round_off(&mut m, &s, &sface, &fset, &normals, 5.0);
+        // the boundary out to the volume the part has (smooth::secant), but in a finer look round a peak (a box that cuts
+        // the part), whose nodes stay on the part's surface where the peak is read (and a contact's gap)
+        let moved = if region.is_none_or(|(lo, hi)| s.p.iter().all(|p| (0..3).all(|d| p[d] >= lo[d] && p[d] <= hi[d]))) {
+            smooth::secant(&mut m, &s, &sface, &fset, &normals, 5.0)
+        } else {
+            Vec::new()
+        };
         let n = m.tets.len();
         // the smallest angle between faces of any element (a least is the same in any order, so on the threads)
         let smallest = {
@@ -273,7 +281,8 @@ impl Model {
             });
             least.into_iter().fold(180.0, f64::min)
         };
-        let t = Tet10::new(&m, vec![e; n], vec![nu; n]);
+        let mut t = Tet10::new(&m, vec![e; n], vec![nu; n]);
+        t.moved = moved;
         // in a submodel, the faces where the box cuts the part: a little way out of such a face is still in the part
         let cut: Vec<bool> = match region {
             None => vec![false; t.faces.len()],
@@ -329,7 +338,7 @@ impl Model {
             .collect();
         let volume = t.vol.iter().sum();
         let nn = t.nodes();
-        let surface_volume = s.volume();
+        let surface_volume = s.volume() + smooth::bulge(&s, &normals);
         Ok(Model { t, face, src, report, h, smallest, open_edges, surface_volume, volume, held: vec![false; 3 * nn], mg: None, run: None, eig: None, find: None, last: Vec::new(), surf: s, sface, orig, normals })
     }
 

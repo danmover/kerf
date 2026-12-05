@@ -289,3 +289,41 @@ export function quarterBall(R: number, nLat: number, nLon: number, grade: number
   );
   return { mesh: { positions: new Float64Array(P), indices: new Uint32Array(T) }, normals: new Float32Array(N) };
 }
+
+/**
+ * A round rod along Z from z = 0 to L, radius R: its round face in nLen + 1 rings of nRound points, with the cylinder's
+ * own normals at them (the smooth face the elements are laid on), and its flat ends fanned from their middles, with
+ * points of their own (their own normals).
+ */
+export function rod(R: number, L: number, nRound: number, nLen: number): { mesh: TriMesh; normals: Float32Array } {
+  const P: number[] = [];
+  const N: number[] = [];
+  const T: number[] = [];
+  const add = (p: number[], n: number[]) => {
+    P.push(p[0], p[1], p[2]);
+    N.push(n[0], n[1], n[2]);
+    return P.length / 3 - 1;
+  };
+  // (counter-clockwise seen from +Z; a ring with its own normal for an end, else the cylinder's)
+  const ring = (z: number, n?: number[]) =>
+    Array.from({ length: nRound }, (_, i) => {
+      const t = (2 * Math.PI * i) / nRound;
+      const [c, s] = [Math.cos(t), Math.sin(t)];
+      return add([R * c, R * s, z], n ?? [c, s, 0]);
+    });
+  const side = Array.from({ length: nLen + 1 }, (_, k) => ring((L * k) / nLen));
+  for (let k = 0; k < nLen; k++)
+    for (let i = 0; i < nRound; i++) {
+      const j = (i + 1) % nRound;
+      T.push(side[k][i], side[k][j], side[k + 1][j], side[k][i], side[k + 1][j], side[k + 1][i]);
+    }
+  const foot = add([0, 0, 0], [0, 0, -1]);
+  const f = ring(0, [0, 0, -1]);
+  const top = add([0, 0, L], [0, 0, 1]);
+  const t = ring(L, [0, 0, 1]);
+  for (let i = 0; i < nRound; i++) {
+    const j = (i + 1) % nRound;
+    T.push(foot, f[j], f[i], top, t[i], t[j]);
+  }
+  return { mesh: { positions: new Float64Array(P), indices: new Uint32Array(T) }, normals: new Float32Array(N) };
+}

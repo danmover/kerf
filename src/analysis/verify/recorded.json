@@ -3,17 +3,17 @@
   "cases": {
     "nafems-le1": {
       "values": [
-        92.31683655647664
+        92.36516988658745
       ],
       "size": "177,184 elements",
-      "seconds": 3.8
+      "seconds": 4.2
     },
     "nafems-le10": {
       "values": [
-        -5.367682863521088
+        -5.369824705327121
       ],
       "size": "160,575 elements",
-      "seconds": 2.9
+      "seconds": 2.8
     },
     "hole-kt": {
       "values": [
@@ -39,11 +39,11 @@
     },
     "vdi2230": {
       "values": [
-        26070.283584664197,
-        2001547.4747495088
+        26070.2878001355,
+        2002647.5170864367
       ],
       "size": "161,082 elements",
-      "seconds": 14.7
+      "seconds": 12.3
     },
     "euler-column": {
       "values": [
@@ -91,6 +91,14 @@
       ],
       "size": "196,652 elements",
       "seconds": 10.9
+    },
+    "round-rod-modes": {
+      "values": [
+        45.239037293247954,
+        282.91145592681954
+      ],
+      "size": "42,678 elements",
+      "seconds": 2.6
     },
     "heat-bar": {
       "values": [

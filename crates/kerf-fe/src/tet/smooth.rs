@@ -12,6 +12,7 @@ use super::fx::{map, FxMap};
 use super::features::FaceSet;
 use super::stuff::{dihedrals, volume6, TetMesh, NONE};
 use super::surface::Surface;
+use super::tet10::boundary;
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -295,6 +296,165 @@ pub fn round_off(m: &mut TetMesh, s: &Surface, face: &[u32], fset: &[FaceSet], c
         if keeps {
             m.nodes[v as usize] = q;
             done += 1;
+        }
+    }
+    done
+}
+
+/// The smooth surface's unit normal at p on surface triangle k (its corners' normals, `cn`, blended by where p is on it).
+fn normal_on(p: [f64; 3], s: &Surface, k: u32, cn: &[[[f64; 3]; 3]]) -> [f64; 3] {
+    let n = &cn[k as usize];
+    if flat(n) {
+        return n[0];
+    }
+    let q = s.t[k as usize].map(|i| s.p[i as usize]);
+    let b = barycentric(p, q).map(|b| b.map(|x| x.max(0.0))).unwrap_or([1.0 / 3.0; 3]);
+    let sum = (b[0] + b[1] + b[2]).max(1e-300);
+    unit([0, 1, 2].map(|d| (b[0] * n[0][d] + b[1] * n[1][d] + b[2] * n[2][d]) / sum))
+}
+
+/// The mesh's boundary triangles, each turned to face out of the part (the faces of one tetrahedron), in a fixed order.
+fn boundary_faces(m: &TetMesh) -> Vec<[u32; 3]> {
+    boundary(&m.tets)
+        .into_iter()
+        .map(|kf| {
+            let (t, f) = (m.tets[kf / 4], kf % 4);
+            let [a, b, c] = [t[(f + 1) % 4], t[(f + 2) % 4], t[(f + 3) % 4]];
+            let q = [a, b, c].map(|i| m.nodes[i as usize]);
+            // out of the tetrahedron is away from the corner the face lacks
+            if dot(cross(sub(q[1], q[0]), sub(q[2], q[0])), sub(q[0], m.nodes[t[f] as usize])) < 0.0 { [b, a, c] } else { [a, b, c] }
+        })
+        .collect()
+}
+
+/// How much the smooth surface a part's triangles stand for (corner normals `cn`, as round_off lays a mesh's boundary
+/// on it) holds past the triangles themselves, mm³: over each triangle its face bulges out of it (into it where
+/// hollow) by a third of its edges' (n_b − n_a)·(p_b − p_a)/8 on average, the volume secant takes a mesh out to.
+pub fn bulge(s: &Surface, cn: &[[[f64; 3]; 3]]) -> f64 {
+    s.t.iter()
+        .zip(cn)
+        .map(|(t, n)| {
+            let q = t.map(|i| s.p[i as usize]);
+            let area = 0.5 * len(cross(sub(q[1], q[0]), sub(q[2], q[0])));
+            area * [(0, 1), (1, 2), (2, 0)].iter().map(|&(a, b)| dot(sub(n[b], n[a]), sub(q[b], q[a])) / 8.0).sum::<f64>() / 3.0
+        })
+        .sum()
+}
+
+/// Moves the boundary nodes on curved faces out of the smooth surface (into it on hollow ones) by as much as the
+/// straight-sided elements between them cut inside it on average, so the mesh keeps the part's volume and the way it
+/// is spread round its faces. Straight-sided elements' faces are chords of a curved face: a chord of length l cuts
+/// κl²/8 inside it at its middle, and a flat triangle on a curved face lies a third of its three edges' such cuts
+/// inside it on average (the mean of the quadratic between them). Each node moves along its face's normal by the
+/// mean of that over the triangles round it, by area, which takes the whole surface out to the volume it stands for
+/// (to the fourth power of the elements' turn): a round bar meshed with elements a quarter of its radius keeps its
+/// area and its second moment within a few hundredths of a percent, where on the surface it keeps 1 % and 3 % less.
+/// A node on an edge between two faces moves as both faces ask (the least squares of the two), one at a corner of
+/// three or more stays, and so does one whose move would leave a tetrahedron round it inside out or flatter than
+/// `min_angle` (or than it was). Returns how far each node moved (empty: none did), for what reads the part as drawn
+/// (where two parts drawn touching on a round face meet: Joined::contacts).
+pub fn secant(m: &mut TetMesh, s: &Surface, face: &[u32], fset: &[FaceSet], cn: &[[[f64; 3]; 3]], min_angle: f64) -> Vec<[f64; 3]> {
+    let n = m.nodes.len();
+    let count = |f: &FaceSet| f.iter().filter(|&&x| x != NONE).count();
+    // the surface triangle of face f a node is on (its own, or the face's nearest)
+    let tri_of = |v: u32, f: u32| -> Option<u32> {
+        let t = m.tri[v as usize];
+        if t != NONE && face[t as usize] == f {
+            return Some(t);
+        }
+        s.closest(m.nodes[v as usize], &|k| face[k as usize] == f).map(|(k, _, _)| k)
+    };
+    // per corner of each boundary triangle on one face: that face, the triangle's mean cut times its area, its area
+    // and the face's normal at the corner, listed per node (head, then each one's next)
+    let mut asks: Vec<(u32, f64, f64, [f64; 3], u32)> = Vec::new();
+    let mut head = vec![NONE; n];
+    'faces: for f in boundary_faces(m) {
+        // the face the triangle is on: the one all its corners are on
+        let Some(&fc) = fset[f[0] as usize].iter().find(|&&x| x != NONE && fset[f[1] as usize].contains(&x) && fset[f[2] as usize].contains(&x)) else { continue };
+        let q = f.map(|i| m.nodes[i as usize]);
+        let area = 0.5 * len(cross(sub(q[1], q[0]), sub(q[2], q[0])));
+        if area <= 0.0 {
+            continue;
+        }
+        let mut nr = [[0.0; 3]; 3];
+        for c in 0..3 {
+            let Some(k) = tri_of(f[c], fc) else { continue 'faces };
+            nr[c] = normal_on(q[c], s, k, cn);
+        }
+        // each edge's cut at its middle, (n_b − n_a)·(p_b − p_a)/8, and the triangle's mean, a third of their sum
+        let cut = [(0, 1), (1, 2), (2, 0)].iter().map(|&(a, b)| dot(sub(nr[b], nr[a]), sub(q[b], q[a])) / 8.0).sum::<f64>() / 3.0;
+        for c in 0..3 {
+            asks.push((fc, area * cut, area, nr[c], head[f[c] as usize]));
+            head[f[c] as usize] = (asks.len() - 1) as u32;
+        }
+    }
+    // each node's move: along its face's normal by the mean cut round it (by area); on an edge, what both faces ask
+    let mut moves: Vec<(u32, [f64; 3])> = Vec::new();
+    for v in 0..n {
+        // (a node on an edge moves only as both its faces ask, so it stays on both)
+        let k = count(&fset[v]);
+        if k == 0 || k > 2 {
+            continue;
+        }
+        let mut per = [(NONE, 0.0, 0.0, [0.0; 3]); 2];
+        let mut i = head[v];
+        while i != NONE {
+            let (fc, w, a, nv, next) = asks[i as usize];
+            let Some(j) = per.iter().position(|p| p.0 == fc || p.0 == NONE) else { break };
+            if per[j].0 == NONE {
+                per[j] = (fc, 0.0, 0.0, nv);
+            }
+            per[j].1 += w;
+            per[j].2 += a;
+            i = next;
+        }
+        if per.iter().filter(|p| p.0 != NONE).count() != k {
+            continue;
+        }
+        let d = if k == 1 {
+            let (_, w, a, nv) = per[0];
+            nv.map(|x| w / a * x)
+        } else {
+            // x = α·n1 + β·n2 with x·n1 = c1 and x·n2 = c2; faces meeting nearly flat ask the mean of the two
+            let ((_, w1, a1, n1), (_, w2, a2, n2)) = (per[0], per[1]);
+            let (c1, c2) = (w1 / a1, w2 / a2);
+            let g = dot(n1, n2);
+            if 1.0 - g * g < 1e-3 {
+                let nm = unit([n1[0] + n2[0], n1[1] + n2[1], n1[2] + n2[2]]);
+                nm.map(|x| 0.5 * (c1 + c2) * x)
+            } else {
+                let det = 1.0 - g * g;
+                let (al, be) = ((c1 - g * c2) / det, (c2 - g * c1) / det);
+                [0, 1, 2].map(|i| al * n1[i] + be * n2[i])
+            }
+        };
+        let e = len(d);
+        if e > 1e-9 * m.h && e < 0.25 * m.h {
+            let p = m.nodes[v];
+            moves.push((v as u32, [p[0] + d[0], p[1] + d[1], p[2] + d[2]]));
+        }
+    }
+    if moves.is_empty() {
+        return Vec::new();
+    }
+    let mut round: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (k, t) in m.tets.iter().enumerate() {
+        for &v in t {
+            round[v as usize].push(k as u32);
+        }
+    }
+    let mut done = vec![[0.0; 3]; n];
+    for (v, q) in moves {
+        let keeps = round[v as usize].iter().all(|&k| {
+            let t = m.tets[k as usize];
+            let was = t.map(|i| m.nodes[i as usize]);
+            let now = t.map(|i| if i == v { q } else { m.nodes[i as usize] });
+            volume6(now[0], now[1], now[2], now[3]) > 0.0 && dihedrals(now).0 >= min_angle.min(dihedrals(was).0)
+        });
+        if keeps {
+            let p = m.nodes[v as usize];
+            done[v as usize] = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            m.nodes[v as usize] = q;
         }
     }
     done

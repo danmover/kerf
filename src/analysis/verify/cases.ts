@@ -13,7 +13,7 @@ import { thermalMaterial } from "../thermalMaterials";
 import { RESOLUTION_TARGET, type RegionSpec } from "../spec";
 import { MechSystem } from "../../sim/mech/system";
 import { FRAME, type MechModel } from "../../sim/mech/model";
-import { alongPath, domeMesh, quarterBall, quarterEllipse, roofMesh, stripPlate, turned, type Shape, type V2 } from "./shapes";
+import { alongPath, domeMesh, quarterBall, quarterEllipse, rod, roofMesh, stripPlate, turned, type Shape, type V2 } from "./shapes";
 
 export type VerifySolver = "stress" | "shells" | "contact" | "buckling" | "modes" | "heat" | "flow" | "airflow" | "motion";
 
@@ -565,6 +565,33 @@ export const CASES: VerifyCase[] = [
         modes: 6,
       });
       return { values: r.modal!.modes.map((m) => m.freq), size: eigSize(r, "frequencies", r.modal) };
+    },
+  },
+  {
+    id: "round-rod-modes",
+    title: "A round rod's bending modes",
+    solver: "modes",
+    source: "Blevins, Formulas for Natural Frequency and Mode Shape (1979), table 8-1: f = λ²/(2πL²)·√(EI/ρA), λ = 1.8751, 4.6941",
+    setup:
+      "A steel rod 10 mm across and 400 mm long, held at its foot (slender enough that shear and the sections' turning, which Timoshenko's beam adds, lower its first two bending frequencies by only 0.04 % and 0.25 %). Read: its first two bending frequencies, of round faces a staircase of cells cannot follow and straight-sided elements cut inside.",
+    quantities: [1.875104, 4.694091].map((lam, i) => ({
+      name: `bending ${i + 1}`,
+      unit: "Hz",
+      reference: ((lam * lam) / (2 * Math.PI * 400 ** 2)) * Math.sqrt((210000 * ((Math.PI * 10 ** 4) / 64)) / (7.85e-9 * ((Math.PI * 10 ** 2) / 4))),
+    })),
+    plan: 0.01,
+    target: 0.005,
+    run: () => {
+      const s = rod(5, 400, 64, 200);
+      const r = solve({
+        parts: [{ id: "rod", name: "rod", mesh: s.mesh, normals: s.normals, material: 0 }],
+        materials: [{ ...NAFEMS_STEEL, density: 7.85 }],
+        supports: [{ region: sideOf("rod", [0, 0, -1]) }],
+        modes: 4,
+      });
+      // (each bending frequency twice over, across either way: the first of each pair)
+      const f = r.modal!.modes.map((m) => m.freq);
+      return { values: [f[0], f[2]], size: eigSize(r, "frequencies", r.modal) };
     },
   },
   {

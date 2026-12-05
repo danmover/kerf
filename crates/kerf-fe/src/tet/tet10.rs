@@ -83,6 +83,9 @@ pub struct Tet10 {
     /// where the parts would sit unstressed (a tightened bolt drawn as long as it is once stretched, its head side made
     /// nearer its thread: shrink); none while empty
     pub misfit: Vec<f64>,
+    /// per corner node: how far it was moved off the smooth face it was laid on, out to the part's volume
+    /// (smooth::secant); empty while none was
+    pub moved: Vec<[f64; 3]>,
 }
 
 #[inline]
@@ -220,7 +223,7 @@ impl Tet10 {
             }
         }
         let lm = e.iter().zip(&nu).map(|(&e, &nu)| lame(e, nu)).collect();
-        Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs, ends, misfit: Vec::new() }
+        Tet10 { x, corners, el, grad, vol, e, nu, lm, tri, faces, slabs, ends, misfit: Vec::new(), moved: Vec::new() }
     }
 
     /// f(k) for every element k, slab by slab: the slabs of one parity at once on the threads, then the other's. f may
@@ -1127,7 +1130,7 @@ fn middles(corners: usize, tets: &[[u32; 4]]) -> (Vec<[u32; 10]>, Vec<(u32, u32)
 
 /// The boundary's faces: those of one element only, as element × 4 + the corner each is opposite, in that order. On
 /// the threads, each counting the faces whose lowest corner falls to it.
-fn boundary(el: &[[u32; 10]]) -> Vec<usize> {
+pub(super) fn boundary<const N: usize>(el: &[[u32; N]]) -> Vec<usize> {
     let n = el.len();
     let p = if n >= 2 * par::BLOCK { par::pieces() } else { 1 };
     let mut once: Vec<Vec<usize>> = vec![Vec::new(); p];
