@@ -99,27 +99,17 @@ fn ci(i: u32) -> vec3<f32> { return vec3<f32>(f32(CX[i]), f32(CY[i]), f32(CZ[i])
 `;
 
 const F2H = /* wgsl */ `
-// f32 to IEEE half, rounded to nearest even
+// f32 to IEEE half, rounded to nearest even, without branches. Below the smallest normal half the float add
+// x + 0.5 rounds the bits into place (WGSL's f32 add is correctly rounded); above it the exponent is rebiased and
+// rounded in the integer bits. Too big gives infinity, NaN stays NaN.
 fn f2h(x: f32) -> u32 {
   let b = bitcast<u32>(x);
-  let s = (b >> 16u) & 0x8000u;
-  let e = i32((b >> 23u) & 0xffu) - 112;
-  let m = b & 0x7fffffu;
-  if (e <= 0) {
-    if (e < -10) { return s; }
-    let mm = m | 0x800000u;
-    let sh = u32(14 - e);
-    var r = mm >> sh;
-    let rem = mm & ((1u << sh) - 1u);
-    let hlf = 1u << (sh - 1u);
-    if (rem > hlf || (rem == hlf && (r & 1u) == 1u)) { r = r + 1u; }
-    return s | r;
-  }
-  if (e >= 31) { return s | 0x7c00u; }
-  var r = (u32(e) << 10u) | (m >> 13u);
-  let rem = m & 0x1fffu;
-  if (rem > 0x1000u || (rem == 0x1000u && (r & 1u) == 1u)) { r = r + 1u; }
-  return s | r;
+  let a = b & 0x7fffffffu;
+  let sub = bitcast<u32>(bitcast<f32>(a) + 0.5) - 0x3f000000u;
+  let nrm = (a + 0xc8000fffu + ((a >> 13u) & 1u)) >> 13u;
+  var h = select(nrm, sub, a < 0x38800000u);
+  h = select(h, select(0x7c00u, 0x7e00u, a > 0x7f800000u), a >= 0x47800000u);
+  return ((b >> 16u) & 0x8000u) | h;
 }
 `;
 
@@ -127,9 +117,11 @@ fn f2h(x: f32) -> u32 {
  * The step kernel: lattice A (bindings 1, 2) into lattice B (3, 4). sparse: a finer level's cells (levels.ts), stored
  * in blocks of 4×4×4 with each block's 27 neighbours and place in binding 8 (BLOCK_WORDS each) instead of the far
  * field; only its fluid cells are stepped. Records flagged for it (REC_MOMENTS) write their moments after the
- * record outputs, in the half V.mslot says (another level reads them).
+ * record outputs, in the half V.mslot says (another level reads them). list: only the storage units (pairs, or cells
+ * in full precision) listed after the records in binding 6 (their count first, then the units: wallUnits), the ones
+ * bulkKernel leaves (a binding of their own would pass the eight storage buffers every adapter allows).
  */
-export function stepKernel(half: boolean, sparse = false): string {
+export function stepKernel(half: boolean, sparse = false, list = false): string {
   return /* wgsl */ `
 ${COMMON(half)}
 ${F2H}
@@ -471,8 +463,15 @@ ${
 
 @compute @workgroup_size(${WORKGROUP})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let t = gid.x + gid.y * nwg.x * ${WORKGROUP}u;
-  if (t >= P.NP) { return; }
+${
+  list
+    ? `  let g = gid.x + gid.y * nwg.x * ${WORKGROUP}u;
+  let wl = P.nRec * ${REC_WORDS}u;
+  if (g >= recs[wl]) { return; }
+  let t = recs[wl + 1u + g];`
+    : `  let t = gid.x + gid.y * nwg.x * ${WORKGROUP}u;
+  if (t >= P.NP) { return; }`
+}
 ${
   half
     ? `  let a = cell(2u * t);
@@ -486,6 +485,201 @@ ${
     if (i < 10u) { fB0[i * P.NP + t] = a[i]; } else { fB1[(i - 10u) * P.NP + t] = a[i]; }
   }`
 }
+}
+`;
+}
+
+// ---- the lean step of plain cells: WGSL written out direction by direction, so every index is fixed ----
+
+const range19 = Array.from({ length: 19 }, (_, i) => i);
+const wq = (i: number) => W[i].toPrecision(9);
+/** c_i · (x, y, z) written out ("0.0" for the rest direction) */
+function dotc(i: number, x: string, y: string, z: string): string {
+  let s = "";
+  for (const [c, v] of [[CX[i], x], [CY[i], y], [CZ[i], z]] as const) if (c) s += s ? ` ${c > 0 ? "+" : "-"} ${v}` : `${c > 0 ? "" : "-"}${v}`;
+  return s || "0.0";
+}
+/** Σ c_i f_i over the directions for one axis' c (f named p + "f" + i) */
+const jsum = (c: readonly number[], p: string) => range19.filter((i) => c[i]).map((i, k) => `${k ? (c[i] > 0 ? " + " : " - ") : c[i] > 0 ? "" : "-"}${p}f${i}`).join("");
+/** the velocity sums a of the direction pairs (1, 2), (3, 4) … (17, 18) */
+const PAIR_U = ["ux", "uy", "uz", "ux + p_uy", "ux + p_uz", "uy + p_uz", "ux - p_uy", "ux - p_uz", "uy - p_uz"];
+
+/**
+ * One plain fluid cell's collision, as stepKernel's relaxation() with the strain sensor on: from populations p + "f" + i
+ * and relaxation time p + "t0" into the variables dst + i (declared before).
+ */
+function leanCollide(p: string, dst: string): string {
+  const L: string[] = [];
+  L.push(`let ${p}d = ${range19.map((i) => `${p}f${i}`).join(" + ")};`);
+  L.push(`let ${p}rho = 1.0 + ${p}d;`);
+  L.push(`let ${p}ux = (${jsum(CX, p)}) / ${p}rho;`);
+  L.push(`let ${p}uy = (${jsum(CY, p)}) / ${p}rho;`);
+  L.push(`let ${p}uz = (${jsum(CZ, p)}) / ${p}rho;`);
+  L.push(`let ${p}base = ${p}d - ${p}rho * 1.5 * (${p}ux * ${p}ux + ${p}uy * ${p}uy + ${p}uz * ${p}uz);`);
+  L.push(`let ${p}r45 = 4.5 * ${p}rho;`);
+  L.push(`let ${p}r3 = 3.0 * ${p}rho;`);
+  for (let k = 0; k < 9; k++) {
+    const i = 2 * k + 1;
+    L.push(`let ${p}a${k} = ${p}${PAIR_U[k].replace(/p_/g, p)};`);
+    L.push(`let ${p}y${k} = ${wq(i)} * (${p}base + ${p}r45 * ${p}a${k} * ${p}a${k});`);
+    L.push(`let ${p}z${k} = ${wq(i)} * ${p}r3 * ${p}a${k};`);
+    L.push(`let ${p}s${k} = ${p}f${i} - (${p}y${k} + ${p}z${k}) + ${p}f${i + 1} - (${p}y${k} - ${p}z${k});`);
+  }
+  const s = (k: number) => `${p}s${k}`;
+  L.push(`let ${p}pxx = ${s(0)} + ${s(3)} + ${s(4)} + ${s(6)} + ${s(7)};`);
+  L.push(`let ${p}pyy = ${s(1)} + ${s(3)} + ${s(5)} + ${s(6)} + ${s(8)};`);
+  L.push(`let ${p}pzz = ${s(2)} + ${s(4)} + ${s(5)} + ${s(7)} + ${s(8)};`);
+  L.push(`let ${p}pxy = ${s(3)} - ${s(6)};`);
+  L.push(`let ${p}pxz = ${s(4)} - ${s(7)};`);
+  L.push(`let ${p}pyz = ${s(5)} - ${s(8)};`);
+  L.push(`let ${p}tr = (${p}pxx + ${p}pyy + ${p}pzz) / 3.0;`);
+  // the regularised non-equilibrium part of each direction pair
+  const q = [`-1.5 * ${p}tr`, `0.25 * (${p}pxx - ${p}tr)`, `0.25 * (${p}pyy - ${p}tr)`, `0.25 * (${p}pzz - ${p}tr)`];
+  for (const [a, b, o, sg] of [["xx", "yy", "xy", "+"], ["xx", "zz", "xz", "+"], ["yy", "zz", "yz", "+"], ["xx", "yy", "xy", "-"], ["xx", "zz", "xz", "-"], ["yy", "zz", "yz", "-"]])
+    q.push(`0.125 * (${p}p${a} + ${p}p${b} ${sg} 2.0 * ${p}p${o} - ${p}tr)`);
+  for (let k = 0; k < 10; k++) L.push(`let ${p}q${k} = ${q[k]};`);
+  const off = `${p}pxy * ${p}pxy + ${p}pxz * ${p}pxz + ${p}pyz * ${p}pyz`;
+  L.push(`let ${p}PP = sqrt(2.0 * (${p}pxx * ${p}pxx + ${p}pyy * ${p}pyy + ${p}pzz * ${p}pzz + 2.0 * (${off})));`);
+  L.push(`let ${p}ex = ${p}pxx - ${p}tr;`);
+  L.push(`let ${p}ey = ${p}pyy - ${p}tr;`);
+  L.push(`let ${p}ez = ${p}pzz - ${p}tr;`);
+  L.push(`let ${p}qq = 0.5 * (${p}ex * ${p}ex + ${p}ey * ${p}ey + ${p}ez * ${p}ez + 2.0 * (${off}));`);
+  L.push(`var ${p}sgs = P.cs18;`);
+  L.push(`if (${p}qq > 1e-30) {`);
+  L.push(`  let ${p}det = ${p}ex * (${p}ey * ${p}ez - ${p}pyz * ${p}pyz) - ${p}pxy * (${p}pxy * ${p}ez - ${p}pyz * ${p}pxz) + ${p}pxz * (${p}pxy * ${p}pyz - ${p}ey * ${p}pxz);`);
+  L.push(`  ${p}sgs *= clamp(${p}det / (${p}qq * sqrt(${p}qq)) / ${SGS_STRAIN}, ${SGS_FLOOR}, 1.0);`);
+  L.push(`}`);
+  L.push(`let ${p}tau = 0.5 * (${p}t0 + sqrt(${p}t0 * ${p}t0 + ${p}sgs * ${p}PP / ${p}rho));`);
+  L.push(`let ${p}keep = 1.0 - 1.0 / ${p}tau;`);
+  L.push(`${dst}0 = ${p}base / 3.0 + ${p}keep * ${p}q0;`);
+  for (let k = 0; k < 9; k++) {
+    L.push(`${dst}${2 * k + 1} = (${p}y${k} + ${p}z${k}) + ${p}keep * ${p}q${k + 1};`);
+    L.push(`${dst}${2 * k + 2} = (${p}y${k} - ${p}z${k}) + ${p}keep * ${p}q${k + 1};`);
+  }
+  return L.map((l) => "      " + l).join("\n");
+}
+
+/** The far field's equilibrium (its own flow from farTab, or the free stream) into the variables dst + i. */
+function leanFar(fl: string, dst: string): string {
+  const L = [`let e = ${fl} >> 8u;`, "var v = vec4<f32>(P.u.xyz, 0.0);", "if (e > 0u) { v = farTab[e - 1u]; }", "let rho = 1.0 + v.w;", "let base = v.w - rho * 1.5 * dot(v.xyz, v.xyz);"];
+  L.push(`${dst}0 = ${wq(0)} * base;`);
+  for (let i = 1; i < 19; i++) {
+    L.push(`let c${i} = ${dotc(i, "v.x", "v.y", "v.z")};`);
+    L.push(`${dst}${i} = ${wq(i)} * (base + rho * (3.0 * c${i} + 4.5 * c${i} * c${i}));`);
+  }
+  return L.map((l) => "      " + l).join("\n");
+}
+
+/**
+ * The step of the cells with nothing special about them, lean: every index is fixed, so the populations stay in
+ * registers, and none of the wall code's arrays hold the GPU back. It steps fluid cells without a record (no wall,
+ * thin geometry or moments another level reads) away from the box's edges, the far field, and solid or covered cells
+ * (to zero); a storage unit (pair of cells along x, or a cell in full precision) with any other cell is left for
+ * stepKernel's list (wallUnits gives it), so the two write different units. The arithmetic is stepKernel's.
+ */
+export function bulkKernel(half: boolean, sparse = false): string {
+  const T = half ? "u32" : "f32";
+  const plane = (i: number, k: string) => (i < 10 ? `fA0[${i}u * P.NP + ${k}]` : `fA1[${i - 10}u * P.NP + ${k}]`);
+  const store = (i: number, v: string) => (i < 10 ? `fB0[${i}u * P.NP + t] = ${v};` : `fB1[${i - 10}u * P.NP + t] = ${v};`);
+  // the free stream's population i where a finer level standing on its own has no cell
+  const cu = (i: number) => `(${dotc(i, "P.u.x", "P.u.y", "P.u.z")})`;
+  const free = (i: number) => `${wq(i)} * (3.0 * ${cu(i)} + 4.5 * ${cu(i)} * ${cu(i)} - 1.5 * dot(P.u.xyz, P.u.xyz))`;
+  const cells = half ? ["a", "b"] : ["a"];
+  const decl = cells.map((c) => `  var ${c}o0 = 0.0;${range19.slice(1).map((i) => ` var ${c}o${i} = 0.0;`).join("")}`).join("\n");
+  const pulls: string[] = [];
+  if (!sparse && half) {
+    // pair t holds cells 2t and 2t + 1 (x even and odd): a direction across x reads two pairs, else one
+    for (let i = 0; i < 19; i++) {
+      const yz = `${CY[i] > 0 ? " - py" : CY[i] < 0 ? " + py" : ""}${CZ[i] > 0 ? " - pz" : CZ[i] < 0 ? " + pz" : ""}`;
+      const at = (dx: number) => `u32(ti${yz}${dx > 0 ? " + 1" : dx < 0 ? " - 1" : ""})`;
+      if (CX[i] === 0) pulls.push(`let w${i} = unpack2x16float(${plane(i, at(0))});`, `let af${i} = w${i}.x;`, `let bf${i} = w${i}.y;`);
+      else if (CX[i] > 0) pulls.push(`let af${i} = unpack2x16float(${plane(i, at(-1))}).y;`, `let bf${i} = unpack2x16float(${plane(i, at(0))}).x;`);
+      else pulls.push(`let af${i} = unpack2x16float(${plane(i, at(0))}).y;`, `let bf${i} = unpack2x16float(${plane(i, at(1))}).x;`);
+    }
+  } else if (!sparse) {
+    for (let i = 0; i < 19; i++) {
+      const o = `${CX[i] > 0 ? " - 1" : CX[i] < 0 ? " + 1" : ""}${CY[i] > 0 ? " - sy" : CY[i] < 0 ? " + sy" : ""}${CZ[i] > 0 ? " - sz" : CZ[i] < 0 ? " + sz" : ""}`;
+      pulls.push(`let af${i} = ${plane(i, `u32(ni${o})`)};`);
+    }
+  } else if (half) {
+    // a direction along y and z alone reads both cells from one pair; across x, each its own
+    const ldh = (i: number, c: string) => `{ let w = unpack2x16float(${plane(i, "(s >> 1u)")}); ${c} = select(w.x, w.y, (s & 1u) == 1u); }`;
+    for (let i = 0; i < 19; i++) {
+      pulls.push(`var af${i}: f32;`, `var bf${i}: f32;`);
+      if (CX[i] === 0) {
+        const get = `let w = unpack2x16float(${plane(i, "(s >> 1u)")}); af${i} = w.x; bf${i} = w.y;`;
+        pulls.push(`{ let s = nbr(n0, 0, ${-CY[i]}, ${-CZ[i]}); if (s != NONE) { ${get} } else { af${i} = ${free(i)}; bf${i} = af${i}; } }`);
+      } else
+        for (const [c, n] of [["a", "n0"], ["b", "n0 + 1u"]])
+          pulls.push(`{ let s = nbr(${n}, ${-CX[i]}, ${-CY[i]}, ${-CZ[i]}); if (s != NONE) ${ldh(i, `${c}f${i}`)} else { ${c}f${i} = ${free(i)}; } }`);
+    }
+  } else {
+    for (let i = 0; i < 19; i++) {
+      pulls.push(`var af${i}: f32;`);
+      pulls.push(`{ let s = nbr(n0, ${-CX[i]}, ${-CY[i]}, ${-CZ[i]}); if (s != NONE) { af${i} = ${plane(i, "s")}; } else { af${i} = ${free(i)}; } }`);
+    }
+  }
+  // which cells of the unit step here (left: the list's), and the relaxation time (the box's sponge)
+  const head: string[] = [];
+  if (sparse) {
+    for (const [k, c] of cells.entries()) {
+      head.push(`let f${c} = flags[n0 + ${k}u];`, `let t${c} = f${c} & 15u;`, `let p${c} = t${c} == ${FLUID}u;`);
+      head.push(`let l${c} = p${c} && (f${c} >> 8u) != 0u;`, `let ${c}t0 = P.tau0;`);
+    }
+  } else {
+    head.push(
+      "let nx = P.nx;",
+      "let ny = P.ny;",
+      "let x0 = i32(n0 % nx);",
+      "let y = i32((n0 / nx) % ny);",
+      "let z = i32(n0 / (nx * ny));",
+      "let mid = y > 0 && y < i32(ny) - 1 && z > 0 && z < i32(P.nz) - 1;",
+    );
+    for (const [k, c] of cells.entries()) {
+      head.push(`let f${c} = flags[n0 + ${k}u];`, `let t${c} = f${c} & 15u;`);
+      head.push(`let p${c} = t${c} != SOLID && t${c} != ${COVERED}u && t${c} != FARFIELD;`);
+      head.push(`let l${c} = p${c} && ((f${c} >> 8u) != 0u || !(mid && x0 + ${k} > 0 && x0 + ${k} < i32(nx) - 1));`);
+      head.push(`var ${c}t0 = P.tau0;`);
+      head.push(`if ((P.mode & ${MODE_PX}u) == 0u && f32(x0 + ${k}) > P.spongeX) {`);
+      head.push(`  let sp = (f32(x0 + ${k}) - P.spongeX) / max(1.0, f32(nx) - 1.0 - P.spongeX);`);
+      head.push(`  ${c}t0 = P.tau0 + (P.spongeTau - P.tau0) * sp * sp;`);
+      head.push("}");
+    }
+  }
+  const left = cells.map((c) => `l${c}`).join(" || ");
+  const any = cells.map((c) => `p${c}`).join(" || ");
+  const far = sparse ? "" : cells.map((c) => `  if (t${c} == FARFIELD) {\n${leanFar(`f${c}`, `${c}o`)}\n  }`).join("\n");
+  const collide = cells.map((c) => `    if (p${c}) {\n${leanCollide(c, `${c}o`)}\n    }`).join("\n");
+  const out = half ? range19.map((i) => `  ${store(i, `f2h(ao${i}) | (f2h(bo${i}) << 16u)`)}`) : range19.map((i) => `  ${store(i, `ao${i}`)}`);
+  return /* wgsl */ `
+${PARAMS_WGSL}
+const SOLID = ${SOLID}u;
+const FARFIELD = ${FARFIELD}u;
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> fA0: array<${T}>;
+@group(0) @binding(2) var<storage, read> fA1: array<${T}>;
+@group(0) @binding(3) var<storage, read_write> fB0: array<${T}>;
+@group(0) @binding(4) var<storage, read_write> fB1: array<${T}>;
+@group(0) @binding(5) var<storage, read> flags: array<u32>;
+${sparse ? "@group(0) @binding(8) var<storage, read> blk: array<u32>;" : "@group(0) @binding(8) var<storage, read> farTab: array<vec4<f32>>;"}
+${sparse ? SPARSE_WGSL : ""}
+${half ? F2H : ""}
+
+@compute @workgroup_size(${WORKGROUP})
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let t = gid.x + gid.y * nwg.x * ${WORKGROUP}u;
+  if (t >= P.NP) { return; }
+  let n0 = ${half ? "2u * t" : "t"};
+${head.map((l) => "  " + l).join("\n")}
+  if (${left}) { return; }
+${decl}
+${far}
+  if (${any}) {
+${sparse ? "" : half ? "    let ti = i32(t);\n    let py = i32(nx / 2u);\n    let pz = py * i32(ny);" : "    let ni = i32(t);\n    let sy = i32(nx);\n    let sz = sy * i32(ny);"}
+${pulls.map((l) => "    " + l).join("\n")}
+${collide}
+  }
+${out.join("\n")}
 }
 `;
 }

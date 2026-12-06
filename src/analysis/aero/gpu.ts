@@ -25,6 +25,7 @@ import {
   REC_WORDS,
   REDUCE_KERNEL,
   WORKGROUP,
+  bulkKernel,
   deepKernel,
   fieldKernel,
   handKernel,
@@ -35,7 +36,7 @@ import {
 import { toHalf } from "./half";
 import { equilibrium } from "./cpu";
 import { blockXyz, type SparseLevel } from "./levels";
-import { CX, CY, CZ, MOMENTS, Q, SOLID, TYPE_MASK } from "./lattice";
+import { COVERED, CX, CY, CZ, FARFIELD, FLUID, INDEX_SHIFT, MOMENTS, Q, SOLID, TYPE_MASK } from "./lattice";
 
 export class GpuError extends Error {}
 
@@ -75,13 +76,17 @@ export class GpuLbm {
   private field: GPUBuffer;
   private params: GPUBuffer;
   private paramData: ArrayBuffer;
-  private stepPipe: GPUComputePipeline;
+  /** the step: bulkPipe over every storage unit, then wallPipe over the units it leaves (wallUnits) */
+  private bulkPipe: GPUComputePipeline;
+  private wallPipe: GPUComputePipeline;
+  private wallCount: number;
   private reducePipe: GPUComputePipeline;
   private fieldPipe: GPUComputePipeline;
   private clearPipe: GPUComputePipeline;
   private clearGroup: GPUBindGroup;
-  /** step bind groups: A→B and B→A */
-  private stepGroups: GPUBindGroup[];
+  /** step bind groups, A→B and B→A: the bulk's and the wall list's */
+  private bulkGroups: GPUBindGroup[];
+  private wallGroups: GPUBindGroup[];
   private fieldGroups: GPUBindGroup[];
   private reduceGroup: GPUBindGroup;
   /** which lattice the next step reads: A (0) or B (1) */
@@ -91,7 +96,7 @@ export class GpuLbm {
   readonly fine: GpuLevel[] = [];
   /** the step uniforms (V.mslot: where this step's moments go) by parity, and the levels' pipelines */
   private stepUni: GPUBuffer[];
-  private kit?: { step: GPUComputePipeline; prolong: GPUComputePipeline; restrict: GPUComputePipeline; deep: GPUComputePipeline };
+  private kit?: LevelKit;
   avgSteps = 0;
   fieldSamples = 0;
   steps = 0;
@@ -114,7 +119,10 @@ export class GpuLbm {
     this.A = latt();
     this.B = latt();
     this.flags = this.upload(c.flags, GPUBufferUsage.STORAGE);
-    this.recs = this.upload(packRecords(c.rec), GPUBufferUsage.STORAGE);
+    // the records, then the units the wall kernel steps
+    const units = wallUnits(c.flags, half, [c.nx, c.ny, c.nz]);
+    this.wallCount = units.length - 1;
+    this.recs = this.upload(withList(c.rec, units), GPUBufferUsage.STORAGE);
     this.recOut = d.createBuffer({ size: recOutBytes(c.rec), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
     this.far = this.upload(c.far?.length ? c.far : new Float32Array(4), GPUBufferUsage.STORAGE);
     this.partF = d.createBuffer({ size: Math.max(16, c.parts.length * 16), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
@@ -127,7 +135,8 @@ export class GpuLbm {
     this.writeParams();
 
     const mod = (code: string) => d.createShaderModule({ code });
-    this.stepPipe = d.createComputePipeline({ layout: "auto", compute: { module: mod(stepKernel(half)), entryPoint: "main" } });
+    this.bulkPipe = d.createComputePipeline({ layout: "auto", compute: { module: mod(bulkKernel(half)), entryPoint: "main" } });
+    this.wallPipe = d.createComputePipeline({ layout: "auto", compute: { module: mod(stepKernel(half, false, true)), entryPoint: "main" } });
     this.reducePipe = d.createComputePipeline({ layout: "auto", compute: { module: mod(REDUCE_KERNEL), entryPoint: "main" } });
     this.fieldPipe = d.createComputePipeline({ layout: "auto", compute: { module: mod(fieldKernel(half)), entryPoint: "main" } });
     this.clearPipe = d.createComputePipeline({ layout: "auto", compute: { module: mod(CLEAR_SUMS_KERNEL), entryPoint: "main" } });
@@ -136,13 +145,16 @@ export class GpuLbm {
     const ent = (binding: number, buffer: GPUBuffer): GPUBindGroupEntry => ({ binding, resource: { buffer } });
     // a step from parity p leaves its moments in slot p ^ 1 (the state after step t at t & 1, as on the CPU)
     this.stepUni = [1, 0].map((m) => this.upload(new Uint32Array([m, 0, 0, 0]), GPUBufferUsage.UNIFORM));
-    const stepGroup = (src: GPUBuffer[], dst: GPUBuffer[], p: number) =>
-      d.createBindGroup({
-        layout: this.stepPipe.getBindGroupLayout(0),
-        entries: [ent(0, this.params), ent(1, src[0]), ent(2, src[1]), ent(3, dst[0]), ent(4, dst[1]), ent(5, this.flags), ent(6, this.recs), ent(7, this.recOut)]
-          .concat([ent(8, this.far), ent(9, this.stepUni[p])]),
-      });
-    this.stepGroups = [stepGroup(this.A, this.B, 0), stepGroup(this.B, this.A, 1)];
+    const lattices = (src: GPUBuffer[], dst: GPUBuffer[]) => [ent(0, this.params), ent(1, src[0]), ent(2, src[1]), ent(3, dst[0]), ent(4, dst[1]), ent(5, this.flags), ent(8, this.far)];
+    this.bulkGroups = [0, 1].map((p) => d.createBindGroup({ layout: this.bulkPipe.getBindGroupLayout(0), entries: p ? lattices(this.B, this.A) : lattices(this.A, this.B) }));
+    this.wallGroups = !this.wallCount
+      ? []
+      : [0, 1].map((p) =>
+          d.createBindGroup({
+            layout: this.wallPipe.getBindGroupLayout(0),
+            entries: (p ? lattices(this.B, this.A) : lattices(this.A, this.B)).concat([ent(6, this.recs), ent(7, this.recOut), ent(9, this.stepUni[p])]),
+          }),
+        );
     const fieldGroup = (src: GPUBuffer[]) => d.createBindGroup({ layout: this.fieldPipe.getBindGroupLayout(0), entries: [ent(0, this.params), ent(1, src[0]), ent(2, src[1]), ent(5, this.flags), ent(6, this.field)] });
     // the field is read from the lattice the last step wrote
     this.fieldGroups = [fieldGroup(this.A), fieldGroup(this.B)];
@@ -181,13 +193,14 @@ export class GpuLbm {
     }
     if (levels.length) {
       this.kit = {
-        step: d.createComputePipeline({ layout: "auto", compute: { module: mod(stepKernel(half, true)), entryPoint: "main" } }),
+        bulk: d.createComputePipeline({ layout: "auto", compute: { module: mod(bulkKernel(half, true)), entryPoint: "main" } }),
+        wall: d.createComputePipeline({ layout: "auto", compute: { module: mod(stepKernel(half, true, true)), entryPoint: "main" } }),
         prolong: d.createComputePipeline({ layout: "auto", compute: { module: mod(handKernel(half, "prolong")), entryPoint: "main" } }),
         restrict: d.createComputePipeline({ layout: "auto", compute: { module: mod(handKernel(half, "restrict")), entryPoint: "main" } }),
         deep: d.createComputePipeline({ layout: "auto", compute: { module: mod(deepKernel(half)), entryPoint: "main" } }),
       };
       for (const [l, L] of levels.entries()) {
-        const lv = new GpuLevel(d, L, half, this.mode & MODE_WALL ? L.wallModel : false, { step: this.kit.step, reduce: this.reducePipe, clear: this.clearPipe }, this.stepUni);
+        const lv = new GpuLevel(d, L, half, this.mode & MODE_WALL ? L.wallModel : false, { ...this.kit, reduce: this.reducePipe, clear: this.clearPipe }, this.stepUni);
         this.fine.push(lv);
         const up = l === 0 ? this.upper() : this.fine[l - 1].upper();
         lv.join(up, this.kit);
@@ -338,9 +351,14 @@ export class GpuLbm {
 
   /** One step of the box, with its finer levels' steps and hand-overs between. */
   private encodeStep(pass: GPUComputePassEncoder) {
-    pass.setPipeline(this.stepPipe);
-    pass.setBindGroup(0, this.stepGroups[this.parity]);
+    pass.setPipeline(this.bulkPipe);
+    pass.setBindGroup(0, this.bulkGroups[this.parity]);
     this.dispatch(pass, this.NP);
+    if (this.wallCount) {
+      pass.setPipeline(this.wallPipe);
+      pass.setBindGroup(0, this.wallGroups[this.parity]);
+      this.dispatch(pass, this.wallCount);
+    }
     this.parity ^= 1;
     this.steps++;
     if (this.averaging) this.avgSteps++;
@@ -359,9 +377,14 @@ export class GpuLbm {
         pass.setBindGroup(0, lv.prolongGroups[(lv.parity * 2 + k) * 2 + t]);
         this.dispatch(pass, lv.ghostUnits);
       }
-      pass.setPipeline(kit.step);
-      pass.setBindGroup(0, lv.stepGroups[lv.parity]);
+      pass.setPipeline(kit.bulk);
+      pass.setBindGroup(0, lv.bulkGroups[lv.parity]);
       this.dispatch(pass, lv.NP);
+      if (lv.wallCount) {
+        pass.setPipeline(kit.wall);
+        pass.setBindGroup(0, lv.wallGroups[lv.parity]);
+        this.dispatch(pass, lv.wallCount);
+      }
       lv.parity ^= 1;
       lv.steps++;
       if (this.averaging) lv.avgSteps++;
@@ -621,6 +644,48 @@ function startMoments(rec: Records, start: (n: number) => Float64Array): Float32
   return M;
 }
 
+/** The finer levels' pipelines: the step's two parts and the hand-over. */
+interface LevelKit {
+  bulk: GPUComputePipeline;
+  wall: GPUComputePipeline;
+  prolong: GPUComputePipeline;
+  restrict: GPUComputePipeline;
+  deep: GPUComputePipeline;
+}
+
+/**
+ * The storage units (pairs of cells along x when half, else cells) bulkKernel leaves for the wall kernel, after their
+ * count: those with a fluid cell holding a record (a wall, thin geometry, moments another level reads) or, in the box
+ * (dims given), a fluid cell on its edge. The same test as the kernel's, so every unit is stepped once.
+ */
+export function wallUnits(flags: Uint32Array, half: boolean, dims?: [number, number, number]): Uint32Array {
+  const left = (n: number) => {
+    const t = flags[n] & TYPE_MASK;
+    if (!dims) return t === FLUID && flags[n] >>> INDEX_SHIFT !== 0;
+    if (t === SOLID || t === COVERED || t === FARFIELD) return false;
+    if (flags[n] >>> INDEX_SHIFT !== 0) return true;
+    const [nx, ny, nz] = dims;
+    const x = n % nx,
+      y = Math.floor(n / nx) % ny,
+      z = Math.floor(n / (nx * ny));
+    return !(x > 0 && x < nx - 1 && y > 0 && y < ny - 1 && z > 0 && z < nz - 1);
+  };
+  const units = [0];
+  const NP = half ? flags.length / 2 : flags.length;
+  for (let u = 0; u < NP; u++) if (half ? left(2 * u) || left(2 * u + 1) : left(u)) units.push(u);
+  units[0] = units.length - 1;
+  return Uint32Array.from(units);
+}
+
+/** The packed records with the wall kernel's units after them, where it looks (its binding 6, word nRec · REC_WORDS). */
+function withList(rec: Records, units: Uint32Array): Uint32Array {
+  const at = rec.count * REC_WORDS;
+  const out = new Uint32Array(at + units.length);
+  out.set(packRecords(rec).subarray(0, at));
+  out.set(units, at);
+  return out;
+}
+
 /** What a finer level reads of the level above it: its lattices, record outputs (moments) and relaxation settings. */
 interface UpperLevel {
   A: GPUBuffer[];
@@ -672,7 +737,10 @@ class GpuLevel {
   readonly B: GPUBuffer[];
   readonly recOut: GPUBuffer;
   readonly partF: GPUBuffer;
-  readonly stepGroups: GPUBindGroup[];
+  /** the step's bind groups by parity: the bulk's, and the wall list's (wallCount units; none when empty) */
+  readonly bulkGroups: GPUBindGroup[];
+  readonly wallGroups: GPUBindGroup[];
+  readonly wallCount: number;
   readonly reduceGroup: GPUBindGroup;
   readonly clearGroup: GPUBindGroup;
   /**
@@ -704,7 +772,7 @@ class GpuLevel {
     readonly L: SparseLevel,
     readonly half: boolean,
     wallModel: boolean,
-    pipes: { step: GPUComputePipeline; reduce: GPUComputePipeline; clear: GPUComputePipeline },
+    pipes: { bulk: GPUComputePipeline; wall: GPUComputePipeline; reduce: GPUComputePipeline; clear: GPUComputePipeline },
     stepUni: GPUBuffer[],
   ) {
     const d = device;
@@ -717,7 +785,9 @@ class GpuLevel {
     this.A = latt();
     this.B = latt();
     this.flags = this.upload(L.flags);
-    this.recs = this.upload(packRecords(L.rec));
+    const units = wallUnits(L.flags, half);
+    this.wallCount = units.length - 1;
+    this.recs = this.upload(withList(L.rec, units));
     this.recOut = d.createBuffer({ size: recOutBytes(L.rec), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
     this.partF = d.createBuffer({ size: Math.max(16, L.parts.length * 16), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     // each block's 27 neighbours (NONE: not refined) and its place
@@ -730,13 +800,16 @@ class GpuLevel {
     this.params = d.createBuffer({ size: PARAMS_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.writeParams();
     const ent = (binding: number, buffer: GPUBuffer): GPUBindGroupEntry => ({ binding, resource: { buffer } });
-    const stepGroup = (src: GPUBuffer[], dst: GPUBuffer[], p: number) =>
-      d.createBindGroup({
-        layout: pipes.step.getBindGroupLayout(0),
-        entries: [ent(0, this.params), ent(1, src[0]), ent(2, src[1]), ent(3, dst[0]), ent(4, dst[1]), ent(5, this.flags), ent(6, this.recs), ent(7, this.recOut)]
-          .concat([ent(8, this.blk), ent(9, stepUni[p])]),
-      });
-    this.stepGroups = [stepGroup(this.A, this.B, 0), stepGroup(this.B, this.A, 1)];
+    const lattices = (src: GPUBuffer[], dst: GPUBuffer[]) => [ent(0, this.params), ent(1, src[0]), ent(2, src[1]), ent(3, dst[0]), ent(4, dst[1]), ent(5, this.flags), ent(8, this.blk)];
+    this.bulkGroups = [0, 1].map((p) => d.createBindGroup({ layout: pipes.bulk.getBindGroupLayout(0), entries: p ? lattices(this.B, this.A) : lattices(this.A, this.B) }));
+    this.wallGroups = !this.wallCount
+      ? []
+      : [0, 1].map((p) =>
+          d.createBindGroup({
+            layout: pipes.wall.getBindGroupLayout(0),
+            entries: (p ? lattices(this.B, this.A) : lattices(this.A, this.B)).concat([ent(6, this.recs), ent(7, this.recOut), ent(9, stepUni[p])]),
+          }),
+        );
     this.reduceGroup = d.createBindGroup({ layout: pipes.reduce.getBindGroupLayout(0), entries: [ent(0, this.params), ent(1, this.recOut), ent(2, this.partF)] });
     this.clearGroup = d.createBindGroup({ layout: pipes.clear.getBindGroupLayout(0), entries: [ent(0, this.params), ent(1, this.recOut)] });
     this.ghostUnits = L.ghosts.length ? handUnits(L.ghosts, half).length / 3 : 0;
@@ -789,7 +862,7 @@ class GpuLevel {
   }
 
   /** Join to the level above: the hand-over lists and their bind groups. */
-  join(up: UpperLevel, kit: { prolong: GPUComputePipeline; restrict: GPUComputePipeline; deep: GPUComputePipeline }) {
+  join(up: UpperLevel, kit: LevelKit) {
     const { L, half, device: d } = this;
     const ent = (binding: number, buffer: GPUBuffer): GPUBindGroupEntry => ({ binding, resource: { buffer } });
     const list = (data: ArrayBufferView) => {
