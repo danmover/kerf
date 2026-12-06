@@ -359,7 +359,6 @@ ${
   var fe: array<f32, 19>;
   var fq: array<f32, 19>;
   var pi: array<f32, 6>;
-  var tau = relaxation(&f, &fe, &fq, &pi, drho, rho, u, t0, wallMask == 0u);
   var part = 0u;
   var phi = 0.0;
   var laminar = false;
@@ -371,6 +370,8 @@ ${
     laminar = (pw & ${REC_LAMINAR}u) != 0u;
     phi = unpack2x16float(pw).y;
   }
+  // the strain sensor keeps the eddy viscosity out of a laminar boundary layer's wall cells too (a plain shear)
+  var tau = relaxation(&f, &fe, &fq, &pi, drho, rho, u, t0, wallMask == 0u || laminar);
   // wall model: slip the wall so it passes on the log-law shear stress (not where the boundary layer is laminar)
   if (wallMask != 0u && (P.mode & ${MODE_WALL}u) != 0u && !laminar) {
     let nxy = unpack2x16float(recs[rb + 9u]);

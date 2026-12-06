@@ -682,7 +682,10 @@ function update(k: StepCtx, n: number, x: number, y: number, z: number, r: numbe
     let ux = jx / rho,
       uy = jy / rho,
       uz = jz / rho;
-    let tau = relaxation(f, fe, fneq, drho, rho, ux, uy, uz, t0, cs2x18, nWall === 0, pi);
+    // the strain sensor keeps the eddy viscosity out of a laminar boundary layer's wall cells too (a plain shear):
+    // there the full Smagorinsky value is several times the air's own viscosity and thickens the layer
+    const sensed = nWall === 0 || (r >= 0 && rec.laminar?.[r] === 1);
+    let tau = relaxation(f, fe, fneq, drho, rho, ux, uy, uz, t0, cs2x18, sensed, pi);
     // ---- wall model: slip the wall so it passes on the log-law shear stress ----
     if (nWall && k.wallModel && r >= 0 && rec.dist[r] > 0 && !rec.laminar?.[r]) {
       const d = rec.dist[r];
