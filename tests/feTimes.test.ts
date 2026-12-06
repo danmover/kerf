@@ -19,8 +19,8 @@ import { warmUp } from "../src/analysis/fe/warmUp";
 import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
 
 const OUT = process.env.FE_TIMES;
-// as the app (src/analysis/fe/coreWorker.ts): half the processor's threads, at most 8
-const THREADS = +(process.env.FE_THREADS ?? 0) || Math.max(1, Math.min(8, Math.floor(availableParallelism() / 2)));
+// as the app (src/analysis/fe/coreWorker.ts): every logical processor but one, at most 8
+const THREADS = +(process.env.FE_THREADS ?? 0) || Math.max(1, Math.min(8, availableParallelism() - 1));
 
 /** A box with each face cut in a grid of squares, facing out. */
 function gridBox(lo: V3, hi: V3, div: V3): TriMesh {

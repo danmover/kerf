@@ -19,8 +19,8 @@ import type { FlowBody, FlowInput, FlowProgress } from "../src/analysis/flow/typ
 import { startHelpers, stopHelpers, threadedCore } from "./feThreads";
 
 const OUT = process.env.FLOW_TIMES;
-// as the app (src/analysis/fe/coreWorker.ts): half the processor's threads, at most 8
-const THREADS = +(process.env.FLOW_THREADS ?? 0) || Math.max(1, Math.min(8, Math.floor(availableParallelism() / 2)));
+// as the app (src/analysis/fe/coreWorker.ts): every logical processor but one, at most 8
+const THREADS = +(process.env.FLOW_THREADS ?? 0) || Math.max(1, Math.min(8, availableParallelism() - 1));
 const RUNS = (process.env.FLOW_RUNS ?? "core,ts").split(",");
 
 /** An axis-aligned box, mm, its faces facing out. */

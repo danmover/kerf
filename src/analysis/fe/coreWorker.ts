@@ -15,7 +15,11 @@ interface Threaded {
   n: number;
 }
 
-/** How many threads to solve on: one a core (most machines have two logical processors a core), at most 8. */
+/**
+ * How many threads to solve on: every logical processor but one (left for the window), at most 8. On a 4-core,
+ * 8-thread desktop, 7 solved a 564k-tetrahedron study 6-9 % faster than one a core (4) and the flow core 10 % faster;
+ * 8 was no quicker than 7.
+ */
 function threadsWanted(): number {
   if (typeof SharedArrayBuffer !== "function") return 1;
   try {
@@ -23,7 +27,7 @@ function threadsWanted(): number {
   } catch {
     return 1;
   }
-  return Math.max(1, Math.min(8, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
+  return Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 2) - 1));
 }
 
 async function loadThreaded(n: number): Promise<Threaded | null> {
