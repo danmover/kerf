@@ -297,7 +297,7 @@ export class GpuLbm {
   async snapshot(): Promise<Float32Array> {
     const avg = this.averaging;
     if (avg) this.setAveraging(false);
-    const tmp = this.device.createBuffer({ size: this.field.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const tmp = this.device.createBuffer({ size: this.field.size, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
     const enc = this.device.createCommandEncoder();
     // copy the sums aside, write the snapshot over the field, read it, and put the sums back
     enc.copyBufferToBuffer(this.field, 0, tmp, 0, this.field.size);

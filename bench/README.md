@@ -152,3 +152,21 @@ node bench/shadercost.cjs http://localhost:5302/ bench/designs/robot-dog.kerf co
 
 It also writes the first shader's text beside the results (`cost.frag`, `cost.vert`). With software graphics the
 times mean nothing; run it on the card in question.
+
+## The wind tunnel on the graphics card
+
+`aero.cjs` runs the airflow solver in the browser's WebGPU on cases whose drag is known, and writes how close each
+came, the steps it took, and for each level of the tunnel (the coarse outer one, the close-up box) how long it ran
+and how many million cell updates a second the card managed. It needs no build of the app: it builds its own page
+(`aero-page.ts`) with the repository's esbuild, so run it from the repository, with `playwright-core` where Node
+finds it, as above:
+
+```
+node bench/aero.cjs aero.json sphere:1e4:standard sphere:1e5:standard sphere:200:standard:2e6
+```
+
+Each case is `<case>:<Reynolds number>:<quality>[:<cells in the close-up box>]`. A sphere's drag is compared with
+Clift, Grace and Weber's correlation of the measured data, as `scripts/aero/validate.ts` does on the CPU in Node.
+`WALL=0` runs without the wall model, `HALF=0` with 32-bit lattices on the card, `MINUTES=<n>` stops a case after n
+minutes (30). With software WebGPU (a bundled Chromium elsewhere than Windows) the answers are right but every step
+takes a tenth of a second: use it to check a change, not to time it.
