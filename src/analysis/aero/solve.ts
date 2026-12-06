@@ -431,9 +431,12 @@ interface PhaseOut {
 }
 
 /**
- * Settle then average one level. Times are in steps for the air to cross a number of cells: the outer tunnel only
- * needs its averaged flow round the bodies; the level that counts averages until the drag's standard error is
- * within tolerance (but at least long enough for a few eddies to shed).
+ * Settle then average one level. Times are in steps for the air to cross a number of cells. The outer tunnel's
+ * averaged flow is what the close-up box's edges hold, so it runs until the wake has formed and shed a while (some
+ * 20 widths of the wake for the air to pass) and averages over several more: a mean taken while the wake still grew
+ * from the start held the close-up box's edges wrong (a sphere at Re 10⁴ read 25 % high, and right once the outer run
+ * went on six times as long). The level that counts averages until the drag's standard error is within tolerance
+ * (but at least long enough for a few eddies to shed).
  */
 async function settleAndAverage(input: AirflowInput, lv: BuiltLevel, s: Solver, ph: Phase): Promise<PhaseOut> {
   const h = lv.plan.frame.h;
@@ -442,8 +445,8 @@ async function settleAndAverage(input: AirflowInput, lv: BuiltLevel, s: Solver, 
   const S = Math.max(ph.size[1], ph.size[2], 0.3 * ph.size[0]) / h;
   const D = Math.max(1, Math.min(ph.size[1], ph.size[2])) / h;
   const qual = QUALITY[input.quality];
-  const develop = !ph.last ? T(1.5 * Lb + 2 * S) : ph.nested ? T(0.6 * lv.case.nx) : T(2 * Lb + 2 * S);
-  const avgMin = !ph.last ? T(0.5 * (Lb + S)) : Math.ceil(qual.avg * T(Math.max(1.5 * Lb, 10 * D)));
+  const develop = !ph.last ? T(Math.max(1.5 * Lb + 2 * S, 20 * D)) : ph.nested ? T(0.6 * lv.case.nx) : T(Math.max(2 * Lb + 2 * S, 12 * D));
+  const avgMin = !ph.last ? T(Math.max(0.5 * (Lb + S), 10 * D)) : Math.ceil(qual.avg * T(Math.max(1.5 * Lb, 10 * D)));
   const avgMax = ph.last ? 4 * avgMin : avgMin;
   const every = Math.min(100, Math.max(5, Math.round(T(Lb / 50))));
   const fieldEvery = Math.max(4, Math.round(every / 2));
