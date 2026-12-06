@@ -167,6 +167,8 @@ node bench/aero.cjs aero.json sphere:1e4:standard sphere:1e5:standard sphere:200
 
 Each case is `<case>:<Reynolds number>:<quality>[:<cells in the close-up box>]`. A sphere's drag is compared with
 Clift, Grace and Weber's correlation of the measured data, as `scripts/aero/validate.ts` does on the CPU in Node.
+`ahmed25` and `ahmed35` are the Ahmed car body with its rear slant at 25° or 35°, at 60 m/s on a fixed floor as Ahmed,
+Ramm and Faltin measured it (the Reynolds number is ignored: give 0), compared with their drag without the stilts.
 `WALL=0` runs without the wall model, `HALF=0` with 32-bit lattices on the card, `MINUTES=<n>` stops a case after n
 minutes (30). With software WebGPU (a bundled Chromium elsewhere than Windows) the answers are right but every step
 takes a tenth of a second: use it to check a change, not to time it.

@@ -2,12 +2,15 @@
 // long each level took and how fast the solver stepped, in window.__aero. The case comes from the address:
 //   ?case=sphere&re=1e4&quality=standard[&cells=n][&wall=0][&backend=cpu][&half=0][&minutes=30]
 // A sphere's drag is compared with Clift, Grace and Weber's correlation of the measured data (as
-// scripts/aero/validate.ts does on the CPU in Node).
+// scripts/aero/validate.ts does on the CPU in Node); the Ahmed body's (case=ahmed25 or ahmed35, the slant's angle,
+// at 60 m/s on a fixed floor as measured; the Reynolds number is ignored) with Ahmed, Ramm and Faltin's measurements.
 
 import { CpuSolver, GpuSolver, runAirflow, type Solver } from "../src/analysis/aero/solve";
 import { gpuAdapter } from "../src/analysis/aero/gpu";
 import { sphereMesh } from "../src/analysis/aero/geometry";
 import { cellCount } from "../src/analysis/aero/case";
+import { AHMED, AHMED_CD, ahmedBody } from "../src/analysis/aero/bodies";
+import type { V3 } from "../src/analysis/aero/geometry";
 import type { AeroBody, AeroQuality } from "../src/analysis/aero/types";
 
 interface Level {
@@ -45,11 +48,42 @@ async function main() {
   const minutes = Number(q.get("minutes") ?? 30);
   const adapter = q.get("backend") === "cpu" ? null : await gpuAdapter();
   const backend = adapter ? "gpu" : "cpu";
-  if (name !== "sphere") throw new Error(`no case called ${name}`);
-  const D = 100;
-  const U = 10;
-  const m = sphereMesh([0, 0, 0], D / 2, 64);
-  const bodies: AeroBody[] = [{ id: "sphere", name: "Sphere", positions: Float32Array.from(m.positions), indices: m.indices }];
+  const slant = /^ahmed(\d+)$/.exec(name);
+  if (name !== "sphere" && !(slant && AHMED_CD[+slant[1]])) throw new Error(`no case called ${name}`);
+  // the case: its bodies, air, which way it faces, the area its drag coefficient is on (m²) and the measured value
+  let bodies: AeroBody[];
+  let U: number;
+  let nu: number;
+  let facing: V3 = [1, 0, 0];
+  let ground = false;
+  let area: number;
+  let ref: number;
+  // the size the cells across are counted on: the sphere's diameter, the Ahmed body's height (mm)
+  let across: number;
+  if (slant) {
+    const a = ahmedBody(+slant[1]);
+    bodies = [
+      { id: "ahmed", name: "Ahmed body", ...a.body },
+      { id: "stilts", name: "Stilts", ...a.stilts },
+    ];
+    U = 60;
+    // Re 4.29 million on the length, as measured
+    nu = (U * AHMED.L * 1e-3) / 4.29e6;
+    facing = [-1, 0, 0];
+    ground = true;
+    area = AHMED.W * AHMED.H * 1e-6;
+    ref = AHMED_CD[+slant[1]];
+    across = AHMED.H;
+  } else {
+    const D = 100;
+    const m = sphereMesh([0, 0, 0], D / 2, 64);
+    bodies = [{ id: "sphere", name: "Sphere", positions: Float32Array.from(m.positions), indices: m.indices }];
+    U = 10;
+    nu = (U * D * 1e-3) / re;
+    area = Math.PI * (D / 2000) ** 2;
+    ref = sphereCd(re);
+    across = D;
+  }
   const t0 = performance.now();
   const levels: Level[] = [];
   const close = () => {
@@ -61,12 +95,14 @@ async function main() {
   };
   let lastNote = 0;
   const r = await runAirflow(
-    { label: name, bodies, speed: U, density: 1.2, nu: (U * D * 1e-3) / re, facing: [1, 0, 0], up: [0, 0, 1], yaws: [0], ground: false, quality, cells, backend, half, maxMinutes: minutes },
+    { label: name, bodies, speed: U, density: 1.2, nu, facing, up: [0, 0, 1], yaws: [0], ground, quality, cells, backend, half, maxMinutes: minutes },
     {
       solverBackend: backend,
       solver: async (c) => {
         close();
         c.wallModel &&= wall;
+        // the Ahmed body was measured over a fixed floor: the road (the last part) stands still
+        if (slant && ground) c.parts[c.parts.length - 1] = { c: [0, 0, 0], w: [0, 0, 0], v: [0, 0, 0] };
         const s = adapter ? await GpuSolver.create(c, half, adapter) : new CpuSolver(c);
         levels.push({ dims: [c.nx, c.ny, c.nz], cells: cellCount(c), from: performance.now() - t0, to: 0, solver: s, msPerStep: 0 });
         return s;
@@ -81,8 +117,8 @@ async function main() {
   );
   close();
   const y = r.yaws[0];
-  const cd = y.drag / (0.5 * 1.2 * U * U * Math.PI * (D / 2000) ** 2);
-  const ref = sphereCd(re);
+  // the first body's drag (the stilts' is left out, as in the measurements)
+  const cd = y.parts[0].drag / (0.5 * 1.2 * U * U * area);
   out.result = {
     case: name,
     re,
@@ -94,7 +130,8 @@ async function main() {
     cd: +cd.toFixed(4),
     measured: +ref.toFixed(4),
     error: +(100 * (cd / ref - 1)).toFixed(1),
-    cellsAcross: +(D / r.h).toFixed(1),
+    cell: +r.h.toFixed(2),
+    cellsAcross: +(across / r.h).toFixed(1),
     dims: r.dims,
     cells: r.cells,
     steps: y.steps,

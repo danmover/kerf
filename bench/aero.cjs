@@ -1,8 +1,9 @@
 // Runs the wind tunnel on this computer's graphics card on cases with a known answer, and writes how close each came,
 // how long it took and how fast the solver stepped on each level of the tunnel.
 //   node bench/aero.cjs <out.json> <case>:<Re>:<quality>[:<cells>] ...
-// e.g. sphere:1e4:standard sphere:1e5:fine sphere:200:standard:2e6. A sphere's drag is compared with Clift, Grace and
-// Weber's correlation of the measured data. WALL=0 runs without the wall model, HALF=0 with 32-bit lattices,
+// e.g. sphere:1e4:standard sphere:1e5:fine sphere:200:standard:2e6 ahmed25:0:standard. A sphere's drag is compared
+// with Clift, Grace and Weber's correlation of the measured data, the Ahmed car body's (ahmed25, ahmed35: its slant)
+// with Ahmed, Ramm and Faltin's measurements. WALL=0 runs without the wall model, HALF=0 with 32-bit lattices,
 // BACKEND=cpu on the page's CPU solver, MINUTES=<n> stops a case after n minutes (30).
 // Run it from the repository (it builds bench/aero-page.ts with the repository's esbuild) with playwright-core (or
 // playwright) where Node finds it (NODE_PATH, as for measure.cjs). On Windows it drives the installed Microsoft Edge
