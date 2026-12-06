@@ -53,6 +53,9 @@ export async function gpuAdapter(): Promise<GPUAdapter | null> {
   }
 }
 
+/** Adapters a solver has taken its device from. */
+const used = new WeakSet<GPUAdapter>();
+
 /** The most cells one lattice can hold on this adapter (each half of a lattice is one storage binding). */
 export function gpuCellLimit(a: GPUAdapter, half: boolean): number {
   const bind = Math.min(a.limits.maxStorageBufferBindingSize, a.limits.maxBufferSize);
@@ -212,13 +215,29 @@ export class GpuLbm {
       need = Math.max(need, 10 * (half ? n / 2 : n) * 4, recOutBytes(L.rec), 4 * L.corners.length, 4 * L.children.length);
     }
     if (need > a.limits.maxStorageBufferBindingSize || need > a.limits.maxBufferSize) throw new GpuError(`the grid is too big for this GPU (${Math.round(need / 1e6)} MB per buffer)`);
-    const device = await a.requestDevice({
+    const want: GPUDeviceDescriptor = {
       requiredLimits: {
         maxStorageBufferBindingSize: Math.max(need, 134217728),
         maxBufferSize: Math.max(need, 268435456),
         maxStorageBuffersPerShaderStage: 8,
       },
-    });
+    };
+    // an adapter gives one device (browsers now mark it used up after that), and a run makes a solver for each tunnel
+    // level: a fresh adapter for each after the first
+    let device: GPUDevice;
+    try {
+      if (used.has(a)) throw new Error("used");
+      used.add(a);
+      device = await a.requestDevice(want);
+    } catch {
+      const b = await gpuAdapter();
+      if (!b) throw new GpuError("WebGPU is not available");
+      try {
+        device = await b.requestDevice(want);
+      } catch (e) {
+        throw new GpuError(`the GPU solver could not start: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
     const errors: string[] = [];
     device.onuncapturederror = (e) => errors.push(e.error.message);
     device.pushErrorScope("validation");
