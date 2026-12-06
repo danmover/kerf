@@ -1,6 +1,6 @@
 // The page bench/aero.cjs opens: it runs one wind tunnel case with a known answer and leaves what came out, how
 // long each level took and how fast the solver stepped, in window.__aero. The case comes from the address:
-//   ?case=sphere&re=1e4&quality=standard[&cells=n][&wall=0][&backend=cpu][&half=0][&minutes=30]
+//   ?case=sphere&re=1e4&quality=standard[&cells=n][&wall=0][&levels=0][&backend=cpu][&half=0][&minutes=30]
 // A sphere's drag is compared with Clift, Grace and Weber's correlation of the measured data (as
 // scripts/aero/validate.ts does on the CPU in Node); the Ahmed body's (case=ahmed25 or ahmed35, the slant's angle,
 // at 60 m/s on a fixed floor as measured; the Reynolds number is ignored) with Ahmed, Ramm and Faltin's measurements.
@@ -16,6 +16,8 @@ import type { AeroBody, AeroQuality } from "../src/analysis/aero/types";
 interface Level {
   dims: [number, number, number];
   cells: number;
+  /** cells of its finer level near the walls (each stepped twice per step) */
+  fine: number;
   /** ms from the page's start when its solver was made, and when the next one was (or the run ended) */
   from: number;
   to: number;
@@ -44,6 +46,7 @@ async function main() {
   const quality = (q.get("quality") ?? "standard") as AeroQuality;
   const cells = Number(q.get("cells") ?? 0);
   const wall = q.get("wall") !== "0";
+  const fineLevels = Number(q.get("levels") ?? 1);
   const half = q.get("half") !== "0";
   const minutes = Number(q.get("minutes") ?? 30);
   const adapter = q.get("backend") === "cpu" ? null : await gpuAdapter();
@@ -95,16 +98,22 @@ async function main() {
   };
   let lastNote = 0;
   const r = await runAirflow(
-    { label: name, bodies, speed: U, density: 1.2, nu, facing, up: [0, 0, 1], yaws: [0], ground, quality, cells, backend, half, maxMinutes: minutes },
+    { label: name, bodies, speed: U, density: 1.2, nu, facing, up: [0, 0, 1], yaws: [0], ground, quality, cells, backend, half, maxMinutes: minutes, levels: fineLevels },
     {
       solverBackend: backend,
-      solver: async (c) => {
+      levels: fineLevels > 0,
+      solver: async (c, fine) => {
         close();
         c.wallModel &&= wall;
         // the Ahmed body was measured over a fixed floor: the road (the last part) stands still
         if (slant && ground) c.parts[c.parts.length - 1] = { c: [0, 0, 0], w: [0, 0, 0], v: [0, 0, 0] };
-        const s = adapter ? await GpuSolver.create(c, half, adapter) : new CpuSolver(c);
-        levels.push({ dims: [c.nx, c.ny, c.nz], cells: cellCount(c), from: performance.now() - t0, to: 0, solver: s, msPerStep: 0 });
+        for (const L of fine) {
+          L.wallModel &&= wall;
+          if (slant && ground) L.parts[L.parts.length - 1] = { c: [0, 0, 0], w: [0, 0, 0], v: [0, 0, 0] };
+        }
+        const s = adapter ? await GpuSolver.create(c, half, adapter, fine) : new CpuSolver(c, fine);
+        const nf = fine.reduce((a, L) => a + (L.blocks.length / 3) * 64, 0);
+        levels.push({ dims: [c.nx, c.ny, c.nz], cells: cellCount(c), fine: nf, from: performance.now() - t0, to: 0, solver: s, msPerStep: 0 });
         return s;
       },
       onProgress: (p) => {
@@ -136,12 +145,15 @@ async function main() {
     cells: r.cells,
     steps: y.steps,
     seconds: +(r.ms / 1e3).toFixed(1),
+    fineLevels,
     levels: levels.map((l) => ({
       dims: l.dims,
       cells: l.cells,
+      fine: l.fine,
       seconds: +((l.to - l.from) / 1e3).toFixed(1),
       msPerStep: +l.msPerStep.toFixed(3),
-      mlups: l.msPerStep > 0 ? Math.round(l.cells / (l.msPerStep * 1e3)) : 0,
+      // cell updates per second, the finer level's two steps per step counted
+      mlups: l.msPerStep > 0 ? Math.round((l.cells + 2 * l.fine) / (l.msPerStep * 1e3)) : 0,
     })),
     converged: y.converged,
     stderr: +((100 * y.stderr) / Math.abs(y.drag)).toFixed(2),

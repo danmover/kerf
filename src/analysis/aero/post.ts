@@ -4,40 +4,105 @@
 // all its total pressure, the eddies as a Q-criterion surface, and a
 // downsampled flow volume for slices.
 
-import { coarseDims, FIELD_AVG, REC_AVG } from "./case";
+import { coarseDims, FIELD_AVG, REC_AVG, type PartMotion, type Records } from "./case";
+import { blockCell, blockXyz } from "./levels";
 import { frictionVelocity } from "./cpu";
 import { FLUID, INDEX_SHIFT, SOLID, TYPE_MASK, U_LATTICE } from "./lattice";
-import { cross, dot, norm, sub, toLattice, toWorld, vecToWorld, type BuiltLevel, type Frame } from "./setup";
+import { cross, dot, levelFrame, norm, sub, toLattice, toWorld, vecToWorld, type BuiltLevel, type Frame } from "./setup";
 import type { V3 } from "./geometry";
 import type { AeroBody, FlowVolume, IsoSurface, Lines, SurfaceField } from "./types";
 
-/** Mean force per part from the record sums, lattice units (3 per part). */
-export function meanPartForces(lv: BuiltLevel, rec: Float32Array, avgSteps: number): Float64Array {
-  const { rec: R, parts } = lv.case;
-  const out = new Float64Array(parts.length * 3);
-  const k = 1 / Math.max(1, avgSteps);
-  for (let r = 0; r < R.count; r++) {
-    const p = R.part[r];
-    for (let j = 0; j < 3; j++) out[3 * p + j] += rec[r * REC_AVG + j] * k;
+/** One level's wall records and their averaged sums, as the results read them: the box, or a finer level. */
+export interface WallLevel {
+  rec: Records;
+  flags: Uint32Array;
+  parts: PartMotion[];
+  tau0: number;
+  /** the record sums (REC_AVG each) and how many of this level's steps they summed */
+  sums: Float32Array;
+  steps: number;
+  /** cell size over the box's (1, ½, ¼ …): a force in this level's units is k² of one in the box's */
+  k: number;
+  /** where this level's cells sit in the world */
+  frame: Frame;
+  /** a stored cell's lattice coordinates on this level */
+  xyz(n: number, out: V3): void;
+  /** storage index of the cell at lattice coordinates, −1 if none */
+  at(x: number, y: number, z: number): number;
+}
+
+/** The box and its finer levels as wall levels, from the averaged record sums of each (coarsest first). */
+export function wallLevels(lv: BuiltLevel, sums: { rec: Float32Array; avgSteps: number; fine?: { rec: Float32Array; avgSteps: number }[] }): WallLevel[] {
+  const c = lv.case;
+  const { nx, ny, nz } = c;
+  const out: WallLevel[] = [
+    {
+      rec: c.rec,
+      flags: c.flags,
+      parts: c.parts,
+      tau0: c.tau0,
+      sums: sums.rec,
+      steps: sums.avgSteps,
+      k: 1,
+      frame: lv.plan.frame,
+      xyz: (n, o) => {
+        o[0] = n % nx;
+        o[1] = Math.floor(n / nx) % ny;
+        o[2] = Math.floor(n / (nx * ny));
+      },
+      at: (x, y, z) => (x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz ? -1 : x + nx * (y + ny * z)),
+    },
+  ];
+  for (const [l, L] of lv.fine.entries()) {
+    const s = sums.fine?.[l];
+    if (!s) break;
+    out.push({
+      rec: L.rec,
+      flags: L.flags,
+      parts: L.parts,
+      tau0: L.tau0,
+      sums: s.rec,
+      steps: s.avgSteps,
+      k: 2 ** -L.level,
+      frame: levelFrame(lv.plan.frame, L.level),
+      xyz: (n, o) => blockXyz(L, n, o),
+      at: (x, y, z) => blockCell(L, x, y, z),
+    });
   }
   return out;
 }
 
-/** Moment of the mean record forces about a world point, lattice force × mm (world axes). */
-export function meanMoment(lv: BuiltLevel, rec: Float32Array, avgSteps: number, about: V3, skipPart: number): V3 {
-  const { rec: R, nx, ny } = lv.case;
-  const f = lv.plan.frame;
-  const k = 1 / Math.max(1, avgSteps);
+/** Mean force per part from every level's record sums, the box's lattice units (3 per part). */
+export function meanPartForces(levels: WallLevel[], nParts: number): Float64Array {
+  const out = new Float64Array(nParts * 3);
+  for (const L of levels) {
+    const R = L.rec;
+    const k = (L.k * L.k) / Math.max(1, L.steps);
+    for (let r = 0, e = R.partStart[nParts]; r < e; r++) {
+      const p = R.part[r];
+      for (let j = 0; j < 3; j++) out[3 * p + j] += L.sums[r * REC_AVG + j] * k;
+    }
+  }
+  return out;
+}
+
+/** Moment of the mean record forces about a world point, the box's lattice force × mm (world axes). */
+export function meanMoment(levels: WallLevel[], nParts: number, about: V3, skipPart: number): V3 {
   const M: V3 = [0, 0, 0];
-  for (let r = 0; r < R.count; r++) {
-    if (R.part[r] === skipPart) continue;
-    const n = R.cell[r];
-    const p = sub(toWorld(f, [n % nx, Math.floor(n / nx) % ny, Math.floor(n / (nx * ny))]), about);
-    const F = vecToWorld(f, [rec[r * REC_AVG] * k, rec[r * REC_AVG + 1] * k, rec[r * REC_AVG + 2] * k]);
-    const m = cross(p, F);
-    M[0] += m[0];
-    M[1] += m[1];
-    M[2] += m[2];
+  const q: V3 = [0, 0, 0];
+  for (const L of levels) {
+    const R = L.rec;
+    const k = (L.k * L.k) / Math.max(1, L.steps);
+    for (let r = 0, e = R.partStart[nParts]; r < e; r++) {
+      if (R.part[r] === skipPart) continue;
+      L.xyz(R.cell[r], q);
+      const p = sub(toWorld(L.frame, q), about);
+      const F = vecToWorld(L.frame, [L.sums[r * REC_AVG] * k, L.sums[r * REC_AVG + 1] * k, L.sums[r * REC_AVG + 2] * k]);
+      const m = cross(p, F);
+      M[0] += m[0];
+      M[1] += m[1];
+      M[2] += m[2];
+    }
   }
   return M;
 }
@@ -75,24 +140,24 @@ export interface WallData {
   yPlus: Float32Array;
 }
 
-/** Pressure and wall shear at each boundary record from its averaged flow. */
-export function wallData(lv: BuiltLevel, rec: Float32Array, avgSteps: number): WallData {
-  const { rec: R, nx, ny, tau0, parts } = lv.case;
+/** Pressure and wall shear at each of a level's boundary records from its averaged flow. */
+export function wallData(L: WallLevel): WallData {
+  const { rec: R, tau0, parts } = L;
   const nu = (tau0 - 0.5) / 3;
-  const k = 1 / Math.max(1, avgSteps);
+  const k = 1 / Math.max(1, L.steps);
   const cp = new Float32Array(R.count);
   const cf = new Float32Array(R.count * 3);
   const yPlus = new Float32Array(R.count).fill(NaN);
   const q = 0.5 * U_LATTICE * U_LATTICE;
-  const f = lv.plan.frame;
-  for (let r = 0; r < R.count; r++) {
+  const pos: V3 = [0, 0, 0];
+  const rec = L.sums;
+  for (let r = 0, e = R.partStart[parts.length]; r < e; r++) {
     const o = r * REC_AVG;
     const drho = rec[o + 3] * k;
     cp[r] = drho / 3 / q;
     const d = R.dist[r];
     if (!(d > 0)) continue;
-    const n = R.cell[r];
-    const pos: V3 = [n % nx, Math.floor(n / nx) % ny, Math.floor(n / (nx * ny))];
+    L.xyz(R.cell[r], pos);
     const nw: V3 = [R.nrm[3 * r], R.nrm[3 * r + 1], R.nrm[3 * r + 2]];
     const m = parts[R.part[r]];
     const wp = sub(pos, [nw[0] * d, nw[1] * d, nw[2] * d]);
@@ -102,10 +167,11 @@ export function wallData(lv: BuiltLevel, rec: Float32Array, avgSteps: number): W
     const t: V3 = [v[0] - vn * nw[0], v[1] - vn * nw[1], v[2] - vn * nw[2]];
     const ut = Math.hypot(...t);
     if (ut < 1e-9) continue;
-    const utau = frictionVelocity(ut, d, nu);
+    // (a laminar boundary layer's wall passes the plain viscous stress)
+    const utau = R.laminar?.[r] ? Math.sqrt((nu * ut) / d) : frictionVelocity(ut, d, nu);
     yPlus[r] = (utau * d) / nu;
     const tw = ((1 + drho) * utau * utau) / q;
-    const tw3 = vecToWorld(f, [(t[0] / ut) * tw, (t[1] / ut) * tw, (t[2] / ut) * tw]);
+    const tw3 = vecToWorld(L.frame, [(t[0] / ut) * tw, (t[1] / ut) * tw, (t[2] / ut) * tw]);
     cf.set(tw3, 3 * r);
   }
   return { cp, cf, yPlus };
@@ -115,12 +181,10 @@ const add3 = (a: V3, b: V3): V3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 
 /**
  * The wall data on each body's own mesh: every vertex takes the inverse-distance mean of the records within two
- * cells on its outer side (so the two faces of a thin wall keep their own pressures). NaN where none are near:
- * geometry too thin for the cells, or buried in another body.
+ * cells on its outer side (so the two faces of a thin wall keep their own pressures), on the finest level that has
+ * any there. NaN where none are near: geometry too thin for the cells, or buried in another body.
  */
-export function surfaceFields(lv: BuiltLevel, bodies: AeroBody[], wd: WallData, shared?: SurfaceField[]): SurfaceField[] {
-  const { nx, ny, nz, flags } = lv.case;
-  const f = lv.plan.frame;
+export function surfaceFields(levels: WallLevel[], wds: WallData[], bodies: AeroBody[], shared?: SurfaceField[]): SurfaceField[] {
   const out: SurfaceField[] = [];
   for (const [k, b] of bodies.entries()) {
     const P = b.positions;
@@ -129,43 +193,46 @@ export function surfaceFields(lv: BuiltLevel, bodies: AeroBody[], wd: WallData, 
     const cp = new Float32Array(nv);
     const cf = new Float32Array(nv * 3);
     for (let v = 0; v < nv; v++) {
-      const p = toLattice(f, [P[3 * v], P[3 * v + 1], P[3 * v + 2]]);
-      // the normal in lattice axes
+      // the normal in lattice axes (every level shares the box's)
+      const f0 = levels[0].frame;
       const nW: V3 = [normals[3 * v], normals[3 * v + 1], normals[3 * v + 2]];
-      const nl: V3 = [dot(nW, f.ex), dot(nW, f.ey), dot(nW, f.ez)];
+      const nl: V3 = [dot(nW, f0.ex), dot(nW, f0.ey), dot(nW, f0.ez)];
       let sw = 0,
         sp = 0,
         sx = 0,
         sy = 0,
         sz = 0;
-      const x0 = Math.round(p[0]),
-        y0 = Math.round(p[1]),
-        z0 = Math.round(p[2]);
-      for (let dz = -2; dz <= 2; dz++) {
-        const z = z0 + dz;
-        if (z < 0 || z >= nz) continue;
-        for (let dy = -2; dy <= 2; dy++) {
-          const y = y0 + dy;
-          if (y < 0 || y >= ny) continue;
-          for (let dx = -2; dx <= 2; dx++) {
-            const x = x0 + dx;
-            if (x < 0 || x >= nx) continue;
-            const fl = flags[x + nx * (y + ny * z)];
-            if ((fl & TYPE_MASK) !== FLUID || fl >>> INDEX_SHIFT === 0) continue;
-            const r = (fl >>> INDEX_SHIFT) - 1;
-            const ex = x - p[0],
-              ey = y - p[1],
-              ez = z - p[2];
-            const d2 = ex * ex + ey * ey + ez * ez;
-            if (d2 > 5 || ex * nl[0] + ey * nl[1] + ez * nl[2] < -0.35) continue;
-            const w = 1 / (d2 + 0.3);
-            sw += w;
-            sp += w * wd.cp[r];
-            sx += w * wd.cf[3 * r];
-            sy += w * wd.cf[3 * r + 1];
-            sz += w * wd.cf[3 * r + 2];
-          }
-        }
+      for (let l = levels.length - 1; l >= 0 && sw === 0; l--) {
+        const L = levels[l];
+        const wd = wds[l];
+        const p = toLattice(L.frame, [P[3 * v], P[3 * v + 1], P[3 * v + 2]]);
+        const x0 = Math.round(p[0]),
+          y0 = Math.round(p[1]),
+          z0 = Math.round(p[2]);
+        for (let dz = -2; dz <= 2; dz++)
+          for (let dy = -2; dy <= 2; dy++)
+            for (let dx = -2; dx <= 2; dx++) {
+              const x = x0 + dx,
+                y = y0 + dy,
+                z = z0 + dz;
+              const n = L.at(x, y, z);
+              if (n < 0) continue;
+              const fl = L.flags[n];
+              if ((fl & TYPE_MASK) !== FLUID || fl >>> INDEX_SHIFT === 0) continue;
+              const r = (fl >>> INDEX_SHIFT) - 1;
+              if (r >= L.rec.partStart[L.parts.length]) continue;
+              const ex = x - p[0],
+                ey = y - p[1],
+                ez = z - p[2];
+              const d2 = ex * ex + ey * ey + ez * ez;
+              if (d2 > 5 || ex * nl[0] + ey * nl[1] + ez * nl[2] < -0.35) continue;
+              const w = 1 / (d2 + 0.3);
+              sw += w;
+              sp += w * wd.cp[r];
+              sx += w * wd.cf[3 * r];
+              sy += w * wd.cf[3 * r + 1];
+              sz += w * wd.cf[3 * r + 2];
+            }
       }
       if (sw > 0) {
         cp[v] = sp / sw;

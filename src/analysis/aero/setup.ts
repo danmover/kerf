@@ -15,8 +15,9 @@
 
 import { buildGrid, type Body, type V3 } from "./geometry";
 import { cellCount, startAt, type LbmCase, type PartMotion, type StartField } from "./case";
-import { FARFIELD, INDEX_SHIFT, SMAGORINSKY, TYPE_MASK, U_LATTICE } from "./lattice";
+import { ATTACH_SPEED, FARFIELD, FLUID, INDEX_SHIFT, SMAGORINSKY, TRANSITION_RE, TYPE_MASK, U_LATTICE } from "./lattice";
 import type { AeroBody, AeroQuality, AirflowInput } from "./types";
+import { boxCells, buildSparse, laminarFromParent, levelBlocks, refine, wallBlocks, type SparseLevel } from "./levels";
 
 /** Where a grid sits in the world: cell (i, j, k)'s centre is origin + (i·ex + j·ey + k·ez)·h, mm. */
 export interface Frame {
@@ -192,6 +193,35 @@ export interface BuiltLevel {
   bodies: Body[];
   missed: number;
   solidCells: number;
+  /** finer levels of cells near the walls, inside the box (levels.ts), finest last */
+  fine: SparseLevel[];
+}
+
+/** A finer level's frame: level ℓ's cell (i, j, k) sits at 2^-ℓ (i, j, k) − (1 − 2^-ℓ)/2 in the box's lattice. */
+export function levelFrame(f: Frame, level: number): Frame {
+  const k = 2 ** -level;
+  const o = (-(1 - k) / 2) * f.h;
+  return { ...f, origin: add(f.origin, scale(add(add(f.ex, f.ey), f.ez), o)), h: f.h * k };
+}
+
+/** How far the first finer level reaches from the bodies' walls, in the box's cells. */
+export const REFINE_MARGIN = 6;
+
+/**
+ * Give a built box a finer level of cells (half the size) within REFINE_MARGIN of the bodies' walls, its walls laminar
+ * where the box's are. Does nothing when no wall is far enough inside the box.
+ */
+export function addFinerLevel(lv: BuiltLevel, margin = REFINE_MARGIN) {
+  const c = lv.case;
+  const road = lv.parts.findIndex((p) => p.road);
+  const blocks = wallBlocks(c, margin, road);
+  if (!blocks.length) return;
+  const ground = lv.plan.groundZ !== null ? { z: lv.plan.groundZ, part: road } : undefined;
+  const L = buildSparse(levelBlocks(1, [c.nx, c.ny, c.nz], blocks), c, lv.bodies, ground, c.parts.length);
+  const box = boxCells(c);
+  refine(box, L, c.parts.length);
+  laminarFromParent(box, L);
+  lv.fine = [L];
 }
 
 /** Lattice viscosity for a cell size: the air's ν scaled by the lattice speed. */
@@ -268,7 +298,118 @@ export function buildLevel(input: AirflowInput, yaw: number, plan: LevelPlan, pa
     coarse: cellCount({ nx, ny, nz }) > 4e6 ? 2 : 1,
   };
   if (parent) nestIn(c, plan, parent);
-  return { plan, case: c, parts, bodies, missed: g.missed, solidCells: g.solidCells };
+  c.rec.laminar = laminarWalls(c, nu, plan.groundZ !== null ? roadPart : -1);
+  return { plan, case: c, parts, bodies, missed: g.missed, solidCells: g.solidCells, fine: [] };
+}
+
+/**
+ * Which wall cells see a boundary layer young enough to be laminar: those within TRANSITION_RE, on the free stream's
+ * speed and the distance along the surface, of where the flow meets a body. Where it meets one comes from the flow
+ * round it when there is one to start from (a coarser run's, read a block and a half out from the wall: the wall
+ * cells whose flow presses in and runs slowly along the wall), else from the shape (the walls facing the wind). The
+ * distance is the shortest way there over the wall cells, each to its 26 neighbours. 1 per record for laminar. The
+ * road's walls (part `road`) are left turbulent: a floor's boundary layer starts far upstream, a moving road has none.
+ */
+export function laminarWalls(c: LbmCase, nu: number, road = -1): Uint8Array {
+  const { nx, ny, nz, flags, rec } = c;
+  const R = rec.count;
+  const out = new Uint8Array(R);
+  const U = Math.hypot(...c.u);
+  if (!R || !(U > 0) || !(nu > 0)) return out;
+  const w: V3 = [c.u[0] / U, c.u[1] / U, c.u[2] / U];
+  const reach = (TRANSITION_RE * nu) / U;
+  const dist = new Float64Array(R).fill(Infinity);
+  const heap = new Heap();
+  const st = c.start;
+  const away = st ? 1.5 / st.scale : 0;
+  const s = new Float64Array(4);
+  for (let r = 0; r < R; r++) {
+    if (!(rec.dist[r] > 0) || rec.part[r] === road) continue;
+    const n = rec.cell[r];
+    const nr: V3 = [rec.nrm[3 * r], rec.nrm[3 * r + 1], rec.nrm[3 * r + 2]];
+    let meets: boolean;
+    if (st) {
+      startAt(st, (n % nx) + away * nr[0], (Math.floor(n / nx) % ny) + away * nr[1], Math.floor(n / (nx * ny)) + away * nr[2], s);
+      const un = s[0] * nr[0] + s[1] * nr[1] + s[2] * nr[2];
+      meets = un < 0 && Math.hypot(s[0] - un * nr[0], s[1] - un * nr[1], s[2] - un * nr[2]) < ATTACH_SPEED * U;
+    } else meets = dot(nr, w) < -0.9;
+    if (meets) {
+      dist[r] = 0;
+      heap.push(0, r);
+    }
+  }
+  while (heap.size) {
+    const [d, r] = heap.pop();
+    if (d > dist[r] || d >= reach) continue;
+    const n = rec.cell[r];
+    const x = n % nx,
+      y = Math.floor(n / nx) % ny,
+      z = Math.floor(n / (nx * ny));
+    for (let dz = -1; dz <= 1; dz++)
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dx = -1; dx <= 1; dx++) {
+          const X = x + dx,
+            Y = y + dy,
+            Z = z + dz;
+          if ((!dx && !dy && !dz) || X < 0 || Y < 0 || Z < 0 || X >= nx || Y >= ny || Z >= nz) continue;
+          const f = flags[X + nx * (Y + ny * Z)];
+          if ((f & TYPE_MASK) !== FLUID) continue;
+          const q = (f >>> INDEX_SHIFT) - 1;
+          if (q < 0 || !(rec.dist[q] > 0) || rec.part[q] === road) continue;
+          const e = d + Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (e < dist[q]) {
+            dist[q] = e;
+            heap.push(e, q);
+          }
+        }
+  }
+  for (let r = 0; r < R; r++) out[r] = dist[r] < reach ? 1 : 0;
+  return out;
+}
+
+/** A binary min-heap of (key, value) pairs. */
+class Heap {
+  private k: number[] = [];
+  private v: number[] = [];
+  get size() {
+    return this.k.length;
+  }
+  push(key: number, val: number) {
+    const { k, v } = this;
+    let i = k.length;
+    k.push(key);
+    v.push(val);
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (k[p] <= key) break;
+      k[i] = k[p];
+      v[i] = v[p];
+      i = p;
+    }
+    k[i] = key;
+    v[i] = val;
+  }
+  pop(): [number, number] {
+    const { k, v } = this;
+    const top: [number, number] = [k[0], v[0]];
+    const lk = k.pop()!;
+    const lv = v.pop()!;
+    if (k.length) {
+      let i = 0;
+      for (;;) {
+        const a = 2 * i + 1;
+        if (a >= k.length) break;
+        const b = a + 1 < k.length && k[a + 1] < k[a] ? a + 1 : a;
+        if (k[b] >= lk) break;
+        k[i] = k[b];
+        v[i] = v[b];
+        i = b;
+      }
+      k[i] = lk;
+      v[i] = lv;
+    }
+    return top;
+  }
 }
 
 /**

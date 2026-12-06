@@ -49,6 +49,8 @@ export interface AirflowInput {
   half?: boolean;
   /** stop after this long, minutes */
   maxMinutes: number;
+  /** finer levels of cells near the walls: 0 for none (default: one, where the solver can step it) */
+  levels?: number;
 }
 
 /** Pressure and friction on one body's surface, per vertex of its mesh. */

@@ -11,7 +11,7 @@
 // Directions 0..9 live in one buffer and 10..18 in another, so no single
 // binding has to hold the whole lattice.
 
-import { CX, CY, CZ, OPP, W, FARFIELD, KAPPA, SGS_FLOOR, SGS_STRAIN, SLIP_GAIN, SLIP_RATE, SOLID, SUBGRID_CD, VAN_DRIEST, WW_A, WW_B, WW_YPLUS } from "./lattice";
+import { CX, CY, CZ, OPP, W, COVERED, FARFIELD, FLUID, KAPPA, MOMENTS, SGS_FLOOR, SGS_STRAIN, SLIP_GAIN, SLIP_RATE, SOLID, SUBGRID_CD, VAN_DRIEST, WW_A, WW_B, WW_YPLUS } from "./lattice";
 
 /** most parts (bodies, wheels, the road) one case can hold */
 export const MAX_PARTS = 255;
@@ -21,12 +21,35 @@ export const REC_WORDS = 12;
 export const REC_OUT = 16;
 export const WORKGROUP = 128;
 
+/** a record's last word: its part, whether another level reads its moments (levels.ts), laminar wall; sub-grid fill */
+export const REC_PART = 0x3fff;
+export const REC_MOMENTS = 0x4000;
+export const REC_LAMINAR = 0x8000;
+/** u32 words per block of a finer level on the GPU: its 27 neighbours' slots (or NONE) and its place, xyz */
+export const BLOCK_WORDS = 32;
+
 // mode bits in the uniform block
 export const MODE_PX = 1;
 export const MODE_PY = 2;
 export const MODE_PZ = 4;
 export const MODE_WALL = 8;
 export const MODE_AVERAGE = 16;
+
+/** A finer level's neighbour lookup through its blocks (binding blk). */
+const SPARSE_WGSL = /* wgsl */ `
+const NONE = 0xffffffffu;
+// the cell dx, dy, dz (each −1, 0 or 1) from cell n, NONE where no block is stored
+fn nbr(n: u32, dx: i32, dy: i32, dz: i32) -> u32 {
+  let s = n >> 6u;
+  let x = i32(n & 3u) + dx;
+  let y = i32((n >> 2u) & 3u) + dy;
+  let z = i32((n >> 4u) & 3u) + dz;
+  let k = select(select(1, 2, x > 3), 0, x < 0) + 3 * select(select(1, 2, y > 3), 0, y < 0) + 9 * select(select(1, 2, z > 3), 0, z < 0);
+  let t = blk[s * ${BLOCK_WORDS}u + u32(k)];
+  if (t == NONE) { return NONE; }
+  return t * 64u + u32(x & 3) + 4u * u32(y & 3) + 16u * u32(z & 3);
+}
+`;
 
 const arr = (t: string, v: readonly number[]) => `array<${t}, ${v.length}>(${v.map((x) => (t === "f32" ? x.toPrecision(9) : String(x))).join(", ")})`;
 
@@ -100,17 +123,25 @@ fn f2h(x: f32) -> u32 {
 }
 `;
 
-/** The step kernel: lattice A (bindings 1, 2) into lattice B (3, 4). */
-export function stepKernel(half: boolean): string {
+/**
+ * The step kernel: lattice A (bindings 1, 2) into lattice B (3, 4). sparse: a finer level's cells (levels.ts), stored
+ * in blocks of 4×4×4 with each block's 27 neighbours and place in binding 8 (BLOCK_WORDS each) instead of the far
+ * field; only its fluid cells are stepped. Records flagged for it (REC_MOMENTS) write their moments after the
+ * record outputs, in the half V.mslot says (another level reads them).
+ */
+export function stepKernel(half: boolean, sparse = false): string {
   return /* wgsl */ `
 ${COMMON(half)}
 ${F2H}
+struct Step { mslot: u32, p0: u32, p1: u32, p2: u32 }
 @group(0) @binding(3) var<storage, read_write> fB0: array<${half ? "u32" : "f32"}>;
 @group(0) @binding(4) var<storage, read_write> fB1: array<${half ? "u32" : "f32"}>;
 @group(0) @binding(5) var<storage, read> flags: array<u32>;
 @group(0) @binding(6) var<storage, read> recs: array<u32>;
 @group(0) @binding(7) var<storage, read_write> recOut: array<f32>;
-@group(0) @binding(8) var<storage, read> farTab: array<vec4<f32>>;
+${sparse ? "@group(0) @binding(8) var<storage, read> blk: array<u32>;" : "@group(0) @binding(8) var<storage, read> farTab: array<vec4<f32>>;"}
+@group(0) @binding(9) var<uniform> V: Step;
+${sparse ? SPARSE_WGSL : ""}
 
 fn src(x: i32, y: i32, z: i32) -> u32 {
   let nx = i32(P.nx);
@@ -142,8 +173,13 @@ fn bounce(n: u32, i: u32, q: f32, x: i32, y: i32, z: i32, uw: vec3<f32>) -> f32 
   let a = ld(io, n);
   let du = 6.0 * WQ[i] * dot(ci(i), uw);
   if (q < 0.5) {
-    let s = src(x + CX[i], y + CY[i], z + CZ[i]);
-    if ((flags[s] & 15u) == SOLID) { return a + du; }
+${
+  sparse
+    ? `    let s = nbr(n, CX[i], CY[i], CZ[i]);
+    if (s == NONE || (flags[s] & 15u) == SOLID) { return a + du; }`
+    : `    let s = src(x + CX[i], y + CY[i], z + CZ[i]);
+    if ((flags[s] & 15u) == SOLID) { return a + du; }`
+}
     return 2.0 * q * a + (1.0 - 2.0 * q) * ld(io, s) + du;
   }
   return (a + (2.0 * q - 1.0) * ld(i, n) + du) / (2.0 * q);
@@ -158,8 +194,10 @@ fn equilibrium(drho: f32, rho: f32, u: vec3<f32>, fe: ptr<function, array<f32, 1
   }
 }
 
-// equilibrium into fe, regularised non-equilibrium into fn, and the relaxation time with the eddy viscosity
-fn relaxation(f: ptr<function, array<f32, 19>>, fe: ptr<function, array<f32, 19>>, fq: ptr<function, array<f32, 19>>, drho: f32, rho: f32, u: vec3<f32>, t0: f32, sensed: bool) -> f32 {
+// equilibrium into fe, regularised non-equilibrium into fn, its stress into pi, and the relaxation time with the
+// eddy viscosity
+fn relaxation(f: ptr<function, array<f32, 19>>, fe: ptr<function, array<f32, 19>>, fq: ptr<function, array<f32, 19>>, pi: ptr<function, array<f32, 6>>,
+              drho: f32, rho: f32, u: vec3<f32>, t0: f32, sensed: bool) -> f32 {
   let base = drho - rho * 1.5 * dot(u, u);
   let r45 = 4.5 * rho;
   let r3 = 3.0 * rho;
@@ -181,6 +219,7 @@ fn relaxation(f: ptr<function, array<f32, 19>>, fe: ptr<function, array<f32, 19>
   let pxy = s[3] - s[6];
   let pxz = s[4] - s[7];
   let pyz = s[5] - s[8];
+  *pi = array<f32, 6>(pxx, pyy, pzz, pxy, pxz, pyz);
   let tr = (pxx + pyy + pzz) / 3.0;
   let a1 = 4.5 / 18.0;
   let a2 = 4.5 / 36.0;
@@ -224,7 +263,10 @@ fn moments(f: ptr<function, array<f32, 19>>) -> vec4<f32> {
   return vec4<f32>(j / (1.0 + d), d);
 }
 
-fn farfield(fl: u32) -> array<f32, 19> {
+${
+  sparse
+    ? ""
+    : `fn farfield(fl: u32) -> array<f32, 19> {
   var fe: array<f32, 19>;
   let e = fl >> 8u;
   if (e > 0u) {
@@ -234,28 +276,48 @@ fn farfield(fl: u32) -> array<f32, 19> {
     equilibrium(0.0, 1.0, P.u.xyz, &fe);
   }
   return fe;
+}`
 }
 
 fn cell(n: u32) -> array<f32, 19> {
   var out: array<f32, 19>;
   let fl = flags[n];
   let ty = fl & 15u;
-  if (ty == SOLID) { return out; }
+${
+  sparse
+    ? `  // ghosts are set from the level above, covered cells read by nothing: only fluid cells step
+  if (ty != ${FLUID}u) { return out; }
+  let sl = n >> 6u;
+  let x = i32(4u * blk[sl * ${BLOCK_WORDS}u + 27u] + (n & 3u));
+  let y = i32(4u * blk[sl * ${BLOCK_WORDS}u + 28u] + ((n >> 2u) & 3u));
+  let z = i32(4u * blk[sl * ${BLOCK_WORDS}u + 29u] + ((n >> 4u) & 3u));`
+    : `  if (ty == SOLID || ty == ${COVERED}u) { return out; }
   if (ty == FARFIELD) { return farfield(fl); }
   let nx = P.nx;
   let ny = P.ny;
   let x = i32(n % nx);
   let y = i32((n / nx) % ny);
   let z = i32(n / (nx * ny));
+  let inside = x > 0 && x < i32(nx) - 1 && y > 0 && y < i32(ny) - 1 && z > 0 && z < i32(P.nz) - 1;`
+}
   let r = i32(fl >> 8u) - 1;
-  let inside = x > 0 && x < i32(nx) - 1 && y > 0 && y < i32(ny) - 1 && z > 0 && z < i32(P.nz) - 1;
   var f: array<f32, 19>;
   var wallMask = 0u;
   var wsolid: array<u32, 19>;
   for (var i = 0u; i < 19u; i++) {
     var s: u32;
-    if (inside) { s = u32(i32(n) - (CX[i] + i32(nx) * (CY[i] + i32(ny) * CZ[i]))); }
-    else { s = src(x - CX[i], y - CY[i], z - CZ[i]); }
+${
+  sparse
+    ? `    s = nbr(n, -CX[i], -CY[i], -CZ[i]);
+    if (s == NONE) {
+      // past the stored blocks (a level on its own): the free stream
+      let cu = dot(ci(i), P.u.xyz);
+      f[i] = WQ[i] * (3.0 * cu + 4.5 * cu * cu - 1.5 * dot(P.u.xyz, P.u.xyz));
+      continue;
+    }`
+    : `    if (inside) { s = u32(i32(n) - (CX[i] + i32(nx) * (CY[i] + i32(ny) * CZ[i]))); }
+    else { s = src(x - CX[i], y - CY[i], z - CZ[i]); }`
+}
     if (r >= 0) {
       let sf = flags[s];
       if ((sf & 15u) == SOLID) {
@@ -286,22 +348,31 @@ fn cell(n: u32) -> array<f32, 19> {
   var rho = 1.0 + drho;
   var u = m.xyz;
   var t0 = P.tau0;
-  if ((P.mode & ${MODE_PX}u) == 0u && f32(x) > P.spongeX) {
+${
+  sparse
+    ? ""
+    : `  if ((P.mode & ${MODE_PX}u) == 0u && f32(x) > P.spongeX) {
     let sp = (f32(x) - P.spongeX) / max(1.0, f32(nx) - 1.0 - P.spongeX);
     t0 = P.tau0 + (P.spongeTau - P.tau0) * sp * sp;
-  }
+  }`
+}
   var fe: array<f32, 19>;
   var fq: array<f32, 19>;
-  var tau = relaxation(&f, &fe, &fq, drho, rho, u, t0, wallMask == 0u);
+  var pi: array<f32, 6>;
+  var tau = relaxation(&f, &fe, &fq, &pi, drho, rho, u, t0, wallMask == 0u);
   var part = 0u;
   var phi = 0.0;
+  var laminar = false;
+  var mom = false;
   if (r >= 0) {
     let pw = recs[rb + 11u];
-    part = pw & 0xffffu;
+    part = pw & ${REC_PART}u;
+    mom = (pw & ${REC_MOMENTS}u) != 0u;
+    laminar = (pw & ${REC_LAMINAR}u) != 0u;
     phi = unpack2x16float(pw).y;
   }
-  // wall model: slip the wall so it passes on the log-law shear stress
-  if (wallMask != 0u && (P.mode & ${MODE_WALL}u) != 0u) {
+  // wall model: slip the wall so it passes on the log-law shear stress (not where the boundary layer is laminar)
+  if (wallMask != 0u && (P.mode & ${MODE_WALL}u) != 0u && !laminar) {
     let nxy = unpack2x16float(recs[rb + 9u]);
     let nzd = unpack2x16float(recs[rb + 10u]);
     let d = nzd.y;
@@ -344,9 +415,19 @@ fn cell(n: u32) -> array<f32, 19> {
         drho = m.w;
         rho = 1.0 + drho;
         u = m.xyz;
-        tau = relaxation(&f, &fe, &fq, drho, rho, u, t0, false);
+        tau = relaxation(&f, &fe, &fq, &pi, drho, rho, u, t0, false);
       }
     }
+  }
+  // moments another level reads: density change, velocity and strain rate S = −3Π/(2ρτ)
+  if (mom) {
+    let mo = P.nRec * ${REC_OUT}u + (V.mslot * P.nRec + u32(r)) * ${MOMENTS}u;
+    let ks = -1.5 / (rho * tau);
+    recOut[mo] = drho;
+    recOut[mo + 1u] = u.x;
+    recOut[mo + 2u] = u.y;
+    recOut[mo + 3u] = u.z;
+    for (var j = 0u; j < 6u; j++) { recOut[mo + 4u + j] = ks * pi[j]; }
   }
   // force on the body: momentum exchange over the wall links
   var F = vec3<f32>(0.0);
@@ -630,6 +711,208 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     j += ci(i) * v;
   }
   out[t] = length(j / (1.0 + d)) / max(length(P.u.xyz), 1e-6);
+}
+`;
+}
+
+/**
+ * The hand-over between levels of cells (levels.ts, where the CPU does the same sums). Each thread takes one storage
+ * unit of the lattice it writes, a pair of cells (half) or one cell (full): units holds, per unit, its index and the
+ * entry (or NONE) of each of its cells in the stencil lists, and the halves of cells with none are kept.
+ */
+const HAND_WGSL = (half: boolean) => /* wgsl */ `
+const CX = ${arr("i32", CX)};
+const CY = ${arr("i32", CY)};
+const CZ = ${arr("i32", CZ)};
+const WQ = ${arr("f32", W)};
+const NONE = 0xffffffffu;
+fn ci(i: u32) -> vec3<f32> { return vec3<f32>(f32(CX[i]), f32(CY[i]), f32(CZ[i])); }
+${half ? F2H : ""}
+
+// post-collision populations from moments (fromMoments in levels.ts): density change, velocity and strain rate
+// (xx yy zz xy xz yz) in the lattice units of the level they go to, its molecular relaxation time and cs²
+fn fromMoments(drho: f32, u: vec3<f32>, S: array<f32, 6>, t0: f32, cs2: f32) -> array<f32, 19> {
+  let rho = 1.0 + drho;
+  let mag = sqrt(2.0 * (S[0] * S[0] + S[1] * S[1] + S[2] * S[2] + 2.0 * (S[3] * S[3] + S[4] * S[4] + S[5] * S[5])));
+  var sgs = cs2;
+  let tr = (S[0] + S[1] + S[2]) / 3.0;
+  let dx = S[0] - tr;
+  let dy = S[1] - tr;
+  let dz = S[2] - tr;
+  let q = 0.5 * (dx * dx + dy * dy + dz * dz + 2.0 * (S[3] * S[3] + S[4] * S[4] + S[5] * S[5]));
+  // (a higher floor than the CPU's: q^1.5 must stay a normal f32; the eddy viscosity there is nil either way)
+  if (q > 1e-20) {
+    let det = dx * (dy * dz - S[5] * S[5]) - S[3] * (S[3] * dz - S[5] * S[4]) + S[4] * (S[3] * S[5] - dy * S[4]);
+    sgs *= clamp(-det / (q * sqrt(q)) / ${SGS_STRAIN}, ${SGS_FLOOR}, 1.0);
+  }
+  let tau = t0 + 3.0 * sgs * mag;
+  let k = (-2.0 / 3.0) * rho * tau * (1.0 - 1.0 / tau);
+  let pxx = k * S[0];
+  let pyy = k * S[1];
+  let pzz = k * S[2];
+  let pxy = k * S[3];
+  let pxz = k * S[4];
+  let pyz = k * S[5];
+  let pt = (pxx + pyy + pzz) / 3.0;
+  let u2 = 1.5 * dot(u, u);
+  var out: array<f32, 19>;
+  for (var i = 0u; i < 19u; i++) {
+    let cu = dot(ci(i), u);
+    out[i] = WQ[i] * (drho + rho * (3.0 * cu + 4.5 * cu * cu - u2));
+  }
+  let a1 = 4.5 / 18.0;
+  let a2 = 4.5 / 36.0;
+  out[0] += -1.5 * pt;
+  out[1] += a1 * (pxx - pt); out[2] += a1 * (pxx - pt);
+  out[3] += a1 * (pyy - pt); out[4] += a1 * (pyy - pt);
+  out[5] += a1 * (pzz - pt); out[6] += a1 * (pzz - pt);
+  out[7] += a2 * (pxx + pyy + 2.0 * pxy - pt); out[8] += a2 * (pxx + pyy + 2.0 * pxy - pt);
+  out[9] += a2 * (pxx + pzz + 2.0 * pxz - pt); out[10] += a2 * (pxx + pzz + 2.0 * pxz - pt);
+  out[11] += a2 * (pyy + pzz + 2.0 * pyz - pt); out[12] += a2 * (pyy + pzz + 2.0 * pyz - pt);
+  out[13] += a2 * (pxx + pyy - 2.0 * pxy - pt); out[14] += a2 * (pxx + pyy - 2.0 * pxy - pt);
+  out[15] += a2 * (pxx + pzz - 2.0 * pxz - pt); out[16] += a2 * (pxx + pzz - 2.0 * pxz - pt);
+  out[17] += a2 * (pyy + pzz - 2.0 * pyz - pt); out[18] += a2 * (pyy + pzz - 2.0 * pyz - pt);
+  return out;
+}
+
+// write the populations of the unit's cells that have them (have0, have1), keeping the other half of a pair
+fn put(p: u32, NP: u32, a: ptr<function, array<f32, 19>>, b: ptr<function, array<f32, 19>>, have0: bool, have1: bool) {
+  for (var i = 0u; i < 19u; i++) {
+    let o = select((i - 10u) * NP + p, i * NP + p, i < 10u);
+${
+  half
+    ? `    var w: u32;
+    if (i < 10u) { w = dst0[o]; } else { w = dst1[o]; }
+    if (have0) { w = (w & 0xffff0000u) | f2h((*a)[i]); }
+    if (have1) { w = (w & 0xffffu) | (f2h((*b)[i]) << 16u); }
+    if (i < 10u) { dst0[o] = w; } else { dst1[o] = w; }`
+    : `    if (!have0) { continue; }
+    if (i < 10u) { dst0[o] = (*a)[i]; } else { dst1[o] = (*a)[i]; }`
+}
+  }
+}
+`;
+
+/**
+ * Ghosts of a finer level (prolong) or filled cells of the level above (restrict) from the other level's moments:
+ * stencil K records (27 corners or 64 children) and weights per entry, the strain rate scaled to the clock of the
+ * level written; prolong blends the moments of two steps (H.alpha of the way from slot0 to slot1).
+ */
+export function handKernel(half: boolean, kind: "prolong" | "restrict"): string {
+  const K = kind === "prolong" ? 27 : 64;
+  return /* wgsl */ `
+struct Hand { units: u32, NP: u32, slot0: u32, slot1: u32, nRec: u32, alpha: f32, t0: f32, cs2: f32 }
+@group(0) @binding(0) var<uniform> H: Hand;
+@group(0) @binding(1) var<storage, read_write> dst0: array<${half ? "u32" : "f32"}>;
+@group(0) @binding(2) var<storage, read_write> dst1: array<${half ? "u32" : "f32"}>;
+@group(0) @binding(3) var<storage, read> M: array<f32>;
+@group(0) @binding(4) var<storage, read> units: array<u32>;
+@group(0) @binding(5) var<storage, read> st: array<u32>;
+@group(0) @binding(6) var<storage, read> sw: array<f32>;
+${HAND_WGSL(half)}
+
+fn gather(e: u32) -> array<f32, 19> {
+  var m: array<f32, ${MOMENTS}>;
+  let b0 = H.nRec * ${REC_OUT}u + H.slot0 * H.nRec * ${MOMENTS}u;
+  let b1 = H.nRec * ${REC_OUT}u + H.slot1 * H.nRec * ${MOMENTS}u;
+  for (var k = e * ${K}u; k < e * ${K}u + ${K}u; k++) {
+    let r = st[k];
+    if (r == NONE) { continue; }
+${
+  kind === "prolong"
+    ? `    let w0 = sw[k] * (1.0 - H.alpha);
+    let w1 = sw[k] * H.alpha;
+    for (var j = 0u; j < ${MOMENTS}u; j++) { m[j] += w0 * M[b0 + r * ${MOMENTS}u + j] + w1 * M[b1 + r * ${MOMENTS}u + j]; }`
+    : `    let w = sw[k];
+    for (var j = 0u; j < ${MOMENTS}u; j++) { m[j] += w * M[b0 + r * ${MOMENTS}u + j]; }`
+}
+  }
+  // the strain rate per step of the written level's clock: half the coarse one's going down, twice the fine one's up
+  var S: array<f32, 6>;
+  for (var j = 0u; j < 6u; j++) { S[j] = m[4u + j] * ${kind === "prolong" ? "0.5" : "2.0"}; }
+  return fromMoments(m[0], vec3<f32>(m[1], m[2], m[3]), S, H.t0, H.cs2);
+}
+
+@compute @workgroup_size(${WORKGROUP})
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let t = gid.x + gid.y * nwg.x * ${WORKGROUP}u;
+  if (t >= H.units) { return; }
+  let e0 = units[3u * t + 1u];
+  let e1 = units[3u * t + 2u];
+  var a: array<f32, 19>;
+  var b: array<f32, 19>;
+  if (e0 != NONE) { a = gather(e0); }
+  if (e1 != NONE) { b = gather(e1); }
+  put(units[3u * t], H.NP, &a, &b, e0 != NONE, e1 != NONE);
+}
+`;
+}
+
+/**
+ * The level above's deep covered cells at the equilibrium of their children's mean flow, read from the finer
+ * level's lattice (src, D.cNP units each half): for pictures of the flow only (fillDeep in levels.ts).
+ */
+export function deepKernel(half: boolean): string {
+  return /* wgsl */ `
+struct Deep { units: u32, NP: u32, cNP: u32, p0: u32 }
+@group(0) @binding(0) var<uniform> D: Deep;
+@group(0) @binding(1) var<storage, read_write> dst0: array<${half ? "u32" : "f32"}>;
+@group(0) @binding(2) var<storage, read_write> dst1: array<${half ? "u32" : "f32"}>;
+@group(0) @binding(3) var<storage, read> src0: array<${half ? "u32" : "f32"}>;
+@group(0) @binding(4) var<storage, read> src1: array<${half ? "u32" : "f32"}>;
+@group(0) @binding(5) var<storage, read> units: array<u32>;
+@group(0) @binding(6) var<storage, read> kids: array<u32>;
+${HAND_WGSL(half)}
+
+fn cld(i: u32, s: u32) -> f32 {
+${
+  half
+    ? `  let p = s >> 1u;
+  var w: u32;
+  if (i < 10u) { w = src0[i * D.cNP + p]; } else { w = src1[(i - 10u) * D.cNP + p]; }
+  let v = unpack2x16float(w);
+  return select(v.x, v.y, (s & 1u) == 1u);`
+    : `  if (i < 10u) { return src0[i * D.cNP + s]; }
+  return src1[(i - 10u) * D.cNP + s];`
+}
+}
+
+// the mean flow of the entry's fluid children, false if it has none (the cell is left as it is)
+fn mean(e: u32, out: ptr<function, array<f32, 19>>) -> bool {
+  var cnt = 0.0;
+  var sd = 0.0;
+  var su = vec3<f32>(0.0);
+  for (var c = 8u * e; c < 8u * e + 8u; c++) {
+    let m = kids[c];
+    if (m == NONE) { continue; }
+    var d = 0.0;
+    var j = vec3<f32>(0.0);
+    for (var i = 0u; i < 19u; i++) {
+      let v = cld(i, m);
+      d += v;
+      j += ci(i) * v;
+    }
+    cnt += 1.0;
+    sd += d;
+    su += j / (1.0 + d);
+  }
+  if (cnt == 0.0) { return false; }
+  var S: array<f32, 6>;
+  *out = fromMoments(sd / cnt, su / cnt, S, 1.0, 0.0);
+  return true;
+}
+
+@compute @workgroup_size(${WORKGROUP})
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let t = gid.x + gid.y * nwg.x * ${WORKGROUP}u;
+  if (t >= D.units) { return; }
+  let e0 = units[3u * t + 1u];
+  let e1 = units[3u * t + 2u];
+  var a: array<f32, 19>;
+  var b: array<f32, 19>;
+  let h0 = e0 != NONE && mean(e0, &a);
+  let h1 = e1 != NONE && mean(e1, &b);
+  put(units[3u * t], D.NP, &a, &b, h0, h1);
 }
 `;
 }

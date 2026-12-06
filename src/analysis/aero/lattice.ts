@@ -20,8 +20,14 @@ export const FLUID = 0;
 export const SOLID = 1;
 /** held at the free-stream equilibrium: the inlet and the far field */
 export const FARFIELD = 2;
+/** a finer level's edge (levels.ts): its flow is set from the level above before each step, not stepped */
+export const GHOST = 3;
+/** inside a finer level, deep enough that nothing reads it: not stepped */
+export const COVERED = 4;
 export const TYPE_MASK = 15;
 export const INDEX_SHIFT = 8;
+/** floats of a record's moments (levels.ts): density change, velocity xyz, strain xx yy zz xy xz yz */
+export const MOMENTS = 10;
 
 // Wall model: the log law as an explicit power law (Werner and Wengle), u+ = A·y+^B above the
 // viscous sublayer, which ends where the two laws meet.
@@ -31,6 +37,17 @@ export const WW_YPLUS = 11.81;
 /** von Kármán's constant and van Driest's damping length (in wall units), for the eddy viscosity next to a wall */
 export const KAPPA = 0.41;
 export const VAN_DRIEST = 26;
+/**
+ * Reynolds number on the distance along the surface from where the flow meets a body (and the free stream's speed)
+ * below which its boundary layer counts as laminar. A smooth flat plate in a quiet stream turns turbulent from about
+ * 5·10⁵, sooner on a nose where the flow slows again; 2·10⁵ keeps spheres and cylinders laminar to their separation
+ * up to a diameter's Re of 10⁵ (the drag crisis comes later), and puts a car's boundary layer turbulent before the
+ * end of its nose.
+ */
+export const TRANSITION_RE = 2e5;
+/** where the flow meets a body: the wall cells whose flow along the wall is under this share of the free stream's */
+export const ATTACH_SPEED = 0.3;
+
 /** share of the gap to its target the wall model's slip closes each step */
 export const SLIP_RATE = 0.1;
 /**

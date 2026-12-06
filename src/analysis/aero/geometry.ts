@@ -4,7 +4,8 @@
 // geometry too thin to make a solid cell of its own. Meshes are already in
 // lattice coordinates (cell centres at whole numbers). Overlapping closed
 // meshes are fine: solids are the union, and a link's first crossing is
-// always on the union's outer surface.
+// always on the union's outer surface. A grid stores every cell of its box,
+// or (a finer level near the walls, levels.ts) only the blocks it refines.
 
 import { FARFIELD, FLUID, INDEX_SHIFT, CX, CY, CZ, Q, SOLID, TYPE_MASK } from "./lattice";
 import type { Records } from "./case";
@@ -41,55 +42,103 @@ const EPS = 1e-9;
 /** wall links that make a fluid cell a pocket to fill (a box's inside corner has 12) */
 const POCKET_WALLS = 13;
 
+/**
+ * Where a grid's cells are stored: every cell of its box, or only the blocks a finer level refines (levels.ts).
+ * Coordinates are whole cells of the box.
+ */
+export interface CellSpace {
+  /** stored cells */
+  N: number;
+  nx: number;
+  ny: number;
+  nz: number;
+  /**
+   * Storage index of a cell, or −1 where none is stored. Every cell of a box is stored: a cell past an edge is the
+   * one across it where the axis wraps round, else the edge cell itself.
+   */
+  at(x: number, y: number, z: number): number;
+  /** a stored cell's coordinates into out */
+  xyz(n: number, out: Int32Array): void;
+  /** whether the column at (x, y) holds stored cells (the ray voxeliser skips the others) */
+  column(x: number, y: number): boolean;
+}
+
+/** All the cells of a box, x fastest, then y, then z. */
+export function boxSpace(nx: number, ny: number, nz: number, periodic: [boolean, boolean, boolean] = [false, false, false]): CellSpace {
+  const [px, py, pz] = periodic;
+  const wrap = (v: number, n: number, p: boolean) => (p ? (v + n) % n : v < 0 ? 0 : v >= n ? n - 1 : v);
+  return {
+    N: nx * ny * nz,
+    nx,
+    ny,
+    nz,
+    at: (x, y, z) => wrap(x, nx, px) + nx * (wrap(y, ny, py) + ny * wrap(z, nz, pz)),
+    xyz: (n, out) => {
+      out[0] = n % nx;
+      out[1] = Math.floor(n / nx) % ny;
+      out[2] = Math.floor(n / (nx * ny));
+    },
+    column: () => true,
+  };
+}
+
 /** Solid cells, far-field cells and boundary records for a set of bodies on a grid. */
 export function buildGrid(g: GridGeometry, nParts: number): GridBuild {
+  const space = boxSpace(g.nx, g.ny, g.nz, g.periodic);
   const { nx, ny, nz } = g;
-  const N = nx * ny * nz;
-  const flags = new Uint32Array(N);
   const [px, py, pz] = g.periodic ?? [false, false, false];
-  const idx = (x: number, y: number, z: number) => x + nx * (y + ny * z);
+  return buildCells(space, g, nParts, (flags) => {
+    // far field round the outside: the inlet plane, the sides and the top (and the bottom with no road)
+    for (let z = 0; z < nz; z++)
+      for (let y = 0; y < ny; y++)
+        for (let x = 0; x < nx; x++) {
+          const edge = (!px && x === 0) || (!py && (y === 0 || y === ny - 1)) || (!pz && (z === nz - 1 || (z === 0 && !g.ground)));
+          if (edge) flags[x + nx * (y + ny * z)] = FARFIELD;
+        }
+  });
+}
 
-  // far field round the outside: the inlet plane, the sides and the top (and the bottom with no road)
-  for (let z = 0; z < nz; z++)
-    for (let y = 0; y < ny; y++)
-      for (let x = 0; x < nx; x++) {
-        const edge = (!px && x === 0) || (!py && (y === 0 || y === ny - 1)) || (!pz && (z === nz - 1 || (z === 0 && !g.ground)));
-        if (edge) flags[idx(x, y, z)] = FARFIELD;
-      }
+/**
+ * Solid cells and boundary records on any grid of stored cells: edges (dense boxes) marks the far field first. A
+ * stored cell's neighbour that is not stored counts as fluid.
+ */
+export function buildCells(space: CellSpace, g: Pick<GridGeometry, "bodies" | "ground">, nParts: number, edges?: (flags: Uint32Array) => void): GridBuild {
+  const N = space.N;
+  const flags = new Uint32Array(N);
+  edges?.(flags);
+  const p = new Int32Array(3);
+  const flagAt = (x: number, y: number, z: number) => {
+    const s = space.at(x, y, z);
+    return s >= 0 ? flags[s] : FLUID;
+  };
 
   // solids: centre ray parity per column; partial fill from a 3×3 bundle of rays
   const fill = new Map<number, { phi: number; part: number }>();
-  for (const b of g.bodies) voxelizeBody(b, g, flags, fill);
+  for (const b of g.bodies) voxelizeBody(b, space, flags, fill);
   if (g.ground) {
     const zg = g.ground.z;
-    for (let z = 0; z < nz && z < zg; z++)
-      for (let y = 0; y < ny; y++)
-        for (let x = 0; x < nx; x++) {
-          const n = idx(x, y, z);
-          if ((flags[n] & TYPE_MASK) !== SOLID) flags[n] = SOLID | (g.ground.part << INDEX_SHIFT);
-        }
+    for (let n = 0; n < N; n++) {
+      space.xyz(n, p);
+      if (p[2] < zg && (flags[n] & TYPE_MASK) !== SOLID) flags[n] = SOLID | (g.ground.part << INDEX_SHIFT);
+    }
   }
-  const wrapY = (y: number) => (py ? (y + ny) % ny : Math.min(ny - 1, Math.max(0, y)));
-  const wrapZ = (z: number) => (pz ? (z + nz) % nz : Math.min(nz - 1, Math.max(0, z)));
-  const clampX = (x: number) => (px ? (x + nx) % nx : Math.min(nx - 1, Math.max(0, x)));
 
   // a gap between two parts narrower than a cell (a tyre under its fork crown, a rider on the saddle) holds no flow
   // the grid can carry, and walls moving past each other across it pump its density up: fill it with one of them
   const squeezed: [number, number][] = [];
-  for (let z = 0; z < nz; z++)
-    for (let y = 0; y < ny; y++)
-      for (let x = 0; x < nx; x++) {
-        const n = idx(x, y, z);
-        if ((flags[n] & TYPE_MASK) !== FLUID) continue;
-        for (let i = 1; i < Q; i += 2) {
-          const a = flags[idx(clampX(x + CX[i]), wrapY(y + CY[i]), wrapZ(z + CZ[i]))];
-          const b = flags[idx(clampX(x - CX[i]), wrapY(y - CY[i]), wrapZ(z - CZ[i]))];
-          if ((a & TYPE_MASK) === SOLID && (b & TYPE_MASK) === SOLID && a >>> INDEX_SHIFT !== b >>> INDEX_SHIFT) {
-            squeezed.push([n, a]);
-            break;
-          }
-        }
+  for (let n = 0; n < N; n++) {
+    if ((flags[n] & TYPE_MASK) !== FLUID) continue;
+    space.xyz(n, p);
+    const [x, y, z] = p;
+    for (let i = 1; i < Q; i += 2) {
+      const a = flagAt(x + CX[i], y + CY[i], z + CZ[i]);
+      const b = flagAt(x - CX[i], y - CY[i], z - CZ[i]);
+      if ((a & TYPE_MASK) === SOLID && (b & TYPE_MASK) === SOLID && a >>> INDEX_SHIFT !== b >>> INDEX_SHIFT) {
+        squeezed.push([n, a]);
+        break;
       }
+    }
+  }
   const filled = new Set<number>();
   for (const [n, f] of squeezed) {
     flags[n] = f;
@@ -99,16 +148,16 @@ export function buildGrid(g: GridGeometry, nParts: number): GridBuild {
   // carry, such as a crease where an arm lies against the rider's side: the wall model's slip on all those links feeds
   // back on itself until the run blows up. Fill it, then any cell its filling walls in.
   const owner = new Map<number, number>();
+  const q3 = new Int32Array(3);
   /** the solid cell's flag word to fill a pocket with (the part most of its walls belong to), or 0 if it is not one */
   const pocket = (n: number) => {
     if ((flags[n] & TYPE_MASK) !== FLUID) return 0;
-    const x = n % nx,
-      y = Math.floor(n / nx) % ny,
-      z = Math.floor(n / (nx * ny));
+    space.xyz(n, q3);
+    const [x, y, z] = q3;
     let walls = 0;
     owner.clear();
     for (let i = 1; i < Q; i++) {
-      const s = flags[idx(clampX(x - CX[i]), wrapY(y - CY[i]), wrapZ(z - CZ[i]))];
+      const s = flagAt(x - CX[i], y - CY[i], z - CZ[i]);
       if ((s & TYPE_MASK) !== SOLID) continue;
       walls++;
       owner.set(s, (owner.get(s) ?? 0) + 1);
@@ -129,10 +178,11 @@ export function buildGrid(g: GridGeometry, nParts: number): GridBuild {
     for (const [n, f] of pockets) {
       flags[n] = f;
       filled.add(n);
-      const x = n % nx,
-        y = Math.floor(n / nx) % ny,
-        z = Math.floor(n / (nx * ny));
-      for (let i = 1; i < Q; i++) next.add(idx(clampX(x + CX[i]), wrapY(y + CY[i]), wrapZ(z + CZ[i])));
+      space.xyz(n, p);
+      for (let i = 1; i < Q; i++) {
+        const s = space.at(p[0] + CX[i], p[1] + CY[i], p[2] + CZ[i]);
+        if (s >= 0) next.add(s);
+      }
     }
     pockets = [];
     for (const n of next) {
@@ -156,56 +206,56 @@ export function buildGrid(g: GridGeometry, nParts: number): GridBuild {
   const recs: Rec[] = [];
   let missed = 0;
   const votes = new Map<number, number>();
-  for (let z = 0; z < nz; z++)
-    for (let y = 0; y < ny; y++)
-      for (let x = 0; x < nx; x++) {
-        const n = idx(x, y, z);
-        if ((flags[n] & TYPE_MASK) !== FLUID) continue;
-        let q: Float32Array | null = null;
-        votes.clear();
-        for (let i = 1; i < Q; i++) {
-          const s = idx(clampX(x - CX[i]), wrapY(y - CY[i]), wrapZ(z - CZ[i]));
-          const sf = flags[s];
-          if ((sf & TYPE_MASK) !== SOLID) continue;
-          const part = sf >>> INDEX_SHIFT;
-          q ??= new Float32Array(18);
-          votes.set(part, (votes.get(part) ?? 0) + 1);
-          let t = Infinity;
-          if (g.ground && part === g.ground.part && CZ[i] > 0) t = z - g.ground.z;
-          else t = bins.firstHit([x, y, z], [-CX[i], -CY[i], -CZ[i]], 1 + 1e-4);
-          if (!(t <= 1 + 1e-4)) {
-            // the solid cell's surface was not met along the link: a grazing or open spot (or a filled gap)
-            if (!filled.has(s)) missed++;
-            t = 0.5;
-          }
-          q[i - 1] = Math.min(1, Math.max(1e-3, t));
-        }
-        const fl = fill.get(n);
-        if (!q && !fl) continue;
-        let part = fl?.part ?? 0;
-        let best = -1;
-        for (const [p, v] of votes)
-          if (v > best) {
-            best = v;
-            part = p;
-          }
-        // the nearest wall point, for the wall model
-        let nrm: V3 = [0, 0, 0];
-        let dist = 0;
-        if (q) {
-          const near = bins.nearest([x, y, z], 1.75);
-          if (near) {
-            nrm = near.n;
-            dist = near.d;
-          }
-          if (g.ground && z - g.ground.z < (near?.d ?? Infinity) && z - g.ground.z < 1.75) {
-            nrm = [0, 0, 1];
-            dist = z - g.ground.z;
-          }
-          if (dist < 1e-3) dist = 0;
-        }
-        recs.push({ cell: n, part, q: q ?? new Float32Array(18), nrm, dist, phi: q ? 0 : fl!.phi });
+  for (let n = 0; n < N; n++) {
+    if ((flags[n] & TYPE_MASK) !== FLUID) continue;
+    space.xyz(n, p);
+    const [x, y, z] = p;
+    let q: Float32Array | null = null;
+    votes.clear();
+    for (let i = 1; i < Q; i++) {
+      const s = space.at(x - CX[i], y - CY[i], z - CZ[i]);
+      if (s < 0) continue;
+      const sf = flags[s];
+      if ((sf & TYPE_MASK) !== SOLID) continue;
+      const part = sf >>> INDEX_SHIFT;
+      q ??= new Float32Array(18);
+      votes.set(part, (votes.get(part) ?? 0) + 1);
+      let t = Infinity;
+      if (g.ground && part === g.ground.part && CZ[i] > 0) t = z - g.ground.z;
+      else t = bins.firstHit([x, y, z], [-CX[i], -CY[i], -CZ[i]], 1 + 1e-4);
+      if (!(t <= 1 + 1e-4)) {
+        // the solid cell's surface was not met along the link: a grazing or open spot (or a filled gap)
+        if (!filled.has(s)) missed++;
+        t = 0.5;
       }
+      q[i - 1] = Math.min(1, Math.max(1e-3, t));
+    }
+    const fl = fill.get(n);
+    if (!q && !fl) continue;
+    let part = fl?.part ?? 0;
+    let best = -1;
+    for (const [pt, v] of votes)
+      if (v > best) {
+        best = v;
+        part = pt;
+      }
+    // the nearest wall point, for the wall model
+    let nrm: V3 = [0, 0, 0];
+    let dist = 0;
+    if (q) {
+      const near = bins.nearest([x, y, z], 1.75);
+      if (near) {
+        nrm = near.n;
+        dist = near.d;
+      }
+      if (g.ground && z - g.ground.z < (near?.d ?? Infinity) && z - g.ground.z < 1.75) {
+        nrm = [0, 0, 1];
+        dist = z - g.ground.z;
+      }
+      if (dist < 1e-3) dist = 0;
+    }
+    recs.push({ cell: n, part, q: q ?? new Float32Array(18), nrm, dist, phi: q ? 0 : fl!.phi });
+  }
 
   recs.sort((a, b) => a.part - b.part || a.cell - b.cell);
   const R = recs.length;
@@ -230,9 +280,9 @@ export function buildGrid(g: GridGeometry, nParts: number): GridBuild {
     flags[o.cell] = FLUID | ((r + 1) << INDEX_SHIFT);
   }
   let r = 0;
-  for (let p = 0; p <= nParts; p++) {
-    while (r < R && rec.part[r] < p) r++;
-    rec.partStart[p] = r;
+  for (let pt = 0; pt <= nParts; pt++) {
+    while (r < R && rec.part[r] < pt) r++;
+    rec.partStart[pt] = r;
   }
   return { flags, rec, missed, solidCells };
 }
@@ -241,7 +291,7 @@ export function buildGrid(g: GridGeometry, nParts: number): GridBuild {
  * Marks the cells whose centres lie inside a closed mesh as solid (unless something already is), and records the
  * share of every other cell the mesh fills, measured with a bundle of 3×3 rays per column.
  */
-function voxelizeBody(b: Body, g: GridGeometry, flags: Uint32Array, fill: Map<number, { phi: number; part: number }>) {
+function voxelizeBody(b: Body, g: CellSpace, flags: Uint32Array, fill: Map<number, { phi: number; part: number }>) {
   const { nx, ny, nz } = g;
   const P = b.positions;
   const I = b.indices;
@@ -259,6 +309,7 @@ function voxelizeBody(b: Body, g: GridGeometry, flags: Uint32Array, fill: Map<nu
       j1 = Math.min(ny - 1, Math.floor(Math.max(P[a + 1], P[c1 + 1], P[c2 + 1]) + 0.5 + 0.34));
     for (let j = j0; j <= j1; j++)
       for (let i = i0; i <= i1; i++) {
+        if (!g.column(i, j)) continue;
         const k = i + nx * j;
         let l = cols.get(k);
         if (!l) cols.set(k, (l = []));
@@ -312,15 +363,15 @@ function voxelizeBody(b: Body, g: GridGeometry, flags: Uint32Array, fill: Map<nu
               hi = Math.min(z1, kz + 0.5);
             if (hi > lo) partial.set(kz, (partial.get(kz) ?? 0) + (hi - lo) / 9);
             if (centre && kz >= z0 && kz <= z1) {
-              const n = i + nx * (j + ny * kz);
-              if ((flags[n] & TYPE_MASK) !== SOLID) flags[n] = SOLID | (part << INDEX_SHIFT);
+              const n = g.at(i, j, kz);
+              if (n >= 0 && (flags[n] & TYPE_MASK) !== SOLID) flags[n] = SOLID | (part << INDEX_SHIFT);
             }
           }
         }
       }
     for (const [kz, phi] of partial) {
-      const n = i + nx * (j + ny * kz);
-      if ((flags[n] & TYPE_MASK) === SOLID) continue;
+      const n = g.at(i, j, kz);
+      if (n < 0 || (flags[n] & TYPE_MASK) === SOLID) continue;
       const prev = fill.get(n);
       if (!prev) fill.set(n, { phi: Math.min(1, phi), part });
       else {

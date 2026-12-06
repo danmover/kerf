@@ -1,17 +1,23 @@
-// One thread of the threaded CPU solver (threads.ts): steps its slab of z planes and samples its block planes.
+// One thread of the threaded CPU solver (threads.ts): steps its slab of z planes (and its share of each finer level's
+// work) and samples its block planes.
 
 import { parentPort, workerData } from "node:worker_threads";
-import { CpuLbm } from "../../src/analysis/aero/cpu";
+import { CpuLbm, CpuLevels, type LevelArrays, type LevelShare } from "../../src/analysis/aero/cpu";
+import type { SparseLevel } from "../../src/analysis/aero/levels";
 
-const { c, shared, ctrl, z, Z, threads } = workerData as {
+const { c, shared, ctrl, z, Z, threads, fine, fineShared, share } = workerData as {
   c: ConstructorParameters<typeof CpuLbm>[0];
   shared: NonNullable<ConstructorParameters<typeof CpuLbm>[1]>;
   ctrl: Int32Array;
   z: [number, number];
   Z: [number, number];
   threads: number;
+  fine: SparseLevel[];
+  fineShared: LevelArrays[];
+  share: LevelShare;
 };
-const lbm = new CpuLbm(c, shared);
+const levels = fine.length ? new CpuLevels(c, fine, { box: shared, fine: fineShared }) : null;
+const lbm = levels ? levels.box : new CpuLbm(c, shared);
 let steps = 0;
 
 function barrier() {
@@ -27,10 +33,14 @@ parentPort!.on("message", (m: { cmd: string; steps: number; fieldEvery: number; 
   if (m.cmd === "run") {
     steps = m.base;
     for (let s = 0; s < m.steps; s++) {
-      lbm.step(m.avg, z[0], z[1]);
+      if (levels) levels.step(m.avg, share, barrier);
+      else {
+        lbm.step(m.avg, z[0], z[1]);
+        barrier();
+      }
       steps++;
-      barrier();
       if (m.fieldEvery > 0 && m.avg && steps % m.fieldEvery === 0) {
+        levels?.fillCovered(share, barrier);
         lbm.sampleField(Z[0], Z[1]);
         barrier();
       }

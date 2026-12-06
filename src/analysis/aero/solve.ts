@@ -5,12 +5,13 @@
 // stepping where WebGPU is available; the CPU solver is the fallback, on a
 // coarser grid.
 
-import { CpuLbm } from "./cpu";
+import { CpuLbm, CpuLevels } from "./cpu";
 import { gpuAdapter, gpuCellLimit, GpuError, GpuLbm } from "./gpu";
 import { cellCount, coarseDims, type LbmCase } from "./case";
 import { SOLID, TYPE_MASK, U_LATTICE } from "./lattice";
-import { bodyAxes, buildLevel, cellBudget, dot, meanFlow, planRun, scale, toWorld, vecToWorld, type BuiltLevel, type LevelPlan } from "./setup";
-import { blockFlow, flowVolume, frontalArea, integrateDrag, meanMoment, meanPartForces, streamlines, surfaceFields, vortexSurface, wakeSurface, wallData } from "./post";
+import { addFinerLevel, bodyAxes, buildLevel, cellBudget, dot, meanFlow, planRun, scale, toWorld, vecToWorld, type BuiltLevel, type LevelPlan } from "./setup";
+import { blockFlow, flowVolume, frontalArea, integrateDrag, meanMoment, meanPartForces, streamlines, surfaceFields, vortexSurface, wakeSurface, wallData, wallLevels } from "./post";
+import type { SparseLevel } from "./levels";
 import type { V3 } from "./geometry";
 import type { AirflowInput, AirflowProgress, AirflowResult, PartForce, SurfaceField, YawResult } from "./types";
 
@@ -24,7 +25,7 @@ export interface Solver {
   resetAverages(): void;
   /** instantaneous force per part, lattice units */
   forces(): Promise<Float64Array>;
-  averages(): Promise<{ rec: Float32Array; field: Float32Array; avgSteps: number; fieldSamples: number }>;
+  averages(): Promise<{ rec: Float32Array; field: Float32Array; avgSteps: number; fieldSamples: number; fine?: { rec: Float32Array; avgSteps: number }[] }>;
   /** the instantaneous flow per block, in the averaged field's layout (one sample) */
   snapshot(): Promise<Float32Array>;
   /** speed share on the plane y, nx × nz (−1 in solids) */
@@ -38,18 +39,25 @@ export class CpuSolver implements Solver {
   readonly backend = "cpu" as const;
   msPerStep = 0;
   readonly lbm: CpuLbm;
+  /** the box with its finer levels, when it has any */
+  readonly levels: CpuLevels | null;
   private avg = false;
 
-  constructor(c: LbmCase) {
-    this.lbm = new CpuLbm(c);
+  constructor(c: LbmCase, fine: SparseLevel[] = []) {
+    this.levels = fine.length ? new CpuLevels(c, fine) : null;
+    this.lbm = this.levels ? this.levels.box : new CpuLbm(c);
   }
 
   async run(steps: number, fieldEvery: number) {
     let t = performance.now();
     for (let s = 0; s < steps; s++) {
       const t0 = performance.now();
-      this.lbm.step(this.avg);
-      if (fieldEvery > 0 && this.avg && this.lbm.steps % fieldEvery === 0) this.lbm.sampleField();
+      if (this.levels) this.levels.step(this.avg);
+      else this.lbm.step(this.avg);
+      if (fieldEvery > 0 && this.avg && this.lbm.steps % fieldEvery === 0) {
+        this.levels?.fillCovered();
+        this.lbm.sampleField();
+      }
       const t1 = performance.now();
       this.msPerStep = this.msPerStep ? 0.9 * this.msPerStep + 0.1 * (t1 - t0) : t1 - t0;
       // let messages (a cancel) through now and then
@@ -65,23 +73,27 @@ export class CpuSolver implements Solver {
   }
 
   resetAverages() {
-    this.lbm.resetAverages();
+    if (this.levels) this.levels.resetAverages();
+    else this.lbm.resetAverages();
   }
 
   async forces() {
-    return this.lbm.partForces();
+    return this.levels ? this.levels.partForces() : this.lbm.partForces();
   }
 
   async averages() {
     const l = this.lbm;
-    return { rec: l.recAvg.slice(), field: l.field.slice(), avgSteps: l.avgSteps, fieldSamples: l.fieldSamples };
+    const fine = this.levels?.fine.map((f) => ({ rec: f.recAvg.slice(), avgSteps: f.avgSteps }));
+    return { rec: l.recAvg.slice(), field: l.field.slice(), avgSteps: l.avgSteps, fieldSamples: l.fieldSamples, fine };
   }
 
   async snapshot() {
+    this.levels?.fillCovered();
     return this.lbm.snapshot();
   }
 
   async slice(y: number) {
+    this.levels?.fillCovered();
     const { nx, ny, nz, flags, u } = this.lbm.c;
     const out = new Float32Array(nx * nz);
     const Y = Math.min(ny - 1, Math.max(0, Math.round(y)));
@@ -102,8 +114,8 @@ export class GpuSolver implements Solver {
   readonly backend = "gpu" as const;
   private constructor(readonly lbm: GpuLbm) {}
 
-  static async create(c: LbmCase, half: boolean, adapter: GPUAdapter | null) {
-    return new GpuSolver(await GpuLbm.create(c, half, adapter));
+  static async create(c: LbmCase, half: boolean, adapter: GPUAdapter | null, fine: SparseLevel[] = []) {
+    return new GpuSolver(await GpuLbm.create(c, half, adapter, fine));
   }
 
   get msPerStep() {
@@ -147,8 +159,10 @@ export interface RunOptions {
   onProgress?: (p: AirflowProgress) => void;
   /** checked between batches of steps: true stops the run */
   aborted?: () => boolean;
-  /** make the solver for a case (Node runs and tests bring their own, e.g. a threaded CPU solver) */
-  solver?: (c: LbmCase) => Promise<Solver>;
+  /** make the solver for a case and its finer levels (Node runs and tests bring their own: a threaded CPU solver) */
+  solver?: (c: LbmCase, fine: SparseLevel[]) => Promise<Solver>;
+  /** the given solver steps finer levels of cells near the walls (without it, it gets none) */
+  levels?: boolean;
   /** what the given solver is, for sizing the grid */
   solverBackend?: "gpu" | "cpu";
 }
@@ -240,8 +254,13 @@ export async function runAirflow(input: AirflowInput, opt: RunOptions = {}): Pro
           const last = li === plan.levels.length - 1;
           const lv = buildLevel(input, yaw, lp, parent);
           lv.case.wallModel &&= attempt === 0;
+          // the box whose forces count gets a finer level near the walls, where the solver can step one
+          if (last && (input.levels ?? 1) > 0 && (!opt.solver || opt.levels)) addFinerLevel(lv);
+          for (const L of lv.fine) L.wallModel = lv.case.wallModel;
           if (last && yi === 0) {
-            if (lv.missed > 0.01 * Math.max(1, lv.case.rec.count)) warnings.push(`${lv.missed} wall links did not meet a surface (an open or self-crossing mesh); they were treated as walls halfway along.`);
+            // (wall records only: cells kept for the finer level's moments come after every part's)
+            const walls = lv.case.rec.partStart[lv.case.parts.length];
+            if (lv.missed > 0.01 * Math.max(1, walls)) warnings.push(`${lv.missed} wall links did not meet a surface (an open or self-crossing mesh); they were treated as walls halfway along.`);
             for (const [k, b] of input.bodies.entries()) {
               const own = lv.case.rec.partStart[k + 1] - lv.case.rec.partStart[k];
               if (own === 0) warnings.push(`${b.name} is too small for the cells and adds no drag.`);
@@ -249,7 +268,7 @@ export async function runAirflow(input: AirflowInput, opt: RunOptions = {}): Pro
           }
           let solver: Solver;
           try {
-            solver = opt.solver ? await opt.solver(lv.case) : backend === "gpu" ? await GpuSolver.create(lv.case, half, adapter) : new CpuSolver(lv.case);
+            solver = opt.solver ? await opt.solver(lv.case, lv.fine) : backend === "gpu" ? await GpuSolver.create(lv.case, half, adapter, lv.fine) : new CpuSolver(lv.case, lv.fine);
           } catch (e) {
             if (!(e instanceof GpuError) || opt.solver) throw e;
             // the GPU could not take it: the CPU, coarser, from this yaw on
@@ -281,9 +300,11 @@ export async function runAirflow(input: AirflowInput, opt: RunOptions = {}): Pro
             }
             opt.onProgress?.({ stage: "Working out the results", frac: (yi + 0.98) / input.yaws.length, yaw });
             const fs = forceScale(input, lp.frame.h);
-            const pf = meanPartForces(lv, out.rec, out.avgSteps);
-            const wd = wallData(lv, out.rec, out.avgSteps);
-            const surface = surfaceFields(lv, input.bodies, wd, shared);
+            const wl = wallLevels(lv, out);
+            const nParts = lv.case.parts.length;
+            const pf = meanPartForces(wl, nParts);
+            const wds = wl.map(wallData);
+            const surface = surfaceFields(wl, wds, input.bodies, shared);
             shared ??= surface;
             const parts: PartForce[] = [];
             const total: V3 = [0, 0, 0];
@@ -300,10 +321,11 @@ export async function runAirflow(input: AirflowInput, opt: RunOptions = {}): Pro
             const drag = -dot(total, F);
             const area = frontalArea(input.bodies, lp.frame.ex, lp.frame.ey, lp.frame.ez);
             const centre = toWorld(lp.frame, [(lp.body.lo[0] + lp.body.hi[0]) / 2, (lp.body.lo[1] + lp.body.hi[1]) / 2, (lp.body.lo[2] + lp.body.hi[2]) / 2]);
-            const M = scale(meanMoment(lv, out.rec, out.avgSteps, centre, lv.parts.findIndex((p) => p.road)), fs * 1e-3);
+            const M = scale(meanMoment(wl, nParts, centre, lv.parts.findIndex((p) => p.road)), fs * 1e-3);
             const bf = blockFlow(lv, out.field);
             const snap = blockFlow(lv, out.snapshot);
-            const yp = Array.from(wd.yPlus).filter(Number.isFinite).sort((a, b) => a - b);
+            // y+ on the finest level's walls
+            const yp = Array.from(wds[wds.length - 1].yPlus).filter(Number.isFinite).sort((a, b) => a - b);
             const thin = Math.max(1, Math.min(plan.size[1], plan.size[2]));
             result = {
               yaw,
@@ -397,6 +419,8 @@ interface Phase {
 
 interface PhaseOut {
   rec: Float32Array;
+  /** the finer levels' record sums and their own step counts */
+  fine?: { rec: Float32Array; avgSteps: number }[];
   field: Float32Array;
   snapshot: Float32Array;
   avgSteps: number;
@@ -437,7 +461,8 @@ async function settleAndAverage(input: AirflowInput, lv: BuiltLevel, s: Solver, 
     }
     return t;
   };
-  const cells = cellCount(lv.case);
+  // cell updates per step of the box: its own and each finer level's (2^ℓ steps each)
+  const cells = cellCount(lv.case) + lv.fine.reduce((a, L) => a + (L.blocks.length / 3) * 64 * 2 ** L.level, 0);
   let lastSlice = 0;
   let lastNote = 0;
   const qd = 0.5 * input.density * input.speed * input.speed;
@@ -502,5 +527,5 @@ async function settleAndAverage(input: AirflowInput, lv: BuiltLevel, s: Solver, 
   const a = await s.averages();
   const snapshot = ph.last ? await s.snapshot() : new Float32Array(0);
   if (!Number.isFinite(stderr)) stderr = batchStderr(hist);
-  return { rec: a.rec, field: a.field, snapshot, avgSteps: a.avgSteps, history: hist, stderr, converged, steps };
+  return { rec: a.rec, fine: a.fine, field: a.field, snapshot, avgSteps: a.avgSteps, history: hist, stderr, converged, steps };
 }

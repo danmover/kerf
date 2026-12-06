@@ -3,8 +3,9 @@
 //   node bench/aero.cjs <out.json> <case>:<Re>:<quality>[:<cells>] ...
 // e.g. sphere:1e4:standard sphere:1e5:fine sphere:200:standard:2e6 ahmed25:0:standard. A sphere's drag is compared
 // with Clift, Grace and Weber's correlation of the measured data, the Ahmed car body's (ahmed25, ahmed35: its slant)
-// with Ahmed, Ramm and Faltin's measurements. WALL=0 runs without the wall model, HALF=0 with 32-bit lattices,
-// BACKEND=cpu on the page's CPU solver, MINUTES=<n> stops a case after n minutes (30).
+// with Ahmed, Ramm and Faltin's measurements. WALL=0 runs without the wall model, LEVELS=0 without the finer cells
+// near the walls, HALF=0 with 32-bit lattices, BACKEND=cpu on the page's CPU solver, MINUTES=<n> stops a case after
+// n minutes (30).
 // Run it from the repository (it builds bench/aero-page.ts with the repository's esbuild) with playwright-core (or
 // playwright) where Node finds it (NODE_PATH, as for measure.cjs). On Windows it drives the installed Microsoft Edge
 // in a window (its WebGPU on the graphics card); leave the window alone. Elsewhere a bundled Chromium with software
@@ -47,6 +48,7 @@ const minutes = Number(process.env.MINUTES || 30);
       const q = new URLSearchParams({ case: name, re, quality, minutes: String(minutes) });
       if (cells) q.set('cells', cells);
       if (process.env.WALL === '0') q.set('wall', '0');
+      if (process.env.LEVELS) q.set('levels', process.env.LEVELS);
       if (process.env.HALF === '0') q.set('half', '0');
       if (process.env.BACKEND) q.set('backend', process.env.BACKEND);
       const page = await browser.newPage();

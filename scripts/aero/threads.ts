@@ -1,13 +1,15 @@
 // The CPU solver on several threads, for runs from Node (validation and
 // long design studies): the lattices and record sums live in shared memory,
-// each thread steps a slab of z planes, and they meet at a barrier after
-// every step. Same calls as the solvers in src/analysis/aero/solve.ts.
+// each thread steps a slab of z planes (and a share of each finer level's
+// slots, ghosts and filled cells), and they meet at a barrier after every
+// phase. Same calls as the solvers in src/analysis/aero/solve.ts.
 
 import { Worker } from "node:worker_threads";
 import { availableParallelism } from "node:os";
-import { CpuLbm } from "../../src/analysis/aero/cpu";
+import { CpuLbm, CpuLevels, levelArrays, type LevelArrays, type LevelShare } from "../../src/analysis/aero/cpu";
 import { cellCount, coarseDims, FIELD_AVG, REC_AVG, type LbmCase } from "../../src/analysis/aero/case";
-import { Q } from "../../src/analysis/aero/lattice";
+import { MOMENTS, Q } from "../../src/analysis/aero/lattice";
+import type { SparseLevel } from "../../src/analysis/aero/levels";
 import type { Solver } from "../../src/analysis/aero/solve";
 
 const sab = (n: number) => new Float32Array(new SharedArrayBuffer(Math.max(4, n * 4)));
@@ -16,30 +18,42 @@ export class ThreadedCpuSolver implements Solver {
   readonly backend = "cpu" as const;
   msPerStep = 0;
   private main: CpuLbm;
+  /** the box with its finer levels, when it has any (on the same shared arrays) */
+  private levels: CpuLevels | null;
   private workers: Worker[] = [];
   private avg = false;
   private steps = 0;
   private fieldSamples = 0;
-  private shared: { A: Float32Array; B: Float32Array; recForce: Float32Array; recAvg: Float32Array; recSlip: Float32Array; field: Float32Array };
+  private shared: { A: Float32Array; B: Float32Array; recForce: Float32Array; recAvg: Float32Array; recSlip: Float32Array; field: Float32Array; M: Float32Array };
+  private fineShared: LevelArrays[];
 
   constructor(
     readonly c: LbmCase,
     workerFile: string,
     threads = availableParallelism(),
+    fine: SparseLevel[] = [],
   ) {
     const N = cellCount(c);
     const [cx, cy, cz] = coarseDims(c);
-    this.shared = { A: sab(Q * N), B: sab(Q * N), recForce: sab(3 * c.rec.count), recAvg: sab(REC_AVG * c.rec.count), recSlip: sab(3 * c.rec.count), field: sab(cx * cy * cz * FIELD_AVG) };
-    this.main = new CpuLbm(c, this.shared);
-    this.main.init();
+    const R = c.rec.count;
+    this.shared = { A: sab(Q * N), B: sab(Q * N), recForce: sab(3 * R), recAvg: sab(REC_AVG * R), recSlip: sab(3 * R), field: sab(cx * cy * cz * FIELD_AVG), M: sab(c.rec.mom ? 2 * R * MOMENTS : 0) };
+    this.fineShared = fine.map((L) => levelArrays(L, sab));
+    this.levels = fine.length ? new CpuLevels(c, fine, { box: this.shared, fine: this.fineShared }) : null;
+    this.main = this.levels ? this.levels.box : new CpuLbm(c, this.shared);
+    if (this.levels) this.levels.initShared();
+    else this.main.init();
     const ctrl = new Int32Array(new SharedArrayBuffer(8));
     const T = Math.max(1, Math.min(threads, c.nz));
+    const part = (n: number, t: number): [number, number] => [Math.round((t * n) / T), Math.round(((t + 1) * n) / T)];
     for (let t = 0; t < T; t++) {
-      const z0 = Math.round((t * c.nz) / T);
-      const z1 = Math.round(((t + 1) * c.nz) / T);
-      const Z0 = Math.round((t * cz) / T);
-      const Z1 = Math.round(((t + 1) * cz) / T);
-      this.workers.push(new Worker(workerFile, { workerData: { c, shared: this.shared, ctrl, z: [z0, z1], Z: [Z0, Z1], threads: T } }));
+      const share: LevelShare = {
+        z: part(c.nz, t),
+        slots: fine.map((L) => part(L.blocks.length / 3, t)),
+        ghosts: fine.map((L) => part(L.ghosts.length, t)),
+        fill: fine.map((L) => part(L.fill.length, t)),
+        deep: fine.map((L) => part(L.deep.length, t)),
+      };
+      this.workers.push(new Worker(workerFile, { workerData: { c, shared: this.shared, ctrl, z: share.z, Z: part(cz, t), threads: T, fine, fineShared: this.fineShared, share } }));
     }
   }
 
@@ -68,8 +82,15 @@ export class ThreadedCpuSolver implements Solver {
     for (let s = 1; s <= steps; s++) if (fieldEvery > 0 && this.avg && (this.steps + s) % fieldEvery === 0) this.fieldSamples++;
     if (this.avg) this.main.avgSteps += steps;
     this.steps += steps;
-    // keep the main view of the lattices on the latest one
+    // keep the main view of the lattices on the latest one, and its step counts with the threads'
     if (steps % 2) [this.main.A, this.main.B] = [this.main.B, this.main.A];
+    this.main.steps += steps;
+    for (const f of this.levels?.fine ?? []) {
+      const n = steps * 2 ** f.L.level;
+      if (n % 2) [f.A, f.B] = [f.B, f.A];
+      f.steps += n;
+      if (this.avg) f.avgSteps += n;
+    }
   }
 
   setAveraging(on: boolean) {
@@ -81,17 +102,20 @@ export class ThreadedCpuSolver implements Solver {
     this.shared.field.fill(0);
     this.main.avgSteps = 0;
     this.fieldSamples = 0;
+    for (const f of this.levels?.fine ?? []) f.resetAverages();
   }
 
   async forces() {
-    return this.main.partForces();
+    return this.levels ? this.levels.partForces() : this.main.partForces();
   }
 
   async averages() {
-    return { rec: this.shared.recAvg.slice(), field: this.shared.field.slice(), avgSteps: this.main.avgSteps, fieldSamples: this.fieldSamples };
+    const fine = this.levels?.fine.map((f) => ({ rec: f.recAvg.slice(), avgSteps: f.avgSteps }));
+    return { rec: this.shared.recAvg.slice(), field: this.shared.field.slice(), avgSteps: this.main.avgSteps, fieldSamples: this.fieldSamples, fine };
   }
 
   async snapshot() {
+    this.levels?.fillCovered();
     const keep = this.shared.field.slice();
     this.shared.field.fill(0);
     this.main.sampleField();
@@ -101,6 +125,7 @@ export class ThreadedCpuSolver implements Solver {
   }
 
   async slice(y: number) {
+    this.levels?.fillCovered();
     const { nx, nz } = this.c;
     const out = new Float32Array(nx * nz);
     for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) out[x + nx * z] = Math.hypot(...this.main.cell(x, Math.round(y), z).u) / Math.hypot(...this.c.u);

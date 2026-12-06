@@ -31,6 +31,16 @@ export interface Records {
   dist: Float32Array;
   /** the share of the cell filled by geometry too thin to resolve, with no wall link of its own */
   phi: Float32Array;
+  /**
+   * 1 where the boundary layer on the wall is young enough to be laminar (setup.ts, laminarWalls): no turbulent wall
+   * model there. Missing: turbulent everywhere.
+   */
+  laminar?: Uint8Array;
+  /**
+   * 1 where another level of cells reads this cell's flow (levels.ts): each step writes its density change, velocity
+   * and strain rate to the moments. Records past partStart[parts] belong to no part: cells kept only for that.
+   */
+  mom?: Uint8Array;
   partStart: Uint32Array;
 }
 
