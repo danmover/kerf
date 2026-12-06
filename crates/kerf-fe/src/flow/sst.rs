@@ -294,7 +294,7 @@ impl Flow {
         let n = self.n;
         let cells = self.kind.len();
         if cow.b.len() != cells {
-            cow = Coefs { ap: vec![0.0; cells], a: std::array::from_fn(|_| vec![0.0; cells]), b: vec![0.0; cells] };
+            cow = Coefs::new(cells);
         }
         let cs = [1, n[0], n[0] * n[1]];
         let (h, nu) = (self.h, self.nu);
@@ -307,7 +307,6 @@ impl Flow {
         let sig = [SIGMA_K, SIGMA_W];
         let (by_relax, tvd) = (1.0 / self.relax_k, self.tvd_turbulence);
         let ah = area / h;
-        let apo = [Out(cok.ap.as_mut_ptr()), Out(cow.ap.as_mut_ptr())];
         let bo = [Out(cok.b.as_mut_ptr()), Out(cow.b.as_mut_ptr())];
         let ao: [[Out<f32>; 6]; 2] = [std::array::from_fn(|s| Out(cok.a[s].as_mut_ptr())), std::array::from_fn(|s| Out(cow.a[s].as_mut_ptr()))];
         layers(n[2], n[0] * n[1], &|kz| {
@@ -315,16 +314,10 @@ impl Flow {
                 for i in 0..n[0] {
                     let c = i + n[0] * (j + n[1] * kz);
                     // SAFETY: cell c is this layer's own
-                    let put = |e: usize, ap: f64, c6: [f64; 6], b: f64| unsafe {
-                        *apo[e].at().add(c) = ap;
-                        for s in 0..6 {
-                            *ao[e][s].at().add(c) = c6[s] as f32;
-                        }
-                        *bo[e].at().add(c) = b;
-                    };
+                    let put = |e: usize, ap: f64, c6: [f64; 6], x6: [f64; 6], b: f64| unsafe { put(&ao[e], bo[e], c, ap, c6, x6, b) };
                     if kind[c] != FLUID {
-                        put(0, 1.0, [0.0; 6], k[c]);
-                        put(1, 1.0, [0.0; 6], w[c]);
+                        put(0, 1.0, [0.0; 6], [0.0; 6], k[c]);
+                        put(1, 1.0, [0.0; 6], [0.0; 6], w[c]);
                         continue;
                     }
                     let x = [i, j, kz];
@@ -418,17 +411,13 @@ impl Flow {
                     for e in 0..2 {
                         if e == 1 && cw.wwall[c] > 0.0 {
                             // next to a wall: ω from the law of the wall
-                            put(1, 1.0, [0.0; 6], cw.wwall[c]);
+                            put(1, 1.0, [0.0; 6], [0.0; 6], cw.wwall[c]);
                             continue;
                         }
                         let apr = ap[e] * by_relax;
-                        let mut src = src[e] + (apr - ap[e]) * pc[e];
-                        // (what the coefficients' single precision rounds off: see Coefs)
-                        for s in 0..6 {
-                            let q = if s % 2 == 0 { c + cs[s / 2] } else { c - cs[s / 2] };
-                            src += (c6[e][s] - c6[e][s] as f32 as f64) * phi[e][q];
-                        }
-                        put(e, 1.0 / apr, c6[e], src);
+                        let ph = phi[e];
+                        let x6 = [ph[c + cs[0]], ph[c - cs[0]], ph[c + cs[1]], ph[c - cs[1]], ph[c + cs[2]], ph[c - cs[2]]];
+                        put(e, apr, c6[e], x6, src[e] + (apr - ap[e]) * pc[e]);
                     }
                 }
             }
