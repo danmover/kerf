@@ -303,19 +303,26 @@ export interface GeomSpec {
    * envelope (lipo, esc, fuse_maxi, fuse_blade, terminal_way, xt, load_cell, wago), so mount and clash checks
    * see the box they always did
    */
-  style?: "lipo" | "esc" | "fuse_maxi" | "fuse_blade" | "terminal_way" | "xt" | "load_cell" | "wago";
+  style?: "lipo" | "esc" | "fuse_maxi" | "fuse_blade" | "fuse_inline" | "terminal_way" | "splice" | "xt" | "load_cell" | "wago";
   /**
    * servo class only: how the real case looks. mid is the middle case's colour (with the tabs; an alloy
    * middle takes mid_material), label and text the sticker on its sides, spline the output shaft's colour
    * and material (white POM in a plastic-geared servo, metal in a metal-geared one)
    */
-  servo?: { mid?: string; mid_material?: string; label?: string; text?: string; spline?: string; spline_material?: string };
+  /**
+   * servo class only: how the real servo looks. mid is the middle case's colour and material (an alloy one), label
+   * and text the side sticker's colours, spline the output's; sticker "towerpro" prints Tower Pro's sticker (a
+   * metallic pink label with the model in white on a black band and "Digi Servo" under it), band its band colour;
+   * glossy gives the plastic covers the smoked, glossy finish of a Tower Pro case
+   */
+  servo?: { mid?: string; mid_material?: string; label?: string; text?: string; spline?: string; spline_material?: string; sticker?: "towerpro"; band?: string; sub?: string; glossy?: boolean };
   /**
    * edf class only: how the real fan looks. spinner makes the spinner its own solid in that colour and
    * material (a machined metal one); can is the colour of the inrunner motor's rear end showing behind the
-   * hub (dims can_d, can_l); leads the colour of the motor wires
+   * hub (dims can_d, can_l); leads the colour of the motor wires; logo the maker's name printed on the housing's
+   * side (logo_ink its colour); can_label the lines printed round the motor's can
    */
-  edf?: { spinner?: string; spinner_material?: string; can?: string; can_material?: string; leads?: string };
+  edf?: { spinner?: string; spinner_material?: string; spinner_finish?: string; can?: string; can_material?: string; can_finish?: string; leads?: string; logo?: string; logo_ink?: string; can_label?: string[] };
 }
 
 export interface BuyLink {

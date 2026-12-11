@@ -172,7 +172,7 @@ export const MOTORS: CatalogPart[] = [
     name: "FMS 70 mm 12-blade EDF with 3060 1900 kV inrunner (6S)",
     maker: "FMS",
     mpn: "FMSEDF002",
-    summary: "70 mm electric ducted fan on 6S: about 2500 g (24.5 N) static thrust at 69 A and 25 V, 12-blade fibre-filled nylon rotor under a machined aluminium spinner, 3060 1900 kV inrunner, 73 mm across, 66 mm long, 255 g. Needs an 80 A ESC for full power.",
+    summary: "70 mm electric ducted fan on 6S (FMS Pro V2 housing): about 2500 g (24.5 N) static thrust at 69 A and 25 V, 12-blade fibre-filled nylon rotor under a machined aluminium spinner, Predator 3060 1900 kV inrunner standing about 31 mm out of the back, 73 mm across (79.5 mm over the intake lip), 66 mm long, two side mounting tabs, 255 g. Three 14 AWG motor leads out of the motor's rear end with 4 mm gold bullet plugs. Needs an 80 A ESC for full power.",
     // thrust and current at full throttle at thrust_v (FMS); rpm_full from kV x volts at about 82 % loaded; rotor_j_gcm2 is
     // the fan rotor, spinner and inrunner rotor's spinning inertia (an estimate); hub_d is assumed
     specs: { kv: 1900, v_nom: 22.2, v_max: 25.2, thrust_g: 2500, thrust_v: 25, i_max: 69, i_free: 2.5, rpm_full: 39000, fan_d: 70, hub_d: 36, rotor_j_gcm2: 165, spin: "ccw_from_intake", poles: 4, mass_g: 255, esc_a: 80, blades: 12 },
@@ -181,17 +181,35 @@ export const MOTORS: CatalogPart[] = [
       { id: "PHASE_B", label: "Phase B", type: "motor", v: 25.2, channel: "M", required: false },
       { id: "PHASE_C", label: "Phase C", type: "motor", v: 25.2, channel: "M", required: false },
     ],
-    // its three motor leads with bullet plugs on (their length and the bullets' size are not published: 150 mm and 4 mm assumed)
-    conns: [{ id: "LEADS", name: "motor leads", pins: ["PHASE_A", "PHASE_B", "PHASE_C"], lead: { mm: 150, gauge: 14, colors: ["black", "black", "black"], insulation: "silicone", end: "4 mm bullet plug", joint: "bullet" } }],
-    // The fan as sold: a plain round black housing with no mounting tabs (clamp it by its ends), a dark 12-blade rotor,
-    // the polished aluminium spinner, and the inrunner's rear end showing behind the stator hub
-    geom: { g: "edf", dims: { od: 73, fan_d: 70, length: 66, hub_d: 36, blades: 12, stators: 6, lead_az: -150, tabs: 0, can_d: 30, can_l: 3 }, color: "#1d1f23", color2: "#2e3136", edf: { spinner: "#d6dadf", spinner_material: "Aluminum 6061", can: "#a7adb5", leads: "#17191c" } },
+    // its three motor leads out of the motor's rear end, black silicone with black, yellow and red heat-shrink over 4 mm
+    // gold bullet plugs. About 100 mm each from the end bell (not published: measure yours); the model draws the first
+    // 70 mm of them bent back up the can and out between two stator struts, and this is what is left past that.
+    conns: [{ id: "LEADS", name: "motor leads", pins: ["PHASE_A", "PHASE_B", "PHASE_C"], lead: { mm: 30, gauge: 14, colors: ["black", "black", "black"], insulation: "silicone", end: "4 mm bullet plug", joint: "bullet" } }],
+    // The fan as bought (dan's photos, 2026-12-11; sizes the photos show are estimates): a dark navy housing with a
+    // flared bell-mouth lip at the intake, two side tabs 180° apart with a 3 mm hole each, a 6.5 mm round hole in its
+    // side, the stator vanes running on 10 mm past the rear face as struts round the motor, a navy 12-blade rotor
+    // under a dark bronze anodised spinner, and the black Predator inrunner standing 31 mm out of the back. The FMS
+    // mark is on the side 90° from the tabs, the motor's own label on the same side.
+    geom: {
+      g: "edf",
+      // a round housing with tabs and leads standing out of it: cables go round its own shape, not its box
+      route: "exact",
+      dims: {
+        od: 73, fan_d: 70, length: 66, hub_d: 36, blades: 12, stators: 6, tabs: 0, can_d: 30, can_l: 31,
+        lip_d: 79.5, lip_h: 6, side_tabs: 2, stab_out: 9.5, stab_l: 17, stab_t: 3, stab_z: -46, stab_hole: 3, stab_az: 0,
+        side_hole: 6.5, hole_az: -126, hole_z: -30, tail_l: 10, leads_rear: 1, lead_az: -30, lead_z: -86,
+      },
+      color: "#2a2e3a",
+      color2: "#2b2f3d",
+      edf: { spinner: "#5f5545", spinner_material: "Aluminum 6061", spinner_finish: "anodized", can: "#17181b", can_material: "Aluminum 6061", can_finish: "anodized", leads: "#141518", logo: "FMS", logo_ink: "#eef0f4", can_label: ["PREDATOR", "3060-KV1900"] },
+    },
     price_usd: 33,
     buy: [{ vendor: "AliExpress", url: "https://www.aliexpress.com/item/1005008941479982.html" }, { vendor: "FMS", url: "https://fmshobby.com/products/edf-system-70mm-12-blade-6s-power-system-with-3060-kv1900-motor-pro" }],
     source: "https://gliders.uk.com/products/fms-70mm-ducted-fan-system-12-blade-w-3060-kv1900-motor-rc-edf-fmsdf007-1",
     notes: [
-      "FMS publishes the outside diameter (73 mm), length (66 mm), weight and thrust, not the hub size, stator count or lead connectors: measure the housing before printing a duct for it.",
-      "The housing has no mounting tabs: clamp it between its intake ring and its rear face, on a thin foam ring, with the leads in a slot so it cannot turn.",
+      "FMS publishes the outside diameter (73 mm), length (66 mm), weight and thrust. The lip (79.5 mm), the side tabs (9.5 mm out, 17 mm long, 3 mm thick, middle 46 mm below the intake face), the motor's 31 mm behind the rear face and the 100 mm leads are read off photos: measure yours before printing a duct for it.",
+      "The two side tabs key it against turning in slots in a duct; the lip's top face takes a clamp from the intake side, the rear face sits on a thin foam ring.",
+      "The motor and its leads stand out of the back into the jet: in a nozzle or thrust tube, bend the leads back up along the can and take them out through a slot in its wall just behind the rear face, between two stator struts.",
       "Full power is 69 A: an 80 A ESC, a 60 A or bigger fuse and an XT90 plug. Capping its throttle in firmware lets a smaller ESC run it.",
       "Never run it unclamped or without an intake guard: the rotor tips run near 140 m/s.",
     ],

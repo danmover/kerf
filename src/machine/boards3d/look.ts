@@ -495,14 +495,17 @@ export const BOARD_STYLES: Record<string, BoardStyle> = {
   },
   // the assembled 16-channel servo board: blue, with each channel's three pins in a black (GND), red (V+) and
   // yellow (pulse) row, the control header's pins pointing out of one end and the power terminal in the middle
+  // the common blue assembled board (silkscreen "PCA9685 V1246 / 16 x 12-bit PWM"): each channel's three pins in a
+  // black (GND), red (V+) and yellow (PWM) row, the control header's pins pointing out of one end, the green power
+  // terminal, the 1000 µF capacitor by the header's corner and the POWER light by the terminal
   pca9685_servo_16: {
     mask: BLUE,
     silk: WHITE_SILK,
     finish: "hasl",
-    title: ["16-Channel 12-bit", "PWM/Servo Driver"],
-    marks: ["PCA9685"],
+    title: ["PCA9685  V1246", "16 x 12-bit PWM"],
+    marks: ["PCA9685\nPW"],
     looks: ["soic", "terminal", null, null, null, null, null],
-    terminal: "#2a62c9",
+    terminal: "#2f8a4c",
     extras: [
       ...[-19.05, -6.35, 6.35, 19.05].flatMap((x): Extra[] => [
         { look: "header_m", x, y: -10.16, w: 10.16, d: 2.54, h: 8.5, color: "#17181b" },
@@ -510,13 +513,16 @@ export const BOARD_STYLES: Record<string, BoardStyle> = {
         { look: "header_m", x, y: -5.08, w: 10.16, d: 2.54, h: 8.5, color: "#e3c020" },
       ]),
       { look: "header_ra", x: -30, y: 0, w: 2.5, d: 15.24, h: 2.5 },
-      { look: "power", x: 12, y: 8, w: 6.5, d: 6, h: 2.3 },
+      { look: "elcap", x: -19.4, y: 8.4, w: 8, d: 8, h: 10.5 },
     ],
     pinsFromPlugs: true,
     labels: [
       ...Array.from({ length: 16 }, (_, k) => ({ text: String(k), x: -22.86 + 2.54 * (k + Math.floor(k / 4)), y: -2.6, size: 0.9 })),
-      { text: "V+", x: -5.2, y: 3.4, size: 1 },
-      { text: "GND", x: 5.6, y: 3.4, size: 1 },
+      { text: "PWM", x: 0, y: -5.08, size: 1 },
+      { text: "V+", x: 0, y: -7.62, size: 1 },
+      { text: "GND", x: 0, y: -10.16, size: 1 },
+      { text: "POWER", x: -7.2, y: 11.2, size: 1 },
+      { text: "V+", x: -1.6, y: 4.6, size: 0.9 },
     ],
     smd: 1.3,
   },

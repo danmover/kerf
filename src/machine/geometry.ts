@@ -14,6 +14,7 @@ import { leggedGeometry } from "./geometryLegged";
 import { deskSupplyGeometry, endoscopeGeometry } from "./geometryBenchParts";
 import { fpvAntennaGeometry, fpvBuzzerGeometry, fpvCamGeometry, fpvGpsGeometry, fpvMotorGeometry, fpvRxGeometry, fpvVtxGeometry, propGeometry, radialCapGeometry } from "./geometryDrone";
 import { spaceGeometry } from "./geometrySpace";
+import { sweepAlong } from "./ropes";
 
 const Z0: V3 = [0, 0, 0];
 const ZP: V3 = [0, 0, 1];
@@ -184,6 +185,38 @@ function boxLook(style: NonNullable<CatalogPart["geom"]["style"]>, p: CatalogPar
         ],
       };
     }
+    // a waterproof inline blade fuse holder standing on its cap: the body (body_w across, its blade socket inside),
+    // the cap (cap_h) pushed up over the socket from below, a lead stem out of each side near the top (stem_d across,
+    // its middle stem_z up) and the cap's strap loop on its -X side. The leads are the harness's (harness/plugs.ts).
+    case "fuse_inline": {
+      const bw = Math.min(w - 4, num(p.geom.dims, "body_w", w - 10));
+      const capH = num(p.geom.dims, "cap_h", h * 0.35);
+      const sd = Math.min(dd - 1, num(p.geom.dims, "stem_d", 8.4));
+      const sz = num(p.geom.dims, "stem_z", h - 13);
+      const sx = Math.min(w / 2, bw / 2 + 5);
+      return {
+        base: { t: "union", shapes: [box(bw, dd - 0.6, h - capH - 0.6, [0, 0, capH + 0.6], r), box(bw - 2, dd - 2.6, 1, [0, 0, capH - 0.2], Math.max(0.3, r - 1))] },
+        cuts: [],
+        color: g.color ?? "#141518",
+        solids: [
+          solid("cap", `${p.name} cap`, one(box(bw + 0.6, dd, capH, Z0, r + 0.3)), g.color ?? "#141518", "PA66"),
+          solid(
+            "stems",
+            `${p.name} lead stems`,
+            one({
+              t: "union",
+              shapes: [-1, 1].flatMap((s): ShapeRecipe[] => [
+                { t: "cyl", d: sd, h: sx - bw / 2 + 1, at: [s * (bw / 2 - 1), 0, sz], dir: [s, 0, 0] },
+                { t: "cyl", d: sd + 1.2, h: 1.4, at: [s * (bw / 2 - 0.2), 0, sz], dir: [s, 0, 0] },
+              ]),
+            }),
+            g.color ?? "#141518",
+            "PA66",
+          ),
+          solid("strap", `${p.name} cap strap`, one({ t: "tube", od: 8, id: 4.6, h: 1.8, at: [-bw / 2 - 3.6, -0.9, capH * 0.42], dir: YP }), g.color ?? "#141518", "PA66"),
+        ],
+      };
+    }
     // an inline blade fuse holder with screw terminals: a low base with a wire port in each end and a terminal
     // screw sunk in its top beside it, and the blade fuse standing in the middle (in its rating's colour)
     case "fuse_blade": {
@@ -207,6 +240,31 @@ function boxLook(style: NonNullable<CatalogPart["geom"]["style"]>, p: CatalogPar
         ],
       };
     }
+    // two wires soldered end to end under a piece of heat-shrink: a tube along X, swollen over the joint in the
+    // middle and shrunk down onto each wire at its ends
+    case "splice": {
+      const rr = Math.min(dd, h) / 2;
+      const rw = rr * 0.72;
+      const pts: V2[] = [
+        [0, -w / 2],
+        [rw, -w / 2],
+        [rw + 0.15, -w / 2 + 2],
+        [rr * 0.86, -w * 0.18],
+        [rr, -w * 0.05],
+        [rr, w * 0.05],
+        [rr * 0.86, w * 0.18],
+        [rw + 0.15, w / 2 - 2],
+        [rw, w / 2],
+        [0, w / 2],
+      ];
+      // the joint itself (tinned copper, inside the sleeve) is the part's body; the heat-shrink over it is its own solid
+      return {
+        base: { t: "cyl", d: rw * 1.5, h: w * 0.5, at: [-w * 0.25, 0, h / 2], dir: XP },
+        cuts: [],
+        solids: [solid("shrink", `${p.name} heat-shrink`, one({ t: "revolve", pts, at: [0, 0, h / 2], dir: XP }), g.color ?? "#17181b", "Polyolefin")],
+        color: "#b9bcc0",
+      };
+    }
     // one way of a nylon terminal strip: the body with a wire port in each end (Y) and a screw tower over each,
     // the two brass screws sunk in the towers
     case "terminal_way": {
@@ -227,14 +285,28 @@ function boxLook(style: NonNullable<CatalogPart["geom"]["style"]>, p: CatalogPar
     }
     // a mated XT-series pair: the female housing below, the male above it on a slightly smaller body, the
     // polarity chamfers on the +Y corners of both
+    // cups: the male's two gold solder cups stand this far out of its back (a bare plug, with no tails on it)
     case "xt": {
       const s = Math.min(dd * 0.45, 4.5);
       const ch = (zh: number, z0: number) => [diamond(s, [w / 2, dd / 2, z0 - 0.5], zh + 1), diamond(s, [-w / 2, dd / 2, z0 - 0.5], zh + 1)];
-      const hm = h * 0.48;
+      const cups = Math.max(0, num(p.geom.dims, "cups", 0));
+      const hb = h - cups;
+      const hm = hb * 0.48;
+      // each cup: a gold tube with its back half cut away down to a floor, where the wire lies in it
+      const cd = Math.min(4.6, dd * 0.58);
+      const cup = (x: number): ShapeRecipe => ({ t: "cyl", d: cd, h: cups + 0.6, at: [x, 0, hb - 0.6], dir: ZP });
+      const cupCut = (x: number): ShapeRecipe[] => [
+        { t: "cyl", d: cd - 1.1, h: cups * 0.7 + 0.1, at: [x, 0, h - cups * 0.7], dir: ZP },
+        box(cd + 0.2, cd / 2 + 0.2, cups * 0.62 + 0.1, [x, cd / 4 + 0.1, h - cups * 0.62], 0),
+      ];
+      const xs = [-w * 0.24, w * 0.24];
       return {
-        base: box(w, dd, h - hm, Z0, r),
-        cuts: ch(h - hm, 0),
-        solids: [solid("male", `${p.name} male`, { base: box(w - 0.8, dd - 0.8, hm, [0, 0, h - hm], r), ops: ch(hm, h - hm).map((shape) => ({ op: "cut" as const, shape })) }, g.color2 ?? "#e3a81e", "PA66")],
+        base: box(w, dd, hb - hm, Z0, r),
+        cuts: ch(hb - hm, 0),
+        solids: [
+          solid("male", `${p.name} male`, { base: box(w - 0.8, dd - 0.8, hm, [0, 0, hb - hm], r), ops: ch(hm, hb - hm).map((shape) => ({ op: "cut" as const, shape })) }, g.color2 ?? "#e3a81e", "PA66"),
+          ...(cups > 0 ? [{ ...solid("cups", `${p.name} solder cups`, { base: { t: "union", shapes: xs.map(cup) }, ops: xs.flatMap(cupCut).map((shape) => ({ op: "cut" as const, shape })) }, "#d8b24c", "Brass"), finish: "polished" }] : []),
+        ],
       };
     }
     // a Wago 221 lever connector: the clear case with a wire port for each lever in its -Y end, and the orange
@@ -507,6 +579,14 @@ export function buildGeometry(p: CatalogPart, a: GeomArgs): GeomResult {
     // seat behind them; `mount` is that seat's cut: the housing bore back along -Z and a hole per tab. tabs: 0 is a
     // plain round housing, clamped by its ends. spinner_h sets the spinner's height in front of the rotor hub;
     // can_d and can_l show an inrunner's rear end can_l behind the hub in place of the tail cone (look: geom.edf).
+    // A newer housing's own features: lip_d and lip_h a flared bell-mouth lip round the intake; side_tabs mounting
+    // tabs standing out of its side (stab_az the first one's azimuth, stab_out how far past od, stab_l along the
+    // axis, stab_t thick, stab_z their middle, stab_hole a hole through each, its axis across the tab); side_hole a
+    // round hole through the wall at hole_az and hole_z. tail_l: the stator vanes run on this far past the rear face
+    // as struts round the motor. leads_rear: the leads come out of the inrunner's rear end (a motor standing out of
+    // the back of its housing); they are drawn as installed in a thrust tube or nozzle: bent back up along the can,
+    // then out between two stator struts just behind the rear face at lead_az, one behind the other along the axis
+    // (lead_z the middle one's height), to where the harness takes them on (harness/plugs.ts edfLeadExit).
     case "edf": {
       const od = num(d, "od", 70);
       const fd = num(d, "fan_d", 64);
@@ -520,6 +600,20 @@ export function buildGeometry(p: CatalogPart, a: GeomArgs): GeomResult {
       // housing with a small chamfer on the intake lip (inside and out, leaving a flat between them), a stator
       // ring of vanes from the hub to the wall, the motor can, and the mounting tabs round the intake ring
       const lip = Math.min(1.2, (od - fd) / 6);
+      const lipD = num(d, "lip_d", 0);
+      const lipH = lipD > od ? num(d, "lip_h", 5) : 0;
+      const nst = Math.max(0, Math.round(num(d, "side_tabs", 0)));
+      const stOut = num(d, "stab_out", 9);
+      const stL = num(d, "stab_l", 18);
+      const stT = num(d, "stab_t", 3);
+      const stZ = num(d, "stab_z", -L / 2);
+      const stHole = num(d, "stab_hole", 3);
+      const stAz = num(d, "stab_az", 0);
+      const sideHole = num(d, "side_hole", 0);
+      const holeAz = (num(d, "hole_az", num(d, "lead_az", 0)) * Math.PI) / 180;
+      const holeZ = num(d, "hole_z", num(d, "lead_z", -0.7 * L));
+      const tailL = num(d, "tail_l", 0);
+      const rear = num(d, "leads_rear", 0) > 0;
       const nt = Math.max(0, Math.round(num(d, "tabs", 4)));
       const tt = nt ? num(d, "tab_t", 3) : 0;
       const look = g.edf ?? {};
@@ -541,15 +635,60 @@ export function buildGeometry(p: CatalogPart, a: GeomArgs): GeomResult {
       };
       // stator vanes: thin cambered blades from the hub to the wall, nearly axial, that take the swirl out of the jet
       const stator = (a: number): ShapeRecipe => radialBlade(a, rh - 0.6, ri + 0.6, -L * 0.7, L * 0.3, L * 0.3, 78, 78, 0.07, 0.06);
+      // a side tab: a plate standing radially out of the housing's wall, its hole's axis across it (along the tangent)
+      const sideTab = (a: number): ShapeRecipe => ({
+        t: "xform",
+        shape: { t: "union", shapes: [box(stOut + 1.6, stT, stL, [od / 2 - 1.6 + (stOut + 1.6) / 2, 0, stZ - stL / 2], 0.8)] },
+        xf: [{ op: "rotate", angle: a, origin: Z0, axis: ZP }],
+      });
+      const sideTabHole = (a: number): ShapeRecipe => ({
+        t: "xform",
+        shape: { t: "cyl", d: stHole, h: stT + 2, at: [od / 2 + stOut - Math.max(stHole * 0.5 + 1.6, stOut * 0.45), -stT / 2 - 1, stZ], dir: YP },
+        xf: [{ op: "rotate", angle: a, origin: Z0, axis: ZP }],
+      });
+      const stAzs = Array.from({ length: nst }, (_, i) => stAz + (360 * i) / Math.max(1, nst));
+      // a stator vane's tail behind the rear face: a flat strut from the motor's can out to the wall, deep at the can
+      // and running out to nothing at the wall (profile x along the radius, y down from the rear face)
+      const tailStrut = (a: number): ShapeRecipe => {
+        const ar = (a * Math.PI) / 180;
+        const er: V3 = [Math.cos(ar), Math.sin(ar), 0];
+        const et: V3 = [-Math.sin(ar), Math.cos(ar), 0];
+        const r0 = canD / 2 - 0.5;
+        const r1 = ri - 0.4;
+        return {
+          t: "extrude",
+          p: { t: "poly", pts: [[r0, -0.4], [r1, -0.4], [r1, 1.2], [r0 + 4, tailL], [r0, tailL]], r: 0 },
+          h: 1.4,
+          f: { o: [et[0] * -0.7, et[1] * -0.7, -L], u: er, n: et },
+          twist: 0,
+          scale: 1,
+        };
+      };
+      // the flared lip: the wall turns out into a round-edged rim lip_d across, and the bore opens into a bell-mouth
+      const flare: V2[] = lipD > od ? [
+        [od / 2 - 0.4, -lipH - 1.2],
+        [od / 2 + (lipD - od) * 0.18, -lipH * 0.72],
+        [lipD / 2 - 0.2, -lipH * 0.32],
+        [lipD / 2, -lipH * 0.12],
+        [lipD / 2 - 0.5, 0],
+        [ri + Math.min(2.2, (lipD - fd) * 0.22), 0],
+        [ri + 0.5, -1.1],
+        [ri + 0.12, -2.4],
+        [ri + 0.12, -lipH - 1.2],
+      ] : [];
       const housing: PartRecipe = {
         base: { t: "tube", od, id: fd, h: L, at: [0, 0, -L], dir: ZP },
         ops: [
-          { op: "chamfer", r: lip, edges: "top" },
+          ...(lipD > od ? [{ op: "add" as const, shape: { t: "revolve" as const, pts: flare, at: Z0, dir: ZP } }] : [{ op: "chamfer" as const, r: lip, edges: "top" as const }]),
           { op: "add", shape: { t: "cyl", d: hd, h: L * 0.72, at: [0, 0, -L], dir: ZP } },
           ...(canD > 0 ? [] : [{ op: "add" as const, shape: { t: "cone" as const, d1: hd, d2: hd * 0.55, h: L * 0.06, at: [0, 0, -L + 0.01] as V3, dir: ZN } }]),
           ...Array.from({ length: ns }, (_, i) => ({ op: "add" as const, shape: stator((360 * i) / ns + 90 / ns) })),
           ...tabs.map((q) => ({ op: "add" as const, shape: tab(q) })),
           ...tabs.map(([x, y]) => ({ op: "cut" as const, shape: { t: "cyl" as const, d: thd, h: tt + 2, at: [x, y, -tt - 1] as V3, dir: ZP } })),
+          ...stAzs.map((a) => ({ op: "add" as const, shape: sideTab(a) })),
+          ...stAzs.map((a) => ({ op: "cut" as const, shape: sideTabHole(a) })),
+          ...(sideHole > 0 ? [{ op: "cut" as const, shape: { t: "cyl" as const, d: sideHole, h: od / 2 - ri + 2, at: [Math.cos(holeAz) * (ri - 1), Math.sin(holeAz) * (ri - 1), holeZ] as V3, dir: [Math.cos(holeAz), Math.sin(holeAz), 0] as V3 } }] : []),
+          ...(tailL > 0 && canD > 0 ? Array.from({ length: ns }, (_, i) => ({ op: "add" as const, shape: tailStrut((360 * i) / ns + 90 / ns) })) : []),
         ],
       };
       const screw = screwFor(d, thd, false);
@@ -572,36 +711,59 @@ export function buildGeometry(p: CatalogPart, a: GeomArgs): GeomResult {
           ...Array.from({ length: nb }, (_, i) => ({ op: "add" as const, shape: blade((360 * i) / nb) })),
         ],
       };
-      // an inrunner's rear end behind the hub: the can, its end bell and the bearing boss
+      // an inrunner's rear end behind the hub: the can, its end bell and the bearing boss (a long one, standing well
+      // out of the back of the housing, also shows the ring where the can meets the end bell)
       const motor: PartRecipe = {
         base: { t: "cyl", d: canD, h: canL + 1, at: [0, 0, -L - canL], dir: ZP },
         ops: [
           { op: "chamfer", r: Math.min(0.6, canL / 4), edges: "bottom" },
           { op: "add", shape: { t: "cyl", d: canD * 0.36, h: 0.8, at: [0, 0, -L - canL - 0.8], dir: ZP } },
+          ...(canL > 12 ? [{ op: "cut" as const, shape: { t: "tube" as const, od: canD + 1, id: canD - 0.5, h: 0.5, at: [0, 0, -L - canL + 5] as V3, dir: ZP } }] : []),
         ],
       };
-      // the three motor leads come out through a stator vane and leave the housing's side at lead_az, one behind
-      // the other along the axis, as short stubs: the harness carries them on from there (harness/plugs.ts)
+      // the three motor leads come out through a stator vane and leave the housing's side at lead_az, as short stubs:
+      // the harness carries them on from there (harness/plugs.ts). Leads out of the motor's rear end are drawn the
+      // whole way: out of the end bell, back round along the can behind a stator vane, and out through the side hole.
       const u: V3 = [Math.cos(laz), Math.sin(laz), 0];
-      const leads: PartRecipe = {
-        base: { t: "union", shapes: [0, 1, 2].map((k) => ({ t: "cyl" as const, d: 2.8, h: EDF_STUB + 2, at: edfLeadExit(d, k).p.map((v, i) => v - u[i] * (EDF_STUB + 2)) as V3, dir: u })) },
-        ops: [],
+      const leadD = 2.8;
+      const rearLead = (k: number): ShapeRecipe | null => {
+        const ex = edfLeadExit(d, k);
+        const t: V3 = [-u[1], u[0], 0];
+        // side by side round the can, then each turns out at its own height and closes up into the stack
+        const off = (k - 1) * (leadD + 0.15);
+        const at = (r: number, z: number, side = off): V3 => [u[0] * r + t[0] * side, u[1] * r + t[1] * side, z];
+        const zEnd = -L - canL - 0.8;
+        const rr = canD / 2 + leadD / 2 + 0.3;
+        const zk = ex.p[2];
+        return sweepAlong([at(canD * 0.2, zEnd + 0.5), at(canD * 0.2, zEnd - 3.5), at(rr, zEnd - 4), at(rr, zEnd + 3), at(rr, zk - 3), at(rr + 3, zk), at(rr + 9, zk, 0), ex.p], leadD);
       };
+      const rearLeads = rear && canD > 0 ? [0, 1, 2].map(rearLead).filter((x): x is ShapeRecipe => !!x) : [];
+      const leads: PartRecipe = rearLeads.length
+        ? { base: { t: "union", shapes: rearLeads }, ops: [] }
+        : { base: { t: "union", shapes: [0, 1, 2].map((k) => ({ t: "cyl" as const, d: leadD, h: EDF_STUB + 2, at: edfLeadExit(d, k).p.map((v, i) => v - u[i] * (EDF_STUB + 2)) as V3, dir: u })) }, ops: [] };
       const lead1 = edfLeadExit(d, 1).p;
       return {
         placement: "axis",
         solids: [
           solid("", p.name, housing, g.color ?? "#2b2f36", "Nylon"),
           solid("rotor", `${p.name} rotor`, rotor, g.color2 ?? "#c9ced6", "Nylon", true),
-          ...(look.spinner ? [{ ...solid("spinner", `${p.name} spinner`, { base: { t: "revolve", pts: spinner, at: Z0, dir: ZP }, ops: [] }, look.spinner, look.spinner_material ?? "Aluminum 6061", true), finish: "polished" }] : []),
-          ...(canD > 0 ? [solid("motor", `${p.name} motor`, motor, look.can ?? "#9aa0a8", look.can_material ?? "Aluminum 6061")] : []),
+          ...(look.spinner ? [{ ...solid("spinner", `${p.name} spinner`, { base: { t: "revolve", pts: spinner, at: Z0, dir: ZP }, ops: [] }, look.spinner, look.spinner_material ?? "Aluminum 6061", true), finish: look.spinner_finish ?? "polished" }] : []),
+          ...(canD > 0 ? [{ ...solid("motor", `${p.name} motor`, motor, look.can ?? "#9aa0a8", look.can_material ?? "Aluminum 6061"), ...(look.can_finish ? { finish: look.can_finish } : {}) }] : []),
           solid("leads", `${p.name} motor leads`, leads, look.leads ?? "#1e2a5c", "PVC"),
         ],
         fields: {
           scalars: { od, fan_d: fd, hub_d: hd, length: L, tab_t: tt, ...mountScalars(screw, 0) },
           points: { at: Z0, intake: Z0, exhaust: [0, 0, -L], center: [0, 0, -L / 2], leads: lead1 },
           // the tab holes on the back of the tabs, where the seat behind them starts
-          pointLists: { holes: tabs.map(([x, y]) => [x, y, -tt] as V3) },
+          pointLists: {
+            holes: tabs.map(([x, y]) => [x, y, -tt] as V3),
+            // the side tabs' holes, at the middle of each tab's thickness
+            tab_holes: stAzs.map((a) => {
+              const r = od / 2 + stOut - Math.max(stHole * 0.5 + 1.6, stOut * 0.45);
+              const ar = (a * Math.PI) / 180;
+              return [Math.cos(ar) * r, Math.sin(ar) * r, stZ] as V3;
+            }),
+          },
           dirs: { axis: ZP },
           // the seat is behind the tabs: the housing's bore (0.4 mm clearance) and a hole per tab run back along -Z
           shapes: { mount: { t: "xform", shape: mountCut(tabs, screw, od + 0.4, -1, L), xf: [{ op: "translate", v: [0, 0, -tt] }] } },
@@ -777,9 +939,9 @@ export function buildGeometry(p: CatalogPart, a: GeomArgs): GeomResult {
       return {
         placement: "axis",
         solids: [
-          solid("", p.name, body, look.mid ?? g.color ?? "#1b1f25", look.mid_material ?? "ABS"),
-          solid("top", `${p.name} top cover`, top, g.color ?? "#1b1f25", "ABS"),
-          solid("bottom", `${p.name} bottom cover`, bottom, g.color ?? "#1b1f25", "ABS"),
+          { ...solid("", p.name, body, look.mid ?? g.color ?? "#1b1f25", look.mid_material ?? "ABS"), ...(look.glossy && look.mid_material ? { finish: "anodized" } : {}) },
+          { ...solid("top", `${p.name} top cover`, top, g.color ?? "#1b1f25", "ABS"), ...(look.glossy ? { finish: "gloss" } : {}) },
+          { ...solid("bottom", `${p.name} bottom cover`, bottom, g.color ?? "#1b1f25", "ABS"), ...(look.glossy ? { finish: "gloss" } : {}) },
           solid("screws", `${p.name} case screws`, caseScrews, "#7d838c", "Steel"),
           solid("boot", `${p.name} lead boot`, { base: boot(0, 0.2), ops: [] }, "#121417", "PVC"),
           ...stickers,

@@ -87,7 +87,7 @@ describe("wiring a whole connector", () => {
     expect(lead[0].to.label).toBe("channel 0: GND");
     expect(lead[0].to.conn).toBe("CH0");
     // nothing to cut: the lead is as long as it is
-    expect(lead.every((r) => r.lead === "servo_1's own lead" && r.fixedMm === 180 && r.lengthMm === 180)).toBe(true);
+    expect(lead.every((r) => r.lead === "servo_1's own lead" && r.fixedMm === 250 && r.lengthMm === 250)).toBe(true);
     expect(lead[2].own).toEqual(["from"]);
   });
 
@@ -103,7 +103,7 @@ describe("wiring a whole connector", () => {
   it("joins two leads as one run, as long as both together", () => {
     const motor = row("esc.PHASE_A", "edf.PHASE_A");
     expect(motor.own).toEqual(["from", "to"]);
-    expect(motor.fixedMm).toBe(250);
+    expect(motor.fixedMm).toBe(130);
     expect(motor.lead).toBe("esc's own lead into edf's own lead");
   });
 
@@ -122,12 +122,12 @@ describe("wiring a whole connector", () => {
     const made = wireList(design("wire feather.D14 -> servo_1.SIG { gauge: 24, color: \"orange\" }\n").machine!);
     expect(made[0].lead).toBeUndefined();
     expect(made[0].own).toBeUndefined();
-    expect(made[0].note).toMatch(/joins servo_1's own lead \(180 mm, 3-way servo plug\)/);
+    expect(made[0].note).toMatch(/joins servo_1's own lead \(250 mm, 3-way servo plug\)/);
   });
 
   it("counts an extension cable with the lead it extends", () => {
     const ext = wireList(design("wire servo_1.LEAD -> hub.CH0 { cable: \"servo extension lead, 300 mm\", length: 300 }\n").machine!);
-    expect(ext.every((r) => r.fixedMm === 480 && r.lead === "servo_1's own lead and the servo extension lead, 300 mm")).toBe(true);
+    expect(ext.every((r) => r.fixedMm === 550 && r.lead === "servo_1's own lead and the servo extension lead, 300 mm")).toBe(true);
   });
 
   it("lists leads and cables in the wires file as not cut from a reel", () => {
@@ -138,7 +138,7 @@ describe("wiring a whole connector", () => {
 
   it("tells Claude about a part's connectors and leads", () => {
     const text = describePart(catalogPart("mg90d")!);
-    expect(text).toMatch(/LEAD "lead": GND, V_PLUS, SIG \(its own 180 mm lead, 26 AWG brown\/red\/orange, 3-way servo plug/);
+    expect(text).toMatch(/LEAD "lead": GND, V_PLUS, SIG \(its own 250 mm lead, 26 AWG brown\/red\/orange, 3-way servo plug/);
     expect(describePart(catalogPart("nau7802_breakout")!)).toMatch(/QT1_GND = GND/);
   });
 });
@@ -216,7 +216,7 @@ describe("the build guide's wiring steps", () => {
     expect(`${s.what} → ${s.where}`).toBe("servo_1's lead (3-way servo plug) → hub's channel 0");
     expect(s.contacts.map((c) => `${c.color} → ${c.to}`).sort()).toEqual(["brown → GND", "orange → PWM 0", "red → V+"]);
     expect(s.notes.join(" ")).toMatch(/dark wire .* by the board's edge/);
-    expect(s.fixedMm).toBe(180);
+    expect(s.fixedMm).toBe(250);
   });
 
   it("leaves the wires of a plug that only fits one way untold", () => {
@@ -295,7 +295,7 @@ describe("a lead has to reach", () => {
     const h = buildHarness(model);
     const short = shortLeads(h, straightRuns(h));
     expect(short.length).toBe(3);
-    expect(short[0].have).toBe(180);
+    expect(short[0].have).toBe(250);
     expect(short[0].need).toBeGreaterThan(300);
     const none = { cableHits: [], crossings: [], plugHits: [], plugClashes: [], pullBlocked: [], leadBlocked: [], splices: [], openings: [], ties: [], freeSpans: [], outside: [], unrouted: [], ms: 0 };
     const items = wiringItems(h, { ...none, reach: short }, [], model).filter((i) => i.id.startsWith("wiring:reach:"));

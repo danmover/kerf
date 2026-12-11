@@ -261,8 +261,8 @@ const hubX = (k: number) => -22.86 + 2.54 * (k + Math.floor(k / 4));
 const HUB: PlugTable = {};
 ["GND", "OE", "SCL", "SDA", "VCC", "VP"].forEach((id, i) => (HUB[id] = { kind: "dupont", at: [-31.27, (2.5 - i) * 2.54, HUB_T + 1.27], out: NX, row: Y, ways: 1 }));
 for (let k = 0; k < 16; k++) ["G", "V", "P"].forEach((p, i) => (HUB[`${p}${k}`] = { kind: "dupont", at: [hubX(k), -7.62, HUB_T + 2.5], out: Z, row: Y, ways: 3, used: [i] }));
-HUB.T_VP = { kind: "bare", at: [-2.54, 12.7, HUB_T + 3.8], out: Y, row: X, ways: 1 };
-HUB.T_GND = { kind: "bare", at: [2.54, 12.7, HUB_T + 3.8], out: Y, row: X, ways: 1 };
+HUB.T_VP = { kind: "bare", at: [2.2 - 2.54, 12.25, HUB_T + 3.8], out: Y, row: X, ways: 1 };
+HUB.T_GND = { kind: "bare", at: [2.2 + 2.54, 12.25, HUB_T + 3.8], out: Y, row: X, ways: 1 };
 
 // Adafruit NAU7802 (25.3 × 23): six 3.5 mm screw terminals along +Y, a STEMMA QT socket at each end
 const NAU: PlugTable = { ...qtPlugs("QT1", [-12.65, 0.6, 3.1], NX, Y), ...qtPlugs("QT2", [12.65, 0.6, 3.1], X, NY) };
@@ -352,6 +352,16 @@ export const PLUGS: Record<string, PlugTable> = {
   fuse_holder_blade_screw: {
     IN: { kind: "bare", at: [-31, 0, 8], out: NX, row: Y, ways: 1 },
     OUT: { kind: "bare", at: [31, 0, 8], out: X, row: Y, ways: 1 },
+  },
+  // waterproof inline blade fuse holder standing on its cap: a 12 AWG lead out of the stem on each side (geometry.ts fuse_inline)
+  fuse_holder_atc_inline_wp: {
+    IN: { kind: "lead", at: [-20, 0, 41], out: NX, row: Y, ways: 1 },
+    OUT: { kind: "lead", at: [20, 0, 41], out: X, row: Y, ways: 1 },
+  },
+  // a soldered splice under heat-shrink: a wire into each end of the tube (geometry.ts splice)
+  splice_heatshrink_12awg: {
+    A: { kind: "solder", at: [-15, 0, 3.25], out: NX, row: Y, ways: 1 },
+    B: { kind: "solder", at: [15, 0, 3.25], out: X, row: Y, ways: 1 },
   },
   // one way of a terminal strip: a wire in each end of its brass tube
   terminal_strip_30a_way: {
@@ -450,7 +460,10 @@ export function edfLeadExit(d: Record<string, number>, k: number): { p: V3; out:
   const a = (num(d, "lead_az", 0) * Math.PI) / 180;
   const u: V3 = [Math.cos(a), Math.sin(a), 0];
   const r = od / 2 + EDF_STUB;
-  return { p: [u[0] * r, u[1] * r, -0.7 * L + (Math.max(0, Math.min(2, k)) - 1) * 3.4], out: u };
+  const kk = Math.max(0, Math.min(2, k)) - 1;
+  // leads out of a long inrunner's rear end leave just behind the rear face, the first one highest (geometry.ts edf)
+  if (num(d, "leads_rear", 0) > 0) return { p: [u[0] * r, u[1] * r, num(d, "lead_z", -L - 5) - kk * 3.1], out: u };
+  return { p: [u[0] * r, u[1] * r, num(d, "lead_z", -0.7 * L) + kk * 3.4], out: u };
 }
 /** how far a ducted fan's motor leads stand out of its housing before the harness takes over, mm */
 export const EDF_STUB = 6;
@@ -504,6 +517,9 @@ function sideLead(part: CatalogPart, pin: PinDef, w: number, dd: number, h: numb
     case "xt": {
       const side = /_A$/.test(pin.id) ? 0 : 1;
       const x = (/^NEG|MINUS/.test(pin.id) ? 1 : -1) * w * 0.24;
+      // a bare plug's B side is its solder cups: the wire is soldered into the cup's open back
+      const cups = num(part.geom.dims, "cups", 0);
+      if (side && cups > 0) return { kind: "solder", at: [x, 0, h - cups * 0.35], out: Z, row: X, ways: 1 };
       return side ? { kind: "lead", at: [x, 0, h], out: Z, row: X, ways: 1 } : { kind: "lead", at: [x, 0, 0], out: NZ, row: X, ways: 1 };
     }
     // a bar load cell's four fine wires come out of the gauge potting on its +Y side
