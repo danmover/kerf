@@ -1,3 +1,4 @@
+# (Preview build of main for testing; this line is only here to start the Mac build.)
 # Packages the staged app in .desktop/app (scripts/build-desktop.mjs) into
 # installers under release/. CI builds the Windows and Mac ones; see .github/workflows/desktop.yml.
 appId: app.kerf.desktop
