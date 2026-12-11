@@ -199,6 +199,161 @@ export function servoSticker(w: number, h: number, model: string, sub: string): 
   };
 }
 
+/**
+ * Tower Pro's side sticker: metallic pink foil with a fine lighter border, the model in white bold capitals on a black
+ * band across its middle, and the line under it ("Digi Servo") in a darker pink script.
+ */
+export function towerProSticker(w: number, h: number, model: string, sub: string, pink: string, band: string, ink: string): LabelSpec {
+  return {
+    w,
+    h,
+    draw: (g, mm, W, H) => {
+      g.fillStyle = pink;
+      g.fillRect(0, 0, W, H);
+      // the foil's sheen: lighter across the top, darker at the bottom
+      const shade = g.createLinearGradient(0, 0, W * 0.3, H);
+      shade.addColorStop(0, "rgba(255,255,255,0.22)");
+      shade.addColorStop(0.45, "rgba(255,255,255,0.04)");
+      shade.addColorStop(1, "rgba(0,0,0,0.16)");
+      g.fillStyle = shade;
+      g.fillRect(0, 0, W, H);
+      g.strokeStyle = "rgba(255,220,240,0.55)";
+      g.lineWidth = Math.max(1, mm(0.18));
+      g.strokeRect(mm(0.35), mm(0.35), W - mm(0.7), H - mm(0.7));
+      const bh = H * 0.3;
+      const by = H * 0.3;
+      g.fillStyle = band;
+      g.fillRect(W * 0.1, by, W * 0.8, bh);
+      g.fillStyle = ink;
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.font = font(800, Math.min(bh * 0.86, mm(4)));
+      fitText(g, model.toUpperCase(), W / 2, by + bh * 0.53, W * 0.74);
+      g.fillStyle = "rgba(70,10,40,0.75)";
+      g.font = `italic ${font(600, Math.min(H * 0.17, mm(1.9)))}`;
+      fitText(g, sub, W / 2, H * 0.8, W * 0.8);
+    },
+  };
+}
+
+/**
+ * A maker's mark printed on a ducted fan's housing: a rounded badge of three slanted bars and the name in heavy
+ * italic capitals after it, in one ink on a clear ground.
+ */
+export function fanMark(w: number, h: number, name: string, ink: string): LabelSpec {
+  return {
+    w,
+    h,
+    clear: true,
+    ppm: 24,
+    draw: (g, mm, W, H) => {
+      g.fillStyle = ink;
+      g.strokeStyle = ink;
+      const bw = H * 1.25;
+      const r = H * 0.22;
+      // the badge: a rounded square outline with three bars slanting through it
+      g.lineWidth = H * 0.09;
+      g.beginPath();
+      g.roundRect(H * 0.08, H * 0.12, bw - H * 0.16, H * 0.76, r);
+      g.stroke();
+      g.save();
+      g.beginPath();
+      g.roundRect(H * 0.08, H * 0.12, bw - H * 0.16, H * 0.76, r);
+      g.clip();
+      for (let i = 0; i < 3; i++) {
+        const x = H * (0.2 + 0.3 * i);
+        g.beginPath();
+        g.moveTo(x + H * 0.32, H * 0.12);
+        g.lineTo(x + H * 0.46, H * 0.12);
+        g.lineTo(x + H * 0.14, H * 0.88);
+        g.lineTo(x, H * 0.88);
+        g.closePath();
+        g.fill();
+      }
+      g.restore();
+      g.textAlign = "left";
+      g.textBaseline = "middle";
+      g.font = `italic ${font(900, H * 0.92)}`;
+      fitText(g, name, bw + H * 0.12, H * 0.55, W - bw - H * 0.16);
+      void mm;
+    },
+  };
+}
+
+/**
+ * A motor's label printed round its can: the model name in a jagged, slanted outline type over its size and kV,
+ * in one ink on a clear ground.
+ */
+export function canLabel(w: number, h: number, lines: string[], ink: string): LabelSpec {
+  return {
+    w,
+    h,
+    clear: true,
+    ppm: 24,
+    draw: (g, mm, W, H) => {
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      const [top, ...rest] = lines;
+      if (top) {
+        const px = H * 0.42;
+        g.font = `italic ${font(900, px)}`;
+        g.save();
+        g.translate(W / 2, H * 0.3);
+        g.transform(1, 0, -0.18, 1, 0, 0);
+        // a frame round the name, its lower edge cut into teeth
+        const tw = Math.min(W * 0.92, g.measureText(top.toUpperCase()).width * 1.08);
+        g.strokeStyle = ink;
+        g.lineWidth = Math.max(1, H * 0.035);
+        g.beginPath();
+        g.moveTo(-tw / 2, -px * 0.62);
+        g.lineTo(tw / 2, -px * 0.62);
+        g.lineTo(tw / 2 - px * 0.1, px * 0.5);
+        const n = 9;
+        for (let i = n; i >= 0; i--) {
+          const x = -tw / 2 + (tw * i) / n;
+          g.lineTo(x + tw / (2 * n), px * 0.5);
+          g.lineTo(x, px * (i % 2 ? 0.78 : 0.62));
+        }
+        g.closePath();
+        g.stroke();
+        g.fillStyle = ink;
+        fitText(g, top.toUpperCase(), 0, 0, tw * 0.92);
+        g.restore();
+      }
+      g.fillStyle = ink;
+      g.font = font(800, H * 0.2);
+      rest.forEach((l, i) => fitText(g, l, W / 2, H * (0.74 + 0.22 * i), W * 0.7));
+      void mm;
+    },
+  };
+}
+
+/**
+ * A moulded grip face: a fine grid of square bumps, with a smooth band across it at `band` (0 to 1 up the face,
+ * none when undefined). Used as both colour and bump map, so the bumps catch the light.
+ */
+export function knurlFace(w: number, h: number, base: string, bump: string, band?: number): LabelSpec {
+  return {
+    w,
+    h,
+    ppm: 16,
+    draw: (g, mm, W, H) => {
+      g.fillStyle = base;
+      g.fillRect(0, 0, W, H);
+      const pitch = mm(1.15);
+      const s = mm(0.7);
+      const m = mm(1.2);
+      const b0 = band === undefined ? -1 : H * (1 - band) - mm(2.6);
+      const b1 = band === undefined ? -1 : H * (1 - band) + mm(2.6);
+      g.fillStyle = bump;
+      for (let y = m; y < H - m - s; y += pitch) {
+        if (y + s > b0 && y < b1) continue;
+        for (let x = m; x < W - m - s; x += pitch) g.fillRect(x, y, s, s);
+      }
+    },
+  };
+}
+
 /** Lettering moulded into a plastic part: only the letters, a shade darker than the plastic. */
 export function moulded(w: number, h: number, lines: string[], ink: string): LabelSpec {
   return {

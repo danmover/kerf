@@ -14,7 +14,7 @@ import { servoStickerBox } from "../../../machine/geometry";
 import type { CatalogPart } from "../../../machine/types";
 import type { Decorator, PartDecoration, PartSurface } from "../scene";
 import { boardOrigin } from "../boards/decorate";
-import { bearingSeal, escBand, labelTexture, moulded, packSide, packTop, servoSticker, type LabelSpec, type PackText } from "./labels";
+import { bearingSeal, canLabel, escBand, fanMark, knurlFace, labelTexture, moulded, packSide, packTop, servoSticker, towerProSticker, type LabelSpec, type PackText } from "./labels";
 
 /** How far a label stands off its face, mm: enough not to flicker, too little to see. */
 const LIFT = 0.06;
@@ -84,10 +84,16 @@ function wire(points: V3[], r: number, mat: THREE.Material): THREE.Mesh {
 function balanceLead(w: number, d: number, h: number, cells: number): THREE.Group {
   const g = new THREE.Group();
   const n = cells + 1;
-  const r = 0.62;
-  const pitchLead = 1.3;
+  const r = 0.6;
   const pitchPlug = 2.5;
-  const y0 = -d / 2 + 4 + (n * pitchLead) / 2;
+  // the balance lead leaves the end beside the main leads (plugs.ts sideLead "lipo": two 12 AWG leads at y ±5), in
+  // the band between the +y one and the pack's edge, so it never runs through them; a pack too thin for that keeps
+  // it at the -y edge
+  const lo = 5 + 2.3 + 0.4;
+  const hi = d / 2 - 0.3;
+  const fits = hi - lo >= (n - 1) * 1.05 + 2 * r;
+  const pitchLead = fits ? Math.min(1.3, (hi - lo - 2 * r) / Math.max(1, n - 1)) : 1.3;
+  const y0 = fits ? (lo + hi) / 2 : -d / 2 + 4 + (n * pitchLead) / 2;
   const plugW = (n - 1) * pitchPlug + 4.9;
   const plugL = 9.8;
   const plugT = 5.75;
@@ -166,6 +172,80 @@ function sealDisc(ri: number, ro: number, od: number, mat: THREE.Material): THRE
   return m;
 }
 
+/**
+ * A label wrapped round a cylinder of radius r about Z: `w` mm of arc centred on azimuth `az` (degrees from +X),
+ * from z0 up `h`. Its texture reads left to right seen from outside, upright with +Z.
+ */
+function wrapLabel(r: number, az: number, w: number, z0: number, h: number, mat: THREE.Material): THREE.Mesh {
+  const span = w / r;
+  const a0 = (az * Math.PI) / 180 - span / 2;
+  const nu = Math.max(8, Math.ceil(span / 0.05));
+  const pos: number[] = [];
+  const nor: number[] = [];
+  const uv: number[] = [];
+  const idx: number[] = [];
+  for (let j = 0; j <= 1; j++)
+    for (let i = 0; i <= nu; i++) {
+      const a = a0 + (span * i) / nu;
+      pos.push(r * Math.cos(a), r * Math.sin(a), z0 + h * j);
+      nor.push(Math.cos(a), Math.sin(a), 0);
+      uv.push(i / nu, j);
+    }
+  for (let i = 0; i < nu; i++) {
+    const a = i;
+    const b = i + 1;
+    const c = nu + 1 + i;
+    const d = nu + 2 + i;
+    idx.push(a, b, d, a, d, c);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
+  geo.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  const m = new THREE.Mesh(geo, mat);
+  m.userData.shadow = false;
+  return m;
+}
+
+/** A ducted fan's printing: the maker's mark on the housing's side and the motor's label round its can (look: geom.edf). */
+function edfPlan(p: EvalPart, c: CatalogPart): Plan | null {
+  const g = c.geom;
+  const look = g.edf;
+  if (!look?.logo && !look?.can_label?.length) return null;
+  const d = g.dims ?? {};
+  const s = p.recipe.base;
+  const od = num(d.od, 70);
+  const L = num(d.length, 66);
+  if (!s || s.t !== "tube" || Math.abs(s.od - od) > 1e-6 || Math.abs(s.at[2] + L) > 1e-6) return null;
+  // the mark sits on the side half way between the tabs, the motor's label faces the same way
+  const az = num(d.stab_az, 0) + 90;
+  const canD = num(d.can_d, 0);
+  const canL = num(d.can_l, 3);
+  const k = `edf:${c.id}`;
+  return {
+    key: k,
+    hides: [],
+    build: (tex) => {
+      const o = new THREE.Group();
+      if (look.logo) {
+        const h = od * 0.105;
+        const w = h * (1.4 + 0.62 * look.logo.length);
+        const m = printMat(tex(`${k}:mark`, () => fanMark(w, h, look.logo!, look.logo_ink ?? "#eef0f4")), true, { roughness: 0.5, clearcoat: 0.1 });
+        o.add(wrapLabel(od / 2 + LIFT, az, w, -L * 0.42 - h / 2, h, m));
+      }
+      if (look.can_label?.length && canD > 0 && canL > 12) {
+        // between the end bell's ring and the stator struts
+        const h = Math.min(canL - 17, canD * 0.47);
+        const w = canD * 0.95;
+        const m = printMat(tex(`${k}:can`, () => canLabel(w, h, look.can_label!, look.logo_ink ?? "#eef0f4")), true, { roughness: 0.45, clearcoat: 0.1 });
+        o.add(wrapLabel(canD / 2 + LIFT, az, w, -L - canL + 5.5, h, m));
+      }
+      return o;
+    },
+  };
+}
+
 /** A ball bearing from lib.bearing: rubber seals in the recess on both faces, its code moulded round them. */
 function bearingPlan(p: EvalPart): Plan | null {
   const b = p.bearing;
@@ -206,7 +286,9 @@ function planFor(p: EvalPart, c: CatalogPart): Plan | null {
     const h = num(d.h, 20);
     const r = Math.min(num(d.r, 1), Math.min(w, dd) / 2 - 0.1);
     const at = boardOrigin(p.recipe, w, dd);
-    if (!at || at.some((v) => Math.abs(v) > 1e-6)) return null;
+    // an inline holder's base is its body over its cap (geometry.ts fuse_inline), not the envelope's box
+    const own = g.style === "fuse_inline" && p.recipe.base?.t === "union";
+    if (!own && (!at || at.some((v) => Math.abs(v) > 1e-6))) return null;
     switch (g.style) {
       case "lipo": {
         const t = packText(c);
@@ -255,7 +337,8 @@ function planFor(p: EvalPart, c: CatalogPart): Plan | null {
         };
       }
       case "xt": {
-        const hm = h * 0.48;
+        const hm = (h - num(d.cups, 0)) * 0.48;
+        const hb = h - num(d.cups, 0);
         const label = (/XT\d+/i.exec(c.name)?.[0] ?? "XT").toUpperCase();
         const k = `xt:${label}`;
         return {
@@ -265,11 +348,35 @@ function planFor(p: EvalPart, c: CatalogPart): Plan | null {
             const o = new THREE.Group();
             const m = printMat(tex(k, () => moulded(12, 5, [label], "#a57a0c")), true, { roughness: 0.55, clearcoat: 0 });
             const lw = Math.min(w - 2, 12);
-            const lh = Math.min(h - hm - 1.5, 5);
-            o.add(labelPlane("-y", 0, -dd / 2 - LIFT, (h - hm) / 2, lw, lh, m));
-            o.add(labelPlane("+y", 0, dd / 2 + LIFT, (h - hm) / 2, lw, lh, m));
-            o.add(labelPlane("-y", 0, -(dd - 0.8) / 2 - LIFT, h - hm / 2, lw, lh, m));
-            o.add(labelPlane("+y", 0, (dd - 0.8) / 2 + LIFT, h - hm / 2, lw, lh, m));
+            const lh = Math.min(hb - hm - 1.5, 5);
+            o.add(labelPlane("-y", 0, -dd / 2 - LIFT, (hb - hm) / 2, lw, lh, m));
+            o.add(labelPlane("+y", 0, dd / 2 + LIFT, (hb - hm) / 2, lw, lh, m));
+            o.add(labelPlane("-y", 0, -(dd - 0.8) / 2 - LIFT, hb - hm / 2, lw, lh, m));
+            o.add(labelPlane("+y", 0, (dd - 0.8) / 2 + LIFT, hb - hm / 2, lw, lh, m));
+            return o;
+          },
+        };
+      }
+      case "fuse_inline": {
+        // the grip faces moulded into both sides of the body and the cap (geometry.ts fuse_inline)
+        const bw = Math.min(w - 4, num(d.body_w, w - 10));
+        const capH = num(d.cap_h, h * 0.35);
+        const k = `knurl:${c.id}`;
+        return {
+          key: k,
+          hides: [],
+          build: (tex) => {
+            const o = new THREE.Group();
+            const bodyH = h - capH - 0.6;
+            const body = tex(`${k}:body`, () => knurlFace(bw - 3, bodyH - 3, "#121315", "#2b2d31", 0.22));
+            const cap = tex(`${k}:cap`, () => knurlFace(bw - 2.4, capH - 3, "#121315", "#2b2d31"));
+            const look = (map: THREE.Texture) => new THREE.MeshPhysicalMaterial({ map, bumpMap: map, bumpScale: 2, roughness: 0.62, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 });
+            const mb = look(body);
+            const mc = look(cap);
+            for (const [face, y] of [["-y", -(dd - 0.6) / 2 - LIFT], ["+y", (dd - 0.6) / 2 + LIFT]] as const) {
+              o.add(labelPlane(face, 0, y, capH + 0.6 + bodyH / 2, bw - 3, bodyH - 3, mb));
+              o.add(labelPlane(face, 0, face === "-y" ? y - 0.3 : y + 0.3, capH / 2, bw - 2.4, capH - 3, mc));
+            }
             return o;
           },
         };
@@ -312,6 +419,7 @@ function planFor(p: EvalPart, c: CatalogPart): Plan | null {
     }
     return null;
   }
+  if (g.g === "edf") return edfPlan(p, c);
   if (g.g === "servo") {
     // printed on the sticker the solid model carries on each side of the middle case, in place of its bars
     const w = num(d.w, 40.7);
@@ -327,12 +435,16 @@ function planFor(p: EvalPart, c: CatalogPart): Plan | null {
     const model = c.name.split(/\s+/)[0];
     const sub = c.name.replace(/\(.*$/, "").split(/\s+/).slice(1).join(" ");
     const k = `servo:${c.id}`;
+    const look = g.servo ?? {};
+    const tp = look.sticker === "towerpro";
     return {
       key: k,
       hides: [`${p.id}.label_text`],
       build: (tex) => {
         const o = new THREE.Group();
-        const m = printMat(tex(k, () => servoSticker(sw, sh, model, sub)), false, { roughness: 0.45, clearcoat: 0.3 });
+        const spec = () => (tp ? towerProSticker(sw, sh, model, look.sub ?? "", look.label ?? "#c2367f", look.band ?? "#0f1012", look.text ?? "#f4f4f6") : servoSticker(sw, sh, model, sub));
+        // Tower Pro's sticker is metallic foil: it catches the light like metal under a clear film
+        const m = printMat(tex(k, spec), false, tp ? { roughness: 0.3, metalness: 0.55, clearcoat: 0.6 } : { roughness: 0.45, clearcoat: 0.3 });
         o.add(labelPlane("-y", sb.x, -y, zc, sw, sh, m));
         o.add(labelPlane("+y", sb.x, y, zc, sw, sh, m));
         return o;

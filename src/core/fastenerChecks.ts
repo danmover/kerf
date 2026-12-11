@@ -291,8 +291,12 @@ export function fastenerChecks(model: Model): CheckItem[] {
     if (!mountHoles.length) continue;
     const n = screwsIn.get(instanceOf(p))?.size ?? 0;
     const label = p.label;
+    // a motor the design says is held some other way (an EDF clamped by its ends, a motor in a printed cradle) is taken
+    // at its word, as the held-in-place check takes any part's held:, and the finding says so
+    const held = n === 0 ? (p.held ?? model.machine?.components.find((c) => c.name === p.name)?.held ?? "").trim() : "";
     const kit = n === 0 ? kits.find((k) => k.holes.some((c) => mountHoles.some((h) => Math.abs(vdot(c.axis, h.axis)) > 0.99 && lineDistance(c.at, h.at, h.axis) < 0.3))) : undefined;
-    if (kit) out.push({ id: `motor-mount:${p.id}`, category: "assembly", status: "pass", title: `${p.name} bolted on`, detail: `Held by the screws that come with ${kit.part.label}: they run through its holes into ${label}.`, parts: [p.id, kit.part.id], span: p.span, basis: "geometry" });
+    if (!kit && held) out.push({ id: `motor-mount:${p.id}`, category: "assembly", status: "pass", title: `${p.name} held as the design says`, detail: `None of the ${mountHoles.length} mounting holes of ${label} has a screw in it; the design says how it is held instead: ${held}`, parts: [p.id], span: p.span, basis: "parameters" });
+    else if (kit) out.push({ id: `motor-mount:${p.id}`, category: "assembly", status: "pass", title: `${p.name} bolted on`, detail: `Held by the screws that come with ${kit.part.label}: they run through its holes into ${label}.`, parts: [p.id, kit.part.id], span: p.span, basis: "geometry" });
     else if (n === 0)
       out.push({
         id: `motor-mount:${p.id}`,
