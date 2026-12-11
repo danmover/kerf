@@ -2,6 +2,7 @@
 // kerf://app origin. Every response carries the same security headers a
 // static host or the Kerf server gives it, read from the build's _headers
 // file, so the kernel worker is still the only code allowed eval.
+// (Preview build of main for testing; this line is only here to start the desktop build.)
 
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
