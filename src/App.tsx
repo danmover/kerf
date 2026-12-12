@@ -48,6 +48,8 @@ import { startAssemblyChecks } from "./mfg/dfaRuntime";
 import { startHeatAndWearChecks } from "./machine/runtime";
 import { useThemeSync } from "./app/theme";
 import { ContextMenuHost } from "./ui/ContextMenu";
+import { Lab } from "./ui/lab/Lab";
+import { useLab } from "./ui/lab/session";
 import { Announcer } from "./ui/Announcer";
 
 // each opened project brings its own conversation
@@ -96,6 +98,7 @@ export function App() {
         <ContextMenuHost />
         <Toasts />
         <Announcer />
+        <ErrorBoundary label="Kerf Lab"><Lab /></ErrorBoundary>
       </ErrorBoundary>
     </MotionConfig>
   );
@@ -152,6 +155,7 @@ const VIEW_COMMANDS: Record<string, ViewPreset> = { "view.iso": "iso", "view.fro
 function useShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (useLab.getState().panel) return;
       const ui = useUi.getState();
       const meta = e.metaKey || e.ctrlKey;
       const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;

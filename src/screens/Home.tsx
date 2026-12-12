@@ -1,5 +1,6 @@
 // Projects home: recent designs, starting points and import.
 
+import { showLab } from "../ui/lab/session";
 import { motion } from "framer-motion";
 import { useLayoutEffect, useRef, useState } from "react";
 import { useProject, openProject, createProject, duplicateProject, deleteProject, exportProject, importProject, renameProject } from "../app/project";
@@ -84,6 +85,7 @@ export function Home() {
           <button className="btn" onClick={() => fileRef.current?.click()}>
             <Icon.Upload size={14} /> Import
           </button>
+          <button className="btn" onClick={() => showLab("benchmark")}>Performance lab</button>
           <AccountButton />
           <ThemeSwitch />
           <button className="icon-btn" onClick={() => openSettings("app")} aria-label="Settings" data-tip="Settings">

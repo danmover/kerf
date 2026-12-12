@@ -3,6 +3,7 @@
 // shows the pipeline at a glance: it sweeps while the design rebuilds,
 // flashes green when every check passes and stays red while one fails.
 
+import { showLab } from "./lab/session";
 import { useEffect, useState } from "react";
 import { useDesign } from "../core/engine";
 import { useProject, undo, redo, renameProject, closeProject } from "../app/project";
@@ -10,7 +11,7 @@ import { openOptions, openSettings, useUi } from "../app/ui";
 import { useView } from "../app/view";
 import { LogoMark } from "./Logo";
 import { Icon } from "./icons";
-import { mod } from "./common";
+import { Menu, MenuItem, mod } from "./common";
 import { ExportMenu } from "./ExportMenu";
 import { ThemeSwitch } from "./ThemeSwitch";
 import { SyncBadge } from "./Account";
@@ -87,6 +88,15 @@ export function TopBar() {
           <Icon.Redo />
         </button>
       </div>
+      <Menu align="right" width={215} trigger={(open, toggle) => (
+        <button className="btn sm" aria-haspopup="menu" aria-expanded={open} onClick={toggle}>Lab <Icon.ChevronDown size={12} /></button>
+      )}>
+        {(close) => <>
+          <MenuItem icon={<Icon.Tools size={15} />} onClick={() => { close(); showLab("guide"); }}>Build guide</MenuItem>
+          <MenuItem icon={<Icon.Flask size={15} />} onClick={() => { close(); showLab("sweep"); }}>Load sweep</MenuItem>
+          <MenuItem icon={<Icon.Bolt size={15} />} onClick={() => { close(); showLab("benchmark"); }}>Performance lab</MenuItem>
+        </>}
+      </Menu>
       <ExportMenu />
       <button className="icon-btn" onClick={() => useUi.setState({ shortcutsOpen: true })} data-tip="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
         <Icon.Keyboard />

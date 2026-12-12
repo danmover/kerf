@@ -645,7 +645,7 @@
 
 /* narrower windows: the rail keeps its diamonds and verdict but drops the
    step names, then the "~/projects/" crumb goes, so nothing scrolls sideways */
-@media (max-width: 1180px) {
+@media (max-width: 1570px) {
   .rail-label {
     display: none;
   }
@@ -656,7 +656,7 @@
     width: 10px;
   }
 }
-@media (max-width: 1040px) {
+@media (max-width: 1320px) {
   .tb-crumb,
   .tb-slash {
     display: none;

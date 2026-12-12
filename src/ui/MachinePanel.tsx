@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
+import { showLab } from "./lab/session";
 import { useDesign } from "../core/engine";
 import { useView, revealSpan, select } from "../app/view";
 import { useProject } from "../app/project";
@@ -217,6 +218,7 @@ export function MachinePanel() {
             {checking && <span className="spinner" style={{ width: 9, height: 9, borderWidth: 1.5 }} />}
             {verdict.word}
           </span>
+          <button className="btn sm" onClick={() => showLab("guide")}>Build guide</button>
           <button className="btn primary sm" onClick={() => void makePack()} disabled={busy} data-tip="Download the parts list, print files, STEP, wiring, circuit boards, firmware, calculations, checks and test plan in one zip">
             {busy ? <span className="spinner" style={{ width: 12, height: 12, borderWidth: 1.5 }} /> : <Icon.Download size={13} />}
             {busy ? "Preparing…" : "Build pack"}
