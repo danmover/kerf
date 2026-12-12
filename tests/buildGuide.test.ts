@@ -39,6 +39,6 @@ it("separates revisions, discards corrupt progress and detects a print-only chan
   expect(guideKey("a", a, steps)).not.toBe(guideKey("b", a, steps));
   expect(readProgress('{"at":9,"done":[0,1,1,-1,99],"issues":[0]}', 3)).toEqual({ at: 0, done: [1], issues: [0] });
   expect(readProgress("!", 3).done).toEqual([]);
-  const ready = readiness(before, [{ category: "requirement", status: "pending", id: "pending", title: "Pending", detail: "" }], []);
+  const ready = readiness(before, [{ category: "requirement", status: "pending", basis: "needs analysis", id: "pending", title: "Pending", detail: "" }], []);
   expect(ready.level).toBe("review");
 });

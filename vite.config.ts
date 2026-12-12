@@ -125,7 +125,15 @@ function securityPolicy(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), securityPolicy(), appRuntime(pkg.version)],
+  plugins: [
+    react(), securityPolicy(), appRuntime(pkg.version),
+    process.env.VITE_KERF_LAB === "1" && {
+      name: "kerf-lab-marker",
+      generateBundle() {
+        this.emitFile({ type: "asset", fileName: "kerf-lab.json", source: JSON.stringify({ version: pkg.version, lab: true }) });
+      },
+    },
+  ],
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
     // a new id for every build (and dev server start): kept geometry from another build is not trusted

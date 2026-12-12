@@ -7,6 +7,7 @@ import { build } from "esbuild";
 
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 const out = ".desktop/app";
+const lab = process.env.VITE_KERF_LAB === "1";
 
 if (!existsSync("dist/index.html")) throw new Error("No web build in dist/: run `npm run build` first.");
 rmSync(".desktop", { recursive: true, force: true });
@@ -40,5 +41,5 @@ cpSync("dist", `${out}/web`, { recursive: true });
 cpSync("desktop/resources/icon.png", `${out}/icon.png`);
 writeFileSync(
   `${out}/package.json`,
-  JSON.stringify({ name: "kerf", productName: "Kerf", version: pkg.version, description: pkg.description, author: "Kerf", license: pkg.license, main: "main.cjs" }, null, 2) + "\n",
+  JSON.stringify({ name: lab ? "kerf-lab" : "kerf", productName: lab ? "Kerf Lab" : "Kerf", version: lab ? pkg.version + "-lab" : pkg.version, description: pkg.description, author: "Kerf", license: pkg.license, main: "main.cjs" }, null, 2) + "\n",
 );
