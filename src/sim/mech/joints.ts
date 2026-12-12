@@ -105,6 +105,11 @@ function lockRows(A: Body, B: Body, q0: [number, number, number, number], rows: 
 }
 
 export class Pivot extends Joint {
+  /** Impulses on the body after subtracting gravity, in the same coordinates as the anchor rows. */
+  setAnchorImpulse(impulse: V3) {
+    for (let i = 0; i < 3; i++) this.rows[i].acc = impulse[i];
+  }
+
   private nA: V3;
   private nB: V3;
   private raw = 0;

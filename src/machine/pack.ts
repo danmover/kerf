@@ -142,6 +142,10 @@ export function readiness(model: Model, items: CheckItem[], plan: PlanItem[]): R
     });
     headline = errors ? `Not ready: the design has ${plural(errors, "source error")}.` : `Not ready: ${listJoin(parts)} ${fails.length === 1 ? "fails" : "fail"}.`;
     detail = `Fix ${fails.length === 1 ? "it" : "them"} in Kerf before ordering parts: the fix may change what you need to buy.`;
+  } else if (pending) {
+    level = "review";
+    headline = "Wait for the remaining checks before ordering parts.";
+    detail = warns.length ? `Review ${plural(warns.length, "warning")}. ${testLine}` : testLine;
   } else if (warns.length) {
     level = "review";
     headline = `Ready to order and build once you have reviewed ${plural(warns.length, "warning")}.`;

@@ -16,7 +16,7 @@ export interface ParamChange {
   to: SetValue;
 }
 
-/** Parts that appeared, disappeared, changed shape or moved. */
+/** Parts that appeared, disappeared, changed shape, material or process, or moved. */
 export function partChanges(a: Model, b: Model): PartChange[] {
   const before = new Map(a.parts.map((p) => [p.id, p]));
   const after = new Map(b.parts.map((p) => [p.id, p]));
@@ -24,7 +24,7 @@ export function partChanges(a: Model, b: Model): PartChange[] {
   for (const p of b.parts) {
     const q = before.get(p.id);
     if (!q) out.push({ id: p.id, label: p.label, kind: "added" });
-    else if (q.hash !== p.hash) out.push({ id: p.id, label: p.label, kind: "changed" });
+    else if (q.hash !== p.hash || q.material !== p.material || JSON.stringify(q.process) !== JSON.stringify(p.process)) out.push({ id: p.id, label: p.label, kind: "changed" });
     else if (JSON.stringify(q.xf) !== JSON.stringify(p.xf)) out.push({ id: p.id, label: p.label, kind: "moved" });
   }
   for (const q of a.parts) if (!after.has(q.id)) out.push({ id: q.id, label: q.label, kind: "removed" });

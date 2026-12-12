@@ -629,3 +629,36 @@ scenario "swing" {
     expect("error" in printed && printed.error).toMatch(/should be a bought part with a catalogue weight/);
   });
 });
+
+describe("independent fixed pivots", () => {
+  const simple = () => mech({ bodies: [body("bob", 2, [0, 0, -0.5])], joints: [{ kind: "pivot", name: "arm", body: "bob", on: FRAME, at: [0, 0, 0], axis: [0, 1, 0] }] });
+  it("reports the stationary bob's weight and falls back when an external force appears", () => {
+    const sys = new MechSystem(simple());
+    sys.step(0.001);
+    expect(sys.usingIdealPivots).toBe(true);
+    expect(sys.stats.get("arm")!.reaction).toBeCloseTo(2 * G, 8);
+    const b = sys.bodies.get("bob")!;
+    expect(b.inertia[0]).toBe(1e-6);
+    b.f = [2, 0, 0];
+    sys.step(0.001);
+    expect(sys.usingIdealPivots).toBe(false);
+    expect(sys.solver.t).toBeCloseTo(0.002, 10);
+    expect(b.v[0]).toBeGreaterThan(0);
+    expect(b.inertia[0]).toBeGreaterThan(1e-6);
+  });
+  it.each([{ spring: 5 }, { friction: 1 }, { limits: [-0.2, 0.2] as [number, number] }])("keeps joint constraints %o", (opts) => {
+    const model = simple();
+    Object.assign(model.joints[0], opts);
+    const sys = new MechSystem(model);
+    sys.step(0.001);
+    expect(sys.usingIdealPivots).toBe(false);
+  });
+  it.each([7, 20, 45, 90, 135])("bounds energy error and anchor drift at %i degrees", async (deg) => {
+    const { pendulumTrial } = await import("../src/analysis/verify/pendulum");
+    const r = pendulumTrial(true, { swing: (deg * Math.PI) / 180, seconds: 8 });
+    expect(r.fast).toBe(true);
+    expect(r.drift).toBeLessThan(1e-4);
+    expect(r.gap).toBeLessThan(1e-9);
+    expect(r.period).toBeGreaterThan(1.4);
+  });
+});

@@ -133,7 +133,7 @@ export function twinOptions(app: AppSpec, model: Model): TwinOptions | { error: 
 /** Scenarios with a finished run that a replay can play. */
 export function replayable(model: Model | null | undefined): string[] {
   const runs = useSim.getState().runs;
-  return (model?.scenarios ?? []).filter((s) => runs.get(s.label)?.result?.variants.length).map((s) => s.label);
+  return (model?.scenarios ?? []).filter((s) => !runs.get(s.label)?.stale && runs.get(s.label)?.result?.variants.length).map((s) => s.label);
 }
 
 export async function connect(kind: LinkKind, opts: { replay?: string } = {}) {
@@ -157,7 +157,7 @@ export async function connect(kind: LinkKind, opts: { replay?: string } = {}) {
     link = new SerialLink(store, app.baud, app.hello);
   } else {
     const label = opts.replay ?? get().replay ?? replayable(model)[0];
-    const res = label ? useSim.getState().runs.get(label)?.result : undefined;
+    const res = label && replayable(model).includes(label) ? useSim.getState().runs.get(label)?.result : undefined;
     const v = res ? pick(res.variants, "expected") : undefined;
     if (!label || !v) {
       setStatus({ state: "error", text: "No finished simulation run to play back yet: run a scenario first" });

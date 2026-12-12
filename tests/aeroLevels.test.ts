@@ -4,7 +4,7 @@ import { noRecords, type LbmCase } from "../src/analysis/aero/case";
 import { CpuLbm, CpuLevels, CpuSparse } from "../src/analysis/aero/cpu";
 import { blockCell, boxCells, buildSparse, levelBlocks, refine } from "../src/analysis/aero/levels";
 import { COVERED, CX, CY, CZ, GHOST, Q, TYPE_MASK } from "../src/analysis/aero/lattice";
-import { deepKernel, handKernel, stepKernel } from "../src/analysis/aero/kernels";
+import { bulkKernel, deepKernel, handKernel, stepKernel } from "../src/analysis/aero/kernels";
 
 /** A box of cells by hand: a sphere (radius r at c) or nothing, the free stream u, walls as the tunnel has them. */
 function box(n: V3, opts: { sphere?: { c: V3; r: number }; u?: V3; tau0?: number; cs?: number; periodic?: [boolean, boolean, boolean] } = {}): LbmCase {
@@ -59,9 +59,11 @@ describe("finer levels of cells near walls", () => {
   it("writes the GPU's kernels for them with every hole in the templates filled", () => {
     // (the WGSL itself is checked against the CPU on a GPU: WebGPU is not here)
     for (const half of [false, true]) {
-      const kernels = [stepKernel(half), stepKernel(half, true), handKernel(half, "prolong"), handKernel(half, "restrict"), deepKernel(half)];
+      const kernels = [stepKernel(half), stepKernel(half, true), handKernel(half, "prolong"), handKernel(half, "restrict"), deepKernel(half), stepKernel(half, true, true), bulkKernel(half), bulkKernel(half, true)];
       for (const k of kernels) {
-        expect(k).not.toMatch(/\$\{|undefined|NaN/);
+        expect(k).not.toMatch(/\$\{|undefined/);
+        // A comment explains NaN propagation. Only generated WGSL code must be free of NaN literals.
+        expect(k.replace(/\/\/[^\n]*/g, "")).not.toMatch(/NaN/);
         expect(k).toMatch(/fn main\(/);
       }
       // the finer level's step finds neighbours through its blocks and has no far field

@@ -3,6 +3,7 @@
 // tooth forces, screw thrust, contact with the floor, wheel slip, cam
 // follower jump, clutch slip and how far the machine tipped.
 
+import { idealPivots } from "./idealPivots";
 import { Body, Solver, add, addScaled, dot, qmul, qrot, sub, type M3, type Quat, type V3 } from "./solver";
 import { AxisFriction, AxisSpring, Ball, Pivot, Slider, Stops, Weld, type Joint } from "./joints";
 import { Cam, Clutch, Profile, RatioLink, Thread, ToothMesh, gearPitch, type Loss } from "./couplings";
@@ -71,6 +72,7 @@ export class MechSystem {
   constructor(
     public model: MechModel,
     public factors: MechFactors = MECH_FACTORS.expected,
+    private readonly allowIdealPivots = true,
   ) {
     const s = this.solver;
     s.gravity = model.gravity;
@@ -308,9 +310,21 @@ export class MechSystem {
     }
   }
 
+  private advancePivots: ReturnType<typeof idealPivots> = null;
+
+  get usingIdealPivots() {
+    return this.advancePivots !== null;
+  }
+
   step(dt: number) {
-    if (!this.posed) this.pose();
-    this.solver.step(dt);
+    if (!this.posed) {
+      this.pose();
+      if (this.allowIdealPivots) this.advancePivots = idealPivots(this);
+    }
+    if (!this.advancePivots?.(dt)) {
+      this.advancePivots = null;
+      this.solver.step(dt);
+    }
     for (const [name, j] of this.joints) {
       const st = this.stats.get(name)!;
       if (j.coord < st.min) st.min = j.coord;

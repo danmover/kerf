@@ -13,8 +13,7 @@ import { mechMaterial, type MechMaterial } from "../materials";
 import { JOINTS, thermalMaterial } from "../thermalMaterials";
 import { electricMaterial } from "../electricMaterials";
 import { RESOLUTION_TARGET, type RegionSpec } from "../spec";
-import { MechSystem } from "../../sim/mech/system";
-import { FRAME, type MechModel } from "../../sim/mech/model";
+import { pendulumTrial, PENDULUM } from "./pendulum";
 import { backwardStep, DUCT, gnielinski, heatedDuct, STEP } from "./flowCases";
 import { alongPath, ball, domeMesh, hollowBall, quarterBall, quarterEllipse, rod, roofMesh, stripPlate, turned, type Shape, type V2 } from "./shapes";
 
@@ -201,7 +200,6 @@ function ellipticK(k: number): number {
 }
 
 const G = 9.80665;
-const PENDULUM = { L: 0.5, m: 1, Ic: 1e-6, swing: (20 * Math.PI) / 180, seconds: 60, dt: 1e-3 };
 
 /** Hertz: a sphere of radius R pressed on a flat of the same steel with force F, the peak pressure. */
 function hertzPeak(F: number, R: number, E: number, nu: number): number {
@@ -1183,46 +1181,12 @@ export const CASES: VerifyCase[] = [
     setup: "A 1 kg bob on a 0.5 m arm, released 20° from hanging, swung for 60 s at the app's 1 ms step. Read: its period, and how far its energy drifts as a share of the swing's.",
     quantities: [
       { name: "period", unit: "s", reference: 4 * Math.sqrt((PENDULUM.m * PENDULUM.L ** 2 + PENDULUM.Ic) / (PENDULUM.m * G * PENDULUM.L)) * ellipticK(Math.sin(PENDULUM.swing / 2)) },
-      { name: "energy drift", unit: "", reference: 0, absolute: true, plan: 0.01, target: 0.005 },
+      { name: "energy drift", unit: "", reference: 0, absolute: true, plan: 0.01, target: 0.001 },
     ],
     plan: 0.001,
     target: 0.0005,
     run: () => {
-      const { L, m, Ic, swing, seconds, dt } = PENDULUM;
-      const model: MechModel = {
-        bodies: [{ id: "bob", label: "bob", parts: [], mass: m, com: [L * Math.sin(swing), 0, -L * Math.cos(swing)], inertia: [Ic, 0, 0, 0, Ic, 0, 0, 0, Ic], points: [], boxes: [] }],
-        joints: [{ kind: "pivot", name: "arm", body: "bob", on: FRAME, at: [0, 0, 0], axis: [0, 1, 0] }],
-        drives: [],
-        links: [],
-        springs: [],
-        loads: [],
-        wheels: [],
-        tracks: [],
-        loose: [],
-        ground: null,
-        base: "fixed",
-        gravity: [0, 0, -G],
-        mounts: {},
-        power: {},
-        notes: [],
-      };
-      const sys = new MechSystem(model);
-      const bob = sys.bodies.get("bob")!;
-      const e0 = sys.solver.energy();
-      const swingEnergy = m * G * L * (1 - Math.cos(swing));
-      const crossings: number[] = [];
-      let drift = 0;
-      let x = bob.x[0];
-      const steps = Math.round(seconds / dt);
-      for (let i = 1; i <= steps; i++) {
-        sys.step(dt);
-        const nx = bob.x[0];
-        // passing under the pivot, to the step's fraction
-        if ((x < 0 && nx >= 0) || (x > 0 && nx <= 0)) crossings.push((i - 1 + x / (x - nx)) * dt);
-        x = nx;
-        drift = Math.max(drift, Math.abs(sys.solver.energy() - e0) / swingEnergy);
-      }
-      const period = (2 * (crossings[crossings.length - 1] - crossings[0])) / (crossings.length - 1);
+      const { period, drift, steps } = pendulumTrial(true);
       return { values: [period, drift], size: `${steps.toLocaleString("en")} steps` };
     },
   },

@@ -160,7 +160,7 @@ const made = (m: Model) => m.parts.filter((p) => p.kind === "part");
 
 /** Parts whose geometry, placement or material differ from the current design in any alternative. */
 function changedParts(current: Model, others: Model[]): string[] {
-  const key = (p: EvalPart) => `${p.hash}|${JSON.stringify(p.xf)}|${p.material}`;
+  const key = (p: EvalPart) => `${p.hash}|${JSON.stringify(p.xf)}|${p.material}|${JSON.stringify(p.process)}`;
   const now = new Map(made(current).map((p) => [p.id, key(p)]));
   const out = new Set<string>();
   for (const m of others) {
