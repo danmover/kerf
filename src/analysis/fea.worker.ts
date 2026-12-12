@@ -3,6 +3,8 @@
 // fetched from Kerf's own files (src/analysis/fe/core.ts), on threads of its own where the page allows
 // (fe/coreWorker.ts). No eval, no other network.
 
+import { runSweepRequest } from "./fe/loadSweep";
+import type { SweepRequest, SweepResponse } from "./fe/sweepRequest";
 import { FeaError, runStructural, useTetMesh } from "./fe/structural";
 import { runConverged } from "./fe/convergence";
 import { coreLoader } from "./fe/coreWorker";
@@ -20,12 +22,25 @@ useTetMesh(true);
 // two small studies first, when the page starts this worker ahead of the design's first study
 let warming: Promise<void> | undefined;
 
-self.onmessage = async (ev: MessageEvent<FeaRequest | FeaWarm>) => {
+self.onmessage = async (ev: MessageEvent<FeaRequest | FeaWarm | SweepRequest>) => {
   if ("warm" in ev.data) {
     warming ??= warmUp(core);
     return;
   }
   await warming;
+  if ("sweep" in ev.data) {
+    const send = (msg: SweepResponse) => (self as unknown as Worker).postMessage(msg);
+    try {
+      useFeCore(await core());
+      const report = runSweepRequest(ev.data, (stage, frac) => send({ type: "step", stage, frac }));
+      send({ type: "finished", report });
+    } catch (e) {
+      send({ type: "error", message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      useFeCore(null);
+    }
+    return;
+  }
   const { id, input } = ev.data;
   let last = 0;
   useFeCore(await core());

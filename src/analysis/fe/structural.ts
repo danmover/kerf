@@ -863,9 +863,15 @@ export function sizeGrid(ext: V3, volume: number, target: number, h?: number): {
   return { cells: over() ? null : cells, raised: h0 > asked * 1.01 };
 }
 
-export function runStructural(inp: StructuralInput, progress: Progress = () => undefined): StructuralResult {
+/** Kept within one worker request, never cached across model edits. */
+export interface LinearStart {
+  guess?: Float64Array;
+  capture?: (u: Float64Array) => void;
+}
+
+export function runStructural(inp: StructuralInput, progress: Progress = () => undefined, start?: LinearStart): StructuralResult {
   // what the finite element core in Rust holds for the run's grids goes back when it ends
-  return withFeModels(() => structural(inp, progress));
+  return withFeModels(() => structural(inp, progress, start));
 }
 
 let tetMesh = false;
@@ -982,10 +988,10 @@ function mixedStudy(inp: StructuralInput, progress: Progress, fell: string[]): S
   return { ...r, warnings: [...words, ...r.warnings] };
 }
 
-function structural(inp: StructuralInput, progress: Progress): StructuralResult {
+function structural(inp: StructuralInput, progress: Progress, start?: LinearStart): StructuralResult {
   if (!inp.parts.length) throw new FeaError("Nothing to analyse: the analysis names no parts with built geometry.");
   if (inp.inputWarnings?.length) {
-    const r = runStructural({ ...inp, inputWarnings: undefined }, progress);
+    const r = runStructural({ ...inp, inputWarnings: undefined }, progress, start);
     return { ...r, warnings: [...inp.inputWarnings, ...r.warnings] };
   }
   if (inp.elements === "beams") {
@@ -2421,7 +2427,9 @@ function structural(inp: StructuralInput, progress: Progress): StructuralResult 
     if (!settledB) warnings.push(`Tightening the bolts had not quite settled after ${BOLT_ROUNDS} rounds; their tensions may be a little off what was asked.`);
     preloadOnly = false;
   }
-  let { u, stats } = solveOnce("Solving", uPre, settles ? rough : tol);
+  const seed = !settles && !uPre && start?.guess?.length === 3 * nn ? start.guess : undefined;
+  let { u, stats } = solveOnce("Solving", uPre ?? seed, settles ? rough : tol);
+  if (!settles && !uPre && stats.converged) start?.capture?.(u);
   let pinRounds = 1;
   let touchSettled = true;
   if (settles && stats.iterations > 0) {
