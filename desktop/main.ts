@@ -22,6 +22,9 @@ import { Gate } from "./access/gate.js";
 import type { OwnerOp } from "./access/controller.js";
 
 const SMOKE = process.argv.includes("--smoke-test");
+/** a dev build made with KERF_NO_SIGN_IN=1 (scripts/build-desktop.mjs) opens straight into Kerf, with no sign-in window */
+declare const __KERF_NO_SIGN_IN__: boolean;
+const NO_SIGN_IN = typeof __KERF_NO_SIGN_IN__ === "boolean" && __KERF_NO_SIGN_IN__;
 // the smoke test starts from an empty profile and never touches real projects
 if (SMOKE) app.setPath("userData", mkdtempSync(join(tmpdir(), "kerf-smoke-")));
 const userData = app.getPath("userData");
@@ -606,7 +609,7 @@ app.whenReady().then(() => {
   if (process.platform !== "darwin") Menu.setApplicationMenu(null);
   protocol.handle(SCHEME, staticHandler(join(app.getAppPath(), "web")));
   bridge();
-  if (SMOKE) void createWindow();
+  if (SMOKE || NO_SIGN_IN) void createWindow();
   else {
     const partition = (p: string) => (p ? session.fromPartition(p) : session.defaultSession);
     gate = new Gate(userData, (s) => createWindow(partition(s.account.partition)), closeWindow);

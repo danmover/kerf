@@ -22,7 +22,12 @@ const accessServer = process.env.KERF_ACCESS_SERVER ?? "";
 const accessTestKey = process.env.KERF_ACCESS_TEST_PUBLIC_KEY ?? "";
 if (accessServer || accessTestKey) console.warn(`\nTEST BUILD: sign-in server ${accessServer || "(built-in)"}${accessTestKey ? ", trusting a test key" : ""}. Don't give this build to anyone.\n`);
 
-const define = { __KERF_TERMS__: JSON.stringify(terms), __KERF_ACCESS_SERVER__: JSON.stringify(accessServer), __KERF_ACCESS_TEST_KEY__: JSON.stringify(accessTestKey) };
+// A dev build for the owner's own computers can leave the sign-in out (KERF_NO_SIGN_IN=1): it opens
+// straight into Kerf with the computer's default storage, as the smoke test does. Normal builds never set it.
+const noSignIn = process.env.KERF_NO_SIGN_IN === "1";
+if (noSignIn) console.warn("\nDEV BUILD WITH NO SIGN-IN: anyone who installs it can use Kerf. Only for the owner's own computers; never release it.\n");
+
+const define = { __KERF_TERMS__: JSON.stringify(terms), __KERF_ACCESS_SERVER__: JSON.stringify(accessServer), __KERF_ACCESS_TEST_KEY__: JSON.stringify(accessTestKey), __KERF_NO_SIGN_IN__: JSON.stringify(noSignIn) };
 const common = { bundle: true, platform: "node", target: "node22", format: "cjs", external: ["electron"], legalComments: "linked", logLevel: "info", define };
 await build({ ...common, entryPoints: ["desktop/main.ts"], outfile: `${out}/main.cjs` });
 await build({ ...common, entryPoints: ["desktop/preload.ts"], outfile: `${out}/preload.cjs` });
