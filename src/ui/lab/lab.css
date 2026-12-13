@@ -277,3 +277,7 @@
     padding: 10px 14px;
   }
 }
+.kl-path, .kl-step-checks { padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line-2); background: var(--bg-2); margin-block: 12px; }
+.kl-path input { margin: 10px 0; }
+.kl-path output { font: 12px var(--mono); color: var(--accent-2); }
+.kl .kl-step-checks summary { color: var(--warn); }

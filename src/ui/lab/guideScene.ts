@@ -3,9 +3,10 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { meshOf } from "../../core/engine";
 import type { Model } from "../../core/model";
 import { xformMatrix } from "../../kernel/recipe";
+import type { Approach } from "../../machine/insertion";
 import type { GuideStep } from "../../machine/buildGuide";
 import { wireHex } from "../../machine/wiring";
-import { buildHarness } from "../../machine/harness/harness";
+import { buildHarness, contactX, inFrame } from "../../machine/harness/harness";
 import { useHarness, routedRuns } from "../../machine/harness/runtime";
 
 // Keep the live workspace's camera, selection and visibility untouched.
@@ -22,6 +23,7 @@ export function guideScene(canvas: HTMLCanvasElement, model: Model, steps: Guide
   rim.position.set(-3, 5, 3);
   scene.add(key, rim, new T.HemisphereLight(0xeef5ff, 0x798faa, 1.8));
   const geometries = new Map<string, T.BufferGeometry>();
+  const obstruction = new T.MeshStandardMaterial({ color: 0xff9348, roughness: 0.6, side: T.DoubleSide });
   const focus = new T.MeshStandardMaterial({ color: 0x33cfc4, roughness: 0.38, metalness: 0.18, side: T.DoubleSide });
   const ghost = new T.MeshStandardMaterial({ color: 0x9eb5db, roughness: 0.75, transparent: true, opacity: 0.22, depthWrite: false });
   const parts = new Map<string, { mesh: T.Mesh; home: T.Vector3; original: T.Material; step: number; box: T.Box3 }>();
@@ -62,7 +64,17 @@ export function guideScene(canvas: HTMLCanvasElement, model: Model, steps: Guide
       }
     cable.clear();
   };
-  const draw = () => renderer.render(scene, camera);
+  const tags = new Map<HTMLElement,T.Vector3>();
+  const draw = () => {
+    renderer.render(scene, camera);
+    for(const [el,point] of tags){
+      const p=point.clone().project(camera);
+      el.hidden=Math.abs(p.x)>1 || Math.abs(p.y)>1;
+      const left = Math.max(4, Math.min(canvas.clientWidth-el.offsetWidth-4,(1+p.x)*canvas.clientWidth/2+10));
+      const top = Math.max(4, Math.min(canvas.clientHeight-el.offsetHeight-4,(1-p.y)*canvas.clientHeight/2-14));
+      el.style.transform="translate("+left+"px,"+top+"px)";
+    }
+  };
   orbit.addEventListener("change", draw);
   let width = 1,
     height = 1,
@@ -82,7 +94,11 @@ export function guideScene(canvas: HTMLCanvasElement, model: Model, steps: Guide
   const observer = new ResizeObserver(resize);
   observer.observe(canvas.parentElement!);
   let frame = 0;
-  const view = (i: number, transparent: boolean, overview: boolean, animate: boolean) => {
+  let seek = (_t: number) => {};
+  const view = (i: number, transparent: boolean, overview: boolean, animate: boolean, path?: Approach | null, progress?: (t: number) => void, end?:number, labels?:HTMLElement[]) => {
+    tags.clear();
+    labels?.forEach(el=>el.hidden=true);
+    let aim:T.Vector3|undefined, facing:T.Vector3|undefined;
     cancelAnimationFrame(frame);
     clearWires();
     const step = steps[i],
@@ -92,16 +108,20 @@ export function guideScene(canvas: HTMLCanvasElement, model: Model, steps: Guide
       runs = routedRuns(model);
     let missing = false;
     for (const row of step.wires) {
-      const wire = harness.wires.find((w) => w.id === row.id);
+      const wire = (runs && st.harness ? st.harness : harness).wires.find((w) => w.id === row.id);
       if (!wire) {
         missing = true;
         continue;
       }
-      const ends = wire.ends.map((e) => new T.Vector3(...e.frame.o));
+      const ends = wire.ends.map((e) => new T.Vector3(...inFrame(e.frame,wire.wires.length===1 ? contactX(e.spec,0,1):0,0,0)));
       for (const [n, e] of wire.ends.entries()) {
         hot.add(e.partId);
+        if(!parts.has(e.partId)) missing=true;
+        const tag=labels?.[n];
+        if(tag) tags.set(tag,ends[n]);
+        if(n===end){aim=ends[n];facing=new T.Vector3(...e.frame.z);}
         const pin = new T.Mesh(
-          new T.SphereGeometry(Math.max(wire.d * 1.15, span * 0.004), 16, 10),
+          new T.SphereGeometry(end===n ? Math.max(wire.d*.5,.48) : Math.max(wire.d * .88, span * 0.003), 16, 10),
           new T.MeshBasicMaterial({ color: n === 0 ? 0xffb954 : 0x92ddff, depthTest: false }),
         );
         pin.position.copy(ends[n]);
@@ -124,7 +144,7 @@ export function guideScene(canvas: HTMLCanvasElement, model: Model, steps: Guide
       });
       if (!path.curves.length) continue;
       const outline = new T.Mesh(
-        new T.TubeGeometry(path, Math.max(80, points.length * 2), Math.max(wire.d * 0.55, span * 0.0016), 8, false),
+        new T.TubeGeometry(path, Math.max(80, points.length * 2), end!==undefined ? wire.d/2 : Math.max(wire.d * 0.55, span * 0.0016), 8, false),
         new T.MeshBasicMaterial({ color: wireHex(row.color), depthTest: false }),
       );
       outline.renderOrder = 4;
@@ -134,31 +154,41 @@ export function guideScene(canvas: HTMLCanvasElement, model: Model, steps: Guide
     for (const [id, p] of parts) {
       p.mesh.visible = p.step <= i;
       p.mesh.position.copy(p.home);
-      p.mesh.material = hot.has(id) ? focus : transparent ? ghost : p.original;
+      p.mesh.material = hot.has(id) ? (labels ? p.original : focus) : path?.blockers.includes(id) ? obstruction : transparent ? ghost : p.original;
       if (hot.has(id)) {
         bounds.union(p.box);
         if (step.phase === "Assemble") moving.push(p);
       }
     }
-    if (overview || bounds.isEmpty()) bounds.copy(all);
-    const center = bounds.getCenter(v());
-    size = Math.max(bounds.getSize(v()).length(), span * 0.12);
     const move = step.move;
-    const offset = move ? new T.Vector3(...move.dir).multiplyScalar(Math.min(move.dist, size * 0.28)) : v();
-    if (!overview && move) center.addScaledVector(offset, 0.16);
-    const direction = camera.position.clone().sub(orbit.target);
+    const offset = move && path ? new T.Vector3(...move.dir).normalize().multiplyScalar(path.travel) : v();
+    if (path) bounds.union(bounds.clone().translate(offset));
+    if (overview || bounds.isEmpty()) bounds.union(all);
+    const center = aim ?? bounds.getCenter(v());
+    size = aim ? 38 : Math.max(bounds.getSize(v()).length(), span * 0.12);
+    const direction = facing ? facing.multiplyScalar(1.8).add(new T.Vector3(.37,-.43,.42)) : camera.position.clone().sub(orbit.target);
     if (direction.length() < 1e-6) direction.set(1.1, -1.5, 0.98);
     orbit.target.copy(center);
     camera.position.copy(center).addScaledVector(direction.normalize(), span * 3);
     camera.zoom = 1;
     orbit.update();
+    const limit = path ? 1 - path.stop / path.travel : 1;
+    const place = (t: number) => {
+      for (const p of moving) p.mesh.position.copy(p.home).addScaledVector(offset, 1 - t);
+      progress?.(t);
+      draw();
+    };
+    seek = (t) => {
+      cancelAnimationFrame(frame);
+      place(t);
+    };
     resize();
+    place(animate && path ? 0 : limit);
     if (animate && offset.lengthSq() && moving.length) {
       const start = performance.now();
       const tick = (now: number) => {
         const t = Math.max(0, Math.min(1, (now - start) / 1000));
-        for (const p of moving) p.mesh.position.copy(p.home).addScaledVector(offset, 1 - t * t * (3 - 2 * t));
-        draw();
+        place(limit * t * t * (3 - 2 * t));
         if (t < 1) frame = requestAnimationFrame(tick);
       };
       frame = requestAnimationFrame(tick);
@@ -167,6 +197,7 @@ export function guideScene(canvas: HTMLCanvasElement, model: Model, steps: Guide
   };
   return {
     view,
+    seek(t: number) { seek(t); },
     dispose() {
       cancelAnimationFrame(frame);
       observer.disconnect();
@@ -176,6 +207,7 @@ export function guideScene(canvas: HTMLCanvasElement, model: Model, steps: Guide
       for (const g of geometries.values()) g.dispose();
       for (const p of parts.values()) p.original.dispose();
       focus.dispose();
+      obstruction.dispose();
       ghost.dispose();
       renderer.dispose();
     },

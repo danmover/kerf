@@ -1,7 +1,7 @@
 // The guide reads the same fastener stacks as exploded view, and the same
 // wire rows and physical checks as the build pack. No project edits.
 import { planExplode, type ExplodeMove } from "../core/explode";
-import type { MeshLookup } from "../core/holds";
+import { findHolds, type MeshLookup } from "../core/holds";
 import type { Model, EvalPart } from "../core/model";
 import { hashString } from "../kernel/recipe";
 import { testPlan } from "./pack";
@@ -22,6 +22,8 @@ export interface GuideStep {
 const end = (e: WireRow["from"]) => e.comp + " / " + e.label;
 export const wireText = (r: WireRow) => `${r.id}  ${end(r.from)} → ${end(r.to)}`;
 function toolFor(p: EvalPart, move?: ExplodeMove) {
+  if (p.fastener?.tool) return p.fastener.tool;
+  if (p.fastener?.key) return p.fastener.key + " mm hex key";
   if (p.libKind === "nut" || move?.via === "nut") return "Matching spanner";
   if (p.libKind === "screw" || move?.via === "screw" || move?.via === "set") {
     if (/socket|button|allen|hex key/i.test(p.label)) return "Matching hex key";
@@ -31,7 +33,9 @@ function toolFor(p: EvalPart, move?: ExplodeMove) {
 }
 
 export function guideSteps(model: Model, mesh?: MeshLookup, routed?: Map<string, number>) {
-  const plan = planExplode(model, { mesh });
+  const holds = findHolds(model, mesh);
+  const plan = planExplode(model, { mesh, holds });
+  const stacks = new Map(holds.stacks.map((s) => [s.screw.id, s]));
   const byId = new Map(model.parts.map((p) => [p.id, p]));
   const groups = new Map<string, GuideStep>();
   const steps: GuideStep[] = [];
@@ -42,6 +46,8 @@ export function guideSteps(model: Model, mesh?: MeshLookup, routed?: Map<string,
     const group = parent && groups.get(parent.id);
     if (group && move?.via === "rigid") {
       group.parts.push(id);
+      if (p.libKind === "insert") group.instructions.push("Prepare the threaded insert " + p.label + " in its pocket before fitting the unit.");
+      if (p.held && !group.instructions.includes("Retention · " + p.held)) group.instructions.push("Retention · " + p.held);
       groups.set(id, group);
       continue;
     }
@@ -50,13 +56,23 @@ export function guideSteps(model: Model, mesh?: MeshLookup, routed?: Map<string,
       move?.via === "base" || !steps.length
         ? "Start with this reference part. Orient it as shown."
         : move?.via === "screw" || move?.via === "set"
-          ? "Align the screw" + where + ". Check that its head seats and the stack is clamped."
+          ? "Align the screw" + where + ". Check head seating and thread engagement."
           : move?.via === "fit"
             ? "Align the mating features" + where + ". Verify the fit before seating."
             : move?.via === "free"
               ? "Position the part as shown. Kerf could not infer a fastening point."
               : "Position " + p.label + where + ". Check its orientation and clearance.";
     const step: GuideStep = { phase: "Assemble", title: p.label, parts: [id], wires: [], move, tool: toolFor(p, move), instructions: [instruction] };
+    if (p.held) step.instructions.push("Retention · " + p.held);
+    if (p.kind === "part") step.instructions.push((p.processNone ? "Source separately" : p.process?.id.replaceAll("_", " ") || "Process unspecified") + " · " + p.material);
+    const stack = stacks.get(id);
+    if (stack) {
+      const layers = [...new Set(stack.layers.filter(l => l.part !== p).sort((a,b) => a.a - b.a).map(l => l.part))];
+      if (layers.length) step.instructions.push("From the head · " + layers.map(x => x.label).join(" → "));
+      if (stack.hinge) step.instructions.push("Pivot joint. Check that the moving parts turn freely.");
+      if (stack.gap) step.instructions.push("Check a " + stack.gap.size.toFixed(2) + " mm gap in this stack before tightening.");
+      if (!stack.host && !stack.bought && !stack.set) step.instructions.push("Confirm what the thread engages with. No receiver was identified in the model.");
+    }
     groups.set(id, step);
     steps.push(step);
   }

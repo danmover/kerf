@@ -8,6 +8,7 @@ import { download } from "../../persist/files";
 import { guideSteps, guideKey, readProgress, stepText, wireText, type GuideStep, type Phase } from "../../machine/buildGuide";
 import { wireHex } from "../../machine/wiring";
 import { routedRuns, updateHarness, useHarness } from "../../machine/harness/runtime";
+import { approachFor } from "../../machine/insertion";
 import { guideScene } from "./guideScene";
 
 export function BuildGuide() {
@@ -66,7 +67,16 @@ function Manual({ storage, model, steps }: { storage: string; model: Model; step
   const canvas = useRef<HTMLCanvasElement>(null);
   const scene = useRef<ReturnType<typeof guideScene> | null>(null);
   const side = useRef<HTMLDivElement>(null);
-  const text = stepText(step, at, steps.length);
+  const slider = useRef<HTMLInputElement>(null);
+  const remaining = useRef<HTMLOutputElement>(null);
+  const path = useMemo(() => approachFor(model, steps, at, meshOf), [model, steps, at]);
+  const checks = report?.items.filter(c => (c.status === "fail" || c.status === "warn") &&
+    ["interference", "access", "fit", "assembly", "build", "process"].includes(c.category) &&
+    c.parts?.some(id => step.parts.includes(id))) ?? [];
+  const obstruction = path?.stop ? "Check assembly order. Possible obstruction by "+path.blockers.map(id=>model.parts.find(p=>p.id===id)?.label??id).join(", ")+". Preview stops "+path.stop.toFixed(1)+" mm before seating." : "";
+  const parent = step.move?.from;
+  const prerequisite = parent ? steps.findIndex(s => s.parts.includes(parent)) : -1;
+  const text = [stepText(step, at, steps.length), obstruction, ...checks.map(c => c.title + " · " + c.detail)].filter(Boolean).join("\n");
   const qr = useMemo(() => (showQr ? stepQr(text) : null), [showQr, text]);
   useEffect(() => {
     try {
@@ -90,11 +100,14 @@ function Manual({ storage, model, steps }: { storage: string; model: Model; step
   }, [model, steps]);
   useEffect(() => {
     try {
-      setMissing(scene.current?.view(at, ghost, overview, !reduce) ?? false);
+      setMissing(scene.current?.view(at, ghost, overview, !reduce, path, (t) => {
+        if (slider.current) slider.current.value = String(t);
+        if (remaining.current && path) remaining.current.value = ((1 - t) * path.travel).toFixed(1) + " mm to seat";
+      }) ?? false);
     } catch {
       setFailed(true);
     }
-  }, [at, steps, ghost, overview, repeat, reduce]);
+  }, [at, steps, ghost, overview, repeat, reduce, path]);
   useEffect(() => {
     if (side.current) side.current.scrollTop = 0;
   }, [at]);
@@ -115,7 +128,8 @@ function Manual({ storage, model, steps }: { storage: string; model: Model; step
   const exportSteps = () => {
     const content = [
       model.name,
-      "Suggested build order. Check fit, wiring and test requirements.",
+      "Suggested build order. Review paths in 3D and verify fit on the bench.",
+      ...(report?.items.filter(c => c.status === "fail").map(c => "Open check · " + c.title + " — " + c.detail) ?? ["Design checks pending."]),
       ...steps.map((s, i) => (done.includes(i) ? "[x] " : issues.includes(i) ? "[!] " : "[ ] ") + stepText(s, i, steps.length)),
     ].join("\n\n");
     download(content, "Kerf-build-guide.txt", "text/plain;charset=utf-8");
@@ -177,6 +191,15 @@ function Manual({ storage, model, steps }: { storage: string; model: Model; step
           </select>
           <h3>{step.title}</h3>
           {step.phase === "Assemble" && <div className="kl-sub">{step.parts.length > 1 ? `One unit · ${step.parts.length} solids` : step.parts[0]}</div>}
+          {path && <div className="kl-path">
+            <div className="kl-row"><b>Insertion</b><output ref={remaining} /></div>
+            <input ref={slider} type="range" min={0} max={1} step="0.001" aria-label="Insertion progress" defaultValue={1}
+              onChange={e => scene.current?.seek(+e.target.value)} disabled={failed}/>
+            {obstruction && <p className="kl-notice" data-flag="true">{obstruction} Look for the amber parts.</p>}
+            <div className="kl-sub">{path.travel.toFixed(1)} mm · {path.incomplete?"Partial path check":"Sampled straight approach"} · Verify fit by hand.</div>
+          </div>}
+          {prerequisite >= 0 && prerequisite < at && !done.includes(prerequisite) &&
+            <button className="btn sm" onClick={() => go(prerequisite)}>Check step {prerequisite + 1} first</button>}
           {step.required && <p className="kl-eyebrow">REQUIRED PHYSICAL TEST</p>}
           {step.tool && (
             <p>
@@ -193,6 +216,10 @@ function Manual({ storage, model, steps }: { storage: string; model: Model; step
           {step.instructions.map((p, i) => (
             <p key={i}>{p}</p>
           ))}
+          {checks.length > 0 && <details className="kl-step-checks" open>
+            <summary>{checks.length} checks involving this step</summary>
+            {checks.map(c => <p key={c.id}><b>{c.title}</b><br />{c.detail}</p>)}
+          </details>}
           {missing && (
             <p className="kl-notice" data-flag="true">
               Route incomplete or unavailable. Check cable routing and endpoint positions in the wiring view.
