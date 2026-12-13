@@ -2,7 +2,7 @@
 // corners of its shape) against the floor and fixed blocks, wheels rolling on
 // the floor, tracks driven by their sprockets, and boxes the machine can push,
 // carry or grip. Each contact is a one-sided row along the normal with two
-// friction rows (Coulomb, a pyramid) whose limit follows the normal force.
+// friction rows (a common Coulomb disk) whose limit follows the normal force.
 
 import { Body, Row, cross, dot, norm, perp, scale, sub, add, qrot, qconj, type Constraint, type Quat, type Solver, type V3 } from "./solver";
 import type { Joint } from "./joints";
@@ -34,7 +34,10 @@ class Slot {
   n = new Row();
   t1 = new Row();
   t2 = new Row();
-  used = 0;
+  pair() {
+    this.t1.tangent = this.t2;
+    this.t2.secondary = true;
+  }
 }
 
 /** distance from p to a box (centre c, half sizes h, rotation q from its frame), and the normal out of it */
@@ -80,7 +83,39 @@ function contactRows(slot: Slot, A: Body, B: Body | null, p: V3, n: V3, C: numbe
     if (B) row.pointTerm(B, p, t, -1);
     emit(row.friction(0, r, mu));
   }
-  slot.used = s.t;
+  slot.pair();
+}
+
+// Segment vs box in the box's own frame. Test the entering face even
+// if the point travels completely through a thin solid during this step.
+// The relative velocity is linearized at the contact for moving boxes.
+function sweptBox(p: V3, v: V3, dt: number, c: V3, h: V3, q: Quat | null) {
+  const hit = boxQuery(p, c, h, q);
+  if (hit.C <= 0) return hit;
+  const delta = scale(v,dt);
+  const near = hit.C < MARGIN ? hit : null;
+  if (dot(delta,delta) < hit.C*hit.C) return near;
+  const start = q ? qrot(qconj(q),sub(p,c)) : sub(p,c);
+  const move = q ? qrot(qconj(q),delta) : delta;
+  let enter = 0, exit = 1, face = -1;
+  for(let i=0;i<3;i++){
+    if (Math.abs(move[i]) < 1e-14) {
+      if(Math.abs(start[i])>h[i]) return near;
+      continue;
+    }
+    const a=(-h[i]-start[i])/move[i], b=(h[i]-start[i])/move[i];
+    if(Math.min(a,b)>enter){enter=Math.min(a,b); face=i;}
+    exit=Math.min(exit,Math.max(a,b));
+    if(enter>exit)return near;
+  }
+  if(face<0)return near;
+  const n:V3=[0,0,0];
+  n[face]=-Math.sign(move[face]);
+  return {C:Math.max(0,Math.abs(start[face])-h[face]),n:q?qrot(q,n):n};
+}
+
+function watch(b: Body, p: V3, n: V3, C: number, dt:number) {
+  return C < MARGIN || C + dt * dot(b.velAt(p), n) <= 0;
 }
 
 /** A body's points against the floor and the fixed blocks. */
@@ -108,13 +143,13 @@ export class PointContacts implements Constraint {
       const p = this.body.point(lp);
       g.planes.forEach((pl, j) => {
         const C = dot(sub(p, pl.p), pl.n);
-        if (C < MARGIN) contactRows(this.slot(i * nShapes + j), this.body, null, p, pl.n, C, g.mu, this.restitution, s, dt, emit);
+        if (watch(this.body,p,pl.n,C,dt)) contactRows(this.slot(i * nShapes + j), this.body, null, p, pl.n, C, g.mu, this.restitution, s, dt, emit);
       });
       g.blocks.forEach((b, j) => {
         const c = scale(add(b.min, b.max), 0.5);
         const h = scale(sub(b.max, b.min), 0.5);
-        const q = boxQuery(p, c, h, null);
-        if (q.C < MARGIN) contactRows(this.slot(i * nShapes + g.planes.length + j), this.body, null, p, q.n, q.C, g.mu, this.restitution, s, dt, emit);
+        const q = sweptBox(p,this.body.velAt(p),dt,c,h,null);
+        if (q) contactRows(this.slot(i * nShapes + g.planes.length + j), this.body, null, p, q.n, q.C, g.mu, this.restitution, s, dt, emit);
       });
     });
   }
@@ -160,9 +195,11 @@ export class BodyContacts implements Constraint {
         const dx = p[0] - c[0];
         const dy = p[1] - c[1];
         const dz = p[2] - c[2];
-        if (dx * dx + dy * dy + dz * dz >= r * r) return;
-        const q = boxQuery(p, c, b.h, bq);
-        if (q.C >= MARGIN) return;
+        const relative = sub(this.body.velAt(p), b.body.velAt(p));
+        const reach = r + dt * Math.hypot(...relative);
+        if (dx * dx + dy * dy + dz * dz >= reach * reach) return;
+        const q = sweptBox(p, relative, dt, c, b.h, bq);
+        if (!q) return;
         const k = i * this.boxes.length + j;
         let sl = this.slots.get(k);
         if (!sl) this.slots.set(k, (sl = new Slot()));
@@ -219,7 +256,7 @@ export class WheelContact implements Constraint {
       const d = norm(d0);
       const P = sub(c, scale(d, this.radius));
       const C = dot(sub(P, pl.p), pl.n);
-      if (C >= MARGIN) return;
+      if (!watch(this.wheel,P,pl.n,C,dt)) return;
       const sl = this.slots[j];
       const n = pl.n;
       const r = sl.n.reset().pointTerm(this.wheel, P, n, 1).oneSided(C, s.beta, s.slop, dt);
@@ -228,6 +265,7 @@ export class WheelContact implements Constraint {
       const t2 = cross(n, t1);
       emit(sl.t1.reset().pointTerm(this.wheel, P, t1, 1).friction(0, r, this.grip));
       emit(sl.t2.reset().pointTerm(this.wheel, P, t2, 1).friction(0, r, this.grip));
+      sl.pair();
       if (this.ground.roll > 0) emit(this.joint.axisTerms(this.rr[j].reset(), 1).friction(0, r, this.ground.roll * this.radius));
     });
   }
@@ -276,7 +314,7 @@ export class TrackContact implements Constraint {
       const p = this.frame.point(lp);
       this.ground.planes.forEach((pl, j) => {
         const C = dot(sub(p, pl.p), pl.n);
-        if (C >= MARGIN) return;
+        if (!watch(this.frame,p,pl.n,C,dt)) return;
         const sl = this.slots[i * this.ground.planes.length + j];
         const r = sl.n.reset().pointTerm(this.frame, p, pl.n, 1).oneSided(C, s.beta, s.slop, dt);
         emit(r);
@@ -285,7 +323,8 @@ export class TrackContact implements Constraint {
         const along = sl.t1.reset().pointTerm(this.frame, p, t1, 1);
         this.sprocket.axisTerms(along, -this.radius);
         emit(along.friction(0, r, this.grip));
-        emit(sl.t2.reset().pointTerm(this.frame, p, a, 1).friction(0, r, this.grip));
+        emit(sl.t2.reset().pointTerm(this.frame, p, cross(pl.n,t1), 1).friction(0, r, this.grip));
+        sl.pair();
       });
     });
   }

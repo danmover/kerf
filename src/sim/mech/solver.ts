@@ -198,6 +198,9 @@ export class Row {
   hi = Infinity;
   /** friction: bounds ±(fric + mu·|ref impulse|) */
   isFriction = false;
+  /** Paired surface impulses share one Coulomb limit. Other friction rows are scalar. */
+  tangent: Row | null = null;
+  secondary = false;
   fric = 0;
   ref: Row | null = null;
   mu = 0;
@@ -225,6 +228,8 @@ export class Row {
     this.lo = -Infinity;
     this.hi = Infinity;
     this.isFriction = false;
+    this.tangent = null;
+    this.secondary = false;
     this.fric = 0;
     this.ref = null;
     this.mu = 0;
@@ -351,7 +356,7 @@ export class Row {
     this.target = C > 0 ? -C / dt : 0;
     if (restitution > 0) {
       const vn = this.jv();
-      if (vn < -0.2) this.target = Math.max(this.target, -restitution * vn);
+      if (vn < -0.2 && C + vn * dt <= 0) this.target = Math.max(this.target, -restitution * vn);
     }
     this.bias = C < -slop ? (-beta * (C + slop)) / dt : 0;
     return this;
@@ -404,6 +409,9 @@ export class Solver {
   step(dt: number) {
     const bodies = this.bodies;
     const g = this.gravity;
+    // Preserve pre-kick velocities for the free-flight displacement. Impulses
+    // replace a body's velocity array, so constrained bodies can be left alone.
+    const initial = bodies.map(b => b.v);
     for (const b of bodies) {
       if (b.fixed) continue;
       b.updateInertia();
@@ -413,6 +421,7 @@ export class Solver {
       b.t = [0, 0, 0];
     }
 
+    const free = bodies.map(b => b.v);
     // Joints on curved paths (a pendulum, a crank): projecting the velocity onto the joint's tangent each step
     // would bleed energy away as the tangent turns. So each geometric row first measures where its error would
     // be at the end of the step at the current velocities, and aims for the velocity that lands it exactly on the
@@ -489,7 +498,8 @@ export class Solver {
     for (const b of bodies) {
       if (b.fixed) continue;
       const o = b.index * 6;
-      advance(b, dt, [b.v[0] + pv[o], b.v[1] + pv[o + 1], b.v[2] + pv[o + 2]], [b.w[0] + pv[o + 3], b.w[1] + pv[o + 4], b.w[2] + pv[o + 5]]);
+      const v = b.v === free[b.index] ? scale(add(initial[b.index], b.v), 0.5) : b.v;
+      advance(b, dt, [v[0] + pv[o], v[1] + pv[o + 1], v[2] + pv[o + 2]], [b.w[0] + pv[o + 3], b.w[1] + pv[o + 4], b.w[2] + pv[o + 5]]);
     }
 
     for (const r of this.prev) r.wasActive = false;
@@ -530,7 +540,25 @@ function applyImpulse(r: Row, lam: number, _pseudo: boolean) {
 }
 
 function solveRow(r: Row) {
-  if (r.m === 0) return;
+  if (r.secondary || r.m === 0) return;
+  if (r.tangent) {
+    // Project both trial impulses together onto a disk. Independent bounds
+    // make diagonal sliding resist up to sqrt(2) times the specified friction.
+    // 1 / trace(K) is a stable common step even for coupled tangents.
+    const q = r.tangent;
+    if (!q.m) return;
+    const step = 1 / (1 / r.m + 1 / q.m);
+    const x = r.acc + (r.target - r.jv()) * step, y = q.acc + (q.target - q.jv()) * step;
+    const radius = r.mu * Math.max(0, r.ref?.acc ?? 0);
+    const length = Math.sqrt(x*x + y*y);
+    const factor = length > radius ? radius / length : 1;
+    const dx = x * factor - r.acc, dy = y * factor - q.acc;
+    r.acc = x * factor;
+    q.acc = y * factor;
+    if (dx) applyImpulse(r, dx, false);
+    if (dy) applyImpulse(q, dy, false);
+    return;
+  }
   const d = (r.target - r.jv() - r.gamma * r.acc) * r.m;
   let a = r.acc + d;
   if (r.isFriction) {
