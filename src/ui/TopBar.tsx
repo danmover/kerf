@@ -92,6 +92,7 @@ export function TopBar() {
         <button className="btn sm" aria-haspopup="menu" aria-expanded={open} onClick={toggle}>Lab <Icon.ChevronDown size={12} /></button>
       )}>
         {(close) => <>
+          <MenuItem icon={<Icon.Layers size={15} />} onClick={() => { close(); showLab("planner"); }}>Build planner</MenuItem>
           <MenuItem icon={<Icon.Tools size={15} />} onClick={() => { close(); showLab("guide"); }}>Build guide</MenuItem>
           <MenuItem icon={<Icon.Plug size={15} />} onClick={() => { close(); showLab("connections"); }}>3D connections</MenuItem>
           <MenuItem icon={<Icon.Flask size={15} />} onClick={() => { close(); showLab("sweep"); }}>Load sweep</MenuItem>

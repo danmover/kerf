@@ -114,6 +114,7 @@ export function guideScene(canvas: HTMLCanvasElement, model: Model, steps: Guide
     progress?: (t: number) => void,
     end?: number,
     labels?: HTMLElement[],
+    highlight = false,
   ) => {
     tags.clear();
     labels?.forEach((el) => (el.hidden = true));
@@ -153,7 +154,7 @@ export function guideScene(canvas: HTMLCanvasElement, model: Model, steps: Guide
       }
       if (!runs?.has(row.id)) missing = true;
     }
-    // Use the same plugs, sleeves, wires, ties and moving loops as the live viewport.
+    // Use the same plugs, sleeves, wires and moving loops as the live viewport.
     // The guide uses the assembly pose, so all follow transforms stay at identity.
     if (st.routes && st.harness && runs && step.wires.length) {
       const selected = new Set(step.wires.map((r) => r.id).filter((id) => runs.has(id)));
@@ -171,6 +172,7 @@ export function guideScene(canvas: HTMLCanvasElement, model: Model, steps: Guide
         overlay.set({ wires, sockets: st.harness.sockets.filter((s) => hot.has(s.partId)) }, st.routes, model.parts, undefined, plan);
         // Build just these plugs and cables before measuring the scene.
         for (const w of wires) overlay.wireBox(w.id);
+        if (highlight) overlay.setTint(() => "#57ffed");
         overlay.tick();
         overlay.object.updateMatrixWorld(true);
         bounds.expandByObject(overlay.object);

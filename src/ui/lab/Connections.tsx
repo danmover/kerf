@@ -35,6 +35,7 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
     w = h.wires[i];
   const [end, aim] = useState<number>(),
     [ghost, fade] = useState(true),
+    [highlight, trace] = useState(true),
     [overview, wide] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null),
     scene = useRef<ReturnType<typeof guideScene> | null>(null);
@@ -69,8 +70,9 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
       undefined,
       end,
       Array.from(canvas.current.parentElement!.querySelectorAll<HTMLElement>(".kc-pin")),
+      highlight,
     );
-  }, [steps, i, w, end, ghost, overview, runs]);
+  }, [steps, i, w, end, ghost, overview, runs, highlight]);
   if (!info || !w) return <div className="kl-body">No positioned cables yet. Place both components and connect a pair of pins to see the route here.</div>;
   const change = (id: string) => {
     select(id);
@@ -110,6 +112,9 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
               }}
             >
               Assembly
+            </button>
+            <button className="btn sm" aria-pressed={highlight} onClick={() => trace(!highlight)}>
+              Highlight
             </button>
             <button className="btn sm" aria-pressed={ghost} onClick={() => fade(!ghost)}>
               See through
@@ -183,9 +188,12 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
               <strong>{status === "routing" ? "Calculating the route…" : "No verified route. Only the contacts are shown."}</strong>
             ) : (
               <span>
-                {Math.ceil(info.run)} mm routed · {w.row.fixedMm !== undefined ? "Fixed lead" : "Cut"} {info.cut} mm
+                {Math.ceil(info.run)} mm routed · {w.row.fixedMm !== undefined ? "Supplied length" : w.row.cable ? "Cable allowance" : "Cut with slack"}{" "}
+                {info.cut} mm
               </span>
             )}
+            {w.row.note && <span>{w.row.note}</span>}
+            {info.lead && <span>{info.lead}</span>}
             {short && <strong>Fixed lead is too short for this route.</strong>}
             <span>
               {[

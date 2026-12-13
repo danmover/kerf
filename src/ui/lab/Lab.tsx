@@ -8,6 +8,7 @@ import { benchmarkStudy, runWorker } from "./benchmark";
 import { BuildGuide } from "./BuildGuide";
 import { Connections } from "./Connections";
 import "./lab.css";
+import { BuildPlanner } from "./BuildPlanner";
 
 export function Lab() {
   const panel = useLab((s) => s.panel);
@@ -22,7 +23,7 @@ export function Lab() {
   return (
     <dialog
       ref={dialog}
-      className={"kl " + (panel === "guide" || panel === "connections" ? "kl-guide" : "")}
+      className={"kl " + (panel === "guide" || panel === "connections" ? "kl-guide" : panel === "planner" ? "kl-planner" : "")}
       aria-label="Kerf Lab"
       onCancel={() => showLab(null)}
       onKeyDown={(e) => e.stopPropagation()}
@@ -30,14 +31,14 @@ export function Lab() {
       <div className="kl-head">
         <div>
           <div className="kl-eyebrow">KERF / LAB</div>
-          <h2>{{ connections:"3D connections", guide: "Build guide", benchmark: "Performance on this computer", sweep: "Load sweep" }[panel]}</h2>
+          <h2>{{ planner:"Build planner", connections:"3D connections", guide: "Build guide", benchmark: "Performance on this computer", sweep: "Load sweep" }[panel]}</h2>
         </div>
         <div className="grow" />
         <button className="btn" onClick={() => showLab(null)} aria-label="Close lab">
           Close
         </button>
       </div>
-      {panel === "connections" ? <Connections/> : panel === "guide" ? <BuildGuide /> : <Experiment key={panel} compare={panel === "benchmark"} />}
+      {panel === "planner" ? <BuildPlanner/> : panel === "connections" ? <Connections/> : panel === "guide" ? <BuildGuide /> : <Experiment key={panel} compare={panel === "benchmark"} />}
     </dialog>
   );
 }

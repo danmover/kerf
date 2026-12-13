@@ -8,7 +8,8 @@ import { confirmDialog, go, openSettings, toast } from "../app/ui";
 import { TEMPLATES, TEMPLATE_CATEGORIES, audienceById, templateById, type TemplateCategory } from "../demos/templates";
 import { LessonArt, isLessonArt } from "../ui/learn/LessonArt";
 import { useSettings } from "../app/settings";
-import { startDesign } from "../app/startDesign";
+import { emptyBrief,quote,serializeBrief } from "../core/brief";
+import { nameFrom,startDesign } from "../app/startDesign";
 import { Logo, LogoMark } from "../ui/Logo";
 import { Icon } from "../ui/icons";
 import { Menu, MenuItem, timeAgo, useTick } from "../ui/common";
@@ -181,6 +182,21 @@ function DescribeBox({ hasKey }: { hasKey: boolean }) {
     el.style.height = "auto";
     el.style.height = Math.min(180, el.scrollHeight) + "px";
   }, [text]);
+  async function plan() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const name = nameFrom(text.trim());
+      const brief = serializeBrief({ ...emptyBrief(), purpose: text.trim() || undefined });
+      const project = await createProject("blank", name, "design " + quote(name) + "\n" + brief + "\n");
+      await openProject(project.id);
+      showLab("planner");
+    } catch (e) {
+      toast({ kind: "error", title: "Could not open the planner", detail: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
   const start = async (brief = text) => {
     if (!brief.trim() || busy) return;
     setBusy(true);
@@ -214,6 +230,7 @@ function DescribeBox({ hasKey }: { hasKey: boolean }) {
         </button>
       </div>
       <div className="describe-foot">
+        <button className="describe-chip" disabled={busy} onClick={() => void plan()}>Plan build first</button>
         {briefs.slice(0, 3).map((b) => (
           <button key={b} className="describe-chip" onClick={() => (setText(b), ta.current?.focus())} data-tip="Use this brief (you can change it before starting)">
             {b}
