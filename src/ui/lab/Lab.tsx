@@ -9,6 +9,7 @@ import { BuildGuide } from "./BuildGuide";
 import { Connections } from "./Connections";
 import "./lab.css";
 import { BuildPlanner } from "./BuildPlanner";
+import { referenceChecks } from "./referenceChecks";
 
 export function Lab() {
   const panel = useLab((s) => s.panel);
@@ -31,14 +32,28 @@ export function Lab() {
       <div className="kl-head">
         <div>
           <div className="kl-eyebrow">KERF / LAB</div>
-          <h2>{{ planner:"Build planner", connections:"3D connections", guide: "Build guide", benchmark: "Performance on this computer", sweep: "Load sweep" }[panel]}</h2>
+          <h2>
+            {
+              { planner: "Build planner", connections: "3D connections", guide: "Build guide", benchmark: "Performance on this computer", sweep: "Load sweep" }[
+                panel
+              ]
+            }
+          </h2>
         </div>
         <div className="grow" />
         <button className="btn" onClick={() => showLab(null)} aria-label="Close lab">
           Close
         </button>
       </div>
-      {panel === "planner" ? <BuildPlanner/> : panel === "connections" ? <Connections/> : panel === "guide" ? <BuildGuide /> : <Experiment key={panel} compare={panel === "benchmark"} />}
+      {panel === "planner" ? (
+        <BuildPlanner />
+      ) : panel === "connections" ? (
+        <Connections />
+      ) : panel === "guide" ? (
+        <BuildGuide />
+      ) : (
+        <Experiment key={panel} compare={panel === "benchmark"} />
+      )}
     </dialog>
   );
 }
@@ -160,15 +175,7 @@ function LoadPlot({
           {force(rows[rows.length - 1])}
         </text>
       </svg>
-      <input
-        type="range"
-        disabled={disabled}
-        min={0}
-        max={rows.length - 1}
-        value={index}
-        aria-label="Inspect a load"
-        onChange={(e) => pick(+e.target.value)}
-      />
+      <input type="range" disabled={disabled} min={0} max={rows.length - 1} value={index} aria-label="Inspect a load" onChange={(e) => pick(+e.target.value)} />
       <div className="kl-stats">
         {[
           ["Load", force(current)],
@@ -196,6 +203,8 @@ function LoadPlot({
 }
 
 function Experiment({ compare }: { compare: boolean }) {
+  const fixtures = useMemo(() => (compare ? referenceChecks() : []), [compare]);
+  const passed = fixtures.filter((c) => c.pass).length;
   const model = useDesign((s) => s.model),
     rev = useDesign((s) => s.rev),
     meshVersion = useDesign((s) => s.meshVersion);
@@ -281,6 +290,7 @@ function Experiment({ compare }: { compare: boolean }) {
       stressUnit: "MPa",
       ...data.report,
       independentCheck: check,
+      referenceChecks: compare ? fixtures : undefined,
     };
     download(
       JSON.stringify(payload, (_, v) => (typeof v === "number" && !Number.isFinite(v) ? String(v) : v), 2),
@@ -292,7 +302,26 @@ function Experiment({ compare }: { compare: boolean }) {
     <>
       <div className="kl-body">
         {compare ? (
-          <div className="kl-sub">60 seconds of pendulum motion and 20 shelf loads from 3 to 12.5 kg. Results stay on this device.</div>
+          <>
+            <div className="kl-sub">60 seconds of pendulum motion and 20 shelf loads from 3 to 12.5 kg. Results stay on this device.</div>
+            <details className="kl-notice" data-flag={passed !== fixtures.length} open={passed !== fixtures.length}>
+              <summary style={{ cursor: "pointer" }}>
+                {passed} of {fixtures.length} reference checks passed · gravity, contact, wiring and power
+              </summary>
+              {fixtures.map((c) => (
+                <div className="kl-row" key={c.name} style={{ color: "var(--text)", marginTop: 8 }}>
+                  <span>
+                    {c.pass ? "✓" : "Review"} · {c.name}
+                  </span>
+                  <span>
+                    {Number.isFinite(c.value) ? +c.value.toFixed(6) : "Unavailable"} {c.unit} · {c.minimum ? "minimum" : "expected"} {+c.expected.toFixed(6)}{" "}
+                    {c.unit}
+                  </span>
+                </div>
+              ))}
+              <p>These are small numerical tests. Check your own parts and loads separately.</p>
+            </details>
+          </>
         ) : (
           <>
             <div className="kl-row kl-options">
@@ -367,14 +396,7 @@ function Experiment({ compare }: { compare: boolean }) {
           data && (
             <>
               <Results report={data.report} />
-              <LoadPlot
-                rows={data.report.result.rows}
-                index={index}
-                pick={choose}
-                limit={data.study.input.maxDeflection}
-                kg={compare}
-                disabled={!!status}
-              />
+              <LoadPlot rows={data.report.result.rows} index={index} pick={choose} limit={data.study.input.maxDeflection} kg={compare} disabled={!!status} />
               {check && (
                 <div className="kl-notice" data-flag={check.verdict !== data.report.result.rows[index].verdict}>
                   Independent solve · {check.force.toFixed(2)} N · {check.verdict} · {check.displacement.toFixed(5)} mm · {check.iterations} iterations

@@ -6,13 +6,21 @@ This is an unsigned test build on codex/kerf-v2-performance-lab. It uses a separ
 
 1. Extract the entire archive to a folder and open Kerf Lab.exe. Leave the resources folder and DLLs beside it.
 2. The lab opens locally without sign-in. This profile is separate from all account data. Import a .kerf project to work on a copy. The lab benchmark starts automatically. You can reopen it from Performance lab on the projects screen. You do not need an AI API key.
-3. Let the run finish. Drag the slider to inspect each load. Choose Check selected load for a fresh independent calculation. Save results exports a local JSON report with timings, solver details and per-load comparisons. Kerf does not send benchmark reports anywhere.
-4. Repeat with other heavy apps closed for a more representative timing. The first run can include compiler and operating system activity. Each run compares a single timed sample per method after warmup.
+3. Open the reference checks to see free fall, sliding friction, impact against a 1 mm wall, clearance around a block, copper voltage drop and motor power balance. These six small numerical checks run immediately.
+4. Let the timed run finish. Drag the slider to inspect each load. Choose Check selected load for a fresh independent calculation. Save results exports a local JSON report with timings, solver details and per-load comparisons. Kerf does not send benchmark reports anywhere.
+5. Repeat with other heavy apps closed for a more representative timing. The first run can include compiler and operating system activity. Each run compares a single timed sample per method after warmup.
+
+## Plan a project
+
+* Use Plan build first on the home screen, or Lab → Build planner in an existing design. Record the purpose, environment, priorities, manufacturing process, workshop access, material and quantities. Loads and cycle counts describe requirements. Assign forces and supports separately in an analysis. Save and draft AI request prepares a message for you to review before sending. AI features require a configured provider.
+* Choose Parts to require hardware in the brief or review an existing part. A requirement does not place geometry. Catalog swaps screen for changed connections and new electrical failures. Verify footprints, mounting and firmware before using a substitute. Stock screws must reach beyond the measured stack. Verify usable thread depth and clamping on the actual joint.
+* Under Iterations, compare a parameter range, a part change, a past version or another project branch. For example, try the Wall Shelf Bracket parameter t from 6 to 10 mm with three samples. The 8 mm original appears once. Compare in 3D opens the split view. Keep as iteration opens a new branch and leaves the current one intact. Costs cover priced items left to buy in USD. Run analyses, simulations and wiring checks on the chosen design.
 
 ## Try it on a project
 
 * Open Wall Shelf Bracket under Parts and products. Select Lab → Load sweep and choose a force range in percent of the design force. It accepts 2 to 40 samples for a single printed part with one force. Each sample keeps gravity and the original supports. The sweep does not edit the design.
 * Open Pirate Ship Ride under Mechanisms. Select Lab → Build guide. Use the mouse to rotate, pan and zoom. Step through the parts, replay an insertion or move directly to Wire and Test. The active parts appear in teal. Amber and blue markers identify the start and end pins.
+* Build → Wiring now starts in 3D when there are wired parts. Lab → 3D connections opens the same viewer. Select a cable and click its A or B card to focus the connector. Highlight draws the selected cable in turquoise. Switch it off for the real wire colours. Trace in model opens the live view. The schematic editor and printable diagram remain available.
 * Mark done advances to the next incomplete step. Flag issue leaves a step open. Test steps require your own observation. Progress stays with this project and design revision on this device. Save checklist exports a text copy. Step QR contains the current instruction as text, readable offline.
 
 ## What the numbers mean
@@ -21,7 +29,11 @@ The bracket comparison evaluates 3 to 12.5 kg in half-kilogram increments. Both 
 
 The pendulum runs for 60 simulated seconds in 1 ms steps. The special solver applies only to independent ideal pivots under gravity. Other mechanisms retain the general constraint solver. This test measures CPU and WebAssembly performance. It does not benchmark GPU airflow.
 
-The guide infers an assembly sequence from model geometry. Verify actual tool access, cable routing and fit. Review outstanding checks and perform physical tests before relying on any design.
+The guide infers an assembly sequence from model geometry. Straight insertion checks sample the meshes and can miss interference. Contact uses simplified bodies, points and finite time steps. Swept point checks assume linear relative travel during one step. Review tool access, fit and clearances on the real assembly.
+
+Wire routes include moving loops when available. The viewer reports estimated copper drop and loss per conductor at the planned length. The 3% warning for one power conductor is a planning threshold. It does not include the return path or connectors. Inspect the whole circuit and verify the actual device ratings.
+
+Firmware simulations include both direct DC gearmotor leads when the driver, routing, lengths and explicit gauges are known. Check the run assumptions and the motor lead loss plot. Other wiring and contacts remain ideal. The model excludes electrical noise, distributed wire temperature, connector heating and material fatigue. Validate the build with physical tests.
 
 ## Rebuild from the test branch
 

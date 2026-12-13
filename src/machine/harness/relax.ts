@@ -424,6 +424,30 @@ export function relaxCables(cables: RelaxInput[], field: SignedField, solids: So
         if (solids && !ok[i] && crosses(x, y, z, x + (g[0] / l) * move, y + (g[1] / l) * move, z + (g[2] / l) * move)) continue;
         for (let k = 0; k < 3; k++) c.p[i * 3 + k] += (g[k] / l) * move;
       }
+      // Two samples clear of adjacent faces can still cut a corner between them.
+      // For samples at "need", a chord of length L clears at least
+      // sqrt(need² - L²/4). Check longer chords against the actual mesh
+      // and move their free ends together, preserving both plug seats.
+      if (exact) {
+        const p = c.p;
+        const limit2 = 4 * (need * need - (c.r + CLEAR / 2) ** 2);
+        for (let i = 1; i < c.n - 2; i++) {
+          const a = 3 * i, b = a + 3;
+          const len2 = (p[a] - p[b]) ** 2 + (p[a+1] - p[b+1]) ** 2 + (p[a+2] - p[b+2]) ** 2;
+          if (len2 <= limit2) continue;
+          const x=(p[a]+p[b])/2, y=(p[a+1]+p[b+1])/2, z=(p[a+2]+p[b+2])/2;
+          if (field.phi(x,y,z) > need+h) continue;
+          const hit=solids!.nearest([x,y,z],need);
+          if (!hit || hit.inside || hit.d < 1e-8 || hit.d >= need) continue;
+          const k = Math.min(need-hit.d, CLEAR*2)/hit.d;
+          const dx=(x-hit.at[0])*k, dy=(y-hit.at[1])*k, dz=(z-hit.at[2])*k;
+          if (flow && ((still[i] && flow(p[a]+dx,p[a+1]+dy,p[a+2]+dz)) ||
+                       (still[i+1] && flow(p[b]+dx,p[b+1]+dy,p[b+2]+dz)))) continue;
+          if (crosses(p[a],p[a+1],p[a+2],p[a]+dx,p[a+1]+dy,p[a+2]+dz) ||
+              crosses(p[b],p[b+1],p[b+2],p[b]+dx,p[b+1]+dy,p[b+2]+dz)) continue;
+          for (const j of [a,b]) { p[j]+=dx; p[j+1]+=dy; p[j+2]+=dz; }
+        }
+      }
       for (let i = 0; i < c.n; i++) {
         if (!ok[i]) ok[i] = field.phi(c.p[i * 3], c.p[i * 3 + 1], c.p[i * 3 + 2]) >= 0 ? 1 : 0;
         if (flow && !still[i]) still[i] = flow(c.p[i * 3], c.p[i * 3 + 1], c.p[i * 3 + 2]) ? 0 : 1;
