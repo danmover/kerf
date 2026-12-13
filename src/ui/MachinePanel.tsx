@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
+import { Connections } from "./lab/Connections";
 import { showLab } from "./lab/session";
 import { useDesign } from "../core/engine";
 import { useView, revealSpan, select } from "../app/view";
@@ -43,7 +44,7 @@ import { Firmware, showFirmwareFile } from "./firmware/FirmwareView";
 type Section = "overview" | "sound" | "board" | "belts" | "wiring" | "calcs" | "firmware" | "tests" | "service";
 
 /** Remembered while the dock switches tabs. */
-const useBuildView = create<{ section: Section; wiring: "diagram" | "schematic" | "list"; file: string; openCalcs: string[] }>(() => ({ section: "overview", wiring: "diagram", file: "", openCalcs: [] }));
+const useBuildView = create<{ section: Section; wiring: "connections" | "diagram" | "schematic" | "list"; file: string; openCalcs: string[] }>(() => ({ section: "overview", wiring: "connections", file: "", openCalcs: [] }));
 const go = (section: Section) => useBuildView.setState({ section });
 
 /** A firmware file in Build → Firmware, by the name the sketch knows it by (from the debugger). */
@@ -205,7 +206,7 @@ export function MachinePanel() {
             ...(sound ? [{ value: "sound" as const, label: "Sound", title: "The circuit simulated: turn the knobs, see the response and listen" }] : []),
             ...(boards ? [{ value: "board" as const, label: <>Board{m.boards.length > 1 && <span className="seg-n">{m.boards.length}</span>}</>, title: "Circuit board layout, rule check and board house files" }] : []),
             ...(belts ? [{ value: "belts" as const, label: <>Belts{m.belts.length > 1 && <span className="seg-n">{m.belts.length}</span>}</>, title: "Timing belts: path, tension, pluck notes and stiffness" }] : []),
-            { value: "wiring", label: <>Wiring{rows.length > 0 && <span className="seg-n">{rows.length}</span>}</>, title: "Wiring diagram and wire list" },
+            { value: "wiring", label: <>Wiring{rows.length > 0 && <span className="seg-n">{rows.length}</span>}</>, title: "3D connections, schematic and wire list" },
             { value: "calcs", label: <>Calculations{m.calcs.length > 0 && <span className="seg-n">{m.calcs.length}</span>}</>, title: "Engineering calculations with their working" },
             { value: "firmware", label: <>Firmware{fwFiles > 0 && <span className="seg-n">{fwFiles}</span>}</>, title: "The firmware: Kerf's code written from the wiring, or your own" },
             { value: "tests", label: <>Test plan{plan.length > 0 && <span className="seg-n">{plan.length}</span>}</>, title: "What to test before relying on the machine" },
@@ -463,7 +464,7 @@ function Wiring({ model, m, rows, items, name }: { model: Model; m: MachineData;
           value={shownMode}
           onChange={(v) => useBuildView.setState({ wiring: v })}
           options={[
-            ...(diagram ? [{ value: "diagram" as const, label: "Diagram" }] : []),
+            ...(diagram ? [{ value:"connections" as const, label:"3D connections" }, { value: "diagram" as const, label: "Print diagram" }] : []),
             { value: "schematic", label: "Schematic", title: "The circuit as a schematic: drag symbols, click two pins to wire them" },
             ...(diagram ? [{ value: "list" as const, label: "Wire list" }] : []),
           ]}
@@ -478,6 +479,7 @@ function Wiring({ model, m, rows, items, name }: { model: Model; m: MachineData;
           </button>
         )}
         <div className="grow" />
+        {shownMode === "connections" && <button className="btn sm" onClick={()=>showLab("connections")}>Expand</button>}
         {shownMode === "diagram" && (
           <>
             <ZoomControls store={dockZoom} />
@@ -513,7 +515,7 @@ function Wiring({ model, m, rows, items, name }: { model: Model; m: MachineData;
           </button>
         )}
       </div>
-      {shownMode === "schematic" || !diagram ? <SchematicView model={model} m={m} /> : shownMode === "diagram" ? <Diagram store={dockZoom} svg={diagram.svg} width={diagram.width} height={diagram.height} /> : <WireTable model={model} rows={rows} />}
+      {shownMode === "connections" ? <Connections dock /> : shownMode === "schematic" || !diagram ? <SchematicView model={model} m={m} /> : shownMode === "diagram" ? <Diagram store={dockZoom} svg={diagram.svg} width={diagram.width} height={diagram.height} /> : <WireTable model={model} rows={rows} />}
       {big && shownMode === "schematic" && <BigSchematic model={model} m={m} title={`Schematic: ${name}`} onClose={() => setBig(false)} onSvg={schematicFile} />}
       {big && diagram && shownMode !== "schematic" && <BigDiagram svg={diagram.svg} width={diagram.width} height={diagram.height} title={`Wiring: ${name}`} sub={`${plural(rows.length, "wire")} · ${plural(diagram.parts, "part")}`} onClose={() => setBig(false)} onSvg={() => download(diagram.svg, file("svg"), "image/svg+xml")} />}
     </div>

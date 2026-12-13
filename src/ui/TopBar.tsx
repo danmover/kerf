@@ -93,6 +93,7 @@ export function TopBar() {
       )}>
         {(close) => <>
           <MenuItem icon={<Icon.Tools size={15} />} onClick={() => { close(); showLab("guide"); }}>Build guide</MenuItem>
+          <MenuItem icon={<Icon.Plug size={15} />} onClick={() => { close(); showLab("connections"); }}>3D connections</MenuItem>
           <MenuItem icon={<Icon.Flask size={15} />} onClick={() => { close(); showLab("sweep"); }}>Load sweep</MenuItem>
           <MenuItem icon={<Icon.Bolt size={15} />} onClick={() => { close(); showLab("benchmark"); }}>Performance lab</MenuItem>
         </>}

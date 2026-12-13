@@ -18,6 +18,7 @@ import { cutLength, type WireKind } from "../../machine/wiring";
 import { download, safeFileName } from "../../persist/files";
 import { Segmented } from "../common";
 import { Icon } from "../icons";
+import { showLab } from "../lab/session";
 import { NO_FILTER, pickWire, useWiringView, type WiringFilter } from "../wiringView";
 import { kindColor, KIND_NAME, loadColor } from "./colours";
 import { filtering, matches, roundV } from "./filter";
@@ -85,6 +86,7 @@ export function WiringTab() {
   return (
     <div className="wt">
       <aside className="wt-side">
+        <button className="btn sm" onClick={()=>showLab("connections")}>3D connections</button>
         <div className="wt-sum">
           <div>
             <b>{wires.length}</b> cables
