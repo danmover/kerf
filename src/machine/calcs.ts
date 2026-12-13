@@ -93,6 +93,9 @@ const AWG: [number, number, number, number][] = [
   [12, 0.00521, 20, 41],
   [10, 0.00328, 30, 55],
 ];
+/** Nominal copper resistance for the actual gauge. Never silently round a missing size. */
+export const awgOhmsPerMetre = (awg:number) => AWG.find(r=>r[0]===awg)?.[1];
+
 /** Current a wire of this gauge carries continuously: PVC (the default) as building wire, silicone in free air. */
 export function awgAmpacity(awg: number, insulation?: WireInsulation): number {
   const row = AWG.find((r) => r[0] === awg) ?? AWG.reduce((a, b) => (Math.abs(b[0] - awg) < Math.abs(a[0] - awg) ? b : a));

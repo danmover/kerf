@@ -24,6 +24,7 @@ import type { MountResult } from "./mounts";
 import { mountParts, mountSpecs, screwSpecs, solidsInput } from "./inputs";
 import { flowZones } from "./flow";
 import { pivotJoints } from "./pivots";
+import { lossChecks } from "./loss";
 import { wiringItems } from "./checks";
 
 interface HarnessState {
@@ -337,7 +338,7 @@ function wiringPass(items: CheckItem[], ctx: ReportContext): CheckItem[] {
   const current = () => useDesign.getState().model === model;
   if (model !== lastModel && current()) void breathe().then(() => current() && model !== lastModel && updateHarness(model));
   const st = useHarness.getState();
-  if (model === lastModel && st.status === "done" && st.checked === st.key && st.harness) return [...items, ...wiringItems(st.harness, st.findings, st.mounts ?? [], model)];
+  if (model === lastModel && st.status === "done" && st.checked === st.key && st.harness) return [...items, ...wiringItems(st.harness, st.findings, st.mounts ?? [], model), ...(model.machine ? lossChecks(model.machine, st.harness, routedRuns(model)) : [])];
   if (model === lastModel && st.status === "error")
     return [...items, { id: "wiring:error", category: "electrical", status: "warn", title: "The wiring could not be checked", detail: st.error, basis: "geometry" }];
   return [
@@ -443,7 +444,8 @@ export function wireRun(id: string): number | undefined {
   if (!w || !st.routes) return undefined;
   const pieces = st.plan?.pieces[id];
   const runs = (pieces ?? [{ id }]).map((p) => st.routes!.get(p.id));
-  if (runs.some((r) => !r || r.straight)) return undefined;
+  if (runs.some((r) => !r || r.straight || r.through) ||
+      st.findings?.cableHits.some(c=>c.through && c.wire===id)) return undefined;
   const flex = st.plan ? (flexLengths(st.plan).get(id) ?? 0) : 0;
   return runs.reduce((s, r) => s + r!.length + 2 * leadLength(w), 0) + flex;
 }

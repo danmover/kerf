@@ -10,6 +10,7 @@
 import { motion } from "framer-motion";
 import { useState } from "react";
 import type { CableDetails, Contact, EndDetails } from "../../machine/harness/details";
+import { wireLoss } from "../../machine/harness/loss";
 import { wireHex } from "../../machine/wiring";
 import { Icon } from "../icons";
 import { kindColor, KIND_NAME } from "./colours";
@@ -38,6 +39,7 @@ export interface CableCardProps {
 
 export function CableCard(p: CableCardProps) {
   const { d } = p;
+  const loss = d.run && d.cut && d.cut >= d.run && d.wires.length===1 ? wireLoss(d.gauge, d.cut, d.amps, d.volts) : undefined;
   const colours = [...new Set(d.wires.map((w) => w.color))];
   return (
     <motion.div
@@ -71,6 +73,7 @@ export function CableCard(p: CableCardProps) {
       </div>
       <div className="cc-body">
         <Load d={d} />
+        {loss && <div className="kl-sub">Nominal copper · {(loss.resistance*1000).toFixed(1)} mΩ · {loss.drop.toFixed(3)} V drop · {loss.watts.toFixed(3)} W per conductor at planned length{d.gaugeSuggested ? " (suggested gauge)" : ""}</div>}
         {d.ends.map((e, k) => (
           <End key={k} e={e} k={k as 0 | 1} shot={p.shots[k]} open={p.end === null ? true : p.end === k} />
         ))}

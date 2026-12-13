@@ -13,7 +13,7 @@ import { planCrossings, type PivotJoint } from "./pivots";
 import type { SignedField } from "./relax";
 import { routeWithField, type RouteInput, type RouteResult } from "./route";
 import { Solids } from "./solids";
-import type { TravelPlan } from "./travel";
+import { flexLengths, type TravelPlan } from "./travel";
 import type { V3 } from "../../kernel/recipe";
 
 /** The harness to route and check, and the modules whose holding is checked. */
@@ -35,6 +35,34 @@ export interface WiringRun {
 }
 
 const dist = (a: V3, b: V3) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+// A shifted voxel grid can expose thin obstacles but can also make a
+// different wire worse. Evaluate the complete dressed harness on each pass.
+export function routeQuality(result:RouteResult, f:WiringFindings) {
+  const sum = (list:{length:number}[]) => list.reduce((n,x)=>n+x.length,0);
+  return {
+    missed: result.wires.filter(w=>w.straight).length,
+    vias: result.wires.reduce((n,w)=>n+(w.via?.filter(v=>!v).length??0),0),
+    cut: sum(f.cableHits.filter(h=>h.through)),
+    trapped: result.wires.filter(w=>w.through>0).length,
+    fan: sum(f.flow??[]),
+    short: (f.reach??[]).reduce((v,r)=>v+Math.max(0,r.need-r.have),0),
+    outside: sum(f.outside),
+    pressure: f.cableHits.filter(h=>!h.through).reduce((t,c)=>t+c.depth*c.length,0),
+    crossing: f.crossings.reduce((n,c)=>n+c.depth,0),
+    loose: sum(f.freeSpans),
+    length: sum(result.wires)
+  };
+}
+type Quality=ReturnType<typeof routeQuality>;
+export function betterRoute(a:Quality,b:Quality) {
+  // Never buy a shorter or tidier path with a new hard violation.
+  const hard = ["missed","vias","cut","trapped","fan","short","outside"] as const;
+  if(hard.some(k=>a[k]>b[k]+1e-6)) return false;
+  if(hard.some(k=>a[k]<b[k]-1e-6)) return true;
+  if(a.pressure>b.pressure+1e-6 || a.crossing>b.crossing+1e-6 || a.loose>b.loose+1e-6) return false;
+  return a.length<=b.length*1.1 && (a.pressure<b.pressure-.01 || a.crossing<b.crossing-.01 || a.loose<b.loose-1 || a.length<b.length-1);
+}
 
 /** Route and check. `input` carries the solids (its wires are replaced by the harness's). Moves the harness's splices. */
 export function runWiring(input: RouteInput, wiring: WiringInput, plan: TravelPlan | null = null): WiringRun {
@@ -62,17 +90,20 @@ export function runWiring(input: RouteInput, wiring: WiringInput, plan: TravelPl
   // something thinner than a cell (a header pin, a board) can fall between the grid's cells, and the router cut a
   // cable through it: once more on the grid shifted half a cell, which has those where the first had gaps, and the
   // run that cuts through less is kept
-  const cut = (f: WiringFindings | undefined) => (f?.cableHits ?? []).reduce((a, c) => a + (c.through ? c.length : 0), 0);
-  if (findings && route.cell === undefined && cut(findings) > 0) {
+  function rate(r:RouteResult,grid:SignedField|null,f:WiringFindings) {
+    f.flow=flowHits(r,grid,wiring.flow??[]);
+    f.reach=shortLeads(harness,r,plan);
+    return routeQuality(r,f);
+  }
+  const first = findings && rate(result,field,findings);
+  if (first && route.cell === undefined && (first.cut || first.missed || first.trapped || first.fan || first.vias || first.short || first.outside || first.crossing || first.pressure || first.loose)) {
     const again = routeWithField({ ...route, cell: result.cell, shift: 0.5 }, solids);
     const second = checkWiring(harness, again.result.wires, solids, again.field, plan);
     const ms = result.ms + again.result.ms;
-    if (cut(second) < cut(findings)) ({ result, field, findings } = { result: { ...again.result, ms }, field: again.field, findings: second });
+    if (betterRoute(rate(again.result,again.field,second),first)) ({ result, field, findings } = { result: { ...again.result, ms }, field: again.field, findings: second });
     else result = { ...result, ms };
   }
   if (findings) {
-    findings.flow = flowHits(result, field, wiring.flow ?? []);
-    findings.reach = shortLeads(harness, result);
     if (pivots) {
       const via = new Map(result.wires.map((r) => [r.id, r.via ?? []]));
       const seen = new Map<string, number>();
@@ -95,7 +126,8 @@ const REACH_SLOP = 3;
  * The run each fixed-length wire has to cover against the length it has: its routed run, the straight stub out of
  * each end, and the plug on the end of a part's own lead. A bought cable's length is the wire between its plugs.
  */
-export function shortLeads(h: Harness, result: RouteResult): Reach[] {
+export function shortLeads(h: Harness, result: RouteResult, plan: TravelPlan | null = null): Reach[] {
+  const flex=plan ? flexLengths(plan) : null;
   const out: Reach[] = [];
   for (const w of h.wires) {
     const have = w.row.fixedMm;
@@ -103,7 +135,8 @@ export function shortLeads(h: Harness, result: RouteResult): Reach[] {
     // a wire's run may be in pieces, one on each moving body
     const runs = result.wires.filter((r) => r.id === w.id || r.id.startsWith(`${w.id}.`));
     if (!runs.length || runs.some((r) => r.straight)) continue;
-    let need = runs.reduce((a, r) => a + r.length, 0) + 2 * leadLength(w);
+    if (plan?.pieces[w.id]?.some(piece => !runs.some(r => r.id===piece.id))) continue;
+    let need = runs.reduce((a, r) => a + r.length + 2 * leadLength(w), 0) + (flex?.get(w.id) ?? 0);
     // a lead ends in its plug: the plug's own length is part of the lead
     const own = w.row.own ?? [];
     if (own.includes("from") && !own.includes("to")) need += PLUG_BACK[w.ends[1].spec.kind];
