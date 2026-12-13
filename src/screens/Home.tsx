@@ -32,6 +32,7 @@ export function Home() {
   const loaded = useProject((s) => s.loaded);
   const save = useProject((s) => s.save);
   const key = useApiKey();
+  const local = !key && import.meta.env.VITE_KERF_LAB === "1";
   const fileRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -78,7 +79,7 @@ export function Home() {
         <div className="home-head">
           <Logo size={26} />
           <div className="grow" />
-          {!key && (
+          {!key && !local && (
             <button className="btn ghost" onClick={() => openSettings("ai")}>
               <Icon.Key size={14} /> Add Claude API key
             </button>
@@ -87,6 +88,9 @@ export function Home() {
             <Icon.Upload size={14} /> Import
           </button>
           <button className="btn" onClick={() => showLab("benchmark")}>Performance lab</button>
+          <button className="btn kw-home" aria-label="My workspace" data-tip="My workspace" onClick={() => showLab("workspace")}>
+            <Icon.Sliders size={14} /><span>My workspace</span>
+          </button>
           <AccountButton />
           <ThemeSwitch />
           <button className="icon-btn" onClick={() => openSettings("app")} aria-label="Settings" data-tip="Settings">
@@ -99,12 +103,17 @@ export function Home() {
           <div className="hero-mark" aria-hidden="true">
             <LogoMark size={168} idle />
           </div>
+          {local ? <>
+            <h1>What are you <span style={{ color: "var(--accent-2)" }}>building?</span></h1>
+            <p>Start with a purpose, choose parts and compare ways to make them. Open an example below to try the checks and 3D assembly guide.</p>
+          </> : <>
           <h1>
             Describe it. <span style={{ color: "var(--accent-2)" }}>Claude models it.</span>
             <br />
             The checks keep it honest.
           </h1>
           <p>Kerf is mechanical CAD where the AI does the modelling and you direct the design. Every change, by you or by Claude, edits one design file that is rebuilt as exact solids and checked for fit, interference, tool access, motion and strength.</p>
+          </>}
         </motion.div>
 
         <DescribeBox hasKey={!!key} />
@@ -171,6 +180,7 @@ function StorageNote() {
 
 /** Home's first question: what to make. The description becomes a new design and Claude's first message. */
 function DescribeBox({ hasKey }: { hasKey: boolean }) {
+  const local = !hasKey && import.meta.env.VITE_KERF_LAB === "1";
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const audience = useSettings((s) => s.audience);
@@ -221,23 +231,30 @@ function DescribeBox({ hasKey }: { hasKey: boolean }) {
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              void start();
+              void (local ? plan() : start());
             }
           }}
         />
-        <button className="btn primary" disabled={!text.trim() || busy} onClick={() => void start()}>
+        {local ? <button className="btn primary" disabled={busy} onClick={() => void plan()}>
+          {busy ? <span className="spinner" /> : <Icon.Layers size={14} />} Plan build first
+        </button> : <button className="btn primary" disabled={!text.trim() || busy} onClick={() => void start()}>
           {busy ? <span className="spinner" /> : <Icon.Send size={13} />} Start designing
-        </button>
+        </button>}
       </div>
       <div className="describe-foot">
-        <button className="describe-chip" disabled={busy} onClick={() => void plan()}>Plan build first</button>
+        {!local && <button className="describe-chip" disabled={busy} onClick={() => void plan()}>Plan build first</button>}
         {briefs.slice(0, 3).map((b) => (
           <button key={b} className="describe-chip" onClick={() => (setText(b), ta.current?.focus())} data-tip="Use this brief (you can change it before starting)">
             {b}
           </button>
         ))}
       </div>
-      {!hasKey && (
+      {local ? (
+        <div className="describe-note">
+          <Icon.Key size={12} /> Planning, modelling and checks work offline.{" "}
+          <button className="link-btn" onClick={() => openSettings("ai")}>Connect AI for design by chat</button>
+        </div>
+      ) : !hasKey && (
         <div className="describe-note">
           <Icon.Key size={12} /> Claude needs an API key to design by chat.{" "}
           <button className="link-btn" onClick={() => openSettings("ai")}>

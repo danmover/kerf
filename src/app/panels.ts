@@ -129,6 +129,8 @@ const KEY = "kerf.panels.v1";
 const TASK_IDS = TASKS.map((t) => t.id);
 
 interface PanelsState {
+  /** Hide surrounding panels temporarily without rewriting any task layout. */
+  focusView: boolean;
   task: TaskId;
   layouts: Record<TaskId, TaskLayout>;
   /** the panel a request just brought forward (a floating one flashes) */
@@ -172,7 +174,7 @@ function load(): Pick<PanelsState, "task" | "layouts"> {
   return { task, layouts };
 }
 
-export const usePanels = create<PanelsState>(() => ({ ...load(), raised: null }));
+export const usePanels = create<PanelsState>(() => ({ ...load(), raised: null, focusView: false }));
 
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 function save() {
@@ -274,6 +276,7 @@ export function raise(id: string, flash = false) {
 /** Switches to a task's layout, keeping the one it leaves as it was. */
 export function setTask(task: TaskId) {
   const s = usePanels.getState();
+  if (s.focusView) usePanels.setState({ focusView: false });
   if (s.task === task) return;
   const v = useView.getState();
   const leaving = { ...s.layouts[s.task], shown: { ...s.layouts[s.task].shown, left: v.leftTab, bottom: v.dockTab }, dockOpen: v.dockOpen };
@@ -287,8 +290,12 @@ export function setTask(task: TaskId) {
 
 /** Puts a task's layout back the way Kerf sets it out. */
 export function resetTask(task: TaskId = usePanels.getState().task) {
+  replaceLayout(task, preset(task));
+}
+
+/** Restore just one saved arrangement, leaving other tasks as the user set them. */
+export function replaceLayout(task: TaskId, fresh: TaskLayout) {
   const s = usePanels.getState();
-  const fresh = preset(task);
   usePanels.setState({ layouts: { ...s.layouts, [task]: fresh } });
   if (task === s.task) {
     syncing = true;
@@ -336,6 +343,9 @@ export function onFocusWindow(fn: (id: string) => void) {
 let syncing = false;
 useView.subscribe((s, prev) => {
   if (syncing || !homes.length || !active) return;
+  if (s.dockTab !== prev.dockTab || s.leftTab !== prev.leftTab || s.dockOpen !== prev.dockOpen) {
+    if (usePanels.getState().focusView) usePanels.setState({ focusView: false });
+  }
   const l = layoutNow();
   const route = (id: string, asked: Area): boolean => {
     const at = placeOf(l, id);

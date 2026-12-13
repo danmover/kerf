@@ -44,6 +44,8 @@ import { TEMPLATES } from "../demos/templates";
 import { openDrawings, closeDrawings, useDrawings } from "../drawing/engine";
 import { ANALYSIS_KINDS, kindsFor } from "./analysisKinds";
 import { openAnalysis } from "./AnalysisPanel";
+import { LAB_LABELS, showLab } from "./lab/session";
+import { LAB_TOOLS } from "../app/settings";
 import { CATEGORY_LABEL } from "./ChecksPanel";
 import { DOCK_TABS } from "./Dock";
 import { openApp } from "../apps/session";
@@ -284,7 +286,8 @@ export function findItems(ctx: FindContext): FindItem[] {
     }
 
     // ── the layouts kept per task, and putting a panel somewhere else ──
-    const task = usePanels.getState().task;
+    const { task, focusView } = usePanels.getState();
+    push({ id: "layout:focus", group: "View", title: focusView ? "Exit focus view" : "Focus view", detail: "Hide surrounding panels temporarily. Press Escape to return.", keywords: "full screen presentation hide panels chat distraction", icon: <Icon.Fit size={14} />, run: () => usePanels.setState({ focusView: !focusView }) });
     TASKS.forEach((t, i) =>
       push({ id: `layout:${t.id}`, group: "Panels", title: `${t.label} layout`, detail: t.detail, keywords: "layout workspace task arrange panels mode switch", icon: TASK_ICONS[t.id], tag: t.id === task ? "on" : undefined, keys: `Alt ${i + 1}`, run: () => setTask(t.id) }),
     );
@@ -714,6 +717,10 @@ export function findItems(ctx: FindContext): FindItem[] {
   }
 
   // ── settings and help ──
+  push({ id: "lab:workspace", group: "Settings", title: "My workspace", detail: "Save or restore a layout, change your accent and pin tools", keywords: "personalise customize personalize favorites favourites toolbar theme colour color profile", icon: <Icon.Sliders size={14} />, run: () => showLab("workspace") });
+  for (const tool of LAB_TOOLS) {
+    if (ctx.inWorkspace || tool === "benchmark") push({ id: "lab:" + tool, group: "Panels", title: LAB_LABELS[tool], keywords: "lab " + ({ planner: "iterations materials options", guide: "assembly instructions", connections: "cables wires wiring pins", sweep: "loads deflection", benchmark: "cpu speed test" })[tool], icon: <Icon.Tools size={14} />, run: () => showLab(tool) });
+  }
   for (const x of SETTINGS_FIND) push({ id: `set:${x.tab}`, group: "Settings", title: x.title, detail: x.detail, keywords: `settings preferences options ${x.keywords}`, icon: <Icon.Settings size={14} />, run: () => openSettings(x.tab) });
   for (const x of SPEEDS) push({ id: `set:speed:${x.value}`, group: "Settings", title: `${x.label} speed`, detail: x.d, keywords: "speed fast quick slow careful thorough effort think claude ai", icon: <Icon.Bolt size={14} />, tag: s.speed === x.value ? "on" : undefined, run: () => updateSettings({ speed: x.value }) });
   push(

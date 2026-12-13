@@ -320,3 +320,21 @@
     transform: scale(1);
   }
 }
+
+/* The same canvas stays mounted, as do the dock and chat with their unsaved drafts. */
+.workspace.focus-view {
+  grid-template-areas: "center";
+  grid-template-columns: minmax(0, 1fr) !important;
+  grid-template-rows: minmax(0, 1fr) !important;
+}
+.workspace.focus-view > .ws-center {
+  grid-template-rows: minmax(0, 1fr) !important;
+}
+.workspace.focus-view > :is(.ws-chat, .ws-left, .splitter, .float-layer),
+.workspace.focus-view > .ws-center > :is(.dock, .splitter) {
+  display: none;
+}
+.workspace.focus-view .viewport:not(.sketching) .kb {
+  visibility: hidden;
+  pointer-events: none;
+}

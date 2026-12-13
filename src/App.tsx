@@ -7,7 +7,7 @@ import { useSettings, updateSettings, TERMS_VERSION, LIGHTING_IDS } from "./app/
 import { bindingOf, commandFor } from "./app/keymap";
 import { useProject, refreshProjects, onProjectOpen, flushPending, undo, redo } from "./app/project";
 import { useView, requestCamera, toggleCode, type ViewPreset } from "./app/view";
-import { setTask, type TaskId } from "./app/panels";
+import { setTask, usePanels, type TaskId } from "./app/panels";
 import { viewport } from "./app/viewportApi";
 import { startEngine, useDesign } from "./core/engine";
 import { turns } from "./core/model";
@@ -196,6 +196,10 @@ function useShortcuts() {
       const v = useView.getState();
       if (key === "Escape") {
         if (meta || e.altKey) return;
+        if (usePanels.getState().focusView) {
+          usePanels.setState({ focusView: false });
+          return;
+        }
         // Esc skips what the 3D view is playing (parts arriving, a change sweeping through) as well as letting go
         viewport()?.skipEffects();
         if (v.selected.length || v.focusCheck || v.focusParts.length) useView.setState({ selected: [], focusCheck: null, focusParts: [] });

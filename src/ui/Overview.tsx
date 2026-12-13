@@ -153,6 +153,7 @@ function VerdictCard({ i }: { i: number }) {
   const focusCheck = useView((s) => s.focusCheck);
   const busy = useChat((s) => s.busy);
   const hasKey = !!useApiKey();
+  const checksError = useDesign((s) => s.checksError);
   const errors = model?.diagnostics.filter((d) => d.severity === "error") ?? [];
   const stale = reportRev < rev || (stage !== "done" && stage !== "refining");
   const counts = report?.counts ?? { pass: 0, fail: 0, warn: 0, pending: 0, info: 0 };
@@ -171,10 +172,14 @@ function VerdictCard({ i }: { i: number }) {
     headline = `${errors.length} source error${errors.length > 1 ? "s" : ""}`;
     sub = `Line ${lineCol(source, errors[0].start).line}: ${errors[0].message}`;
     tone = "fail";
+  } else if (kernelStatus === "error" || checksError) {
+    headline = "Checks unavailable";
+    sub = checksError || "The geometry kernel could not start.";
+    tone = "fail";
   } else if (empty) {
     headline = "Nothing to check yet";
-    sub = "Describe what you need in the chat and Claude will model it.";
-  } else if (!report) {
+    sub = "Add a part or open the build planner to start.";
+  } else if (!report || stale) {
     headline = "Building";
     sub = "Checks run once the geometry is built.";
     tone = "work";
@@ -183,9 +188,9 @@ function VerdictCard({ i }: { i: number }) {
     sub = `${counts.pass} pass${counts.warn ? ` · ${counts.warn} warning${counts.warn > 1 ? "s" : ""}` : ""}`;
     tone = "fail";
   } else {
-    headline = `All ${counts.pass} checks pass`;
-    sub = counts.warn ? `${counts.warn} warning${counts.warn > 1 ? "s" : ""} to look at` : checkScope(report);
-    tone = counts.warn ? "warn" : "pass";
+    headline = counts.warn || counts.pending ? `${counts.pass} passed` : counts.pass ? `All ${counts.pass} checks pass` : "No checks";
+    sub = counts.warn ? `${counts.warn} warning${counts.warn > 1 ? "s" : ""} to look at` : counts.pending ? `${counts.pending} pending` : checkScope(report);
+    tone = counts.warn ? "warn" : counts.pending ? "work" : counts.pass ? "pass" : "";
   }
   const big = errors.length ? errors.length : counts.fail ? counts.fail : counts.pass;
   const askFix = () => {

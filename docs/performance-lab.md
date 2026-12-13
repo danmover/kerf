@@ -10,6 +10,14 @@ This is an unsigned test build on codex/kerf-v2-performance-lab. It uses a separ
 4. Let the timed run finish. Drag the slider to inspect each load. Choose Check selected load for a fresh independent calculation. Save results exports a local JSON report with timings, solver details and per-load comparisons. Kerf does not send benchmark reports anywhere.
 5. Repeat with other heavy apps closed for a more representative timing. The first run can include compiler and operating system activity. Each run compares a single timed sample per method after warmup.
 
+## Set up your workspace
+
+* Open My workspace from Projects or choose Lab → My workspace in a project. Start with Design for edges and a grid, Wire for cables, Build for parts or Present for an unobstructed product view. Press Escape or use the focus button near Find to reveal the panels. Switching task also leaves focus view.
+* Choose your accent, theme and toolbar size. Pin up to three tools in the order you want them to appear. In a narrow window they move to the top of Lab. The Find box also opens these tools.
+* Arrange panels, adjust lighting in Look, then save the current setup under a name. Use recalls it in any project on this device. Enter an existing name to update it. Undo reverses the last preset change, save or removal while the dialog is open. Detached windows return as floating panels. Each setup holds one task's layout. Project data, provider choices, credentials and path tracing remain separate.
+* With no AI key or active conversation, Project tools links to the first issue, the planner and the tools the current design supports. A warning or pending check keeps the status from showing a green pass. Select the status to open the checks.
+* The comparison runs by default. Clear Run benchmarks on launch in Performance lab or My workspace to open directly to your projects next time.
+
 ## Inspect finishes and lighting
 
 * New Lab profiles start in Product lighting. Use Look → Lighting to compare the matte and mirror samples. Rotate the lights, change exposure or adjust the studio floor reflection without changing a part. A wood, pavement or concrete floor has its own finish.
@@ -44,3 +52,7 @@ Firmware simulations include both direct DC gearmotor leads when the driver, rou
 ## Rebuild from the test branch
 
 Use Node 22.13 or newer and Python 3.10 or newer. Run `npm ci`, then `python scripts/build-lab.py`. The script checks the pinned Electron archive and writes release/Kerf-Lab-Windows-x64.zip. Use `--electron PATH` for an existing Windows x64 Electron zip. The regular desktop build keeps its normal profile and startup.
+
+For the universal Mac test build, use a Unix host with unzip and rcodesign (tested with 0.29.0). Run `python3 scripts/build-lab-mac.py`. It verifies both pinned Electron downloads, assembles the universal app, applies an ad-hoc signature and checks both slices of every executable. It writes release/Kerf-Lab-Offline-macOS-Universal.zip. Use `--runtime-dir PATH` for the downloaded runtime archives and `--rcodesign PATH` to choose the signing binary. This signing method provides no Apple Developer ID or notarization.
+
+After one Lab web build, either script accepts `--package-only` to package the same dist/ for the second platform. Run the scripts in sequence because both regenerate the desktop staging folder.

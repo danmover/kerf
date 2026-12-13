@@ -51,6 +51,8 @@ export function applyTheme(theme: Theme) {
 export function useThemeSync() {
   const theme = useTheme();
   const pref = useSettings((s) => s.theme);
+  const accent = useSettings((s) => s.accent);
+  useLayoutEffect(() => { document.documentElement.dataset.accent = accent; }, [accent]);
   useLayoutEffect(() => applyTheme(theme), [theme]);
   // the desktop window's frame (and its Mica or vibrancy) follow the setting, not only the system
   useEffect(() => void desktop()?.setTheme?.(pref).catch(() => {}), [pref]);

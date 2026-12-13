@@ -6,6 +6,7 @@ import { create } from "zustand";
 import { useChat, sendMessage, stop, retryLast, clearChat, addMidRun, withdrawMidRun, sendQueuedNow, type ChatItem } from "../ai/chat";
 import { usePlan, messageState, anyBranchOpen } from "../ai/plan";
 import { useAgents, isLive } from "../agents/progress";
+import { ProjectTools } from "./lab/ProjectTools";
 import { ChoiceCard } from "./ChoiceCard";
 import { ChangeCard } from "./ChangeCard";
 import { QuickCard } from "./QuickCard";
@@ -85,17 +86,19 @@ export function ChatPanel() {
   const settings = useSettings();
   const model = MODELS.find((m) => m.id === settings.model)!;
   const spend = useChatSpend();
+  const localTools = import.meta.env.VITE_KERF_LAB === "1" && !key && !working && !items.length;
   const routes = settings.routeQuick && settings.model.startsWith("claude-") && !settings.model.startsWith("claude-haiku");
 
   useLayoutEffect(() => {
     const el = feed.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [items]);
+    if (el && stick.current) el.scrollTop = localTools ? 0 : el.scrollHeight;
+  }, [items, localTools]);
 
   return (
     <div className="panel panel-right">
       <div className="panel-head">
         <LogoMark size={18} animate={false} />
+        {localTools ? <><span className="panel-title">Project tools</span><div className="grow" /><span className="chip">Local</span></> : <>
         <span className="panel-title">{settings.model.startsWith("gpt-") ? "OpenAI" : "Claude"}</span>
         <Menu
           align="left"
@@ -181,6 +184,7 @@ export function ChatPanel() {
         >
           <Icon.Trash size={14} />
         </button>
+        </>}
         <button className="icon-btn sm" onClick={() => openSettings("ai")} data-tip="AI settings" aria-label="AI settings">
           <Icon.Settings size={14} />
         </button>
@@ -189,7 +193,11 @@ export function ChatPanel() {
       <div className="chat">
         <PlanPane hasKey={!!key} />
         <div className="chat-feed" ref={feed} aria-live="polite">
-          {!items.length && <Welcome hasKey={!!key} />}
+          {localTools ? <>
+            <ProjectTools />
+            <div className="kw-connect"><button className="btn ghost sm" onClick={() => openSettings("ai")}><Icon.Key size={13} /> Connect AI for chat</button></div>
+            <ClaudeCodeOffer compact />
+          </> : !items.length && <Welcome hasKey={!!key} />}
           {rows.map((r) =>
             r.kind === "log" ? (
               <LogHead key={`log-${r.turn}`} turn={r.turn} summary={r.summary} open={isOpen(r.turn)} />
@@ -975,6 +983,8 @@ function Composer({ busy, hasKey }: { busy: boolean; hasKey: boolean }) {
                 ? `Write to ${outside}. It reads this with its next step…`
                 : midRun && hasKey
                 ? "Add to what Claude is doing. It reads this after its current step…"
+                : !hasKey && quickOn && import.meta.env.VITE_KERF_LAB === "1"
+                ? "Type a local command, e.g. fillet 2 or hole M3…"
                 : !hasKey
                 ? "Add your API key in settings to chat with Claude, or type a command: fillet 2, hole M3, wall 3…"
                 : about.length

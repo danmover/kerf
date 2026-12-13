@@ -27,7 +27,7 @@ export function ExportMenu({ trigger }: { trigger?: (open: boolean, toggle: () =
       align={trigger ? "left" : "right"}
       width={600}
       trigger={trigger ?? ((open, toggle) => (
-        <button className={`tb-export ${open ? "open" : ""} ${running ? "running" : ""} ${flash ? "done" : ""}`} onClick={toggle} aria-haspopup="menu" aria-expanded={open} data-tip={running ? `Exporting ${exportFormat(running)?.label ?? ""}…` : undefined}>
+        <button aria-label="Export" className={`tb-export ${open ? "open" : ""} ${running ? "running" : ""} ${flash ? "done" : ""}`} onClick={toggle} aria-haspopup="menu" aria-expanded={open} data-tip={running ? `Exporting ${exportFormat(running)?.label ?? ""}…` : undefined}>
           <span className="tb-export-icon">{flash ? <Icon.Check size={14} /> : running ? <span className="spinner" style={{ width: 12, height: 12, borderWidth: 1.5 }} /> : <Icon.Download size={14} />}</span>
           <span className="narrow-hide-sm">Export</span>
           <span className="tb-export-caret">

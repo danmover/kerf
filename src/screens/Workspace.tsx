@@ -46,6 +46,7 @@ export function Workspace() {
   // the side columns' widths and the dock's height are the task layout's
   const sizes = usePanels((s) => s.layouts[s.task].sizes);
   const task = usePanels((s) => s.task);
+  const focus = usePanels((s) => s.focusView);
   const { left, right, dock: dockPref } = sizes;
   const setLeft = (v: number) => setSize("left", v);
   const setRight = (v: number) => setSize("right", v);
@@ -93,7 +94,7 @@ export function Workspace() {
             <Icon.Alert size={14} /> This browser is blocking local storage, so projects will not be kept after you close the tab. Use Export → Project file to keep your work.
           </div>
         )}
-        <div className={`workspace ${layout} ${rail ? "has-rail" : ""} ${panelOpen ? "" : "panel-folded"} ${folding ? "folding" : ""} ${switching ? "switching" : ""}`} style={{ ...g.grid, flex: 1 }} {...drop.handlers}>
+        <div className={`workspace ${layout} ${focus ? "focus-view" : ""} ${rail ? "has-rail" : ""} ${panelOpen ? "" : "panel-folded"} ${folding ? "folding" : ""} ${switching ? "switching" : ""}`} style={{ ...g.grid, flex: 1 }} {...drop.handlers}>
           <StepDropOverlay show={drop.over} />
           <div className="ws-left" data-area="left" style={{ ["--panel-w" as string]: `${g.panel}px` }}>
             {rail && <LeftRail open={panelOpen} onOpen={setPanelOpen} />}

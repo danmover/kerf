@@ -3,7 +3,8 @@ import { useDesign } from "../../core/engine";
 import { structuralInput } from "../../analysis/runtime";
 import { sweepForce, type SweepStudy, type Comparison, type SweepRow, type SweepSeries } from "../../analysis/fe/sweepRequest";
 import { download } from "../../persist/files";
-import { showLab, useLab } from "./session";
+import { MyWorkspace, StartupChoice } from "./MyWorkspace";
+import { LAB_LABELS, showLab, useLab } from "./session";
 import { benchmarkStudy, runWorker } from "./benchmark";
 import { BuildGuide } from "./BuildGuide";
 import { Connections } from "./Connections";
@@ -34,7 +35,7 @@ export function Lab() {
           <div className="kl-eyebrow">KERF / LAB</div>
           <h2>
             {
-              { planner: "Build planner", connections: "3D connections", guide: "Build guide", benchmark: "Performance on this computer", sweep: "Load sweep" }[
+              { ...LAB_LABELS, workspace: "My workspace", benchmark: "Performance on this computer" }[
                 panel
               ]
             }
@@ -45,7 +46,9 @@ export function Lab() {
           Close
         </button>
       </div>
-      {panel === "planner" ? (
+      {panel === "workspace" ? (
+        <MyWorkspace />
+      ) : panel === "planner" ? (
         <BuildPlanner />
       ) : panel === "connections" ? (
         <Connections />
@@ -410,6 +413,7 @@ function Experiment({ compare }: { compare: boolean }) {
         )}
       </div>
       <div className="kl-foot">
+        {compare && <StartupChoice />}
         {status ? (
           <button
             className="btn"

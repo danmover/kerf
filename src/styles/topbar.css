@@ -694,3 +694,45 @@
 .app.phone .tb-export {
   padding: 0 8px;
 }
+
+/* Keep the file name, check verdict and project actions usable on small windows. */
+.topbar .tb-focus[aria-pressed="true"] {
+  color: var(--accent-2);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.topbar .tb-path .project-name { max-width: min(320px, 100%); }
+@media (max-width: 1690px) {
+  .topbar .rail-label { display: none; }
+}
+@media (max-width: 1470px) {
+  .topbar .tb-crumb, .topbar .tb-slash { display: none; }
+}
+@media (max-width: 1379px) {
+  .topbar .rail-stages { display: none; }
+  .topbar .rail { padding: 0 4px; }
+}
+@media (max-width: 1140px) {
+  .app .topbar { gap: 5px; }
+  .topbar .rail-time,
+  .topbar .brand-btn .logo-word { display: none; }
+  .topbar .tb-path { min-width: 110px; }
+}
+@media (max-width: 1000px) {
+  .app .topbar { gap: 4px; }
+  .topbar .tb-ver, .topbar .tb-export .narrow-hide-sm { display: none; }
+  .topbar .tb-export { padding: 0 8px; }
+}
+@media (max-width: 870px) {
+  .app .topbar .task-switch button { padding: 0 5px; }
+}
+.app.phone .topbar :is(.task-switch, .tb-focus, .rail, .brand-btn .logo-word, .tb-ver) { display: none; }
+.app.phone .topbar .tb-path { min-width: 0; }
+.app.phone .topbar .project-name { min-width: 0; }
+@media (max-width: 520px) {
+  .app.phone .topbar { gap: 3px; padding: 0 3px; }
+  .app.phone .topbar :is(.tb-export-caret, .grow, .cc-light, [aria-label="Options"]) { display: none; }
+  .app.phone .topbar .tb-group .icon-btn { width: 25px; }
+}
+.rail-verdict.warn { background: var(--warn-soft); color: var(--warn-ink); box-shadow: inset 0 0 0 1px rgb(var(--warn-rgb) / .28); }
+.tb-beam.warn { background: linear-gradient(90deg, transparent, rgb(var(--warn-rgb) / .55), transparent); }

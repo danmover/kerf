@@ -162,3 +162,26 @@
   --bv-hot-ink: var(--warn-ink);
   --bv-hot-row: rgb(var(--warn-rgb) / 0.14);
 }
+
+/* Accent choices leave high contrast, status colours and plotted data alone. */
+:root[data-accent="Teal"] { --kw-accent: 49 193 184; --kw-ink: 98 224 213; }
+:root[data-accent="Violet"] { --kw-accent: 161 135 255; --kw-ink: 194 172 255; }
+:root[data-accent="Copper"] { --kw-accent: 237 147 98; --kw-ink: 255 183 135; }
+:root[data-theme="light"][data-accent="Teal"] { --kw-accent: 0 120 117; --kw-ink: 0 96 94; }
+:root[data-theme="light"][data-accent="Violet"] { --kw-accent: 109 73 202; --kw-ink: 88 50 177; }
+:root[data-theme="light"][data-accent="Copper"] { --kw-accent: 167 77 25; --kw-ink: 138 59 16; }
+:root:is([data-accent="Violet"], [data-accent="Teal"], [data-accent="Copper"]):not([data-contrast="high"]) {
+  --accent-hi: color-mix(in srgb, var(--accent) 90%, var(--accent-2));
+  --accent-lo: color-mix(in srgb, var(--accent) 92%, #000);
+  --on-accent: #08101b;
+  --accent-rgb: var(--kw-accent);
+  --accent-2-rgb: var(--kw-ink);
+  --accent: rgb(var(--kw-accent));
+  --accent-2: rgb(var(--kw-ink));
+  --accent-ink: rgb(var(--kw-ink));
+  --accent-soft: rgb(var(--kw-accent) / 0.13);
+  --accent-glow: rgb(var(--kw-accent) / 0.36);
+}
+:root[data-theme="light"]:is([data-accent="Violet"], [data-accent="Teal"], [data-accent="Copper"]):not([data-contrast="high"]) {
+  --on-accent: #fff;
+}

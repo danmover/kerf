@@ -46,7 +46,19 @@ export type ThemePref = "dark" | "light" | "system";
 /** high contrast: on, off, or following the system's "more contrast" setting (app/contrast.ts) */
 export type ContrastPref = "auto" | "on" | "off";
 
+export const ACCENTS = ["Blue", "Teal", "Violet", "Copper"] as const;
+export const LAB_TOOLS = ["planner", "guide", "connections", "sweep", "benchmark"] as const;
+export type LabTool = (typeof LAB_TOOLS)[number];
+
+export function cleanPins(value: unknown): LabTool[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter((id): id is LabTool => LAB_TOOLS.includes(id)))].slice(0, 3);
+}
+
 export interface Settings {
+  accent: (typeof ACCENTS)[number];
+  labPins: LabTool[];
+  benchmarkOnLaunch: boolean;
   theme: ThemePref;
   model: ModelId;
   effort: Effort;
@@ -178,6 +190,9 @@ export type VoiceSend = "review" | "auto";
 
 const labDefaults = import.meta.env?.VITE_KERF_LAB === "1";
 const DEFAULTS: Settings = {
+  accent: "Blue",
+  labPins: [],
+  benchmarkOnLaunch: true,
   theme: "dark",
   model: "claude-opus-5-5",
   effort: "high",
@@ -226,6 +241,7 @@ const DEFAULTS: Settings = {
   fastChanges: true,
   advanced: false,
   wiringSolid: true,
+  wiringLook: "ghost",
   cablesInModel: true,
   keepWarm: 30,
   compactAt: 500_000,
@@ -273,6 +289,9 @@ function load(): Settings {
       if (k === "termsAccepted" && typeof v.termsAccepted === "string") out.termsAccepted = v.termsAccepted;
     }
     if (!["dark", "light", "system"].includes(out.theme)) out.theme = DEFAULTS.theme;
+    if (!ACCENTS.includes(out.accent)) out.accent = DEFAULTS.accent;
+    out.labPins = cleanPins(out.labPins);
+    if (out.wiringLook !== "solid" && out.wiringLook !== "see") out.wiringLook = "ghost";
     if (!MODELS.some((m) => m.id === out.model)) out.model = DEFAULTS.model;
     if (!["low", "medium", "high", "xhigh", "max"].includes(out.effort)) out.effort = DEFAULTS.effort;
     // settings saved before rev 2 had no rev; their untouched 16-step default becomes the new default
