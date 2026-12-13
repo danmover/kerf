@@ -1,5 +1,7 @@
 import { it, expect } from "vitest";
 import { readFileSync } from "node:fs";
+import { fullCheck } from "./helpers/fullcheck";
+import { findHolds } from "../src/core/holds";
 import { evaluate } from "../src/lang/evaluator";
 import { makeChoice, samples, screwChoices, substitute } from "../src/core/buildChoices";
 import { catalogPart } from "../src/machine/catalog";
@@ -36,6 +38,13 @@ it("selects an actual stock length for every instance without overwriting an exp
   expect(changed[0].fastener!.length).toBe(changed[1].fastener!.length);
   expect(screwChoices(shelf.replace("screw, 30", "screw, t + 22"), p)).toEqual([]);
 });
+it("filters stock screws that stop in the plate and reports the measured reach", async () => {
+  const { model, core } = await fullCheck(shelf);
+  const stacks = findHolds(model, (h) => (core.get(h) ? core.mesh(h, "preview") : undefined)).stacks;
+  const choices = screwChoices(shelf, model.parts[1], stacks);
+  expect(choices[0].reach).toBeCloseTo(8, 1);
+  expect(choices.every((c) => c.length > 8)).toBe(true);
+}, 60000);
 it("checks part substitutions against the connected pins, evaluated wiring and new electrical failures", () => {
   const m = evaluate(ship),
     lamp = m.machine!.components.find((c) => c.name === "lantern")!;

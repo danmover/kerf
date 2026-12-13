@@ -1,6 +1,7 @@
 import { useState, useMemo } from "react";
 import { useSettings } from "../../app/settings";
-import { evaluateOnly } from "../../core/engine";
+import { findHolds } from "../../core/holds";
+import { useDesign, meshOf, evaluateOnly } from "../../core/engine";
 import type { Model, EvalPart } from "../../core/model";
 import { briefData, slugId } from "../../core/brief";
 import { makeChoice, screwChoices, substitute, type Choice, type Method } from "../../core/buildChoices";
@@ -249,9 +250,13 @@ function Make({ part: p, stage, model, source }: Props & { part: EvalPart }) {
     </>
   );
 }
-function Stock({ source, stage, part: p }: Props & { part: EvalPart }) {
-  const choices = screwChoices(source, p),
-    [i, select] = useState(0);
+function Stock({ source, stage, model, part: p }: Props & { part: EvalPart }) {
+  const ready = useDesign((s) => s.stage === "refining" || s.stage === "done");
+  const stacks = useMemo(() => (ready ? findHolds(model, meshOf).stacks : []), [model, ready]);
+  const choices = screwChoices(source, p, stacks),
+    [selected, select] = useState(0);
+  const i = Math.min(selected, choices.length - 1);
+  if (!ready) return <p>Measuring the fastener stack…</p>;
   return (
     <>
       <h3>Stock fasteners</h3>
@@ -269,7 +274,18 @@ function Stock({ source, stage, part: p }: Props & { part: EvalPart }) {
               ))}
             </select>
           </label>
-          <p>Check the clamped stack, available thread engagement, head clearance and tool access. Stock lengths do not establish strength.</p>
+          {choices[i].reach !== undefined ? (
+            <div className="kp-card">
+              <strong>{choices[i].reach!.toFixed(1)} mm to clear</strong>
+              <p>
+                {(choices[i].length - choices[i].reach!).toFixed(1)} mm left beyond the longest measured stack. Confirm usable thread depth, clearance and tool
+                access.
+              </p>
+            </div>
+          ) : (
+            <p>Stack depth unknown. Check the head seat and receiver before choosing a length.</p>
+          )}
+          {stacks.some((s) => s.screw.name === p.name && !s.host) && <p>The receiver is missing from at least one joint. Thread engagement is unverified.</p>}
           <button className="btn primary" onClick={() => stage(choices[i])}>
             Check alternative →
           </button>

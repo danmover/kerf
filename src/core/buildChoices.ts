@@ -1,5 +1,6 @@
 // Planner edits are independent candidates. They are never applied to the source they came from.
 import type { EvalParam, EvalPart, Model } from "./model";
+import type { Stack } from "./holds";
 import { formatParamValue, setParamValue, setBlockProps } from "./sourceEdit";
 import { quote } from "./brief";
 import { parseShared } from "../lang/parser";
@@ -66,16 +67,44 @@ function directCall(src: string, name: string) {
   if (callee.k === "member" && callee.obj.k === "ident" && callee.obj.name === "lib") return { args: s.call.args, name: callee.name };
 }
 
-export function screwChoices(src: string, p: EvalPart): Choice[] {
+/** Minimum head-to-receiver distance only. A screw that just reaches the
+ * receiver has no thread engagement. This does not set an allowable load. */
+export function screwReach(s: Stack) {
+  if (s.set || !s.measured) return;
+  const receiver = s.layers.find((l) => l.part === s.host && l.b > 0);
+  if (receiver) return Math.max(0, receiver.a);
+  if (s.host) return;
+  // Keep to the contiguous layers touching the head. A part past an air gap
+  // may be unrelated and an external receiver may not be modelled at all.
+  let reach = 0;
+  for (const l of s.layers) {
+    if (l.a > reach + 0.1) break;
+    reach = Math.max(reach, l.b);
+  }
+  return reach || undefined;
+}
+
+export function screwChoices(src: string, p: EvalPart, stacks: Stack[] = []): (Choice & { length: number; reach?: number })[] {
   const f = p.fastener,
     call = directCall(src, p.name),
     thread = threadSpec(f?.size);
   if (p.locked || !f?.head || !thread || call?.name !== "screw") return [];
   const arg = (call.args.find((a) => a.name === "length") ?? call.args.filter((a) => !a.name)[1])?.value;
   if (arg?.k !== "num" || (arg.unit && arg.unit !== "mm")) return [];
+  const checks = stacks
+    .filter((s) => s.screw.name === p.name)
+    .map((s) => {
+      const reach = screwReach(s);
+      // Flat heads are dimensioned from the top, unlike other screws.
+      return reach === undefined ? 0 : reach + Math.max(0, (f.length ?? s.length) - s.length);
+    });
+  const reach = Math.max(0, ...checks);
   return stockLengths(f.head as HeadType, thread)
-    .filter((l) => l !== f.length)
+    .filter((l) => l !== f.length && l > reach + 0.01)
+    .sort((a, b) => Math.abs(a - (f.length ?? 0)) - Math.abs(b - (f.length ?? 0)))
     .map((length) => ({
+      length,
+      reach: reach || undefined,
       label: p.name + " · " + f.size + " × " + length + " mm",
       source: src.slice(0, arg.span.start) + length + (arg.unit ?? "") + src.slice(arg.span.end),
     }));
