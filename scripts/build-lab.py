@@ -19,7 +19,7 @@ parser.add_argument("--out", type=Path, default=Path("release/Kerf-Lab-Windows-x
 args = parser.parse_args()
 environment = dict(os.environ, VITE_KERF_LAB="1", GOMAXPROCS="3", GOMEMLIMIT="600MiB")
 if environment.get("KERF_ACCESS_SERVER") or environment.get("KERF_ACCESS_TEST_PUBLIC_KEY"):
-    raise SystemExit("Use the ordinary Kerf sign-in configuration for the portable build.")
+    raise SystemExit("Local Lab builds do not use a sign-in server or test key.")
 if not args.package_only:
     subprocess.run(["node", "node_modules/typescript/bin/tsc"], env=environment, check=True)
     subprocess.run(["node", "--max-old-space-size=3760", "node_modules/vite/bin/vite.js", "build"], env=environment, check=True)
@@ -59,7 +59,9 @@ with tempfile.TemporaryDirectory() as temp:
     with zipfile.ZipFile(target) as z:
         assert z.testzip() is None
         assert z.read("Kerf Lab.exe")[:2] == b"MZ"
-        for name in ("main.cjs", "preload.cjs", "gate-preload.cjs", "web/index.html", "web/kerf-lab.json"):
+        assert "resources/app/gate-preload.cjs" not in z.namelist()
+        assert b"persist:local-lab" in z.read("resources/app/main.cjs")
+        for name in ("main.cjs", "preload.cjs", "web/index.html", "web/kerf-lab.json"):
             assert z.getinfo("resources/app/" + name).file_size > 0
     os.replace(target, args.out)
 print(hashlib.sha256(args.out.read_bytes()).hexdigest(), args.out)

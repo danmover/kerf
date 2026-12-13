@@ -4,7 +4,7 @@
 // Kerf always gets the fast graphics card, its work doesn't slow down behind
 // other windows, and the graphics backend can be switched in Settings. It can
 // also offer Kerf's design tools to the person's own Claude Code (desktop/mcp.ts).
-// Before the window opens, the person signs in (desktop/access/): only the
+// In the regular build, the person signs in (desktop/access/): only the
 // accounts Kerf's owner makes can use it, each on one computer, and each
 // account's projects live in its own storage.
 
@@ -22,6 +22,8 @@ import { addToApp, appState, removeFromApp } from "./claudeApp.js";
 import { Gate } from "./access/gate.js";
 import type { OwnerOp } from "./access/controller.js";
 
+// Compile-time only. The local Lab never opens an account partition.
+declare const __KERF_LOCAL_LAB__: boolean;
 const SMOKE = process.argv.includes("--smoke-test");
 // the smoke test starts from an empty profile and never touches real projects
 if (SMOKE) app.setPath("userData", mkdtempSync(join(tmpdir(), "kerf-smoke-")));
@@ -724,6 +726,7 @@ app.whenReady().then(() => {
   protocol.handle(SCHEME, staticHandler(join(app.getAppPath(), "web")));
   bridge();
   if (SMOKE) void createWindow();
+  else if (__KERF_LOCAL_LAB__) void createWindow(session.fromPartition("persist:local-lab"));
   else {
     const partition = (p: string) => (p ? session.fromPartition(p) : session.defaultSession);
     gate = new Gate(userData, (s) => createWindow(partition(s.account.partition)), closeWindow);
@@ -733,7 +736,8 @@ app.whenReady().then(() => {
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length) return;
     const s = gate?.controller.session;
-    if (!gate) void createWindow();
+    if (__KERF_LOCAL_LAB__ && !SMOKE) void createWindow(session.fromPartition("persist:local-lab"));
+    else if (!gate) void createWindow();
     else if (s) void createWindow(s.account.partition ? session.fromPartition(s.account.partition) : session.defaultSession);
     else gate.show();
   });

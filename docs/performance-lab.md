@@ -5,7 +5,7 @@ This is an unsigned test build on codex/kerf-v2-performance-lab. It uses a separ
 ## Run the comparison
 
 1. Extract the entire archive to a folder and open Kerf Lab.exe. Leave the resources folder and DLLs beside it.
-2. Use the normal Kerf sign-in. The lab starts automatically when Kerf opens. You can reopen it from Performance lab on the projects screen. You do not need an AI API key.
+2. The lab opens locally without sign-in. This profile is separate from all account data. Import a .kerf project to work on a copy. The lab benchmark starts automatically. You can reopen it from Performance lab on the projects screen. You do not need an AI API key.
 3. Let the run finish. Drag the slider to inspect each load. Choose Check selected load for a fresh independent calculation. Save results exports a local JSON report with timings, solver details and per-load comparisons. Kerf does not send benchmark reports anywhere.
 4. Repeat with other heavy apps closed for a more representative timing. The first run can include compiler and operating system activity. Each run compares a single timed sample per method after warmup.
 

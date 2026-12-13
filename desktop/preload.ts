@@ -4,6 +4,8 @@
 
 import { contextBridge, ipcRenderer } from "electron";
 
+declare const __KERF_LOCAL_LAB__: boolean;
+
 contextBridge.exposeInMainWorld("kerfDesktop", {
   info: () => ipcRenderer.invoke("kerf:desktop-info"),
   setGraphics: (backend: string) => ipcRenderer.invoke("kerf:set-graphics", backend),
@@ -21,7 +23,7 @@ contextBridge.exposeInMainWorld("kerfDesktop", {
     return () => void ipcRenderer.off("kerf:zoom", h);
   },
   /** who is signed in (desktop/access/), signing out, and the owner's account tools */
-  access: {
+  access: __KERF_LOCAL_LAB__ ? undefined : {
     info: () => ipcRenderer.invoke("kerf:access-info"),
     signOut: () => ipcRenderer.invoke("kerf:access-sign-out"),
     setStay: (on: boolean) => ipcRenderer.invoke("kerf:access-stay", on),
