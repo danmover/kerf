@@ -60,6 +60,7 @@ export function runSpec(spec: ScenarioSpec, machine: MachineData, designName: st
   }
   return runScenario({
     machine,
+    motorLeads: spec.motorLeads,
     designName,
     firmware: spec.firmware,
     world: worldFor(spec, machine),

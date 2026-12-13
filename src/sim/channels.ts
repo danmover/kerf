@@ -11,6 +11,7 @@ const FIELD: Record<string, { label: string; unit: string }> = {
   rpm: { label: "speed", unit: "rpm" },
   amps: { label: "current", unit: "A" },
   volts: { label: "voltage", unit: "V" },
+  wire_w: { label: "motor lead loss", unit: "W" },
   temp: { label: "temperature", unit: "°C" },
   torque: { label: "torque", unit: "N·m" },
   turns: { label: "turns", unit: "turns" },

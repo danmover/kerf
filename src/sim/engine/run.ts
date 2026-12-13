@@ -25,6 +25,7 @@ import type { FaultSpec } from "../scenario";
 import { copingResults, FaultInjector } from "./faults";
 
 export interface RunOptions {
+  motorLeads?: Record<string, number>;
   machine: MachineData;
   designName: string;
   /** firmware block to run; the first one when left out */
@@ -183,7 +184,7 @@ function runVariant(opts: RunOptions, variant: VariantName, seed: number, files:
   const world0 = opts.world(variant, seed);
   const world = (inj ? inj.wrap(world0) : world0) as typeof world0;
   const rng = rngFrom(seed * 31 + 7);
-  const plant = new Plant(opts.machine, mcuName, board, hal, world, { soc: opts.soc ?? 1, rng });
+  const plant = new Plant(opts.machine, mcuName, board, hal, world, { soc: opts.soc ?? 1, rng, motorLeads: opts.motorLeads });
   inj?.attach(plant);
   const frameDt = 1 / (opts.frameHz ?? 10);
   const cols: Record<string, number[]> = {};
@@ -421,7 +422,7 @@ function runVariant(opts: RunOptions, variant: VariantName, seed: number, files:
     ...peripheralResults(plant),
     assumptions: [...plant.assumptions, ...(world.assumptions ?? [])],
     notes,
-    limits: [...world.limits, "The firmware runs as compiled C++ on a cycle-counted virtual chip, not as the real AVR machine code: timing is close but not exact.", "Electrical: average-voltage motor models, no wiring resistance or electrical noise."],
+    limits: [...world.limits, "The firmware runs as compiled C++ on a cycle-counted virtual chip, not as the real AVR machine code: timing is close but not exact.", "Motor models use average voltages. Only the gearmotor lead pairs listed in the assumptions include wire resistance. Other wiring and contacts are ideal. Electrical noise is omitted."],
     ...(fwRef?.fw.debug ? { debug: fwRef.fw.debug() } : {}),
     ...(probe ? { signals: probe.result(hal.cyc) } : {}),
   };

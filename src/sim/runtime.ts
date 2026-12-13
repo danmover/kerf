@@ -12,6 +12,8 @@
 // so editing an `expect` line re-checks without running again.
 
 import { create } from "zustand";
+import { routedRuns, useHarness } from "../machine/harness/runtime";
+import { motorLeads } from "../machine/harness/motorLeads";
 import { during } from "../app/stalls";
 import { meshes, meshOf, refreshReport, useDesign } from "../core/engine";
 import { prepareHolds } from "../core/holds";
@@ -122,7 +124,7 @@ const noSpans = (k: string, v: unknown) => (k === "span" || k.endsWith("Span") ?
 const KERF = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "dev";
 
 export function scenarioKey(spec: ScenarioSpec, machine: MachineData | undefined, designName: string): string {
-  return hash(JSON.stringify({ spec, machine, designName, kerf: KERF }, noSpans));
+  return hash(JSON.stringify({ spec, machine, designName, kerf: KERF, physics: 2 }, noSpans));
 }
 
 const CACHE_MAX = 16;
@@ -338,13 +340,22 @@ let waitingForGeometry = false;
 
 /** The spec a run uses: a mechanism resolved against the built parts. null while the parts are still building. */
 export function runSpecOf(def: ScenarioDef, model: Model): ScenarioSpec | { error: string } | null {
-  if (!def.spec.mechanism) return def.spec;
+  // Keep the explicit voltages in physics-only studies at the motor terminals.
+  const m = model.machine;
+  let spec = def.spec;
+  if (!spec.physicsOnly && spec.world.kind !== "printer" && m?.components.some(c=>c.kind==="gearmotor")) {
+    const runs = routedRuns(model);
+    const h = useHarness.getState().harness;
+    const pair = runs && h && motorLeads(m,h,runs);
+    if (pair) spec = {...spec, motorLeads: pair};
+  }
+  if (!spec.mechanism) return spec;
   const st = useDesign.getState();
   const built = st.model !== model || st.stage === "checking" || st.stage === "refining" || st.stage === "done" || st.kernelStatus === "error";
   const r = resolveMechanism(def.spec, model, (h) => meshes.get(h), built && st.stage !== "checking");
   if ("waiting" in r) return null;
   if ("error" in r) return r;
-  return { ...def.spec, mech: r.mech };
+  return { ...spec, mech: r.mech };
 }
 
 /** Queue runs for the scenarios whose inputs changed. */
@@ -612,6 +623,13 @@ export function startSimRuntime() {
   started = true;
   if (import.meta.env?.DEV) (globalThis as { __kerfSim?: typeof useSim }).__kerfSim = useSim;
   registerReportPass("simulations", simItems, 30);
+  // When routing finishes after the first solve, the cache key changes only
+  // for firmware runs with a known pair. Other scenarios keep their results.
+  useHarness.subscribe((s, prev) => {
+    if (s.status !== "done" || (s.routes === prev.routes && s.status === prev.status && s.findings === prev.findings)) return;
+    const model = useDesign.getState().model;
+    if (useProject.getState().current && model?.scenarios?.length && model.machine?.components.some(c=>c.kind==="gearmotor")) scheduleSoon(model);
+  });
   // closing a project leaves its model loaded, so follow the project itself too
   useProject.subscribe((s, prev) => {
     if (s.current?.id === prev.current?.id) {

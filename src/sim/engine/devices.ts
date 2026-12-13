@@ -231,6 +231,8 @@ const fmt = (x: number) => String(Number(x.toPrecision(3)));
 // ---------- DC gearmotor ----------
 
 export class DCMotor {
+  /** External copper is in series electrically, but outside the motor's thermal mass. */
+  get wireWatts() { return this.current * this.current * this.leadOhms; }
   vr: number;
   r20: number;
   ke: number;
@@ -259,7 +261,9 @@ export class DCMotor {
     public name: string,
     public part: CatalogPart,
     ambient: number,
+    readonly leadOhms = 0,
   ) {
+    if (leadOhms > 0) this.assumed.push(name + " includes " + (leadOhms*1000).toFixed(1) + " mΩ in the two motor leads, estimated from nominal copper and planned cable lengths. Contact resistance is excluded.");
     this.vr = num(part, "v_rated", 12);
     const is = num(part, "i_stall", 5);
     const i0 = num(part, "i_free", 0.2);
@@ -287,6 +291,9 @@ export class DCMotor {
     this.maxTemp = ambient;
   }
   get resistance() {
+    return this.windingResistance + this.leadOhms;
+  }
+  get windingResistance() {
     return this.r20 * (1 + 0.0039 * (this.temp - 20));
   }
   /**
@@ -319,10 +326,10 @@ export class DCMotor {
     else wn = (dt * (drive - Math.sign(drive) * fr)) / (J + dt * damp);
     this.omega = wn;
     this.angle += wn * dt;
-    this.volts = v ?? this.ke * wn;
     this.current = v === null ? 0 : (v - this.ke * wn) / R;
+    this.volts = v === null ? this.ke * wn : v - this.current * this.leadOhms;
     this.torque = this.kt * this.current - Math.sign(wn) * this.tf;
-    const p = this.current * this.current * R;
+    const p = this.current * this.current * this.windingResistance;
     this.energy += Math.abs(this.volts * this.current) * dt;
     this.temp += (dt * (p - ((this.temp - ambient) * cooling) / this.rth)) / this.cth;
     if (this.temp > this.maxTemp) this.maxTemp = this.temp;
@@ -342,10 +349,10 @@ export class DCMotor {
     }
     this.omega = omega;
     this.angle += omega * dt;
-    this.volts = v ?? this.ke * omega;
     this.current = v === null ? 0 : (v - this.ke * omega) / R;
+    this.volts = v === null ? this.ke * omega : v - this.current * this.leadOhms;
     this.torque = this.kt * this.current - Math.sign(omega) * this.tf;
-    const p = this.current * this.current * R;
+    const p = this.current * this.current * this.windingResistance;
     this.energy += Math.abs(this.volts * this.current) * dt;
     this.temp += (dt * (p - ((this.temp - ambient) * cooling) / this.rth)) / this.cth;
     if (this.temp > this.maxTemp) this.maxTemp = this.temp;

@@ -66,6 +66,8 @@ export type WorldSpec =
 
 /** Everything a run needs (the expectations are checked afterwards, on the main thread). */
 export interface ScenarioSpec {
+  /** Resistance of both direct gearmotor leads (Ω), filled in when routing is available. */
+  motorLeads?: Record<string, number>;
   label: string;
   world: WorldSpec;
   /** firmware block to run; the first one when left out */

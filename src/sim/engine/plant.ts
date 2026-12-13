@@ -246,6 +246,7 @@ export const SCHEMES: Record<string, Record<string, Record<string, string[]>>> =
 const SUPPLY_PINS = ["VIN", "VM", "V12", "POWER", "B_PLUS", "VMOT"];
 
 export interface PlantOptions {
+  motorLeads?: Record<string, number>;
   /** battery state of charge at the start, 0..1 */
   soc?: number;
   imu?: ImuNoise;
@@ -403,7 +404,8 @@ export class Plant implements PlantPort, PlantView {
           }
           break;
         case "gearmotor": {
-          const m = new DCMotor(mc.name, part, ambient);
+          const ohms = opts.motorLeads?.[mc.name];
+          const m = new DCMotor(mc.name, part, ambient, typeof ohms === "number" && Number.isFinite(ohms) && ohms > 0 ? ohms : 0);
           const { chan, polarity } = this.driverFor(mc.name, "M_PLUS", "M_MINUS");
           this.motors.push({ comp: mc.name, mc, m, chan, polarity, encA: this.mcuPinFor(mc.name, "ENC_A"), encB: this.mcuPinFor(mc.name, "ENC_B"), encVcc: this.netOf(mc.name, "ENC_VCC"), lastA: -1, lastB: -1 });
           break;
@@ -1799,6 +1801,7 @@ export class Plant implements PlantPort, PlantView {
       out[`${s.comp}.rpm`] = (s.m.omega * 60) / (2 * Math.PI);
       out[`${s.comp}.amps`] = s.m.current;
       out[`${s.comp}.volts`] = s.m.volts;
+      if (s.m.leadOhms) out[`${s.comp}.wire_w`] = s.m.wireWatts;
       out[`${s.comp}.temp`] = s.m.temp;
       out[`${s.comp}.torque`] = s.m.torque;
       out[`${s.comp}.turns`] = s.m.angle / (2 * Math.PI);
