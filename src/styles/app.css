@@ -3554,34 +3554,68 @@ html[data-material] .lp-rail {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
+.look-summary, .look-photo, .look-revert {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.look-summary {
+  justify-content: space-between;
+  padding: 8px 10px;
+}
+.look-summary strong {
+  display: block;
+  color: var(--text);
+  font-size: 15px;
+  letter-spacing: -.02em;
+}
+.look-summary span {
+  color: var(--text-2);
+  font: 11px var(--mono);
+}
+.look-photo {
+  padding: 7px 9px;
+  font: 500 12px var(--sans);
+  border: 1px solid var(--line-2);
+  color: var(--text);
+  background: var(--bg-3);
+  border-radius: 8px;
+}
+.look-photo:hover { background: var(--bg-4); }
+.look-photo[aria-checked=true] { color: var(--accent-2); background: var(--accent-soft); border-color: var(--accent); }
+.look-tabs { margin: 3px 7px 8px; }
+.look-tabs .segmented { width: 100%; }
+.look-quick {
+  border-top: 1px solid var(--line-2);
+  margin: 8px 7px 0;
+  padding: 6px 2px 0;
+}
+.look-quick .look-row { grid-template-columns: 64px minmax(0,1fr) 68px; padding-block: 5px; }
+.look-quick .look-value { color: var(--text); }
+.lighting-menu .look-revert { margin: 7px 8px 0; }
 .light-chip {
   position: relative;
-  width: 44px;
-  height: 36px;
+  width: 100%;
+  aspect-ratio: 1.85;
   border-radius: 6px;
   overflow: hidden;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08); /* theme: same, the edge of the preview */
+  box-shadow: inset 0 0 0 1px #80808033;
 }
-.light-ball {
+.light-chip canvas {
   position: absolute;
-  left: 50%;
-  top: 7px;
-  width: 20px;
-  height: 20px;
-  margin-left: -10px;
-  border-radius: 50%;
-  z-index: 1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }
 .light-floor {
   position: absolute;
-  left: 50%;
-  top: 25px;
-  width: 22px;
-  height: 5px;
-  margin-left: -11px;
+  inset: 74% 6% 2% 9%;
   border-radius: 50%;
-  background: radial-gradient(closest-side, rgba(0, 0, 0, 0.55), transparent); /* theme: same, the ball's shadow */
+  background: radial-gradient(closest-side, #000b, transparent);
 }
+.light-tile.active .light-name { color: var(--accent-2); }
+.light-tile { min-width: 0; }
+.light-tile .light-name { max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .light-name {
   font-size: 10.5px;
   color: var(--text-2);

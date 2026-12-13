@@ -23,7 +23,7 @@ export const MODELS = [
 
 /** Lighting presets the viewport offers; kept here so settings stay free of three.js. */
 /** The lighting sets (ui/viewport/render/studio.ts LIGHTING), in the order they are shown and stepped through with L. */
-export const LIGHTING_IDS = ["studio", "showroom", "threepoint", "inspection", "lowkey", "neon", "blueprint", "workshop", "workbench", "daylight", "golden", "overcast"];
+export const LIGHTING_IDS = ["studio", "product", "showroom", "threepoint", "inspection", "lowkey", "neon", "blueprint", "workshop", "workbench", "daylight", "golden", "overcast"];
 
 export type ModelId = (typeof MODELS)[number]["id"];
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -176,6 +176,7 @@ const SETTINGS_REV = 3;
 
 export type VoiceSend = "review" | "auto";
 
+const labDefaults = import.meta.env?.VITE_KERF_LAB === "1";
 const DEFAULTS: Settings = {
   theme: "dark",
   model: "claude-opus-5-5",
@@ -188,11 +189,11 @@ const DEFAULTS: Settings = {
   leanPrompt: false,
   showThinking: true,
   reduceMotion: false,
-  grid: true,
-  edges: true,
+  grid: !labDefaults,
+  edges: !labDefaults,
   focusBlur: true,
   floorGloss: true,
-  lighting: "studio",
+  lighting: labDefaults ? "product" : "studio",
   lightAngle: 0,
   look: LOOK_DEFAULTS,
   quality: "balanced",

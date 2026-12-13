@@ -2,7 +2,8 @@
 // time of day, the key light, lights of their own, brightness and shadows, background and floor, glow and corners),
 // quality, photoreal, and the grid and edges drawn over it. Claude reads and sets the same lighting with set_lighting.
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { lightPreview } from "./viewport/render/lightPreview";
 import { Menu, Segmented } from "./common";
 import { Icon } from "./icons";
 import { LIGHTING, MAX_CASTERS, lightingPreset, lookPreset, type LightingPreset } from "./viewport/render/studio";
@@ -53,7 +54,28 @@ const GROUND_CHOICES: { value: GroundChoice; label: string }[] = [
 const KELVIN_TRACK = `linear-gradient(90deg, ${[1800, 2700, 4000, 5600, 7000, 9000, 12000].map((k, i) => `${kelvinColor(k)} ${((i / 6) * 100).toFixed(0)}%`).join(", ")})`;
 
 const chip = (l: LightingPreset) => `radial-gradient(60px 40px at 50% 30%, ${l.backdrop.glow}55, transparent 70%), linear-gradient(180deg, ${l.backdrop.top}, ${l.backdrop.bottom})`;
-const ball = (l: LightingPreset) => `radial-gradient(circle at 32% 28%, #ffffff 0, ${l.key.color} 9%, ${l.light ? "#b9c0cc" : "#7a8294"} 32%, ${l.light ? "#5d6573" : "#262b36"} 72%, ${l.backdrop.bottom} 100%)`;
+function LightTile({ preset, angle }: { preset: LightingPreset; angle: number }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  // Update only when the rig changes. Let the viewport have priority on a drag.
+  const key = preset.id + "|" + preset.exposure;
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      const c = ref.current;
+      const ctx = c?.getContext("2d");
+      if (!ctx || !c) return;
+      const picture = ctx.createImageData(c.width, c.height);
+      picture.data.set(lightPreview(preset, angle, c.width, c.height));
+      ctx.putImageData(picture, 0, 0);
+    }, 75);
+    return () => window.clearTimeout(id);
+  }, [key, angle]);
+  return (
+    <span className="light-chip" style={{ background: chip(preset) }}>
+      <span className="light-floor" />
+      <canvas ref={ref} width={144} height={80} aria-hidden="true" />
+    </span>
+  );
+}
 
 const sign = (v: number, digits = 1) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(digits)}`;
 const times = (v: number) => `×${v.toFixed(v < 1 ? 2 : 1)}`;
@@ -236,8 +258,7 @@ export function LookControls({ look, preset }: { look: LookPrefs; preset: Lighti
         )}
         {!look.lights.length && <div className="light-note">Softboxes of your own round the model: a fill to open up shadows, a rim to draw its edge, a light from above, a spot.</div>}
       </Section>
-      <Section title="Brightness and shadows" open={!!open.bright} onToggle={() => toggle("bright")} badge={look.exposure || look.fill !== 1 || look.shadows !== 1 ? "changed" : undefined}>
-        <Slider label="Exposure" value={look.exposure} min={-2} max={2} step={0.05} show={`${sign(look.exposure)} EV`} onChange={(exposure) => set({ exposure })} help="Brightness in stops, as a camera's: +1 is twice as bright" />
+      <Section title="Fill and shadows" open={!!open.bright} onToggle={() => toggle("bright")} badge={look.fill !== 1 || look.shadows !== 1 ? "changed" : undefined}>
         <Slider label="All round" value={look.fill} min={0} max={3} step={0.05} show={times(look.fill)} onChange={(fill) => set({ fill })} help="Light from all round: the sky and the set's other softboxes. Less of it gives deeper shadows and darker reflections" />
         <Slider label="Shadows" value={look.shadows} min={0} max={1.6} step={0.05} show={look.shadows === 0 ? "none" : times(look.shadows)} onChange={(shadows) => set({ shadows })} help="How dark the shadows fall: none, lighter, or deeper on the floor" />
       </Section>
@@ -305,9 +326,11 @@ export function LightingMenu({ photoLook = false, trigger }: { photoLook?: boole
   const sets = LIGHTING.map((l) => lightingPreset(l.id, theme));
   const cur = sets.find((l) => l.id === s.lighting) ?? sets[0];
   const plain = isPlainLook(s.look);
+  const [page, setPage] = useState<"lighting" | "adjust" | "display">("lighting");
+  const current = lookPreset(cur, s.look);
   return (
     <Menu
-      width={340}
+      width={372}
       trigger={
         trigger ??
         ((open, toggle) => (
@@ -319,52 +342,61 @@ export function LightingMenu({ photoLook = false, trigger }: { photoLook?: boole
     >
       {() => (
         <div className="lighting-menu">
-          <div className="menu-label row" style={{ justifyContent: "space-between" }}>
-            <span>Lighting</span>
-            {!plain && (
-              <button className="look-reset" onClick={() => updateSettings({ look: LOOK_DEFAULTS })} data-tip="Back to the set as it is">
-                <Icon.Undo size={11} /> Reset your changes
-              </button>
-            )}
+          <div className="look-summary">
+            <div>
+              <strong>{cur.label}</strong>
+              <span>{QUALITY.find(q => q.value === s.quality)?.label} · {sign(s.look.exposure)} EV</span>
+            </div>
+            <button className="look-photo" role="switch" aria-checked={s.photoreal}
+              onClick={() => updateSettings({ photoreal: !s.photoreal })} data-tip={PHOTO_NOTE[s.quality]}>
+              <Icon.Aperture size={15} /> Path trace <kbd>P</kbd>
+            </button>
           </div>
+          <div className="look-tabs">
+            <Segmented id="vp-light-controls" value={page} options={[
+              { value: "lighting", label: "Lighting" },
+              { value: "adjust", label: "Adjust" },
+              { value: "display", label: "Display" },
+            ]} onChange={setPage} />
+          </div>
+          {page === "lighting" && <>
           <div className="light-grid" role="radiogroup" aria-label="Lighting">
             {sets.map((l) => {
               // each tile shows the set with the person's own lighting on it
               const shown = lookPreset(l, s.look);
               return (
                 <button key={l.id} role="radio" aria-checked={s.lighting === l.id} className={`light-tile ${s.lighting === l.id ? "active" : ""}`} onClick={() => updateSettings({ lighting: l.id })} data-tip={l.note}>
-                  <span className="light-chip" style={{ background: chip(shown) }}>
-                    <span className="light-ball" style={{ background: ball(shown) }} />
-                    <span className="light-floor" />
-                  </span>
+                  <LightTile preset={shown} angle={s.lightAngle} />
                   <span className="light-name">{l.label}</span>
                 </button>
               );
             })}
           </div>
           <div className="light-note">{cur.note}</div>
-          <div className="menu-label row" style={{ justifyContent: "space-between" }}>
-            <span>Turn the light</span>
-            <span className="mono" style={{ letterSpacing: 0 }}>
-              {s.lightAngle}°
-            </span>
-          </div>
-          <div style={{ padding: "2px 9px 2px" }}>
-            <input className="slider" type="range" min={0} max={359} step={1} value={s.lightAngle} aria-label="Light direction" style={{ ["--p" as string]: `${(s.lightAngle / 359) * 100}%` }} onChange={(e) => updateSettings({ lightAngle: Number(e.target.value) })} />
-          </div>
-          <div className="light-note">Or hold Alt and drag across the model.</div>
-          <LookControls look={s.look} preset={cur} />
+          </>}
+          {page !== "display" && <div className="look-quick">
+            <Slider label="Rotation" value={s.lightAngle} min={0} max={359} step={1} show={s.lightAngle + "°"}
+              onChange={(lightAngle) => updateSettings({ lightAngle })} help="Hold Alt and drag in the viewport to rotate all lights" />
+            <Slider label="Exposure" value={s.look.exposure} min={-2} max={2} step={0.05} show={sign(s.look.exposure, 2) + " EV"}
+              onChange={(exposure) => setLook(s.look, { exposure })} />
+            {!current.ground && <Slider label="Reflection" value={s.floorGloss ? current.gloss ?? 0 : 0} min={0} max={1} step={0.01}
+              show={Math.round(100 * (s.floorGloss ? current.gloss ?? 0 : 0)) + "%"}
+              onChange={(reflection) => updateSettings({ floorGloss: true, look: cleanLook({ ...s.look, reflection }) })}
+              help="How much of the model you see mirrored in the studio floor" />}
+          </div>}
+          {page === "adjust" && <LookControls look={s.look} preset={cur} />}
+          {page !== "display" && (!plain || s.lightAngle !== 0 || !s.floorGloss) && (
+            <button className="look-reset look-revert" onClick={() => updateSettings({ lightAngle: 0, floorGloss: true, look: LOOK_DEFAULTS })}>
+              <Icon.Undo size={11} /> Reset lighting adjustments
+            </button>
+          )}
+          {page === "display" && <>
           <div className="menu-label">Quality</div>
           <div style={{ padding: "0 9px" }}>
             <Segmented id="vp-quality" value={s.quality} options={QUALITY.map((q) => ({ value: q.value, label: q.label }))} onChange={(quality) => updateSettings({ quality })} />
           </div>
           <div className="light-note">{QUALITY.find((q) => q.value === s.quality)?.note}</div>
           <div className="menu-label">Photoreal</div>
-          <button role="switch" aria-checked={s.photoreal} className={`photo-switch ${s.photoreal ? "on" : ""}`} onClick={() => updateSettings({ photoreal: !s.photoreal })}>
-            <Icon.Aperture size={15} />
-            <span className="grow">Path traced view (P)</span>
-            <span className={`toggle ${s.photoreal ? "on" : ""}`} />
-          </button>
           <div className="light-note">{PHOTO_NOTE[s.quality]}</div>
           <div className="menu-label">Show</div>
           <button role="switch" aria-checked={s.grid} className={`photo-switch ${s.grid ? "on" : ""}`} onClick={() => updateSettings({ grid: !s.grid })}>
@@ -377,12 +409,14 @@ export function LightingMenu({ photoLook = false, trigger }: { photoLook?: boole
             <span className="grow">Edges</span>
             <span className={`toggle ${s.edges ? "on" : ""}`} />
           </button>
-          <button role="switch" aria-checked={s.floorGloss} className={`photo-switch ${s.floorGloss ? "on" : ""}`} onClick={() => updateSettings({ floorGloss: !s.floorGloss })} data-tip="The floor mirrors the model as much as this set's floor would">
+          {!current.ground && <button role="switch" aria-checked={s.floorGloss} className={`photo-switch ${s.floorGloss ? "on" : ""}`} onClick={() => updateSettings({ floorGloss: !s.floorGloss })} data-tip="The floor mirrors the model as much as this set's floor would">
             <Icon.Sun size={15} />
             <span className="grow">Glossy floor</span>
             <span className={`toggle ${s.floorGloss ? "on" : ""}`} />
-          </button>
+          </button>}
+          {current.ground && <div className="light-note">The {current.ground.kind} surface uses its material finish. Select None under Background and floor to adjust reflections.</div>}
           {photoLook && (s.grid || s.edges) && <div className="light-note">The photoreal view hides the grid and edges while it runs.</div>}
+          </>}
         </div>
       )}
     </Menu>

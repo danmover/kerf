@@ -413,25 +413,24 @@ describe("the set's diffuse light", () => {
     for (const n of between) expect(irradianceAt(map, n).r / (Math.PI * L)).toBeCloseTo(1, 3);
   });
 
-  // every set summed through 360 directions a face: about 6 s on a slow machine, so it has longer than most
-  it("gives every set's fill light on a face as summed through the cosine: within 1% on its grid, 2% of the brightest between", () => {
-    for (const p of LIGHTING) {
-      const map = setIrradianceMap(p, true);
-      const grid = onGrid.map(([i, j]) => facing(i, j));
-      const want = summed(p, true, [...grid, ...between], 360);
-      let top = 0;
-      for (let k = 0; k < IRR_W * IRR_H; k++) top = Math.max(top, map[4 * k], map[4 * k + 1], map[4 * k + 2]);
-      onGrid.forEach(([i, j], k) => {
-        const at = (j * IRR_W + i) * 4;
-        const w = want[k];
-        for (const [c, x] of [[map[at], w.r], [map[at + 1], w.g], [map[at + 2], w.b]]) expect(Math.abs(c - x)).toBeLessThan(0.01 * x + 0.002 * top);
-      });
-      between.forEach((n, k) => {
-        const got = irradianceAt(map, n);
-        const w = want[grid.length + k];
-        for (const [c, x] of [[got.r, w.r], [got.g, w.g], [got.b, w.b]]) expect(Math.abs(c - x)).toBeLessThan(0.02 * top);
-      });
-    }
+  // Report each lighting rig independently. Keep the full 360-direction integral
+  // and tolerances even on machines where the full set exceeds one test timeout.
+  it.each(LIGHTING)("$label fill light agrees with the cosine integral within 1% at grid nodes and 2% of the peak between", (p) => {
+    const map = setIrradianceMap(p, true);
+    const grid = onGrid.map(([i, j]) => facing(i, j));
+    const want = summed(p, true, [...grid, ...between], 360);
+    let top = 0;
+    for (let k = 0; k < IRR_W * IRR_H; k++) top = Math.max(top, map[4 * k], map[4 * k + 1], map[4 * k + 2]);
+    onGrid.forEach(([i, j], k) => {
+      const at = (j * IRR_W + i) * 4;
+      const w = want[k];
+      for (const [c, x] of [[map[at], w.r], [map[at + 1], w.g], [map[at + 2], w.b]]) expect(Math.abs(c - x)).toBeLessThan(0.01 * x + 0.002 * top);
+    });
+    between.forEach((n, k) => {
+      const got = irradianceAt(map, n);
+      const w = want[grid.length + k];
+      for (const [c, x] of [[got.r, w.r], [got.g, w.g], [got.b, w.b]]) expect(Math.abs(c - x)).toBeLessThan(0.02 * top);
+    });
   }, 20_000);
 
   it("leaves the shadow-casting softboxes out of the fill light, and only those", () => {

@@ -6305,7 +6305,7 @@ export class SceneController {
    */
   swatch(material: string, finish: string | undefined, color: string, size = 96): Promise<string> {
     const look = appearanceFor(material, finish, color);
-    const key = `${look.key}|${this.preset.id}|${size}`;
+    const key = `${look.key}|${this.preset.id}|${this.render$.lightAngle}|${this.preset.exposure}|${size}`;
     const hit = this.swatchCache.get(key);
     if (hit) return Promise.resolve(hit);
     let job = this.swatchJobs.get(key);
@@ -6330,7 +6330,7 @@ export class SceneController {
     ball.material = this.swatchMaterial(look);
     // The stage has as many lights as the view, each casting a shadow as there, so the renderer draws the ball with
     // the shader a part of that material has in the view, which the card has built already more often than not.
-    // Only the key lights the ball, as it always did, and nothing on the stage casts or takes a shadow.
+    // Match each direct light to the environment and the rotated lighting rig.
     while (st.others.length > this.casters.length) {
       const l = st.others.pop()!;
       scene.remove(l);
@@ -6343,8 +6343,12 @@ export class SceneController {
     }
     st.key.color.copy(this.key.color);
     st.key.intensity = this.key.intensity;
-    // same angle to the camera as the key light has to the default view
-    st.key.position.copy(dirFrom(this.preset.key.az - 36, this.preset.key.el)).multiplyScalar(50);
+    st.key.position.copy(this.keyDir).multiplyScalar(50);
+    st.others.forEach((light, n) => {
+      light.position.copy(this.casterDirs[n]).multiplyScalar(50);
+      light.color.copy(this.casters[n].color);
+      light.intensity = this.casters[n].intensity;
+    });
     st.backdrop.visible = look.transmission > 0;
     return st;
   }
@@ -6367,7 +6371,7 @@ export class SceneController {
     );
     gone();
     // the lighting may have changed while the shader was built: the ball is lit, and kept, as the view is now
-    const key = `${look.key}|${this.preset.id}|${size}`;
+    const key = `${look.key}|${this.preset.id}|${this.render$.lightAngle}|${this.preset.exposure}|${size}`;
     const hit = this.swatchCache.get(key);
     if (hit) return hit;
     const { scene, cam } = this.poseSwatch(look);

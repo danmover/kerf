@@ -8,7 +8,7 @@
 import * as THREE from "three";
 import { LOOK_DEFAULTS, aroundToAz, bearingToAz, isPlainLook, kelvinColor, lookHash, luminance, mixHex, sunLight, sunPosition, type GroundChoice, type LookPrefs } from "../../../app/lighting";
 
-export type LightingId = "studio" | "showroom" | "threepoint" | "inspection" | "lowkey" | "neon" | "blueprint" | "workshop" | "workbench" | "daylight" | "golden" | "overcast";
+export type LightingId = "studio" | "product" | "showroom" | "threepoint" | "inspection" | "lowkey" | "neon" | "blueprint" | "workshop" | "workbench" | "daylight" | "golden" | "overcast";
 
 export interface Panel {
   az: number;
@@ -141,6 +141,41 @@ export const LIGHTING: LightingPreset[] = [
       vignette: 0.1,
       floorLight: { color: "#000000", amount: 0 },
       gloss: 0.4,
+    },
+  },
+  {
+    id: "product",
+    label: "Product",
+    note: "A soft key and narrow strip lights pick out curved edges, brushed metals and glass.",
+    sky: { zenith: "#939ca9", horizon: "#444957", ground: "#29282b", i: 0.88 },
+    // One broad softbox, a rear kicker and spaced strip lights. The unlit gaps
+    // separate the bands reflected by a cylinder or a small machined radius.
+    panels: [
+      { az: -112, el: 48, w: 8.5, h: 5.2, i: 7.7, color: "#fff5eb", soft: 0.44, roll: -12, cast: true },
+      { az: 76, el: 39, w: 10, h: 2.3, i: 9.2, color: "#dceaff", soft: 0.26, cast: true },
+      { az: 26, el: 17, w: 3, h: 11, i: 3.4, color: "#edf4ff", soft: 0.36 },
+      { az: 42, el: 16, w: 0.65, h: 10.5, i: 6, color: "#ffffff", soft: 0.28 },
+      { az: 171, el: 12, w: 2.1, h: 11, i: 5.1, color: "#fff4e5", soft: 0.22 },
+      { az: -50, el: 81, w: 11, h: 3, i: 3.7, color: "#f5f8ff", soft: 0.58 },
+      { az: -47, el: 2, w: 17, h: 3.5, i: 1.16, color: "#f3f6ff", soft: 0.55 },
+      { az: 123, el: 1, w: 14, h: 3.2, i: 1.45, color: "#edf5ff", soft: 0.45 },
+      { az: -42, el: -44, w: 14, h: 9, i: 0.56, color: "#fff8ef", soft: 0.8 },
+    ],
+    key: { az: -112, el: 48, color: "#fff5eb", i: 2.36, size: 13 },
+    casters: [{ az: 76, el: 39, color: "#dceaff", i: 1.16, size: 9 }],
+    envIntensity: 1, exposure: 1.03, gloss: 0.38,
+    backdrop: { top: "#343c49", bottom: "#11141b", glow: "#566071", glowAmt: 0.48 },
+    grid: { minor: "#343d49", major: "#516076", alpha: 0.56 },
+    shadow: 0.68, contact: { near: 0.89, pool: 0.48 },
+    edge: { color: "#07090e", alpha: 0.35 },
+    bloom: 0.045, vignette: 0.18,
+    floorLight: { color: "#989fad", amount: 0.54 },
+    lightSet: {
+      backdrop: { top: "#f5f6f9", bottom: "#c2c9d1", glow: "#ffffff", glowAmt: 0.4 },
+      grid: { minor: "#c3cbd4", major: "#9ba6b4", alpha: 0.68 },
+      shadow: 0.48, edge: { color: "#131723", alpha: 0.36 },
+      bloom: 0.025, vignette: 0.09, gloss: 0.27,
+      floorLight: { color: "#000000", amount: 0 },
     },
   },
   {
@@ -643,6 +678,9 @@ export function lookPreset(p: LightingPreset, look: LookPrefs): LightingPreset {
     } else if (p.ground) q.light = lightBehindText(q.backdrop);
   }
 
+  // Real grounds have their own roughness. The adjustable mirror only belongs
+  // to the shadow catcher, in both interactive and traced pictures.
+  if (!q.ground && l.reflection != null) q.gloss = l.reflection;
   const baked = JSON.stringify([q.sky, q.panels]);
   if (baked !== JSON.stringify([p.sky, p.panels])) q.id = `${p.id}~${lookHash(baked)}`;
   return q;
@@ -804,9 +842,15 @@ export function panelDirection(pn: Panel, u: number, v: number, out = new THREE.
  * A softbox as panelMesh draws it, seen from the middle of the set: how bright it is (luminance) along a direction.
  */
 function panelLight(pn: Panel): (d: THREE.Vector3) => number {
-  const { c, x, y, z } = panelFrame(pn);
+  const at = panelProfile(pn);
   const col = lin(pn.color, pn.i);
   const L = 0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b;
+  return (d) => L * at(d);
+}
+
+/** Normalised radiance of one softbox at a direction, shared by the sky and the lighting tiles. */
+export function panelProfile(pn: Panel): (d: THREE.Vector3) => number {
+  const { c, x, y, z } = panelFrame(pn);
   const soft = pn.soft ?? 0.3;
   const hw = pn.w / 2;
   const hh = pn.h / 2;
@@ -826,7 +870,7 @@ function panelLight(pn: Panel): (d: THREE.Vector3) => number {
       if (qx > 1 || qy > 1) return 0;
       m = (1 - smooth(1 - soft, 1, qx)) * (1 - smooth(1 - soft, 1, qy));
     }
-    return L * m * (1 - 0.3 * (qx * qx + qy * qy));
+    return m * (1 - 0.3 * (qx * qx + qy * qy));
   };
 }
 

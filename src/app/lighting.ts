@@ -38,6 +38,8 @@ export interface LookPrefs {
   shadows: number;
   background: { kind: BackgroundKind; top: string; bottom: string };
   ground: GroundChoice;
+  /** Override the backdrop floor reflection. Null preserves each set's finish. */
+  reflection: number | null;
   /** glow round bright highlights, and darkening at the corners, × the set's */
   bloom: number;
   vignette: number;
@@ -58,6 +60,7 @@ export const LOOK_DEFAULTS: LookPrefs = {
   shadows: 1,
   background: { kind: "set", top: "#1d222c", bottom: "#090b0f" },
   ground: "set",
+  reflection: null,
   bloom: 1,
   vignette: 1,
   lights: [],
@@ -115,6 +118,7 @@ export function cleanLook(v: unknown): LookPrefs {
       bottom: isHex(bg.bottom) ? bg.bottom.toLowerCase() : d.background.bottom,
     },
     ground: (["set", "none", "wood", "concrete", "pavement"] as const).includes(o.ground as GroundChoice) ? (o.ground as GroundChoice) : d.ground,
+    reflection: typeof o.reflection === "number" && Number.isFinite(o.reflection) ? Math.max(0, Math.min(1, o.reflection)) : null,
     bloom: clamp(o.bloom, 0, 3, d.bloom),
     vignette: clamp(o.vignette, 0, 3, d.vignette),
     lights: Array.isArray(o.lights) ? o.lights.slice(0, MAX_OWN_LIGHTS).map(cleanLight) : [],

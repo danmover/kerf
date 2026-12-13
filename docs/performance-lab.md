@@ -10,6 +10,12 @@ This is an unsigned test build on codex/kerf-v2-performance-lab. It uses a separ
 4. Let the timed run finish. Drag the slider to inspect each load. Choose Check selected load for a fresh independent calculation. Save results exports a local JSON report with timings, solver details and per-load comparisons. Kerf does not send benchmark reports anywhere.
 5. Repeat with other heavy apps closed for a more representative timing. The first run can include compiler and operating system activity. Each run compares a single timed sample per method after warmup.
 
+## Inspect finishes and lighting
+
+* New Lab profiles start in Product lighting. Use Look → Lighting to compare the matte and mirror samples. Rotate the lights, change exposure or adjust the studio floor reflection without changing a part. A wood, pavement or concrete floor has its own finish.
+* Look → Adjust opens the individual lights, background and floor. Look → Display has the grid, edges and quality controls. Press P in the main view for path tracing. It refines when the camera rests and starts off again on the next launch.
+* In 3D connections, choose Finishes to see the original insulation colours and part finishes, then press it again to follow the highlighted route. The guide and connection views use a lighter renderer. Transparent covers are drawn without refraction so pin labels stay aligned. The main view includes the fine surface marks and traced reflections.
+
 ## Plan a project
 
 * Use Plan build first on the home screen, or Lab → Build planner in an existing design. Record the purpose, environment, priorities, manufacturing process, workshop access, material and quantities. Loads and cycle counts describe requirements. Assign forces and supports separately in an analysis. Save and draft AI request prepares a message for you to review before sending. AI features require a configured provider.

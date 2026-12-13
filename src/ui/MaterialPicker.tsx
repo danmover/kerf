@@ -60,6 +60,8 @@ async function pump() {
 /** A rendered material ball, refreshed when the lighting changes. */
 export function useSwatch(material: string, finish: string | undefined, color: string, size = 96): string | null {
   const lighting = useSettings((s) => s.lighting);
+  const look = useSettings((s) => s.look);
+  const angle = useSettings((s) => s.lightAngle);
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
@@ -82,7 +84,7 @@ export function useSwatch(material: string, finish: string | undefined, color: s
     return () => {
       alive = false;
     };
-  }, [material, finish, color, size, lighting]);
+  }, [material, finish, color, size, lighting, look, angle]);
   return url;
 }
 

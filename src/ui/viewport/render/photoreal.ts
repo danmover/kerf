@@ -30,6 +30,7 @@ import { PathTracingSceneGenerator, ShapedAreaLight, WebGLPathTracer, type BVHWo
 import { RenderTarget2DArray } from "three-gpu-pathtracer/src/uniforms/RenderTarget2DArray.js";
 import { CubeToEquirectGenerator } from "three-gpu-pathtracer/src/utils/CubeToEquirectGenerator.js";
 import { Detail, type Appearance } from "./appearance";
+import { surfaceMaterial } from "./surface";
 import { useStoredBlueNoise } from "./blueNoise";
 import { flatten, flattenInSlices, type ShapeTree } from "./flatBvh";
 import { environmentInSlices, environmentToWork, setEnvironment, type EnvReady } from "./photoEnv";
@@ -737,22 +738,7 @@ export function threadMaterial(a: Appearance): THREE.MeshPhysicalMaterial {
 
 /** A path tracer material for an appearance, with its surface detail as maps. */
 export function photoMaterial(a: Appearance, maps = true): { mat: THREE.MeshPhysicalMaterial; tile: number } {
-  const m = new THREE.MeshPhysicalMaterial({ side: THREE.DoubleSide });
-  m.color.set(a.color);
-  m.metalness = a.metalness;
-  m.roughness = a.roughness;
-  m.clearcoat = a.clearcoat;
-  m.clearcoatRoughness = a.clearcoatRoughness;
-  m.sheen = a.sheen;
-  m.sheenRoughness = a.sheenRoughness;
-  m.sheenColor.set(a.color).lerp(new THREE.Color(1, 1, 1), 0.5);
-  m.transmission = a.transmission;
-  m.thickness = a.thickness;
-  m.ior = a.ior;
-  m.iridescence = a.iridescence;
-  m.iridescenceIOR = 1.8;
-  m.iridescenceThicknessRange = [180, 520];
-  m.specularIntensity = a.specularIntensity;
+  const m = surfaceMaterial(a);
   let tile = 1;
   const baked = maps && a.detail !== Detail.None && a.detailAmp > 0 ? detailMaps(a.detail) : null;
   if (baked) {

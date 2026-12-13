@@ -9,6 +9,7 @@ import type { GuideStep } from "../../machine/buildGuide";
 import { showWire, useWiringView } from "../wiringView";
 import { guideScene } from "./guideScene";
 import { showLab } from "./session";
+import { Icon } from "../icons";
 
 export function Connections({ dock = false }: { dock?: boolean }) {
   const model = useDesign((s) => s.model),
@@ -19,7 +20,9 @@ export function Connections({ dock = false }: { dock?: boolean }) {
   }, [ready, model]);
   if (!ready || !model?.machine)
     return (
-      <div className="kl-body">{!ready && stage !== "idle" ? "Preparing the model…" : "Open a design with wired components to inspect their connections."}</div>
+      <div className="kl-body">
+        {!ready && stage !== "idle" ? "Preparing the model…" : "Open a design with wired components to inspect their connections."}
+      </div>
     );
   return <Viewer model={model} dock={dock} />;
 }
@@ -37,11 +40,14 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
     [ghost, fade] = useState(true),
     [highlight, trace] = useState(true),
     [overview, wide] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [fit, refit] = useState(0);
   const canvas = useRef<HTMLCanvasElement>(null),
     scene = useRef<ReturnType<typeof guideScene> | null>(null);
   const routes = useHarness((s) => s.routes),
     status = useHarness((s) => s.status);
   const runs = useMemo(() => routedRuns(model), [model, status, routes]);
+  const previous = useRef<{ step: number; overview: boolean; end?: number; fit: number; runs: typeof runs } | null>(null);
   const info = useMemo(() => (w ? cableDetails(model.machine!, h, w, runs?.get(w.id)) : null), [model, h, w, runs]);
   const steps = useMemo<GuideStep[]>(
     () => [
@@ -52,8 +58,16 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
   );
   useEffect(() => {
     if (!canvas.current) return;
-    const s = guideScene(canvas.current, model, steps);
-    scene.current = s;
+    previous.current = null;
+    let s: ReturnType<typeof guideScene>;
+    try {
+      s = guideScene(canvas.current, model, steps);
+      scene.current = s;
+      setFailed(false);
+    } catch {
+      setFailed(true);
+      return;
+    }
     return () => {
       s.dispose();
       scene.current = null;
@@ -61,6 +75,10 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
   }, [model, steps]);
   useEffect(() => {
     if (!canvas.current || !w) return;
+    const old = previous.current;
+    // Recolouring or revealing the assembly must not lose a close-up.
+    const hold = old && old.step === i && old.overview === overview && old.end === end && old.fit === fit && old.runs === runs;
+    previous.current = { step: i, overview, end, fit, runs };
     scene.current?.view(
       i + 1,
       ghost,
@@ -71,8 +89,9 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
       end,
       Array.from(canvas.current.parentElement!.querySelectorAll<HTMLElement>(".kc-pin")),
       highlight,
+      !!hold,
     );
-  }, [steps, i, w, end, ghost, overview, runs, highlight]);
+  }, [steps, i, w, end, ghost, overview, runs, highlight, fit]);
   if (!info || !w) return <div className="kl-body">No positioned cables yet. Place both components and connect a pair of pins to see the route here.</div>;
   const change = (id: string) => {
     select(id);
@@ -90,6 +109,7 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
         onClick={() => {
           wide(false);
           aim(undefined);
+          refit(fit + 1);
         }}
       >
         Cable
@@ -100,6 +120,7 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
         onClick={() => {
           wide(true);
           aim(undefined);
+          refit(fit + 1);
         }}
       >
         Assembly
@@ -109,6 +130,17 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
       </button>
       <button className="btn sm" aria-pressed={ghost} onClick={() => fade(!ghost)}>
         See through
+      </button>
+      <button
+        className="btn sm kc-finish"
+        aria-pressed={!ghost && !highlight}
+        title="Switch between the actual part finishes and the highlighted route"
+        onClick={() => {
+          trace(!ghost && !highlight);
+          fade(!ghost && !highlight);
+        }}
+      >
+        <Icon.Aperture size={13} /> Finishes
       </button>
     </div>
   );
@@ -127,6 +159,11 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
             </span>
           ))}
           {!dock && tools}
+          {failed ? (
+            <span className="kl-caption">3D unavailable. Connection details are still available.</span>
+          ) : (
+            !dock && <span className="kl-caption">Drag to orbit · Scroll to zoom · Select A or B to inspect a pin</span>
+          )}
         </div>
         <div className="kc-panel">
           <div className="kl-row">
@@ -148,7 +185,10 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
             ))}
           </select>
           {dock && tools}
-          <strong>{info.signal}</strong>
+          <div className="kc-signal">
+            <strong>{info.signal}</strong>
+            <span>{w.id}</span>
+          </div>
           {info.ends.map((e, k) => (
             <button
               key={k}
@@ -184,7 +224,7 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
             </button>
           ))}
           <div className="kc-readout">
-            <span>
+            <span className="kc-colours">
               {info.wires.map((c, k) => (
                 <span key={k}>
                   <i style={{ background: c.color }} />
@@ -195,10 +235,15 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
             {info.run === undefined ? (
               <strong>{status === "routing" ? "Calculating the route…" : "No verified route. Only the contacts are shown."}</strong>
             ) : (
-              <span>
-                {Math.ceil(info.run)} mm routed · {w.row.fixedMm !== undefined ? "Supplied length" : w.row.cable ? "Cable allowance" : "Cut with slack"}{" "}
-                {info.cut} mm
-              </span>
+              <div className="kc-lengths">
+                <span>
+                  Routed<b>{Math.ceil(info.run)} mm</b>
+                </span>
+                <span>
+                  {w.row.fixedMm !== undefined ? "Supplied length" : w.row.cable ? "Cable allowance" : "Cut with slack"}
+                  <b>{info.cut} mm</b>
+                </span>
+              </div>
             )}
             {w.row.note && <span>{w.row.note}</span>}
             {info.lead && <span>{info.lead}</span>}
