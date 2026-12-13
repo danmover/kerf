@@ -299,3 +299,20 @@
 .kc-readout i {display:inline-block;width:11px;height:11px;border:1px solid #888;border-radius:50%;margin-right:5px;}
 .kc-readout strong {color:var(--warn,var(--text));}
 @container (max-width:700px) {.kc .kl-layout{grid-template-columns:1fr;grid-template-rows:48% 52%;min-width:0;}.kc-panel{padding:10px;}}
+
+/* The bottom dock shares its height with the model. Keep controls off the drawing. */
+.mp-wiring:has(.kc) { overflow: auto; }
+.mp-wiring .kc { container: kerf-dock / size; min-height: 158px; }
+.kc-dock-tools { display:flex; flex-wrap:wrap; gap:5px; }
+.kc-dock-tools .btn[aria-pressed=true] { border-color:var(--accent); }
+@container kerf-dock (min-width: 480px) {
+  .kc .kl-layout { grid-template-columns:minmax(0,1fr) clamp(230px,38%,330px); grid-template-rows:100%; }
+  .kc-panel { padding:9px 12px; gap:8px; }
+  .kc-panel select { padding:6px; }
+}
+@container kerf-dock (max-height: 260px) {
+  .kc-pin { padding:2px 5px; font-size:11px; }
+  .kc-pin span { display:none; }
+  .kc-dock-tools { gap:4px; }
+  .kc-dock-tools .btn { flex:1; min-width:44%; }
+}

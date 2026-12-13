@@ -493,7 +493,7 @@ function Wiring({ model, m, rows, items, name }: { model: Model; m: MachineData;
             <Icon.Fit size={13} /> Full screen
           </button>
         )}
-        {shownMode === "schematic" ? (
+        {shownMode === "connections" ? null : shownMode === "schematic" ? (
           <button className="btn sm" onClick={schematicFile} data-tip="Printable schematic">
             <Icon.Download size={13} /> SVG
           </button>
@@ -504,12 +504,12 @@ function Wiring({ model, m, rows, items, name }: { model: Model; m: MachineData;
             </button>
           )
         )}
-        {rows.length > 0 && (
+        {shownMode !== "connections" && rows.length > 0 && (
           <button className="btn sm" onClick={() => download(wiresCsv(rows), file("csv"), "text/csv")} data-tip="Wire list for a spreadsheet">
             <Icon.Download size={13} /> CSV
           </button>
         )}
-        {rows.length > 0 && (
+        {shownMode !== "connections" && rows.length > 0 && (
           <button className="btn sm" onClick={openWiringTab} data-tip="The harness in 3D: click any cable for where it goes and how it plugs in">
             <Icon.Plug size={13} /> 3D wiring
           </button>

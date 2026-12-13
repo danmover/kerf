@@ -82,6 +82,36 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
   };
   const short = info.run !== undefined && w.row.fixedMm !== undefined && w.row.fixedMm < info.run;
   const loss = !short && info.run !== undefined && info.wires.length === 1 ? wireLoss(info.gauge, info.cut, info.amps, info.volts) : undefined;
+  const tools = (
+    <div className={dock ? "kc-dock-tools" : "kl-tools"}>
+      <button
+        className="btn sm"
+        aria-pressed={!overview && end === undefined}
+        onClick={() => {
+          wide(false);
+          aim(undefined);
+        }}
+      >
+        Cable
+      </button>
+      <button
+        className="btn sm"
+        aria-pressed={overview && end === undefined}
+        onClick={() => {
+          wide(true);
+          aim(undefined);
+        }}
+      >
+        Assembly
+      </button>
+      <button className="btn sm" aria-pressed={highlight} onClick={() => trace(!highlight)}>
+        Highlight
+      </button>
+      <button className="btn sm" aria-pressed={ghost} onClick={() => fade(!ghost)}>
+        See through
+      </button>
+    </div>
+  );
   return (
     <div className="kc">
       <div className="kl-layout">
@@ -89,37 +119,14 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
           <canvas ref={canvas} aria-label="Orbit the selected cable and its plugs" />
           {info.ends.map((e, k) => (
             <span key={k} className={"kc-pin kc-" + k}>
-              {k ? "B" : "A"} · {e.comp} / {e.label}
+              {k ? "B" : "A"}
+              <span>
+                {" "}
+                · {e.comp} / {e.label}
+              </span>
             </span>
           ))}
-          <div className="kl-tools">
-            <button
-              className="btn sm"
-              aria-pressed={!overview && end === undefined}
-              onClick={() => {
-                wide(false);
-                aim(undefined);
-              }}
-            >
-              Cable
-            </button>
-            <button
-              className="btn sm"
-              aria-pressed={overview && end === undefined}
-              onClick={() => {
-                wide(true);
-                aim(undefined);
-              }}
-            >
-              Assembly
-            </button>
-            <button className="btn sm" aria-pressed={highlight} onClick={() => trace(!highlight)}>
-              Highlight
-            </button>
-            <button className="btn sm" aria-pressed={ghost} onClick={() => fade(!ghost)}>
-              See through
-            </button>
-          </div>
+          {!dock && tools}
         </div>
         <div className="kc-panel">
           <div className="kl-row">
@@ -140,6 +147,7 @@ function Viewer({ model, dock }: { model: Model; dock: boolean }) {
               </option>
             ))}
           </select>
+          {dock && tools}
           <strong>{info.signal}</strong>
           {info.ends.map((e, k) => (
             <button
