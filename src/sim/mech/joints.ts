@@ -104,6 +104,11 @@ function lockRows(A: Body, B: Body, q0: [number, number, number, number], rows: 
   }
 }
 
+/** a body fixed to one that turns on a shaft, or sliding along it, turns on that shaft too */
+function onShaft(A: Body, B: Body) {
+  if (A.axle && !B.axle) B.axle = B.dirToLocal(A.dir(A.axle));
+}
+
 export class Pivot extends Joint {
   private nA: V3;
   private nB: V3;
@@ -114,6 +119,7 @@ export class Pivot extends Joint {
     const [n] = perp(axis);
     this.nA = A.dirToLocal(n);
     this.nB = B.dirToLocal(n);
+    B.axle = this.aB;
   }
 
   axisTerms(r: Row, s: number): Row {
@@ -154,6 +160,7 @@ export class Slider extends Joint {
   constructor(name: string, A: Body, B: Body, anchor: V3, axis: V3) {
     super(name, "slider", A, B, anchor, axis, 5);
     this.q0 = qmul(qconj(A.q), B.q);
+    onShaft(A, B);
   }
 
   axisTerms(r: Row, s: number): Row {
@@ -206,6 +213,7 @@ export class Weld extends Joint {
   constructor(name: string, A: Body, B: Body, anchor: V3) {
     super(name, "weld", A, B, anchor, [0, 0, 1], 6);
     this.q0 = qmul(qconj(A.q), B.q);
+    onShaft(A, B);
   }
   axisTerms(r: Row): Row {
     return r;

@@ -19,6 +19,7 @@ import { MATERIALS, materialDensity } from "../../library/standards";
 import type { ScenarioSpec } from "../scenario";
 import type { MechItem, MechJointItem, MechSpec } from "./lang";
 import { magnetMoment, remanenceOf } from "./field";
+import { bladeOf, boreOf, ductAt, jetExit, liftSlope, type Solid } from "./jetShape";
 import { FRAME, type MechBody, type MechDrive, type MechField, type MechGround, type MechJet, type MechJoint, type MechLink, type MechModel, type MechTunnel } from "./model";
 import type { M3, V3 } from "./solver";
 
@@ -71,8 +72,9 @@ interface PartProps {
   /** world box */
   min: V3;
   max: V3;
-  /** world vertices, for cam profiles and wheel radii */
+  /** world vertices, for cam profiles and wheel radii, and the triangles on them */
   verts: Float32Array;
+  tri: ArrayLike<number>;
   /**
    * World boxes that follow its shape, for loose objects to press on: its own box when it fills most of it, else
    * slices of it (an L-shaped finger is its rack and its blade, not the corner between them).
@@ -248,7 +250,7 @@ function partProps(p: EvalPart, e: MeshEntry): PartProps | null {
     }
     return [verts[bi * 3], verts[bi * 3 + 1], verts[bi * 3 + 2]] as V3;
   });
-  const out: PartProps = { volume: exact, com, cov, support, min, max, verts, ...shapeBoxes(verts, idx, min, max, V > 0.3 * exact ? exact : 0) };
+  const out: PartProps = { volume: exact, com, cov, support, min, max, verts, tri: idx, ...shapeBoxes(verts, idx, min, max, V > 0.3 * exact ? exact : 0) };
   if (propsCache.size > 400) propsCache.clear();
   propsCache.set(key, out);
   return out;
@@ -931,47 +933,42 @@ function resolveInner(spec: MechSpec, scn: ScenarioSpec, model: Model, geom: (ha
     const fanD = Number(dims.fan_d ?? cat!.specs.fan_d ?? 64);
     const hubD = Number(dims.hub_d ?? cat!.specs.hub_d ?? fanD * 0.45);
     const d = scl(z, -1);
+    const body = bodyIdOf(it.fan, `sim.jet(${it.name})`);
+    const solidsOf = (id: string): Solid[] => (bodyById.get(id)?.parts ?? []).flatMap((p) => props.get(p) ?? []);
+    // the opening the jet leaves by: the duct or nozzle that carries it on from the fan, found from the parts round it
+    const bore = boreOf(solidsOf(body), o, d, fanD / 2);
+    const exit = it.exit !== undefined ? { s: L, area: (Math.PI * it.exit ** 2) / 4 } : jetExit(bore, L, fanD / 2);
     const vanes = it.vanes.map((v) => {
       const j = jointOf(v, `sim.jet(${it.name}): vane ${v}`, "pivot");
       const a = unit(j.axis);
       if (Math.abs(dot(a, z)) > 0.2) fail(`sim.jet(${it.name}): ${v} turns about an axis along the jet; a vane's pivot runs across it`);
-      // its planform from its shape: along the pivot (span) and along the jet (chord), mm from the pivot point
       const p0 = scl(j.at, 1000);
-      let a0 = Infinity;
-      let a1 = -Infinity;
-      let c0 = Infinity;
-      let c1 = -Infinity;
-      for (const pid of bodyById.get(j.body)?.parts ?? []) {
-        const vs = props.get(pid)?.verts;
-        if (!vs) continue;
-        for (let k = 0; k < vs.length; k += 3) {
-          const r = sub([vs[k], vs[k + 1], vs[k + 2]], p0);
-          const pa = dot(r, a);
-          const pc = dot(r, d);
-          if (pa < a0) a0 = pa;
-          if (pa > a1) a1 = pa;
-          if (pc < c0) c0 = pc;
-          if (pc > c1) c1 = pc;
-        }
-      }
-      if (!Number.isFinite(a0) && (it.chord === undefined || it.span === undefined)) fail(`sim.jet(${it.name}): ${v} has no shape to size it from; give chord: and span:`);
-      const annulus = (fanD - hubD) / 2;
-      const span = it.span ?? Math.min(a1 - a0, annulus);
-      const chord = it.chord ?? c1 - c0;
-      const le = Number.isFinite(c0) ? c0 : -chord / 4;
-      const mid = Number.isFinite(a0) ? (a0 + a1) / 2 : 0;
-      const cp = add(add(p0, scl(a, mid)), scl(d, le + chord / 4));
-      // the duct wall at its root doubles its aspect ratio; Helmbold's low-aspect-ratio lift slope
-      const ar = (2 * span) / chord;
-      const cla = it.lift ?? (2 * Math.PI * ar) / (2 + Math.sqrt(ar * ar + 4));
-      return { joint: j.name, body: j.body, cp: SI(cp), axis: a, area: (span * chord) / 1e6, cla, ar, span, chord };
+      const s = dot(sub(p0, o), d);
+      const duct = ductAt(bore, s);
+      const inside = !!duct && !!exit && s < exit.s;
+      // the stream there: what fills the duct, what the nozzle lets out, or the ring of air straight off the blades
+      const rj = duct ? duct.radius : exit ? Math.sqrt(exit.area / Math.PI) : fanD / 2;
+      const rh = exit ? 0 : hubD / 2;
+      const offAxis = (at: number) => {
+        const r = sub(add(p0, scl(a, at)), o);
+        return len(sub(r, scl(d, dot(r, d))));
+      };
+      const blade = bladeOf(solidsOf(j.body), p0, a, d, (at) => offAxis(at) <= rj && offAxis(at) >= rh);
+      if (!blade && (it.chord === undefined || it.span === undefined)) fail(`sim.jet(${it.name}): no part of ${v} stands in the jet, within ${rj.toFixed(0)} mm of its axis; give chord: and span: if it does`);
+      const span = it.span ?? blade!.span;
+      const chord = it.chord ?? blade!.chord;
+      const cp = add(add(p0, scl(a, blade?.mid ?? 0)), scl(d, blade?.quarter ?? 0));
+      // a duct's wall close to a blade's end stops the air going round it, as if the blade carried on in a mirror
+      const ends = duct && blade ? [blade.from, blade.to].filter((e) => rj - offAxis(e) < 0.1 * chord).length : 0;
+      const ar = ends === 2 ? Infinity : ((1 + ends) * span) / chord;
+      const flow = exit && (inside ? duct!.area ** 2 / exit.area : exit.area);
+      return { joint: j.name, body: j.body, cp: SI(cp), axis: a, area: (span * chord) / 1e6, cla: it.lift ?? liftSlope(ar), ar, flow: flow ? flow / 1e6 : undefined, span, chord, ends };
     });
-    const body = bodyIdOf(it.fan, `sim.jet(${it.name})`);
     if (body === FRAME) notes.push(`${it.name}: ${it.fan} is on the frame, so its thrust pushes nothing that moves`);
-    jets.push({ name: it.name, fan: it.fan, body, at: SI(add(o, scl(z, -L / 2))), axis: z, vanes: vanes.map(({ span: _s, chord: _c, ...v }) => v), stall: it.stall * D2R, recovery: it.recovery });
+    jets.push({ name: it.name, fan: it.fan, body, at: SI(add(o, scl(z, -L / 2))), axis: z, vanes: vanes.map(({ span: _s, chord: _c, ends: _e, ...v }) => v), stall: it.stall * D2R, recovery: it.recovery });
     if (vanes.length)
       notes.push(
-        `${it.name}: ${vanes.length} vane${vanes.length > 1 ? "s" : ""}, ${vanes.map((v) => `${v.chord.toFixed(0)} × ${v.span.toFixed(0)} mm`).filter((x, i, l) => l.indexOf(x) === i).join(", ")} (chord × span), lift slope ${vanes[0].cla.toFixed(2)} per radian at aspect ratio ${vanes[0].ar.toFixed(2)} with the duct wall at the root, lift held past ${it.stall}°; jet pressure from thrust ÷ (2 × the fan's swept area)`,
+        `${it.name}: ${vanes.length} vane${vanes.length > 1 ? "s" : ""}, ${vanes.map((v) => `${v.chord.toFixed(0)} × ${v.span.toFixed(0)} mm`).filter((x, i, l) => l.indexOf(x) === i).join(", ")} of each in the jet (chord × span), lift slope ${vanes[0].cla.toFixed(2)} per radian ${vanes[0].ends ? `with the duct's wall at ${vanes[0].ends === 2 ? "both ends" : "one end"}` : "in the open jet"}, lift held past ${it.stall}°; jet pressure from thrust ÷ (2 × ${exit ? `the opening it leaves by, ${Math.sqrt((4 * exit.area) / Math.PI).toFixed(0)} mm across` : "the fan's swept area"})`,
       );
   }
 
@@ -1048,7 +1045,15 @@ function resolveInner(spec: MechSpec, scn: ScenarioSpec, model: Model, geom: (ha
   if (loose.length && !ground) ground = { floor: { p: SI(centre), n: [0, 0, 1] }, blocks: [], mu: 0.5, roll: 0.01, label: "floor" };
 
   const mounts: Record<string, string> = {};
-  for (const g of groups) for (const m of g.members) if (comps.has(m)) mounts[m] = g.id;
+  const places: NonNullable<MechModel["places"]> = {};
+  for (const g of groups)
+    for (const m of g.members) {
+      if (!comps.has(m)) continue;
+      mounts[m] = g.id;
+      const main = (byName.get(m) ?? []).find((p) => p.id.replace(/#\d+$/, "") === m);
+      const pr = main && props.get(main.id);
+      if (pr) places[m] = SI(pr.com);
+    }
   // hall sensors and the magnets they see: where each senses or sits in the design pose
   const magnets: NonNullable<MechModel["magnets"]> = { sensors: [], magnets: [] };
   for (const mc of comps.values()) {
@@ -1204,7 +1209,7 @@ function resolveInner(spec: MechSpec, scn: ScenarioSpec, model: Model, geom: (ha
   const traces = spec.items.flatMap((it) => (it.k === "trace" ? [{ name: it.name, body: bodyIdOf(it.on, `sim.trace(${it.name})`), at: SI(it.at) }] : []));
 
   return {
-    mech: { bodies, joints, drives, links, springs, loads, jets: jets.length ? jets : undefined, wheels, tracks, loose, ground, base, gravity, mounts, magnets: magnets.sensors.length ? magnets : undefined, field: hasField ? field : undefined, tunnels: tunnels.length ? tunnels : undefined, power, follow, off: off.size || offIds.size ? model.parts.filter((p) => off.has(p.name) || offIds.has(p.id)).map((p) => p.id) : undefined, notes, ...(traces.length ? { traces } : {}) },
+    mech: { bodies, joints, drives, links, springs, loads, jets: jets.length ? jets : undefined, wheels, tracks, loose, ground, base, gravity, mounts, places, magnets: magnets.sensors.length ? magnets : undefined, field: hasField ? field : undefined, tunnels: tunnels.length ? tunnels : undefined, power, follow, off: off.size || offIds.size ? model.parts.filter((p) => off.has(p.name) || offIds.has(p.id)).map((p) => p.id) : undefined, notes, ...(traces.length ? { traces } : {}) },
   };
 }
 

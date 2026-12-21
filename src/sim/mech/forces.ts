@@ -104,6 +104,8 @@ export interface JetVane {
   area: number;
   cla: number;
   ar: number;
+  /** the opening that sets the jet's pressure there, m²: the fan's swept area when left out */
+  flow?: number;
   /** this step: angle to the jet (rad), lift (N) and whether it is stalled */
   angle: number;
   lift: number;
@@ -112,8 +114,8 @@ export interface JetVane {
 
 /**
  * A ducted fan's jet on the bodies it touches: the thrust on the fan's body along its axis; each vane's lift
- * (from the jet's dynamic pressure, thrust / (2 × swept area), its angle to the jet and a low-aspect-ratio lift
- * slope that stops growing past stall) and drag; and on the fan's body the rotor's gyroscopic torque when the
+ * (from the jet's dynamic pressure, thrust / (2 × the opening it leaves by), its angle to the jet and a
+ * low-aspect-ratio lift slope that stops growing past stall) and drag; and on the fan's body the rotor's gyroscopic torque when the
  * body turns, the reaction to it speeding up, and the swirl torque the stators do not take back. That left-over
  * swirl also reaches the vanes: each meets the jet a few degrees off the axis, the same way round, so together
  * they take part of it out and need a common angle to cancel the rest.
@@ -156,7 +158,6 @@ export class JetForces implements Constraint {
     const ax = this.fanBody.dir(this.lax);
     const d = scale(ax, -1);
     put(this.fanBody, scale(ax, st.thrust), this.fanBody.point(this.lp));
-    const q = st.area > 0 ? st.thrust / (2 * st.area) : 0;
     let drag = 0;
     const side: V3 = [0, 0, 0];
     let stalled = false;
@@ -183,6 +184,8 @@ export class JetForces implements Constraint {
       // flat-plate lift: linear to stall, then it holds about 70 % of its peak
       const cl = Math.abs(ang) <= lim ? v.cla * ang : Math.sign(ang) * v.cla * lim * 0.7;
       const cd = 0.03 + (cl * cl) / (Math.PI * v.ar);
+      const open = v.flow ?? st.area;
+      const q = open > 0 ? st.thrust / (2 * open) : 0;
       v.angle = ang;
       v.lift = q * v.area * cl;
       v.stalled = Math.abs(ang) > lim && q > 1;

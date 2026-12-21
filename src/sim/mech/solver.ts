@@ -93,6 +93,18 @@ export function mulM3(m: M3 | Float64Array, v: V3): V3 {
   return [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]];
 }
 
+/** the part of a vector across a unit axis */
+const across = (v: V3, a: V3): V3 => addScaled(v, a, -dot(v, a));
+
+/** a vector turned by a spin held for a time */
+function turned(p: V3, w: V3, h: number): V3 {
+  const l = len(w);
+  return l * Math.abs(h) > 1e-14 ? qrot(qaxis(scale(w, 1 / l), l * h), p) : p;
+}
+
+/** a turn within one step past which a shaft's direction is followed apart from the spin about it, rad (2900 rpm at 1 ms) */
+const FAST = 0.3;
+
 export class Body {
   index = -1;
   v: V3 = [0, 0, 0];
@@ -105,6 +117,15 @@ export class Body {
   invI: M3 = [0, 0, 0, 0, 0, 0, 0, 0, 0];
   /** world inverse inertia, row-major 3×3 */
   iw = new Float64Array(9);
+  /**
+   * inertia of its own mass, in its frame: what its angular momentum is made of. `inertia` can hold more, a geared
+   * rotor's share at the output shaft, which resists being sped up but is no spinning mass at that speed
+   */
+  readonly own: M3;
+  /** the shaft a pivot holds it to, in its frame */
+  axle: V3 | null = null;
+  /** this step's turning: spin and momentum as it began, the momentum carried into it, the spin before the rows act */
+  private spin: { w: V3; L: V3; P: V3; free: V3; shaft: V3 | null } | null = null;
   /** pose at the start, for the design-relative transform */
   readonly x0: V3;
   readonly q0: Quat;
@@ -121,6 +142,7 @@ export class Body {
   ) {
     this.x0 = [...x];
     this.q0 = [...q];
+    this.own = inertia;
     this.setMass(mass, inertia);
   }
 
@@ -149,6 +171,96 @@ export class Body {
   invInertia(v: V3): V3 {
     const m = this.iw;
     return [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]];
+  }
+
+  /** angular momentum of its own mass about its centre of mass, world, kg·m²/s */
+  momentum(w: V3 = this.w): V3 {
+    return this.dir(mulM3(this.own, this.dirToLocal(w)));
+  }
+
+  /** a rotor turning far within one step, which has to settle with its bearings on every pass */
+  get fast(): boolean {
+    return !!this.spin?.shaft;
+  }
+
+  /** the shaft of a rotor that turns far within one step */
+  private fastShaft(w: V3, dt: number): V3 | null {
+    if (!this.axle) return null;
+    const a = this.dir(this.axle);
+    return Math.abs(dot(w, a)) * dt > FAST ? a : null;
+  }
+
+  /**
+   * Starts a step: its spin under the torque on it, before the rows act. A turning body carries its angular momentum
+   * along, not its spin, because its inertia turns with it (the ω × Iω of Euler's equations): that is what makes a
+   * gyroscope precess and a thrown box tumble. The momentum is taken half way through each step's turn, which keeps a
+   * free body's energy too. Returns whether the rows have to be settled with it (see `settle`).
+   */
+  startTurn(dt: number): boolean {
+    const w = this.w;
+    const push = scale(this.t, dt);
+    this.w = add(w, this.invInertia(push));
+    this.spin = null;
+    const L = this.momentum(w);
+    const shaft = this.fastShaft(w, dt);
+    if (!shaft && len(cross(w, L)) * dt <= 1e-9 * len(L)) return false;
+    const P = add(turned(L, shaft ? across(w, shaft) : w, -dt / 2), push);
+    this.spin = { w, L, P, free: this.w, shaft };
+    this.solveTurn(P, dt, 12);
+    this.spin.free = this.w;
+    return true;
+  }
+
+  /**
+   * Between passes over the rows: its spin again, with the turning effect of what the rows have pushed on it so far.
+   * A rotor's bearings hold its shaft, so how its momentum turns depends on where they let the shaft go.
+   */
+  settle(dt: number) {
+    const s = this.spin;
+    if (!s) return;
+    const c = this.dir(mulM3(this.inertia, this.dirToLocal(sub(this.w, s.free))));
+    this.solveTurn(add(s.P, c), dt, 2);
+    s.free = sub(this.w, this.invInertia(c));
+  }
+
+  /** the spin that carries momentum P half way into the step: w' = w + I⁻¹(P turned back by half the step's turn - L), by Newton's method */
+  private solveTurn(P: V3, dt: number, passes: number) {
+    const { w, L, shaft } = this.spin!;
+    const h = dt / 2;
+    const m = this.iw;
+    const from = this.w;
+    let x = from;
+    for (let i = 0; i < passes; i++) {
+      const Q = turned(P, shaft ? across(x, shaft) : x, -h);
+      const r = sub(add(w, this.invInertia(sub(Q, L))), x);
+      if (len(r) <= 1e-13 * len(x)) break;
+      // slope of what is left over: 1 - I⁻¹ [h Q ×], across the shaft only for a fast rotor
+      const c: M3 = [0, -h * Q[2], h * Q[1], h * Q[2], 0, -h * Q[0], -h * Q[1], h * Q[0], 0];
+      if (shaft)
+        for (let j = 0; j < 3; j++) {
+          const o = j * 3;
+          const k = c[o] * shaft[0] + c[o + 1] * shaft[1] + c[o + 2] * shaft[2];
+          for (let n = 0; n < 3; n++) c[o + n] -= k * shaft[n];
+        }
+      const S = new Array<number>(9) as M3;
+      for (let j = 0; j < 3; j++) for (let n = 0; n < 3; n++) S[j * 3 + n] = (j === n ? 1 : 0) - (m[j * 3] * c[n] + m[j * 3 + 1] * c[3 + n] + m[j * 3 + 2] * c[6 + n]);
+      x = add(x, mulM3(inv3(S), r));
+    }
+    this.w = x.every(Number.isFinite) ? x : from;
+  }
+
+  /** moves it along a velocity and spin for a time (the spin as an exact rotation) */
+  advance(dt: number, v: V3, w: V3) {
+    this.x = [this.x[0] + dt * v[0], this.x[1] + dt * v[1], this.x[2] + dt * v[2]];
+    const a = this.fastShaft(w, dt);
+    if (a) {
+      // turning about its shaft leaves the shaft where it is; the rest tilts the shaft, and its spin goes with it
+      this.q = qmul(qaxis(a, dot(w, a) * dt), this.q);
+      w = across(w, a);
+      this.w = turned(this.w, w, dt);
+    }
+    const l = len(w);
+    if (l * dt > 1e-14) this.q = qnorm(qmul(qaxis(scale(w, 1 / l), l * dt), this.q));
   }
 
   /** a point given in the body's frame, in the world */
@@ -404,11 +516,12 @@ export class Solver {
   step(dt: number) {
     const bodies = this.bodies;
     const g = this.gravity;
+    const turning: Body[] = [];
     for (const b of bodies) {
       if (b.fixed) continue;
       b.updateInertia();
       b.v = [b.v[0] + dt * (b.f[0] * b.invMass + g[0]), b.v[1] + dt * (b.f[1] * b.invMass + g[1]), b.v[2] + dt * (b.f[2] * b.invMass + g[2])];
-      b.w = addScaled(b.w, b.invInertia(b.t), dt);
+      if (b.startTurn(dt)) turning.push(b);
       b.f = [0, 0, 0];
       b.t = [0, 0, 0];
     }
@@ -418,8 +531,8 @@ export class Solver {
     // be at the end of the step at the current velocities, and aims for the velocity that lands it exactly on the
     // joint (the chord, as SHAKE/RATTLE do), keeping the swing of a free mechanism.
     const stamp = ++this.stamp;
-    const saved = bodies.map((b) => [b.x, b.q] as const);
-    for (const b of bodies) if (!b.fixed) advance(b, dt, b.v, b.w);
+    const saved = bodies.map((b) => [b.x, b.q, b.w] as const);
+    for (const b of bodies) if (!b.fixed) b.advance(dt, b.v, b.w);
     for (const c of this.constraints)
       c.build(this, dt, (r) => {
         if (r.geo) {
@@ -428,8 +541,7 @@ export class Solver {
         }
       });
     bodies.forEach((b, i) => {
-      b.x = saved[i][0];
-      b.q = saved[i][1];
+      [b.x, b.q, b.w] = saved[i];
     });
     const rows = this.rows;
     rows.length = 0;
@@ -467,7 +579,10 @@ export class Solver {
       applyImpulse(r, r.acc, false);
     }
 
-    for (let it = 0; it < this.iterations; it++) for (const r of rows) solveRow(r);
+    for (let it = 0; it < this.iterations; it++) {
+      for (const b of turning) if (b.fast || it % 8 === 0) b.settle(dt);
+      for (const r of rows) solveRow(r);
+    }
 
     // drift: pseudo velocities, used for this step's positions only
     const pv = this.pv.length === bodies.length * 6 ? this.pv : (this.pv = new Float64Array(bodies.length * 6));
@@ -489,7 +604,7 @@ export class Solver {
     for (const b of bodies) {
       if (b.fixed) continue;
       const o = b.index * 6;
-      advance(b, dt, [b.v[0] + pv[o], b.v[1] + pv[o + 1], b.v[2] + pv[o + 2]], [b.w[0] + pv[o + 3], b.w[1] + pv[o + 4], b.w[2] + pv[o + 5]]);
+      b.advance(dt, [b.v[0] + pv[o], b.v[1] + pv[o + 1], b.v[2] + pv[o + 2]], [b.w[0] + pv[o + 3], b.w[1] + pv[o + 4], b.w[2] + pv[o + 5]]);
     }
 
     for (const r of this.prev) r.wasActive = false;
@@ -510,13 +625,6 @@ export class Solver {
     }
     return e;
   }
-}
-
-/** moves a body along a velocity and spin for a time (the spin as an exact rotation) */
-function advance(b: Body, dt: number, v: V3, w: V3) {
-  b.x = [b.x[0] + dt * v[0], b.x[1] + dt * v[1], b.x[2] + dt * v[2]];
-  const a = len(w) * dt;
-  if (a > 1e-14) b.q = qnorm(qmul(qaxis(scale(w, 1 / len(w)), a), b.q));
 }
 
 function applyImpulse(r: Row, lam: number, _pseudo: boolean) {

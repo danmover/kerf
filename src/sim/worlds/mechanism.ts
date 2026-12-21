@@ -12,7 +12,7 @@ import { FieldForces, TunnelAir } from "../mech/magnetics";
 import { ActuatorDrive, MotorDrive, QddDrive, ServoDrive } from "../mech/drives";
 import { AkMotor } from "../engine/akMotor";
 import { FRAME, type MechModel } from "../mech/model";
-import { add, cross, qconj, qrot, sub, type Body, type V3 } from "../mech/solver";
+import { add, cross, qconj, qrot, scale, sub, type Body, type V3 } from "../mech/solver";
 import { MECH_FACTORS, MechSystem } from "../mech/system";
 import { D2R, R2D, type VariantName } from "./common";
 import { FREE_LOAD, type DriveIO, type DriveMotion, type MotorLoad, type Orientation, type PlantView, type SceneBody, type SceneSpec, type World, type WorldEvent } from "./types";
@@ -63,8 +63,9 @@ export class MechWorld implements World {
   substeps = 1;
   private attached = false;
   private devs = new Map<string, Attached>();
-  private prevV = new Map<string, V3>();
-  private accel = new Map<string, V3>();
+  /** each moving body's velocity and spin last step, and its acceleration and spin's rate of change this step */
+  private prev = new Map<string, { v: V3; w: V3 }>();
+  private accel = new Map<string, { a: V3; alpha: V3 }>();
   private stopSeen = new Map<string, string | null>();
   private stopCount = new Map<string, number>();
   private flagged = new Set<string>();
@@ -107,6 +108,10 @@ export class MechWorld implements World {
     if (this.tunnels.length)
       this.limits.push(
         "Tunnel air: one speed across the test section, where the fan's curve meets the circuit's losses. The model's drag is its drag area times the dynamic pressure, with the solid-blockage correction, plus buffeting and vortex shedding from typical numbers; the air puts no torque on it but a little damping. The airflow analysis shows the flow's shape.",
+      );
+    if (model.jets?.some((j) => j.vanes.length))
+      this.limits.push(
+        "Jets: one speed right across the opening, with no turbulence and no slowing below it. Each vane pushes as a thin wing of its size alone in that stream, so vanes crowding each other or the walls can push a quarter more or less: measure it on the real thing. A servo goes where it is told at its own speed, with no play in its gears.",
       );
     const coupled = new Set(model.drives.flatMap((d) => ("comp" in d ? [d.comp] : [])));
     if (inner) {
@@ -171,7 +176,7 @@ export class MechWorld implements World {
       const vanes = jt.vanes.flatMap((v) => {
         const vb = this.sys.bodies.get(v.body);
         if (!vb) return [];
-        return [{ name: v.joint, body: vb, lp: vb.toLocal(v.cp), la: vb.dirToLocal(v.axis), lc: vb.dirToLocal([-jt.axis[0], -jt.axis[1], -jt.axis[2]]), area: v.area, cla: v.cla, ar: v.ar, angle: 0, lift: 0, stalled: false }];
+        return [{ name: v.joint, body: vb, lp: vb.toLocal(v.cp), la: vb.dirToLocal(v.axis), lc: vb.dirToLocal([-jt.axis[0], -jt.axis[1], -jt.axis[2]]), area: v.area, cla: v.cla, ar: v.ar, flow: v.flow, angle: 0, lift: 0, stalled: false }];
       });
       const state = () => ({ thrust: fan.thrust, omega: fan.omega, alpha: fan.alpha, drag: fan.dragTorque, J: fan.J, spin: fan.spin, area: fan.fanArea });
       this.jets.push(this.sys.solver.add(new JetForces(jt.name, body, jt.at, jt.axis, vanes, jt.stall, jt.recovery, state)));
@@ -338,9 +343,9 @@ export class MechWorld implements World {
     const s = this.sys;
     for (const [id, b] of s.bodies) {
       if (b.fixed) continue;
-      const pv = this.prevV.get(id);
-      if (pv) this.accel.set(id, [(b.v[0] - pv[0]) / dt, (b.v[1] - pv[1]) / dt, (b.v[2] - pv[2]) / dt]);
-      this.prevV.set(id, [...b.v]);
+      const was = this.prev.get(id);
+      if (was) this.accel.set(id, { a: scale(sub(b.v, was.v), 1 / dt), alpha: scale(sub(b.w, was.w), 1 / dt) });
+      this.prev.set(id, { v: [...b.v], w: [...b.w] });
     }
     for (const [name, st] of s.stops) {
       const was = this.stopSeen.get(name) ?? null;
@@ -399,6 +404,16 @@ export class MechWorld implements World {
     this.events.push({ t, kind, text });
   }
 
+  /** a component's own acceleration: its body's, and what the body's turning adds away from its centre of mass */
+  private accelAt(comp: string, b: Body): V3 {
+    const m = this.accel.get(b.id);
+    if (!m) return [0, 0, 0];
+    const at = this.model.places?.[comp];
+    if (!at) return m.a;
+    const r = sub(this.placed(comp, at), b.x);
+    return add(m.a, add(cross(m.alpha, r), cross(b.w, cross(b.w, r))));
+  }
+
   orientation(comp: string): Orientation {
     const id = this.model.mounts[comp] ?? FRAME;
     const b = this.sys.bodies.get(id) ?? this.sys.frame;
@@ -409,7 +424,7 @@ export class MechWorld implements World {
     const roll = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
     // rates and acceleration in the body's own (design) axes
     const wb = qrot(qconj(q), b.w);
-    const a = qrot(qconj(q), this.accel.get(b.id) ?? [0, 0, 0]);
+    const a = qrot(qconj(q), this.accelAt(comp, b));
     return { yaw: yaw * R2D, pitch: pitch * R2D, roll: roll * R2D, rate: [wb[0] * R2D, -wb[1] * R2D, wb[2] * R2D], accel: a };
   }
 

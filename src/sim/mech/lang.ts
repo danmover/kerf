@@ -47,7 +47,7 @@ export type MechItem =
   | { k: "cam"; name: string; cam: string; follower: string; lift?: number[]; grooved: boolean }
   | { k: "clutch"; name: string; a: string | null; b: string; torque: number; oneWay: boolean; engaged?: Schedule }
   | { k: "spring"; name: string; a: string | null; b: string | null; atA: V3; atB: V3; rate: number; free?: number; damping: number; push: number; cell?: string }
-  | { k: "jet"; name: string; fan: string; vanes: string[]; chord?: number; span?: number; lift?: number; stall: number; recovery: number }
+  | { k: "jet"; name: string; fan: string; vanes: string[]; chord?: number; span?: number; lift?: number; exit?: number; stall: number; recovery: number }
   | {
       k: "tunnel";
       name: string;
@@ -410,8 +410,8 @@ export const MECH_FNS: [string, Fn][] = [
   ),
   mechFn(
     "jet",
-    ["fan", "vanes", "chord", "span", "lift", "stall", "recovery", "name"],
-    "A ducted fan's jet and the vanes steering it. fan: the design's ducted fan (or propeller) component, spun by its ESC from the scenario's firmware: its thrust pushes the body it rides along its axis, and its rotor's momentum makes the gyroscopic torque when that body turns; vanes: the vanes in the jet, each a part on its own sim.pivot across the jet (a servo's drive:), each giving lift from the jet's dynamic pressure as it turns from the design pose (low aspect ratio, with the duct wall at its root); chord, span: each vane's size, mm (from its shape when left out, span capped at the jet's annulus); lift: lift slope per radian (worked out from the vane's aspect ratio when left out); stall: the vane angle past which its lift stops growing (25deg); recovery: share of the rotor's swirl torque the stators take back (85%); the rest twists the fan's body against the rotor and turns the jet a little at the vanes. Results: <name>.peak_vane_force (N), .stall_time, .peak_gyro (N·mm); channels <vane>.lift and <name>.side_force.",
+    ["fan", "vanes", "chord", "span", "lift", "exit", "stall", "recovery", "name"],
+    "A ducted fan's jet and the vanes steering it. fan: the design's ducted fan (or propeller) component, spun by its ESC from the scenario's firmware: its thrust pushes the body it rides along its axis, and its rotor's momentum makes the gyroscopic torque when that body turns; vanes: the vanes in the jet, each a part on its own sim.pivot across the jet (a servo's drive:), each giving lift from the jet's dynamic pressure as it turns from the design pose (low aspect ratio, doubled by a duct wall close to its end); chord, span: the size of each vane's blade standing in the jet, mm (from its shape when left out); lift: lift slope per radian (worked out from the blade's aspect ratio when left out); exit: how wide the opening is that the jet leaves by, mm, which sets its speed (found from the duct or nozzle round it when left out, the fan's own swept area when there is none); stall: the vane angle past which its lift stops growing (25deg); recovery: share of the rotor's swirl torque the stators take back (85%); the rest twists the fan's body against the rotor and turns the jet a little at the vanes. Results: <name>.peak_vane_force (N), .stall_time, .peak_gyro (N·mm); channels <vane>.lift and <name>.side_force.",
     (a) => {
       const fan = nameOf(a.value("fan"), a.ctx, "sim.jet(): fan");
       const vanes = a.has("vanes") ? namesOf(a.value("vanes"), a.ctx, "sim.jet(): vanes") : [];
@@ -426,6 +426,7 @@ export const MECH_FNS: [string, Fn][] = [
           chord: a.has("chord") ? a.positive("chord") : undefined,
           span: a.has("span") ? a.positive("span") : undefined,
           lift: a.has("lift") ? a.positive("lift") : undefined,
+          exit: a.has("exit") ? a.positive("exit") : undefined,
           stall,
           recovery: share(a, "recovery", 0.85),
         },
