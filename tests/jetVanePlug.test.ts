@@ -91,7 +91,7 @@ function gimbal3(opts: { lockRoll?: boolean; lockYaw?: boolean; cell?: boolean }
   const vanes: MechVane[] = PHI.map((p, i) => {
     const c = Math.cos(p * D2R);
     const s = Math.sin(p * D2R);
-    return { joint: `vane${i + 1}`, body: `vane${i + 1}`, cp: [R * c, R * s, -Lz], axis: [-c, -s, 0], area: 5.265e-4, cla: 1.4833, ar: 1 };
+    return { joint: `vane${i + 1}`, body: `vane${i + 1}`, cp: [R * c, R * s, -Lz], axis: [-c, -s, 0], area: 5.265e-4, push: { slope: 1.4833, spill: 0, bend: 0 }, ar: 1 };
   });
   return {
     bodies: [
