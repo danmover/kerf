@@ -7,6 +7,7 @@
 
 import type { M3, Quat, V3 } from "./solver";
 import type { Schedule } from "./couplings";
+import type { Push } from "./jetShape";
 
 export interface MechBody {
   id: string;
@@ -90,8 +91,8 @@ export interface MechVane {
   axis: V3;
   /** the blade standing in the jet, m² */
   area: number;
-  /** lift slope per radian and the aspect ratio it came from */
-  cla: number;
+  /** what it pushes with, and the aspect ratio that came from */
+  push: Push;
   ar: number;
   /** the opening that sets the jet's pressure there, thrust ÷ (2 × it), m²: the fan's swept area when left out */
   flow?: number;

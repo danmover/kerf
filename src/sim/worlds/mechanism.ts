@@ -111,7 +111,7 @@ export class MechWorld implements World {
       );
     if (model.jets?.some((j) => j.vanes.length))
       this.limits.push(
-        "Jets: one speed right across the opening, with no turbulence and no slowing below it. Each vane pushes as a thin wing of its size alone in that stream, so vanes crowding each other or the walls can push a quarter more or less: measure it on the real thing.",
+        "Jets: one speed right across the opening, with no turbulence and no slowing below it. Each vane pushes as a stubby rudder of its size does, less what the jet gives by bending with it. A thick stem, a motor just above or vanes crowding each other can change that by a fifth: measure it on the real thing.",
       );
     if (model.drives.some((d) => d.kind === "servo" && !d.limpStart))
       this.limits.push(
@@ -180,7 +180,7 @@ export class MechWorld implements World {
       const vanes = jt.vanes.flatMap((v) => {
         const vb = this.sys.bodies.get(v.body);
         if (!vb) return [];
-        return [{ name: v.joint, body: vb, lp: vb.toLocal(v.cp), la: vb.dirToLocal(v.axis), lc: vb.dirToLocal([-jt.axis[0], -jt.axis[1], -jt.axis[2]]), area: v.area, cla: v.cla, ar: v.ar, flow: v.flow, angle: 0, lift: 0, stalled: false }];
+        return [{ name: v.joint, body: vb, lp: vb.toLocal(v.cp), la: vb.dirToLocal(v.axis), lc: vb.dirToLocal([-jt.axis[0], -jt.axis[1], -jt.axis[2]]), area: v.area, push: v.push, ar: v.ar, flow: v.flow, angle: 0, lift: 0, stalled: false }];
       });
       const state = () => ({ thrust: fan.thrust, omega: fan.omega, alpha: fan.alpha, drag: fan.dragTorque, J: fan.J, spin: fan.spin, area: fan.fanArea });
       this.jets.push(this.sys.solver.add(new JetForces(jt.name, body, jt.at, jt.axis, vanes, jt.stall, jt.recovery, state)));

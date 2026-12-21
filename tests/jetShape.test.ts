@@ -2,7 +2,7 @@
 // vane's push that follows from them.
 
 import { beforeAll, describe, expect, it } from "vitest";
-import { bladeOf, boreOf, ductAt, jetExit, liftSlope, type Solid } from "../src/sim/mech/jetShape";
+import { bladeOf, boreOf, ductAt, endSpill, jetBend, jetExit, liftSlope, pushCoefficient, type Push, type Solid } from "../src/sim/mech/jetShape";
 import { JetForces, type FanState, type JetVane } from "../src/sim/mech/forces";
 import { Body, Solver, type V3 } from "../src/sim/mech/solver";
 import { evaluate } from "../src/lang/evaluator";
@@ -88,12 +88,40 @@ describe("the part of a vane in the jet", () => {
 });
 
 describe("what a vane pushes with", () => {
-  it("is the jet's pressure at the opening on its blade at its lift slope", () => {
+  const D2R = Math.PI / 180;
+  const blade = (aspect: number, bend = 0): Push => ({ slope: liftSlope(aspect), spill: endSpill(aspect), bend });
+
+  it("is what airflow runs of two plain wings give, one in the open and one standing on a wall", () => {
+    // an 18 × 28 mm blade, 22 % thick, at 10°; the wall doubles its aspect ratio
+    expect(pushCoefficient(10 * D2R, blade(0.647)) / 0.236).toBeGreaterThan(0.95);
+    expect(pushCoefficient(10 * D2R, blade(0.647)) / 0.236).toBeLessThan(1.05);
+    expect(pushCoefficient(10 * D2R, blade(1.294)) / 0.358).toBeGreaterThan(0.95);
+    expect(pushCoefficient(10 * D2R, blade(1.294)) / 0.358).toBeLessThan(1.05);
+  });
+
+  it("falls by a third for four vanes that fill most of an open jet, as an airflow run of them gives", () => {
+    // four 488 mm² blades under a 57 mm nozzle: 0.162 at 10° and 0.405 at 20°
+    const v = blade(0.623, jetBend(4 * 488.4, 2547.5));
+    expect(pushCoefficient(10 * D2R, v) / 0.1616).toBeGreaterThan(0.95);
+    expect(pushCoefficient(10 * D2R, v) / 0.1616).toBeLessThan(1.05);
+    expect(pushCoefficient(20 * D2R, v) / 0.4049).toBeGreaterThan(0.95);
+    expect(pushCoefficient(20 * D2R, v) / 0.4049).toBeLessThan(1.05);
+    expect(pushCoefficient(10 * D2R, v) / pushCoefficient(10 * D2R, blade(0.623))).toBeLessThan(0.72);
+  });
+
+  it("goes the other way when the vane turns the other way, and is a plain slope when the design gives one", () => {
+    expect(pushCoefficient(-0.2, blade(0.6, 0.2))).toBeCloseTo(-pushCoefficient(0.2, blade(0.6, 0.2)), 12);
+    expect(pushCoefficient(0.2, { slope: 1.5, spill: 0, bend: 0 })).toBeCloseTo(0.3, 12);
+    // a blade with no ends in the stream has nothing to spill round them
+    expect(endSpill(Infinity)).toBe(0);
+  });
+
+  it("is the jet's pressure at the opening on its blade", () => {
     const s = new Solver();
     s.gravity = [0, 0, 0];
     const unit = s.addBody(new Body("unit", 1, [1, 0, 0, 0, 1, 0, 0, 0, 1], [0, 0, 0]));
     const at = 10 * (Math.PI / 180);
-    const vane = (flow?: number): JetVane => ({ name: "v", body: unit, lp: [0.02, 0, -0.1], la: [1, 0, 0], lc: [0, -Math.sin(at), -Math.cos(at)], area: 4.88e-4, cla: liftSlope(0.623), ar: 0.623, flow, angle: 0, lift: 0, stalled: false });
+    const vane = (flow?: number): JetVane => ({ name: "v", body: unit, lp: [0.02, 0, -0.1], la: [1, 0, 0], lc: [0, -Math.sin(at), -Math.cos(at)], area: 4.88e-4, push: blade(0.623), ar: 0.623, flow, angle: 0, lift: 0, stalled: false });
     const fan: FanState = { thrust: 12.26, omega: 0, alpha: 0, drag: 0, J: 0, spin: 1, area: 2.83e-3 };
     const lift = (flow?: number) => {
       const v = vane(flow);
@@ -101,8 +129,8 @@ describe("what a vane pushes with", () => {
       return Math.abs(v.lift);
     };
     // 2406 Pa out of a 57 mm nozzle; 2166 Pa over the fan's own area
-    expect(lift(2.547e-3)).toBeCloseTo(2406 * 4.88e-4 * 0.956 * at, 3);
-    expect(lift()).toBeCloseTo(2166 * 4.88e-4 * 0.956 * at, 3);
+    expect(lift(2.547e-3)).toBeCloseTo(2406 * 4.88e-4 * pushCoefficient(at, blade(0.623)), 3);
+    expect(lift()).toBeCloseTo(2166 * 4.88e-4 * pushCoefficient(at, blade(0.623)), 3);
   });
 });
 
@@ -145,7 +173,9 @@ scenario "Blow" {
     expect(v.flow! / (Math.PI * 0.03 ** 2)).toBeCloseTo(1, 1);
     expect(v.area * 1e6).toBeCloseTo(24 * 20, -1);
     expect(v.ar).toBeCloseTo(20 / 24, 1);
-    expect(v.cla).toBeCloseTo(liftSlope(v.ar), 6);
+    expect(v.push.slope).toBeCloseTo(liftSlope(v.ar), 6);
+    // the two blades cover a third of the opening
+    expect(v.push.bend).toBeCloseTo(jetBend(2 * v.area, v.flow!), 6);
     expect(Math.abs(v.cp[0]) * 1000).toBeCloseTo(19, 0);
     expect(v.cp[2] * 1000).toBeCloseTo(75, 0);
     expect(m.notes.join(" ")).toMatch(/in the open jet.*60 mm across/);
@@ -154,10 +184,13 @@ scenario "Blow" {
   it("doubles the aspect ratio of a vane whose end runs close to the duct's wall", () => {
     const [v] = resolved(design(110)).jets![0].vanes;
     expect(v.ar).toBeCloseTo((2 * 20) / 24, 1);
+    // the duct holds its jet straight
+    expect(v.push.bend).toBe(0);
   });
 
   it("takes the opening from exit: when the design gives it", () => {
     const [v] = resolved(design(75, ", exit: 50")).jets![0].vanes;
     expect(v.flow!).toBeCloseTo(Math.PI * 0.025 ** 2, 6);
+    expect(resolved(design(75, ", lift: 1.2")).jets![0].vanes[0].push).toEqual({ slope: 1.2, spill: 0, bend: 0 });
   });
 });

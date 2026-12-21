@@ -19,7 +19,7 @@ import { MATERIALS, materialDensity } from "../../library/standards";
 import type { ScenarioSpec } from "../scenario";
 import type { MechItem, MechJointItem, MechSpec } from "./lang";
 import { magnetMoment, remanenceOf } from "./field";
-import { bladeOf, boreOf, ductAt, jetExit, liftSlope, type Solid } from "./jetShape";
+import { bladeOf, boreOf, ductAt, endSpill, jetBend, jetExit, liftSlope, pushCoefficient, type Solid } from "./jetShape";
 import { FRAME, type MechBody, type MechDrive, type MechField, type MechGround, type MechJet, type MechJoint, type MechLink, type MechModel, type MechTunnel } from "./model";
 import type { M3, V3 } from "./solver";
 
@@ -940,7 +940,7 @@ function resolveInner(spec: MechSpec, scn: ScenarioSpec, model: Model, geom: (ha
     // the opening the jet leaves by: the duct or nozzle that carries it on from the fan, found from the parts round it
     const bore = boreOf(solidsOf(body), o, d, fanD / 2);
     const exit = it.exit !== undefined ? { s: L, area: (Math.PI * it.exit ** 2) / 4 } : jetExit(bore, L, fanD / 2);
-    const vanes = it.vanes.map((v) => {
+    const blades = it.vanes.map((v) => {
       const j = jointOf(v, `sim.jet(${it.name}): vane ${v}`, "pivot");
       const a = unit(j.axis);
       if (Math.abs(dot(a, z)) > 0.2) fail(`sim.jet(${it.name}): ${v} turns about an axis along the jet; a vane's pivot runs across it`);
@@ -964,13 +964,16 @@ function resolveInner(spec: MechSpec, scn: ScenarioSpec, model: Model, geom: (ha
       const ends = duct && blade ? [blade.from, blade.to].filter((e) => rj - offAxis(e) < 0.1 * chord).length : 0;
       const ar = ends === 2 ? Infinity : ((1 + ends) * span) / chord;
       const flow = exit && (inside ? duct!.area ** 2 / exit.area : exit.area);
-      return { joint: j.name, body: j.body, cp: SI(cp), axis: a, area: (span * chord) / 1e6, cla: it.lift ?? liftSlope(ar), ar, flow: flow ? flow / 1e6 : undefined, span, chord, ends };
+      return { joint: j.name, body: j.body, cp: SI(cp), axis: a, area: (span * chord) / 1e6, ar, flow: flow ? flow / 1e6 : undefined, span, chord, ends, inside };
     });
+    // out in the open the jet bends with the blades standing in it; inside a duct its walls hold it straight
+    const bend = jetBend(blades.reduce((s, v) => s + (v.inside ? 0 : v.span * v.chord), 0), exit?.area ?? (Math.PI / 4) * (fanD ** 2 - hubD ** 2));
+    const vanes = blades.map(({ inside, ...v }) => ({ ...v, push: it.lift !== undefined ? { slope: it.lift, spill: 0, bend: 0 } : { slope: liftSlope(v.ar), spill: endSpill(v.ar), bend: inside ? 0 : bend } }));
     if (body === FRAME) notes.push(`${it.name}: ${it.fan} is on the frame, so its thrust pushes nothing that moves`);
     jets.push({ name: it.name, fan: it.fan, body, at: SI(add(o, scl(z, -L / 2))), axis: z, vanes: vanes.map(({ span: _s, chord: _c, ends: _e, ...v }) => v), stall: it.stall * D2R, recovery: it.recovery });
     if (vanes.length)
       notes.push(
-        `${it.name}: ${vanes.length} vane${vanes.length > 1 ? "s" : ""}, ${vanes.map((v) => `${v.chord.toFixed(0)} × ${v.span.toFixed(0)} mm`).filter((x, i, l) => l.indexOf(x) === i).join(", ")} of each in the jet (chord × span), lift slope ${vanes[0].cla.toFixed(2)} per radian ${vanes[0].ends ? `with the duct's wall at ${vanes[0].ends === 2 ? "both ends" : "one end"}` : "in the open jet"}, lift held past ${it.stall}°; jet pressure from thrust ÷ (2 × ${exit ? `the opening it leaves by, ${Math.sqrt((4 * exit.area) / Math.PI).toFixed(0)} mm across` : "the fan's swept area"})`,
+        `${it.name}: ${vanes.length} vane${vanes.length > 1 ? "s" : ""}, ${vanes.map((v) => `${v.chord.toFixed(0)} × ${v.span.toFixed(0)} mm`).filter((x, i, l) => l.indexOf(x) === i).join(", ")} of each in the jet (chord × span), each pushing with ${[10, 20].map((x) => pushCoefficient(x * D2R, vanes[0].push).toFixed(2)).join(" and ")} of the jet's pressure on it at 10° and 20° ${vanes[0].ends ? `with the duct's wall at ${vanes[0].ends === 2 ? "both ends" : "one end"}` : "in the open jet"}, held past ${it.stall}°; jet pressure from thrust ÷ (2 × ${exit ? `the opening it leaves by, ${Math.sqrt((4 * exit.area) / Math.PI).toFixed(0)} mm across` : "the fan's swept area"})`,
       );
   }
 

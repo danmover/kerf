@@ -205,5 +205,34 @@ export function bladeOf(solids: Solid[], p0: V3, a: V3, d: V3, inJet: (s: number
   return { span, chord: area / span, area, mid: mid / area, quarter: quarter / area, from: blade[0].s - w / 2, to: blade[blade.length - 1].s + w / 2 };
 }
 
-/** Helmbold's lift slope of a wing of any aspect ratio, per radian. */
-export const liftSlope = (aspect: number): number => (Number.isFinite(aspect) ? (2 * Math.PI * aspect) / (2 + Math.sqrt(aspect * aspect + 4)) : 2 * Math.PI);
+/**
+ * What makes a vane push: Whicker and Fehlner's fit to stubby rudders that turn whole (DTMB report 933, 1958), good to
+ * a few per cent for any aspect ratio. `slope` is a wing's lift per radian; `spill` is the air going round its square
+ * ends, which grows with the square of the angle and makes half the push of a square blade by 20°. `bend` is how
+ * far the jet itself turns, below.
+ */
+export interface Push {
+  slope: number;
+  spill: number;
+  bend: number;
+}
+export const liftSlope = (aspect: number): number => (Number.isFinite(aspect) ? (1.8 * Math.PI * aspect) / (1.8 + Math.sqrt(aspect * aspect + 4)) : 1.8 * Math.PI);
+export const endSpill = (aspect: number): number => (Number.isFinite(aspect) ? 1.7 / aspect : 0);
+
+/**
+ * A jet in the open has only still air round it, so it turns with its vanes and meets them at less than the angle they
+ * are set to: less by this much (rad) for each unit of push coefficient. It goes with the share of the jet's opening
+ * their blades cover. An open jet's edge gives about 0.13 for a small blade in the middle and more for one that
+ * reaches the edge; airflow runs of four vanes under a 57 mm nozzle gave 0.37 at 10° and 0.31 at 20°.
+ */
+export const jetBend = (blades: number, opening: number): number => (opening > 0 ? (0.34 * blades) / opening : 0);
+
+/** A vane's push across the stream over the stream's pressure on its blade, at an angle to the jet (rad). */
+export function pushCoefficient(angle: number, p: Push): number {
+  // the angle it meets the air at, x, is the one it is set to less bend × (slope x + spill x²)
+  const a = Math.abs(angle);
+  const b = 1 + p.bend * p.slope;
+  const c = p.bend * p.spill;
+  const x = c > 1e-9 ? (Math.sqrt(b * b + 4 * c * a) - b) / (2 * c) : a / b;
+  return Math.sign(angle) * (p.slope * x + p.spill * x * x);
+}
