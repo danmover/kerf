@@ -356,6 +356,53 @@ describe("balance firmware through the servo board", () => {
     expect(String(v.results.state)).toMatch(/fault \(e-stop pressed or servo board unplugged\)/);
   });
 
+  it("cuts the board's supply whenever the board may still be sending, and for the whole 150 ms", { timeout: 30_000 }, () => {
+    const code = generateFirmware(bench.machine!, bench.name)[0].files.filter((f) => /\.(ino|h)$/.test(f.path));
+    const hal = new SimHal(FEATHER_ESP32_V2, { seed: 1 });
+    const fw = loadFirmware(Object.fromEntries(code.map((f) => [f.path.split("/").pop()!, f.content])), FEATHER_ESP32_V2, hal).fw;
+    hal.bindVectors(fw);
+    fw.reset();
+    fw.call("setup");
+    // the socket's supply switch, as the sketch last set it, and when it did
+    const supply = { on: true, at: 0 };
+    const write = hal.digitalWrite.bind(hal);
+    hal.digitalWrite = (pin: number, level: number) => {
+      if (pin === 2) Object.assign(supply, { on: !!level, at: hal.cyc });
+      write(pin, level);
+    };
+    const untilOn = () => {
+      const cut = supply.at;
+      while (!supply.on) {
+        fw.call("loop");
+        hal.spend(ms(0.2));
+      }
+      return (supply.at - cut) / ms(1);
+    };
+    // cut in an even or in an odd millisecond, it stays off as long
+    for (const odd of [0, 1, 0, 1]) {
+      while (Math.floor(hal.cyc / ms(1)) % 2 !== odd) hal.spend(ms(0.1));
+      fw.call("hubCut");
+      const off = untilOn();
+      expect(off).toBeGreaterThanOrEqual(149);
+      expect(off).toBeLessThan(160);
+    }
+    // a wire that touches for the question and not for the order, or lets go in the middle of the answer: the
+    // board is still sending, whatever the sketch told it
+    const asks = (reads: number[], takesOrders: boolean) => {
+      hal.wireWrite = (_addr: number, bytes: number[]) => (bytes.length === 1 || takesOrders ? 0 : 2);
+      hal.wireRead = () => [reads.length > 1 ? reads.shift()! : reads[0]];
+      fw.call("hubSafe");
+      const cut = !supply.on;
+      if (cut) untilOn();
+      return cut;
+    };
+    expect(asks([0x20], false)).toBe(true);
+    expect(asks([0xff], false)).toBe(true);
+    // asleep already, or asleep once told: no need
+    expect(asks([0x11], true)).toBe(false);
+    expect(asks([0x20, 0xb0], true)).toBe(false);
+  });
+
   it("times the board's clock on the jumper, so a chip 8 % out still gives the pulses asked for", { timeout: 60_000 }, () => {
     const sc = `scenario "Spool up" {
   world: sim.bench()

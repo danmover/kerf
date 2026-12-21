@@ -592,31 +592,38 @@ bool hubSend() {
 
 ${hubOnQt ? `// The board's logic supply is the STEMMA QT socket's switched 3.3 V. Off for 150 ms, the chip comes back with
 // every output off, whatever it was doing. The IMU${nau ? " and the load cell board share" : " shares"} that supply and ${nau ? "are" : "is"} set up again when it returns.
+bool hubOff = false;
 uint32_t hubCutAt = 0;
 
 void hubCut() {
   digitalWrite(PIN_I2C_POWER, LOW);
-  hubCutAt = millis() | 1;
+  hubOff = true;
+  hubCutAt = millis();
 }
 
 void hubRestore() {
   digitalWrite(PIN_I2C_POWER, HIGH);
-  hubCutAt = 0;
+  hubOff = false;
   delay(20);
   imuFound = imuBegin();
 ${nau ? "  cellBegin();\n" : ""}  lastTick = micros();
 }
 
-` : ""}// A board that is not up must not be left sending pulses.
-void hubSafe() {
+` : ""}// The chip answers and is asleep, so it sends no pulses: MODE1 as a power-up leaves it, or as this firmware does. A data
+// wire that lets go in the middle of the answer reads as all ones, which is neither.
+bool hubAsleep() {
   int m = hubRead(0x00);
-  if (m >= 0 && (m & 0x10)) return;  // it answers, asleep: no pulses
-  if (m >= 0) {
-    // it answers, awake: every output off, then asleep
-    hubWrite(0xFD, 0x10);
-    hubWrite(0x00, 0x30);
-    return;
-  }
+  return m == 0x11 || (m & 0x7F) == 0x30;
+}
+
+// A board that is not up must not be left sending pulses.
+void hubSafe() {
+  if (hubAsleep()) return;
+  // awake: every output off, then asleep. A wire that only touches now and then can lose the order, so the chip has
+  // to say it took it
+  hubWrite(0xFD, 0x10);
+  hubWrite(0x00, 0x30);
+  if (hubAsleep()) return;
 ${hubOnQt ? "  // quiet: its data wires may be off while it still sends its last pulses, so its supply goes off (the loop\n  // brings it back)\n  hubCut();\n" : "  // quiet: nothing more can be done from here. If its data wires are off it keeps its last pulses: press the e-stop\n"}}
 
 // One pass sends the pulses, the next asks the chip whether it is still set up. Three misses in a row (under
@@ -1570,7 +1577,7 @@ ${hx ? `  if (PIN_HX_SCK >= 0) {
 ` : ""}  pinMode(PIN_LED, OUTPUT);
   // not answering: the loop's first pass latches the e-stop fault; until then make sure it sends nothing
   if (!hubUp) hubSafe();
-${hubOnQt ? `  if (hubCutAt) {
+${hubOnQt ? `  if (hubOff) {
     delay(150);
     hubRestore();
   }
@@ -1625,7 +1632,7 @@ ${nau ? "" : `  if (PIN_HX_SCK >= 0) {
 void loop() {
   uint32_t now = millis();
   console(now);
-${hubOnQt ? "  if (hubCutAt && now - hubCutAt >= 150) hubRestore();\n" : ""}${nau ? "" : `  if (cellReady()) {
+${hubOnQt ? "  if (hubOff && (int32_t)(now - hubCutAt) >= 150) hubRestore();\n" : ""}${nau ? "" : `  if (cellReady()) {
     cellRaw = cellRead();
     cellN = (cellRaw - cellOffset) / cellCountsPerN;
     cellSamples++;
