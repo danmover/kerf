@@ -4,7 +4,7 @@
 // by the caller, which gets it from the kernel.
 
 import { assembleReport, type CheckItem, type CheckReport } from "../core/checks";
-import type { EvalPart, Model } from "../core/model";
+import { partMass, type EvalPart, type Model } from "../core/model";
 import { copiesOf, sharedName } from "../drawing/copies";
 import type { MeshData } from "../kernel/build";
 import { xformMatrix } from "../kernel/recipe";
@@ -533,7 +533,7 @@ export function madeParts(model: Model, meshFor?: (p: EvalPart) => MeshData | un
       mp.stl = writeStl([{ mesh: { positions: across?.positions ?? o.positions, indices: o.indices, normals: new Float32Array(0), edges: new Float32Array(0) }, xf: [] }], `Kerf: ${p.name}`);
       mp.size = o.size;
       mp.volume = o.volume;
-      mp.mass = (o.volume / 1000) * materialDensity(p.material);
+      mp.mass = partMass(p, o.volume, materialDensity(p.material), mesh);
       if (printable) {
         mp.orientation = `Lay it on ${o.face} (${fmtNum(Math.round(o.faceArea))} mm² flat). The STL is already turned that way and sits on the bed.`;
         if (across && bed) mp.orientation += ` It is longer than the ${fmtNum(bed[0])} × ${fmtNum(bed[1])} mm bed, so the STL also lies ${across.deg}° across it: keep that turn when you place it on the plate.`;

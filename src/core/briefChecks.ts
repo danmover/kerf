@@ -7,7 +7,8 @@
 import type { CheckItem, CheckStatus } from "./checks";
 import type { Brief, EvalPart, Model } from "./model";
 import { xformMatrix, type V3, type Xform } from "../kernel/recipe";
-import { materialDensity } from "../library/standards";
+import { weigher } from "./weights";
+import type { PrintMesh } from "../mfg/printedShare";
 import { MATERIAL_SERVICE } from "../library/materialService";
 import { resolveFinish } from "../library/materials";
 import { adviseMaterials } from "../materials/advise";
@@ -20,6 +21,8 @@ export interface PartGeom {
   volume: number;
   /** in the part's own frame, before placement */
   bbox: [V3, V3];
+  /** the fast mesh, when the lookup has it: a printed part is weighed as printed */
+  preview?: PrintMesh;
 }
 
 export type GeomLookup = (hash: string) => PartGeom | undefined;
@@ -62,6 +65,10 @@ export function assemblyStats(model: Model, geom: GeomLookup): AssemblyStats {
   let complete = true;
   let any = false;
   const byName = new Map<string, number>();
+  const weigh = weigher(model.parts, (p) => {
+    const g = geom(p.hash);
+    return g && { volume: g.volume, mesh: g.preview };
+  });
   for (const p of model.parts) {
     if (p.hidden) continue;
     const g = geom(p.hash);
@@ -75,7 +82,11 @@ export function assemblyStats(model: Model, geom: GeomLookup): AssemblyStats {
       lo[k] = Math.min(lo[k], a[k]);
       hi[k] = Math.max(hi[k], b[k]);
     }
-    const m = (g.volume / 1000) * materialDensity(p.material);
+    const m = weigh(p);
+    if (m === undefined) {
+      complete = false;
+      continue;
+    }
     mass += m;
     byName.set(p.label, (byName.get(p.label) ?? 0) + m);
   }

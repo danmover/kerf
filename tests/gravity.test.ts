@@ -212,11 +212,11 @@ describe("a lift needs something to hold it up", () => {
     expect(far.status).toBe("fail");
     expect(far.detail).toMatch(/Its actuator \(act\) carries it for the first 50 mm of its 400 mm travel/);
     expect(far.fix).toMatch(/at least 400 mm of stroke \(this one has 50 mm\)/);
-    // a 40 kg car on a 300 N actuator
+    // a 40 kg car on a 300 N actuator (its rod moves with the car: a few grams of the actuator's 95 g)
     const heavy = find((await fullCheck(lift({ travel: 40, base: 100, car: "mass: 40000", extra: actuator() }))).report.items, "gravity:carried:car");
     expect(heavy.status).toBe("fail");
     expect(heavy.title).toBe("act cannot lift car");
-    expect(heavy.detail).toMatch(/car with act weighs 40\.\d+ kg \(39\d N\), more than the 300 N the actuator pushes at most/);
+    expect(heavy.detail).toMatch(/car with act weighs 40(\.0\d+)? kg \(39\d N\), more than the 300 N the actuator pushes at most/);
     // a rod that is not fixed to the car is left behind
     const loose = find((await fullCheck(lift({ travel: 40, base: 100, extra: actuator("") }))).report.items, "gravity:carried:car");
     expect(loose.status).toBe("fail");

@@ -13,7 +13,7 @@ import { applyTextEdits } from "../core/sourceEdit";
 import { paramEdits, applySpanEdits } from "../core/decisions";
 import type { EvalPart, Model } from "../core/model";
 import type { CheckItem, CheckReport } from "../core/checks";
-import { materialDensity } from "../library/standards";
+import { weigher } from "../core/weights";
 import type { MeasuredResult } from "../agents/isolated";
 import type { PartInspection } from "../kernel/inspect";
 import { resolveThermal, structuralChecks, structuralInput } from "../analysis/runtime";
@@ -289,21 +289,23 @@ const counts = (items: CheckItem[]) => {
 function massOf(d: Design, name: string): { g: number; n: number; material: string } | null {
   const inst = d.model!.parts.filter((p) => p.name === name);
   if (!inst.length) return null;
+  const weigh = weigher(d.model!.parts, (p) => d.built?.parts.get(p.hash));
   let g = 0;
   for (const p of inst) {
-    const v = d.built?.parts.get(p.hash)?.volume;
-    if (v === undefined) return null;
-    g += (v / 1000) * materialDensity(p.material);
+    const w = weigh(p);
+    if (w === undefined) return null;
+    g += w;
   }
   return { g, n: inst.length, material: inst[0].material };
 }
 
 function totalMass(d: Design): number | null {
+  const weigh = weigher(d.model!.parts, (p) => d.built?.parts.get(p.hash));
   let g = 0;
   for (const p of made(d.model!)) {
-    const v = d.built?.parts.get(p.hash)?.volume;
-    if (v === undefined) return null;
-    g += (v / 1000) * materialDensity(p.material);
+    const w = weigh(p);
+    if (w === undefined) return null;
+    g += w;
   }
   return g;
 }

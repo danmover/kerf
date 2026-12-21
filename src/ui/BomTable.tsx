@@ -3,7 +3,7 @@
 import { useMemo } from "react";
 import { useDesign, meshes } from "../core/engine";
 import { bomRows, bomCsv, bomTotal, download, safeFileName, type BomRow } from "../persist/files";
-import { materialDensity } from "../library/standards";
+import { weigher } from "../core/weights";
 import { isPrinted } from "../library/materials";
 import { fmtNum } from "../lang/values";
 import { Icon } from "./icons";
@@ -67,9 +67,12 @@ export function BomTable() {
     if (!model) return { mass: 0, printed: 0 };
     let mass = 0;
     let printed = 0;
+    const weigh = weigher(model.parts, (p) => {
+      const e = meshes.get(p.hash);
+      return e && { volume: e.volume, mesh: e.preview };
+    });
     for (const p of model.parts) {
-      const v = meshes.get(p.hash)?.volume ?? 0;
-      const g = (v / 1000) * materialDensity(p.material);
+      const g = weigh(p) ?? 0;
       mass += g;
       if (p.kind === "part" && isPrinted(p.material)) printed += g;
     }

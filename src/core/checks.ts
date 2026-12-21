@@ -2,7 +2,8 @@
 // Some checks run in the kernel (solid booleans, distances, tool access,
 // swept envelopes); gear meshing is checked here with exact 2D tooth outlines.
 
-import { absRate, massVolume, partMass, type Model, type EvalPart, type ReqStatus } from "./model";
+import { absRate, massVolume, type Model, type EvalPart, type ReqStatus } from "./model";
+import { weigher } from "./weights";
 import type { Span } from "../lang/ast";
 import type { ChecksRequest, ChecksResult, PlacedItem } from "../kernel/protocol";
 import { applyXforms, frameFor, vdot, vsub, vlen, type V2, type V3 } from "../kernel/recipe";
@@ -457,7 +458,16 @@ export function assembleReport(model: Model, inputs: ReportInputs = {}): CheckRe
   if (model.machine?.roundBelts?.length) items.push(...roundBeltChecks(model, holds, kernel && inputs.mesh ? gravityHolds(model, holds, kernel, inputs.mesh, volumeOf).pulls : []));
   items.push(...sheetChecks(model));
   items.push(...chainChecks(model));
-  items.push(...uciChecks(model, inputs.mesh, (p) => partMass(p, geom(p.hash)?.volume, materialDensity(p.material))));
+  items.push(
+    ...uciChecks(
+      model,
+      inputs.mesh,
+      weigher(model.parts, (p) => {
+        const g = geom(p.hash);
+        return g && { volume: g.volume, mesh: inputs.mesh?.(p.hash) };
+      }),
+    ),
+  );
   if (model.machine) items.push(...machineChecks(model.machine));
 
   // things geometry cannot prove

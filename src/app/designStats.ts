@@ -2,17 +2,20 @@
 // what is bought, the materials, and how far it meets its brief. Shared by
 // the overview board and the design report.
 
-import { partMass, type EvalPart, type Model } from "../core/model";
+import type { EvalPart, Model } from "../core/model";
+import { weigher } from "../core/weights";
 import type { CheckItem, CheckReport } from "../core/checks";
 import { briefData, openAssumptions, type BriefData } from "../core/brief";
 import { xformMatrix } from "../kernel/recipe";
-import { materialDensity } from "../library/standards";
+import type { MeshData } from "../kernel/build";
 import { isPrinted, materialDef } from "../library/materials";
 
 type V3 = [number, number, number];
 export interface MeshInfo {
   volume: number;
   bbox: [V3, V3];
+  /** the fast mesh, when there is one: a printed part is weighed as printed from it */
+  preview?: MeshData;
 }
 export type MeshLookup = (hash: string) => MeshInfo | undefined;
 
@@ -57,6 +60,10 @@ export function designStats(model: Model | null, mesh: MeshLookup, only?: (p: Ev
   const max: V3 = [-Infinity, -Infinity, -Infinity];
   const mats = new Map<string, { name: string; label: string; color: string; mass: number; count: number }>();
   const instances = new Set<string>();
+  const weigh = weigher(model.parts, (p) => {
+    const i = mesh(p.hash);
+    return i && { volume: i.volume, mesh: i.preview };
+  });
   let any = false;
   for (const p of model.parts) {
     if (p.hidden || (only && !only(p))) continue;
@@ -74,7 +81,7 @@ export function designStats(model: Model | null, mesh: MeshLookup, only?: (p: Ev
       out.pending++;
       continue;
     }
-    const g = partMass(p, info.volume, materialDensity(p.material)) ?? 0;
+    const g = weigh(p) ?? 0;
     out.mass += g;
     mat.mass += g;
     if (p.kind === "part" && isPrinted(p.material)) out.printedMass += g;

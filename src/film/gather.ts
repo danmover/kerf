@@ -4,11 +4,10 @@
 // simulations that have results to show.
 
 import { meshes, useDesign } from "../core/engine";
-import { partMass } from "../core/model";
+import { weigher } from "../core/weights";
 import { designStats } from "../app/designStats";
 import { bomRows, bomTotal } from "../persist/files";
 import { useSettings } from "../app/settings";
-import { materialDensity } from "../library/standards";
 import { materialDef } from "../library/materials";
 import { generateFirmware } from "../machine/firmware";
 import { useAnalysis } from "../analysis/runtime";
@@ -39,12 +38,16 @@ export function gatherFacts(layout: FilmLayout, look: FilmLook): FilmFacts {
     return { name: "", title: "Untitled design", box: layout.box, exploded: null, parts: [], order: [], size: null, mass: 0, make: 0, buy: 0, materials: [], cost: null, bom: [], checks: null, wires: 0, boards: 0, firmware: null, airflow: [], structural: [], sims: [], light };
   }
   const stats = designStats(model, (h) => meshes.get(h));
+  const weigh = weigher(model.parts, (p) => {
+    const i = meshes.get(p.hash);
+    return i && { volume: i.volume, mesh: i.preview };
+  });
   const parts: FilmPart[] = [];
   for (const p of model.parts) {
     const box = layout.parts.get(p.id);
     if (!box || p.hidden) continue;
     const info = meshes.get(p.hash);
-    const mass = info ? (partMass(p, info.volume, materialDensity(p.material)) ?? 0) : 0;
+    const mass = info ? (weigh(p) ?? 0) : 0;
     parts.push({
       id: p.id,
       name: p.name,

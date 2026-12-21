@@ -2,14 +2,14 @@
 // the inertia tensor about the centre (and about any point), its principal
 // moments and axes, and radii of gyration. Each solid's volume integrals come
 // from its mesh (signed tetrahedra from a point near it, the divergence
-// theorem), scaled to the kernel's exact volume, and its mass from the part's
-// material or the mass: it is given, so a bought part that says what it
-// weighs keeps that weight spread through its shape.
+// theorem), scaled to the kernel's exact volume, and its mass as weights.ts
+// weighs it (the mass: it is given, a bought part's catalogue weight, a printed
+// part as printed), spread through its shape.
 
 import type { MeshData } from "../kernel/build";
-import { partMass, type EvalPart, type Model } from "./model";
+import type { EvalPart, Model } from "./model";
+import { weigher } from "./weights";
 import { applyXforms, type Xform } from "../kernel/recipe";
-import { materialDensity } from "../library/standards";
 import { symEigen } from "./mates";
 
 type V3 = [number, number, number];
@@ -155,6 +155,7 @@ export function massProperties(model: Model, solid: SolidLookup, only?: (p: Eval
   // a mass: given on a part with several solids (a component) is the whole part's: share it by volume
   const given = new Map<string, { mass: number; volume: number }>();
   const keep = model.parts.filter((p) => !p.hidden && (!only || only(p)));
+  const weigh = weigher(model.parts, (p) => solid(p.hash));
   for (const p of keep) {
     if (p.mass === undefined) continue;
     const key = p.kind === "component" ? p.id.split(".")[0] : p.id;
@@ -171,7 +172,7 @@ export function massProperties(model: Model, solid: SolidLookup, only?: (p: Eval
     const mo = meshMoments(s.mesh, p.xf, s.volume);
     const key = p.kind === "component" ? p.id.split(".")[0] : p.id;
     const g = given.get(key);
-    const grams = g ? (g.volume > 0 ? (g.mass * mo.volume) / g.volume : g.mass) : (partMass(p, mo.volume, materialDensity(p.material)) ?? 0);
+    const grams = g ? (g.volume > 0 ? (g.mass * mo.volume) / g.volume : g.mass) : (weigh(p) ?? 0);
     const rho = mo.volume > 0 ? grams / mo.volume : 0;
     items.push({ mass: grams, com: mo.com, second: mo.cov.map((x) => x * rho) as M3 });
   }
