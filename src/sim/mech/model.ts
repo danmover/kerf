@@ -7,6 +7,7 @@
 
 import type { M3, Quat, V3 } from "./solver";
 import type { Schedule } from "./couplings";
+import type { Push } from "./jetShape";
 
 export interface MechBody {
   id: string;
@@ -88,11 +89,13 @@ export interface MechVane {
   /** centre of pressure (a quarter chord back from its leading edge, mid-span) */
   cp: V3;
   axis: V3;
-  /** m² */
+  /** the blade standing in the jet, m² */
   area: number;
-  /** lift slope per radian and the aspect ratio it came from */
-  cla: number;
+  /** what it pushes with, and the aspect ratio that came from */
+  push: Push;
   ar: number;
+  /** the opening that sets the jet's pressure there, thrust ÷ (2 × it), m²: the fan's swept area when left out */
+  flow?: number;
 }
 
 /** A ducted fan's jet: its thrust on the body it rides, along its axis, and the vanes in the jet. */
@@ -253,6 +256,8 @@ export interface MechModel {
   gravity: V3;
   /** components that ride on a moving body (an IMU on an arm), by body id; the rest ride on the frame */
   mounts: Record<string, string>;
+  /** where those components sit in the design pose, m: an IMU off its body's centre feels the body turn */
+  places?: Record<string, V3>;
   /** where a hall sensor senses and where each magnet sits, design pose, m, with its range for sensors (m) */
   magnets?: { sensors: { comp: string; at: V3; range: number }[]; magnets: { comp: string; at: V3 }[] };
   /** coils, magnets and field sensors, when the design has them */

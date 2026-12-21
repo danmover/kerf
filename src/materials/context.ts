@@ -2,10 +2,10 @@
 // the part's geometry, process and loads, and its latest strength analysis.
 
 import { meshes, useDesign } from "../core/engine";
-import { partMass, type EvalPart, type Model } from "../core/model";
+import type { EvalPart, Model } from "../core/model";
+import { weigher } from "../core/weights";
 import { useAnalysis } from "../analysis/runtime";
 import { mechMaterial } from "../analysis/materials";
-import { materialDensity } from "../library/standards";
 import type { StructuralSpec } from "../analysis/spec";
 import { briefFacts } from "./brief";
 import { materialRecord } from "../library/materialDb";
@@ -54,7 +54,14 @@ export function analysisFacts(model: Model, name: string): AnalysisFacts | undef
   return undefined;
 }
 
-const massOf = (p: EvalPart) => partMass(p, meshes.get(p.hash)?.volume ?? 0, materialDensity(p.material)) ?? 0;
+/** The parts' weights as the mass report gives them. */
+function weighOf(model: Model): (p: EvalPart) => number {
+  const weigh = weigher(model.parts, (p) => {
+    const e = meshes.get(p.hash);
+    return e && { volume: e.volume, mesh: e.preview };
+  });
+  return (p) => weigh(p) ?? 0;
+}
 
 /** What the advisor knows about one part block (all its instances). */
 export function partFacts(model: Model, name: string): PartFacts | null {
@@ -78,7 +85,7 @@ export function partFacts(model: Model, name: string): PartFacts | null {
     bbox: entry?.bbox,
     loads: (b?.uses ?? []).filter((u) => u.on === name && u.load !== undefined).map((u) => ({ text: u.text, load: u.load!, cycles: u.cycles })),
     designLoads: (b?.uses ?? []).some((u) => u.load !== undefined && !u.on),
-    otherMass: b?.maxMass ? model.parts.filter((q) => q.name !== name && !q.hidden).reduce((s, q) => s + massOf(q), 0) : undefined,
+    otherMass: b?.maxMass ? ((w) => model.parts.filter((q) => q.name !== name && !q.hidden).reduce((s, q) => s + w(q), 0))(weighOf(model)) : undefined,
     analysis: analysisFacts(model, name),
   };
 }

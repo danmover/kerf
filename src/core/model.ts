@@ -18,6 +18,7 @@ import type { BeamSection } from "../lang/frames";
 import type { ChainInfo } from "../machine/chains";
 import type { AeroTube } from "../lang/aero";
 import type { BodyFreedom, BodyMove, MateBody, MateKind, MateSpec } from "./mates";
+import { printedShare, type PrintMesh } from "../mfg/printedShare";
 
 export interface Motion {
   origin: V3;
@@ -78,10 +79,13 @@ export interface Link {
   follower: { name: string; kind: "slide" | "swing"; axis: V3; at: V3 };
 }
 
-/** A part's mass in grams: as given, else its volume (mm³) times its material's density (g/cm³). */
-export function partMass(p: EvalPart, volume: number | undefined, density: number): number | undefined {
+/**
+ * A part's mass in grams: as given, else its volume (mm³) times its material's density (g/cm³). With its mesh, a
+ * printed (FDM) part weighs what its walls, skins and infill do, not its solid.
+ */
+export function partMass(p: EvalPart, volume: number | undefined, density: number, mesh?: PrintMesh): number | undefined {
   if (p.mass !== undefined) return p.mass;
-  return volume === undefined ? undefined : (volume / 1000) * density;
+  return volume === undefined ? undefined : (volume / 1000) * density * printedShare(p.process, mesh);
 }
 
 /** The volume that gives a part its mass: its solid's, or the one that matches a given mass:. */

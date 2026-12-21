@@ -94,7 +94,7 @@ function gimbal(opts: { lockRoll?: boolean; cell?: boolean } = {}): MechModel {
   const vanes: MechVane[] = PHI.map((p, i) => {
     const c = Math.cos(p * D2R);
     const s = Math.sin(p * D2R);
-    return { joint: `vane${i + 1}`, body: `vane${i + 1}`, cp: [R * c, R * s, -Lz], axis: [-c, -s, 0], area: 5.2e-4, cla: 1.48, ar: 1 };
+    return { joint: `vane${i + 1}`, body: `vane${i + 1}`, cp: [R * c, R * s, -Lz], axis: [-c, -s, 0], area: 5.2e-4, push: { slope: 1.48, spill: 0, bend: 0 }, ar: 1 };
   });
   return {
     bodies: [
@@ -256,6 +256,21 @@ describe("balance firmware", () => {
     expect(ino).toMatch(/if \(saturated && err\[i\] \* integ\[i\] >= 0\) continue;/);
     expect(ino).toMatch(/imuWrite\(0x10, 0x8E\)/);
     expect(ino).toMatch(/0\.000244f/);
+  });
+
+  it("lets the heading use the vane angle the design gives it, but never all of it", () => {
+    const limit = (settings: string) => {
+      const doc = design(`scenario "Bench" { world: sim.bench() duration: 1s }`, `, i_yaw: 0.0029, vane_max: 20${settings}`);
+      expect(doc.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+      const files = generateFirmware(doc.machine!, doc.name)[0].files;
+      const deg = /#define YAW_VANE_MAX_DEG ([\d.]+)f/.exec(files.find((f) => f.path.endsWith("config.h"))!.content)![1];
+      expect(files.find((f) => f.path.endsWith("README.md"))!.content).toContain(`up to ±${Number(deg)}° of vane`);
+      return Number(deg);
+    };
+    expect(limit("")).toBe(8);
+    expect(limit(", yaw_vane_max: 14")).toBe(14);
+    // roll and pitch keep a quarter of the travel whatever the design asks for
+    expect(limit(", yaw_vane_max: 19")).toBe(15);
   });
 
   it("reads every ADC pin of the Feather, the battery monitor too", { timeout: 30_000 }, () => {

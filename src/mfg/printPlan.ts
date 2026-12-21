@@ -7,6 +7,7 @@ import { materialRecord } from "../library/materialDb";
 import { materialDensity } from "../library/standards";
 import type { MeshData } from "../kernel/build";
 import { FDM_DEFAULTS, type FdmPrint } from "./infill";
+import { shellOf } from "./printedShare";
 import type { MachineProfile } from "./machines";
 import { packPlates, type Plate } from "./plates";
 import { supportEstimate, type SupportEstimate } from "./supports";
@@ -101,29 +102,7 @@ export function estimatePart(
   const pr = opts.print ?? KERF_PRINT;
   const wall = pr.walls * pr.line;
   const skin = pr.top * pr.layer;
-  let volume = 0;
-  // the shell: each face's area times the depth of solid plastic behind it
-  let shellIn = 0;
-  for (let t = 0; t < I.length; t += 3) {
-    const a = I[t] * 3;
-    const b = I[t + 1] * 3;
-    const c = I[t + 2] * 3;
-    volume += (P[a] * (P[b + 1] * P[c + 2] - P[b + 2] * P[c + 1]) - P[a + 1] * (P[b] * P[c + 2] - P[b + 2] * P[c]) + P[a + 2] * (P[b] * P[c + 1] - P[b + 1] * P[c])) / 6;
-    const ux = P[b] - P[a];
-    const uy = P[b + 1] - P[a + 1];
-    const uz = P[b + 2] - P[a + 2];
-    const vx = P[c] - P[a];
-    const vy = P[c + 1] - P[a + 1];
-    const vz = P[c + 2] - P[a + 2];
-    const nx = uy * vz - uz * vy;
-    const ny = uz * vx - ux * vz;
-    const nz = ux * vy - uy * vx;
-    const a2 = Math.hypot(nx, ny, nz);
-    // tops and bottoms (within 45° of flat) get the solid layers, the rest the walls
-    shellIn += (a2 / 2) * (Math.abs(nz) > 0.7071 * a2 ? skin : wall);
-  }
-  volume = Math.abs(volume);
-  const shell = Math.min(volume, shellIn);
+  const { volume, shell } = shellOf({ positions: P, indices: I }, [0, 0, 1], wall, skin);
   const printed = shell + pr.infill * (volume - shell);
   const supports = supportEstimate(P, I, { maxAngle: opts.maxAngle, bridge: opts.bridge });
   const rho = materialRecord(material)?.density ?? materialDensity(material);
