@@ -45,6 +45,23 @@ describe("a printed part's share of its solid", () => {
     expect(share).toBeLessThan(0.56);
   });
 
+  it("counts a wall thinner than its two shells once, not once from each side", () => {
+    // a 1 mm fin standing beside the cube: 1.76 mm of walls from both sides would make it three and a half times its
+    // own plastic, and the extra would fill in the cube
+    const cube = box(40, 40, 40);
+    const fin = box(100, 1, 100);
+    const both = {
+      positions: new Float32Array([...cube.positions, ...Array.from(fin.positions, (x, i) => (i % 3 === 1 ? x + 60 : x))]),
+      indices: new Uint32Array([...cube.indices, ...Array.from(fin.indices, (i) => i + 8)]),
+    };
+    const share = printedShare(fdm(), both);
+    expect(share).toBeCloseTo((64000 * printedShare(fdm(), cube) + 10000) / 74000, 2);
+    // and the same mesh turned inside out weighs the same
+    const flipped = { positions: both.positions, indices: new Uint32Array(both.indices.length) };
+    for (let t = 0; t < both.indices.length; t += 3) flipped.indices.set([both.indices[t], both.indices[t + 2], both.indices[t + 1]], t);
+    expect(printedShare(fdm(), flipped)).toBeCloseTo(share, 2);
+  });
+
   it("reads the part's own print settings and build direction", () => {
     const cube = box(40, 40, 40);
     expect(printedShare(fdm({ infill: 1 }), cube)).toBe(1);

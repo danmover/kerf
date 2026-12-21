@@ -111,7 +111,11 @@ export class MechWorld implements World {
       );
     if (model.jets?.some((j) => j.vanes.length))
       this.limits.push(
-        "Jets: one speed right across the opening, with no turbulence and no slowing below it. Each vane pushes as a thin wing of its size alone in that stream, so vanes crowding each other or the walls can push a quarter more or less: measure it on the real thing. A servo goes where it is told at its own speed, with no play in its gears.",
+        "Jets: one speed right across the opening, with no turbulence and no slowing below it. Each vane pushes as a thin wing of its size alone in that stream, so vanes crowding each other or the walls can push a quarter more or less: measure it on the real thing.",
+      );
+    if (model.drives.some((d) => d.kind === "servo" && !d.limpStart))
+      this.limits.push(
+        "Servos: each goes where its pulse tells it within its rated speed and torque. The few milliseconds it takes to act on a pulse, its dead zone and the play in its gears are not modelled, so a loop that only just holds here may not on the bench.",
       );
     const coupled = new Set(model.drives.flatMap((d) => ("comp" in d ? [d.comp] : [])));
     if (inner) {
