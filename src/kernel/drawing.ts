@@ -859,6 +859,36 @@ function rotate(p: V3, o: V3, axis: V3, deg: number): V3 {
   return [o[0] + v[0] * c + kv[0] * s + k[0] * kd * (1 - c), o[1] + v[1] * c + kv[1] * s + k[1] * kd * (1 - c), o[2] + v[2] * c + kv[2] * s + k[2] * kd * (1 - c)];
 }
 
+/** How much farther than the nearest face or edge the one the mesh names may be: the picked point is on a facet, not on
+ * the surface itself, so beside an edge the neighbour can be a little nearer. */
+const FACET_SLACK = 0.1;
+
+/**
+ * The face or edge at the picked point. The id is an address in the kernel that meshed the part, which may be another
+ * one (the detail kernel, or an earlier session's): there it can name any face by chance, so it only decides between
+ * those the point lies on.
+ */
+function nearest<T extends Face | Edge>(list: T[], at: V3, id: number | undefined): T | undefined {
+  const v = R.makeVertex(at);
+  try {
+    const named = id === undefined ? undefined : list.find((s) => s.hashCode === id);
+    const off = named ? R.measureDistanceBetween(v, named) : Infinity;
+    if (named && off < 1e-6) return named;
+    let best = Infinity;
+    let hit: T | undefined;
+    for (const s of list) {
+      const d = s === named ? off : R.measureDistanceBetween(v, s);
+      if (d < best) {
+        best = d;
+        hit = s;
+      }
+    }
+    return off <= best + FACET_SLACK ? named : hit;
+  } finally {
+    free(v);
+  }
+}
+
 /** Finds the picked sub-shape in the cached solid and places it in world coordinates. */
 function entity(ref: PickRef, get: GetShape): { shape: AnyShape; info: EntityInfo } {
   if (ref.kind === "vertex") {
@@ -869,20 +899,7 @@ function entity(ref: PickRef, get: GetShape): { shape: AnyShape; info: EntityInf
   if (!solid) throw new Error("That part is still building. Try again in a moment.");
   const local = invertXf(ref.point, ref.xf);
   const list: (Face | Edge)[] = ref.kind === "face" ? solid.faces : solid.edges;
-  let hit = ref.id !== undefined ? list.find((s) => s.hashCode === ref.id) : undefined;
-  if (!hit) {
-    // ids change if the solid was rebuilt: fall back to the sub-shape nearest the picked point
-    const v = R.makeVertex(local);
-    let best = Infinity;
-    for (const s of list) {
-      const d = R.measureDistanceBetween(v, s);
-      if (d < best) {
-        best = d;
-        hit = s;
-      }
-    }
-    free(v);
-  }
+  const hit = nearest(list, local, ref.id);
   if (!hit) throw new Error("Nothing was found under the cursor.");
   const placedShape = applyXf(hit.clone() as unknown as Shape3D, ref.xf) as unknown as Face | Edge;
   for (const s of list) if (s !== hit) free(s);
