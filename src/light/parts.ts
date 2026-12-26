@@ -220,3 +220,16 @@ export function lineOfAll(list: PartLine[], ids: readonly string[]): PartLine | 
   for (const l of list) for (const x of [l, ...l.kids]) if (x.ids.length === want.size && x.ids.every((i) => want.has(i))) return x;
   return null;
 }
+
+/** The parts picked, named as the parts list names them. */
+export function pickedName(list: PartLine[], ids: readonly string[], parts: readonly EvalPart[]): string {
+  if (!ids.length) return "";
+  const all = lineOfAll(list, ids);
+  if (all) return all.name;
+  const one = lineFor(list, ids[0]);
+  // (some of a line's screws are those, not the whole line of them)
+  const picked = parts.filter((p) => ids.includes(p.id));
+  if (one?.line.kind === "screws" && picked.length && picked.every((p) => isFastener(p))) return hardwareName(picked);
+  if (one && countThings(ids) === 1) return one.line.name;
+  return `${countThings(ids)} parts`;
+}

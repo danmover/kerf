@@ -4484,6 +4484,31 @@ export class SceneController {
     return { x: ((v.x + 1) / 2) * this.sizeSeen.w, y: ((1 - v.y) / 2) * this.sizeSeen.h, front };
   }
 
+  /** The line of sight through a point on the page, in a part's own frame as it is shown, or in the view's. */
+  sight(clientX: number, clientY: number, id?: string): { from: [number, number, number]; dir: [number, number, number] } | null {
+    const obj = id === undefined ? undefined : this.parts.get(id);
+    if (id !== undefined && (!obj || obj.removing)) return null;
+    const ray = this.raycasterAt(clientX, clientY).ray.clone();
+    if (obj) ray.applyMatrix4(obj.mesh.matrixWorld.clone().invert());
+    return { from: tuple(ray.origin), dir: tuple(ray.direction) };
+  }
+
+  /** Where points show on the page, in CSS pixels, given in a part's own frame or the view's: null for one behind the camera. */
+  onPage(points: readonly (readonly [number, number, number])[], id?: string): ([number, number] | null)[] {
+    const obj = id === undefined ? undefined : this.parts.get(id);
+    if (id !== undefined && (!obj || obj.removing)) return points.map(() => null);
+    const r = this.renderer.domElement.getBoundingClientRect();
+    const look = this.camera.getWorldDirection(new THREE.Vector3());
+    const v = new THREE.Vector3();
+    return points.map((p) => {
+      v.set(p[0], p[1], p[2]);
+      if (obj) v.applyMatrix4(obj.mesh.matrixWorld);
+      if ((v.x - this.camera.position.x) * look.x + (v.y - this.camera.position.y) * look.y + (v.z - this.camera.position.z) * look.z <= this.camera.near) return null;
+      v.project(this.camera);
+      return [r.left + ((v.x + 1) / 2) * r.width, r.top + ((1 - v.y) / 2) * r.height];
+    });
+  }
+
   /** Where the overlays' handles show, as a box in CSS pixels from the view's top left; null when none do. */
   handlesBox(): { x0: number; y0: number; x1: number; y1: number } | null {
     let box: { x0: number; y0: number; x1: number; y1: number } | null = null;

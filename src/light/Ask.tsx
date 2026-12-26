@@ -20,22 +20,10 @@ import { QuickCard } from "../ui/QuickCard";
 import { Markdown } from "../ui/Markdown";
 import { toggleMarkup, useMarkup } from "../ui/Markup";
 import { Li } from "./icons";
-import { countThings, lineFor, lineOfAll, sizesInWords, type PartLine } from "./parts";
+import { countThings, pickedName, sizesInWords, type PartLine } from "./parts";
 import { openSide, useLight } from "./state";
 import { talkOf } from "./talk";
 import { useWorking } from "./Top";
-
-/** The parts picked, named as the parts list names them. */
-export function pickedName(lines: PartLine[], ids: readonly string[]): string {
-  if (!ids.length) return "";
-  const all = lineOfAll(lines, ids);
-  if (all) return all.name;
-  const one = lineFor(lines, ids[0]);
-  if (ids.length === 1 && one) return one.line.name;
-  const n = countThings(ids);
-  if (n === 1 && one) return one.line.name;
-  return `${n} parts`;
-}
 
 export function Ask({ lines, empty }: { lines: PartLine[]; empty: boolean }) {
   const [text, setText] = useState("");
@@ -54,7 +42,7 @@ export function Ask({ lines, empty }: { lines: PartLine[]; empty: boolean }) {
   const marking = useMarkup((s) => s.on);
   const draft = useChatDraft();
   const room = useLight((s) => s.room);
-  const name = pickedName(lines, picked);
+  const name = pickedName(lines, picked, model?.parts ?? []);
   const command = useMemo(() => (quickOn && !optionsFirst && !att.files.length && !pending && text.trim() ? quickCommandOf(text) : null), [quickOn, optionsFirst, att.files.length, pending, text, model]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // another part of Kerf puts a request here to send or add to

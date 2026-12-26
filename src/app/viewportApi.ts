@@ -117,6 +117,10 @@ export interface ViewportApi {
   snapshot(): string;
   /** the part (and spot on it) under a point in page coordinates */
   hitAt(clientX: number, clientY: number): { id: string; local: Vec3; point: Vec3; normal: Vec3; localNormal: Vec3 } | null;
+  /** where a point on the page looks: a line of sight in a part's own frame, following it as it is shown (moved, taken apart), or in the view's; null when the part is not shown */
+  sight(clientX: number, clientY: number, partId?: string): { from: Vec3; dir: Vec3 } | null;
+  /** where points show on the page, given in a part's own frame as sight() has it, or in the view's: each null behind the camera, all null when the part is not shown */
+  onPage(points: readonly Vec3[], partId?: string): ([number, number] | null)[];
   /** what the photoreal view is doing */
   photoStatus(): PhotoState;
   /** why the photoreal view couldn't run now (software graphics, section view, ...), or null */

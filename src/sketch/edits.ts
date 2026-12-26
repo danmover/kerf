@@ -102,7 +102,8 @@ export function addSketch(src: string, model: Model | null, opts: { name?: strin
     // above the comments over the part (its note, or a section heading), so they stay with it
     let at = src.lastIndexOf("\n", firstPart.span.start - 1) + 1;
     for (let line = at; line > 0; ) {
-      const start = src.lastIndexOf("\n", line - 2) + 1;
+      // (lastIndexOf looks at the first character for a negative place too: a blank first line would go round for ever)
+      const start = line < 2 ? 0 : src.lastIndexOf("\n", line - 2) + 1;
       const ln = src.slice(start, line - 1);
       if (/^\s*\/\//.test(ln)) at = start;
       else if (!/^\s*$/.test(ln)) break;

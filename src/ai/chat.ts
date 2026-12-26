@@ -968,8 +968,17 @@ function quickly(text: string, spot: SpotRef | undefined, id: string | undefined
     persist();
     return true;
   }
+  noteQuick(text, { ...q, plain: q.kind === "undo" || q.kind === "redo" }, spot);
+  return true;
+}
+
+/**
+ * Put a change made at once in the conversation, with its undo: a plain command's, or one drawn on the model. `text`
+ * is what the person said, or did ("Scribbled over Battery").
+ */
+export function noteQuick(text: string, q: { title: string; detail?: string; before: string; after: string; built: Promise<string | null>; plain?: boolean }, spot?: SpotRef): void {
   const itemId = nid();
-  push({ kind: "quick", id: itemId, text, title: q.title, detail: q.detail, before: q.before, after: q.after, spot, plain: q.kind === "undo" || q.kind === "redo" });
+  push({ kind: "quick", id: itemId, text, title: q.title, detail: q.detail, before: q.before, after: q.after, spot, plain: !!q.plain });
   quickLog.push(`“${text}” (${q.title})`);
   persist();
   const g = gen;
@@ -979,7 +988,6 @@ function quickly(text: string, spot: SpotRef | undefined, id: string | undefined
       persist();
     }
   });
-  return true;
 }
 
 /** Undo a quick command, when the design has not moved on since. */
