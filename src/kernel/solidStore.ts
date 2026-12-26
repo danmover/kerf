@@ -3,7 +3,8 @@
 // Building the robot dog's 138 different parts takes the kernel 8 to 14 seconds; reading back what it made of them takes
 // a fraction of one. Each fast build is kept as its record (core.ts, SolidRecord): the preview mesh, the exact faces and
 // the measures that the view and the checks read, and the solid written out for whatever needs the kernel's own. The
-// answers of the manufacturing checks are kept beside them, by geometry and rules.
+// answers of the manufacturing checks are kept beside them, by geometry and rules. So are the detailed solids (real
+// threads), as their text alone, for STEP: the kernels share the building of them, and one writes the file.
 //
 // They live in a database of their own ("kerf-solids"), which can be cleared at any time with nothing lost but time.
 // What another build of Kerf made is never used, since its kernel may build a part differently under the same hash. The
@@ -12,7 +13,7 @@
 // It runs in the kernel's workers. Where there is no database (Node, some private windows) it does nothing.
 
 import type { ProcessResult } from "../mfg/types";
-import type { SolidRecord } from "./core";
+import type { DetailRecord, SolidRecord } from "./core";
 
 const DB_NAME = "kerf-solids";
 const DB_VERSION = 1;
@@ -21,9 +22,11 @@ const MAX_ANSWERS = 20_000;
 const BUILD = typeof __BUILD_ID__ === "string" ? __BUILD_ID__ : "dev";
 
 interface SolidRow {
+  /** the geometry hash, with DETAIL before it for a detailed solid */
   key: string;
-  rec: SolidRecord;
+  rec: SolidRecord | DetailRecord;
 }
+const DETAIL = "detail:";
 /** Small rows beside the solids, so pruning reads sizes without reading solids. */
 interface SizeRow {
   key: string;
@@ -120,7 +123,17 @@ async function read<T extends { key: string }>(store: "solids" | "answers", keys
 export async function keptSolids(hashes: string[]): Promise<Map<string, SolidRecord>> {
   const rows = await read<SolidRow>("solids", hashes);
   if (rows.length) void touch(rows.map((r) => r.key));
-  return new Map(rows.map((r) => [r.key, r.rec]));
+  return new Map(rows.map((r) => [r.key, r.rec as SolidRecord]));
+}
+
+/** The same for the parts' detailed solids. */
+export async function keptDetails(hashes: string[]): Promise<Map<string, DetailRecord>> {
+  const rows = await read<SolidRow>(
+    "solids",
+    hashes.map((h) => DETAIL + h),
+  );
+  if (rows.length) void touch(rows.map((r) => r.key));
+  return new Map(rows.map((r) => [r.key.slice(DETAIL.length), r.rec]));
 }
 
 /** The answers of these manufacturing checks (probeKey) that are kept. */
@@ -129,15 +142,21 @@ export async function keptProcess(keys: string[]): Promise<ProcessResult[]> {
 }
 
 /** How much a record takes, near enough. */
-export function bytesOf(rec: SolidRecord): number {
-  const m = rec.mesh;
+export function bytesOf(rec: SolidRecord | DetailRecord): number {
   let n = rec.text.length;
+  if (!("mesh" in rec)) return n;
+  const m = rec.mesh;
   for (const a of [m.positions, m.normals, m.indices, m.edges, m.faceGroups, m.edgeGroups, m.colors, m.thread, m.faceStray, rec.exact?.triFace, rec.exact?.faces]) n += a?.byteLength ?? 0;
   return n;
 }
 
 /** Keep parts' records for later sessions. Never throws. */
-export async function keepSolids(records: [string, SolidRecord][]): Promise<void> {
+export const keepSolids = (records: [string, SolidRecord][]): Promise<void> => write(records);
+
+/** Keep parts' detailed solids. Never throws. */
+export const keepDetails = (records: [string, DetailRecord][]): Promise<void> => write(records.map(([hash, rec]) => [DETAIL + hash, rec]));
+
+async function write(records: [string, SolidRecord | DetailRecord][]): Promise<void> {
   if (!records.length) return;
   try {
     const db = await open();

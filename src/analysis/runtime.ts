@@ -139,6 +139,16 @@ const WARM_AFTER_MS = 2_000;
 /** Start the worker ahead of the design's first study and warm it, unless one has started already. */
 function startWarm() {
   if (worker || typeof Worker !== "function") return;
+  // it keeps several cores busy for seconds, which a design being built and checked has a better use for
+  const busy = () => ["building", "checking"].includes(useDesign.getState().stage);
+  if (busy()) {
+    const stop = useDesign.subscribe(() => {
+      if (busy()) return;
+      stop();
+      startWarm();
+    });
+    return;
+  }
   ensureWorker().postMessage({ warm: true } satisfies FeaWarm);
 }
 

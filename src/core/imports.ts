@@ -5,7 +5,7 @@
 import { create } from "zustand";
 import { detailKernel, kernel } from "../kernel/client";
 import { IMPORT_META_VERSION, importTable, type ImportMeta, type ProjectImport } from "../kernel/imports";
-import type { PartRecipe, ShapeRecipe } from "../kernel/recipe";
+import { recipeUsesImport } from "../kernel/recipe";
 import { setEvalImports } from "../lang/imports";
 import { getBlob } from "../persist/blobs";
 import type { Model } from "./model";
@@ -189,26 +189,7 @@ export function reloadImports() {
   for (const i of get().list) void ensureLoaded(i);
 }
 
-function shapeUsesImport(r: ShapeRecipe): boolean {
-  switch (r.t) {
-    case "import":
-      return true;
-    case "xform":
-      return shapeUsesImport(r.shape);
-    case "union":
-      return r.shapes.some(shapeUsesImport);
-    case "diff":
-      return shapeUsesImport(r.a) || r.b.some(shapeUsesImport);
-    case "part":
-      return recipeUsesImport(r.part);
-    default:
-      return false;
-  }
-}
-
-export function recipeUsesImport(p: PartRecipe): boolean {
-  return (!!p.base && shapeUsesImport(p.base)) || p.ops.some((o) => "shape" in o && shapeUsesImport(o.shape));
-}
+export { recipeUsesImport };
 
 export function modelUsesImports(model: Model): boolean {
   return model.parts.some((p) => p.imported || recipeUsesImport(p.recipe));

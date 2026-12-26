@@ -8,7 +8,7 @@ import type { PickMeasure, PickRef, ViewRequest, ViewResult } from "./drawing";
 import type { PartInspection } from "./inspect";
 import type { FaceCatalogue } from "../core/mates";
 import type { ImportMeta } from "./imports";
-import type { MeasureResult } from "./core";
+import type { MeasureResult, SolidRecord } from "./core";
 import type { StageRequest, StageResult } from "./stages";
 
 export interface ExportItem {
@@ -173,7 +173,13 @@ export interface InspectResult {
 
 export type ToWorker =
   | { type: "init" }
-  | { type: "build"; jobId: number; items: BuildItem[]; quality: MeshQuality }
+  /**
+   * `record`: each part comes with its record, for another kernel to go on from. `keptOnly`: only the parts this worker
+   * has, or can read back from an earlier session, are answered; the others are named in the answer's `missing`
+   */
+  | { type: "build"; jobId: number; items: BuildItem[]; quality: MeshQuality; record?: boolean; keptOnly?: boolean }
+  /** a part another kernel has built, to be taken as if this one had */
+  | { type: "adopt"; item: BuildItem; record: SolidRecord }
   | { type: "cancel"; jobId: number }
   | { type: "checks"; jobId: number; req: ChecksRequest }
   | { type: "export-step"; jobId: number; items: ExportItem[] }
@@ -197,9 +203,9 @@ export type ToWorker =
 export type FromWorker =
   | { type: "ready"; ms: number }
   | { type: "init-error"; message: string }
-  | { type: "part"; jobId: number; hash: string; quality: MeshQuality; mesh: MeshData; volume: number; bbox: [V3, V3]; ms: number; warnings?: string[] }
+  | { type: "part"; jobId: number; hash: string; quality: MeshQuality; mesh: MeshData; volume: number; bbox: [V3, V3]; ms: number; warnings?: string[]; record?: SolidRecord }
   | { type: "part-error"; jobId: number; hash: string; message: string }
-  | { type: "built"; jobId: number; ms: number; built: number; cached: number }
+  | { type: "built"; jobId: number; ms: number; built: number; cached: number; missing?: string[] }
   | { type: "checks"; jobId: number; result: ChecksResult }
   | { type: "checks-error"; jobId: number; message: string }
   | { type: "exported"; jobId: number; data: ArrayBuffer }

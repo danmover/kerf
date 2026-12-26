@@ -7,7 +7,7 @@ import geomUrl from "../geom/kerf_geom.wasm?url";
 import * as R from "replicad";
 import { KernelCore, type SolidRecord } from "./core";
 import { keepAnswers, keptAnswers } from "./checkMemory";
-import { keepProcess, keepSolids, keptProcess, keptSolids } from "./solidStore";
+import { keepDetails, keepProcess, keepSolids, keptDetails, keptProcess, keptSolids } from "./solidStore";
 import { probeKey } from "../mfg/analyzer";
 import { startGeomCore } from "../geom/core";
 import { measure as measurePick, projectView } from "./drawing";
@@ -15,8 +15,8 @@ import { dropImport, errMsg, isTrap, registerImport } from "./build";
 import { buildStage } from "./stages";
 import { readStep } from "./stepImport";
 import { meshFormat, readMesh } from "./meshImport";
-import type { FromWorker, ToWorker } from "./protocol";
-import { fontsIn, type FontName } from "./recipe";
+import type { BuildItem, FromWorker, ToWorker } from "./protocol";
+import { fontsIn, hasDetail, type FontName } from "./recipe";
 import { fontLoaded, loadFontData } from "./profiles";
 import sansUrl from "@fontsource/ibm-plex-sans/files/ibm-plex-sans-latin-600-normal.woff?url";
 import monoUrl from "@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-500-normal.woff?url";
@@ -94,32 +94,54 @@ async function pump() {
   pumping = false;
 }
 
-/** Parts built here whose records are still to be kept for later sessions (solidStore.ts). */
-const toKeep = new Set<string>();
+/** Parts built here whose records are still to be kept for later sessions (solidStore.ts), with the record when it is made. */
+const toKeep = new Map<string, SolidRecord | null>();
+/** the same for detailed solids */
+const detailsToKeep = new Set<string>();
 let keeping = false;
 /** Writes the records of the parts built, a few at a time, when nothing else is waiting. */
 function keepBuilt() {
-  if (keeping || !toKeep.size) return;
+  if (keeping || !(toKeep.size || detailsToKeep.size)) return;
   keeping = true;
   enqueue(async () => {
     keeping = false;
     if (broken) return;
     const t = performance.now();
-    const records: Parameters<typeof keepSolids>[0] = [];
-    for (const hash of toKeep) {
-      if (performance.now() - t > 30) break;
-      toKeep.delete(hash);
-      try {
-        const rec = core.record(hash);
-        if (rec) records.push([hash, rec]);
-      } catch (e) {
-        // (nobody asked for this job: its number is no job's, and the worker is replaced all the same)
-        if (isTrap(e)) return fatal(0, e);
+    const solids: Parameters<typeof keepSolids>[0] = [];
+    const details: Parameters<typeof keepDetails>[0] = [];
+    try {
+      for (const [hash, made] of toKeep) {
+        if (performance.now() - t > 30) break;
+        toKeep.delete(hash);
+        const rec = made ?? core.record(hash);
+        if (rec) solids.push([hash, rec]);
       }
+      for (const hash of detailsToKeep) {
+        detailsToKeep.delete(hash);
+        const rec = core.recordDetail(hash);
+        if (rec) details.push([hash, rec]);
+      }
+    } catch (e) {
+      // (nobody asked for this job: its number is no job's, and the worker is replaced all the same)
+      if (isTrap(e)) return fatal(0, e);
     }
-    await keepSolids(records);
+    await keepSolids(solids);
+    await keepDetails(details);
     keepBuilt();
   }, true);
+}
+
+/**
+ * Takes the parts another kernel built, in this session or an earlier one, from what is kept of them: the fast solids
+ * of those not here, and with `detail` the detailed solids of those that have any.
+ */
+async function takeKept(items: BuildItem[], detail: boolean) {
+  const here = new Map(items.map((i) => [i.hash, i]));
+  const wanted = [...here.values()].filter((i) => (detail && hasDetail(i.recipe) ? !core.hasDetailed(i.hash) : !core.has(i.hash)));
+  const fine = detail ? wanted.filter((i) => hasDetail(i.recipe)) : [];
+  const plain = wanted.filter((i) => !fine.includes(i));
+  for (const [hash, rec] of await keptSolids(plain.map((i) => i.hash))) core.adopt(here.get(hash)!, rec);
+  for (const [hash, rec] of await keptDetails(fine.map((i) => i.hash))) core.adoptDetail(here.get(hash)!, rec);
 }
 
 /** After a WebAssembly trap OpenCASCADE's memory can be corrupt: report it, do nothing more, and wait to be replaced. */
@@ -215,9 +237,11 @@ async function run(msg: ToWorker) {
         let built = 0;
         let cached = 0;
         const seen = new Set<string>();
-        // parts built in an earlier session are taken as they were
+        const missing: string[] = [];
         const fast = msg.quality === "preview";
-        const kept = fast ? await keptSolids([...new Set(msg.items.map((i) => i.hash))].filter((h) => !core.has(h))) : new Map<string, SolidRecord>();
+        const fine = msg.quality === "final";
+        // parts built in an earlier session, or by another kernel, are taken as they were
+        await takeKept(msg.items, fine);
         let tYield = performance.now();
         for (const item of msg.items) {
           if (cancelled.has(msg.jobId)) break;
@@ -226,14 +250,20 @@ async function run(msg: ToWorker) {
           const t = performance.now();
           try {
             await ensureFonts(fontsIn(item.recipe));
-            const rec = kept.get(item.hash);
-            if (rec) core.adopt(item, rec);
-            if (core.has(item.hash)) cached++;
-            else {
+            const detailed = fine && hasDetail(item.recipe);
+            if (detailed ? core.hasDetailed(item.hash) : core.has(item.hash)) cached++;
+            else if (msg.keptOnly) {
+              missing.push(item.hash);
+              continue;
+            } else {
               built++;
-              if (fast) toKeep.add(item.hash);
+              if (detailed) detailsToKeep.add(item.hash);
+              else if (fast) toKeep.set(item.hash, null);
             }
             const entry = core.build(item, msg.quality);
+            // (it is kept as it is handed over: a record is given once)
+            const record = msg.record ? (core.record(item.hash, true) ?? undefined) : undefined;
+            if (record && toKeep.has(item.hash)) toKeep.set(item.hash, record);
             const mesh = core.mesh(item.hash, msg.quality);
             // copy so the cached mesh stays usable for later requests
             const copy = {
@@ -252,7 +282,7 @@ async function run(msg: ToWorker) {
             if (copy.colors) transfer.push(copy.colors.buffer);
             if (copy.thread) transfer.push(copy.thread.buffer);
             post(
-              { type: "part", jobId: msg.jobId, hash: item.hash, quality: msg.quality, mesh: copy, volume: entry.volume, bbox: entry.bbox, ms: performance.now() - t, warnings: entry.warnings.length ? entry.warnings : undefined },
+              { type: "part", jobId: msg.jobId, hash: item.hash, quality: msg.quality, mesh: copy, volume: entry.volume, bbox: entry.bbox, ms: performance.now() - t, warnings: entry.warnings.length ? entry.warnings : undefined, record },
               transfer,
             );
           } catch (e) {
@@ -265,11 +295,15 @@ async function run(msg: ToWorker) {
             tYield = performance.now();
           }
         }
-        post({ type: "built", jobId: msg.jobId, ms: performance.now() - t0, built, cached });
+        post({ type: "built", jobId: msg.jobId, ms: performance.now() - t0, built, cached, missing: msg.keptOnly ? missing : undefined });
         cancelled.delete(msg.jobId);
         keepBuilt();
         return;
       }
+      case "adopt":
+        await ensureFonts(fontsIn(msg.item.recipe));
+        core.adopt(msg.item, msg.record);
+        return;
       case "checks": {
         try {
           await recalled;
@@ -287,6 +321,11 @@ async function run(msg: ToWorker) {
       case "export-step": {
         try {
           for (const it of msg.items) if (it.recipe) await ensureFonts(fontsIn(it.recipe));
+          // (detailed solids are built by whichever kernel is free, not all by this one)
+          await takeKept(
+            msg.items.filter((it) => it.recipe && !it.fast).map((it) => ({ hash: it.hash, recipe: it.recipe!, label: it.name })),
+            true,
+          );
           const blob = core.exportStep(msg.items);
           const data = await blob.arrayBuffer();
           post({ type: "exported", jobId: msg.jobId, data }, [data]);
@@ -316,6 +355,7 @@ async function run(msg: ToWorker) {
           const fresh = msg.probes.filter((p) => !core.processKnown(p));
           if (fresh.length) core.knowProcess(await keptProcess(fresh.map(probeKey)));
           const mine = new Set(fresh.filter((p) => !core.processKnown(p)).map(probeKey));
+          if (mine.size && msg.parts) await takeKept(msg.parts, false);
           const results = core.process(msg.probes, msg.parts);
           post({ type: "process", jobId: msg.jobId, results });
           if (mine.size) void keepProcess(results.filter((r) => mine.has(r.key)));

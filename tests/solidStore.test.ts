@@ -8,6 +8,7 @@ import { KernelCore, type SolidRecord } from "../src/kernel/core";
 import { buildChecksRequest } from "../src/core/checks";
 import { processProbes } from "../src/mfg/report";
 import { userMachines } from "../src/mfg/userMachines";
+import { hasDetail } from "../src/kernel/recipe";
 import { measure } from "../src/kernel/drawing";
 import { bytesOf } from "../src/kernel/solidStore";
 import type { EvalPart, Model } from "../src/core/model";
@@ -104,6 +105,40 @@ describe("parts taken from their records", () => {
     expect(e.made).toBe(false);
     expect(e.shape.faces.length).toBe(built.get(p.hash)!.shape.faces.length);
     expect(e.made).toBe(true);
+  }, 60_000);
+
+  it("writes STEP from detailed solids that another kernel built", async () => {
+    const src = `design "Studs"
+part stud { body cylinder(d: 6, h: 12)
+  add thread("M6", length: 10, at: (0, 0, 12)) }
+part plate { body box(20, 20, 3) }`;
+    const model = evaluate(src);
+    expect(model.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const parts = unique(model);
+    const items = parts.map((p) => ({ hash: p.hash, xf: p.xf, name: p.id, color: "#888888", recipe: p.recipe }));
+    const own = new KernelCore();
+    const other = new KernelCore();
+    other.keepText = true;
+    const taken = new KernelCore();
+    for (const p of parts) {
+      const detailed = other.build(item(p), "final");
+      const rec = hasDetail(p.recipe) ? other.recordDetail(p.hash) : null;
+      expect(!!rec).toBe(hasDetail(p.recipe));
+      if (!rec) continue;
+      expect(rec.volume).toBe(detailed.volume);
+      expect(taken.adoptDetail(item(p), structuredClone(rec)).made).toBe(false);
+      expect(taken.hasDetailed(p.hash)).toBe(true);
+    }
+    expect(parts.some((p) => hasDetail(p.recipe))).toBe(true);
+    // (the date and the kernel's own counters aside, the same file)
+    const step = async (c: KernelCore) => (await c.exportStep(items).text()).replace(/FILE_NAME\([^;]*;/, "");
+    const [a, b] = [await step(own), await step(taken)];
+    expect(b.length).toBeGreaterThan(20_000);
+    const faces = (t: string) => t.match(/ADVANCED_FACE/g)!.length;
+    expect(faces(b)).toBe(faces(a));
+    expect(Math.abs(b.length - a.length) / a.length).toBeLessThan(0.01);
+    // only the detailed solid was read back, and no solid was built again for it
+    expect(taken.remade).toBe(1);
   }, 60_000);
 
   it("gives a record once, and only of what it built", () => {

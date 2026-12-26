@@ -5,8 +5,9 @@
 import { create } from "zustand";
 import { parse, parseShared } from "../lang/parser";
 import { evaluate } from "../lang/evaluator";
-import { detailKernel, kernel, type KernelStatus, type PartResult } from "../kernel/client";
-import type { MeshData, MeshQuality } from "../kernel/build";
+import { detailKernel, kernel, type BuildHandle, type KernelStatus, type PartResult } from "../kernel/client";
+import { SHARED_FROM } from "../kernel/pool";
+import type { MeshData } from "../kernel/build";
 import { keepMesh, keptKey, keptMeshes, type KeptMesh, type KeptQuality } from "../persist/geometryCache";
 import type { Interference, ChecksResult } from "../kernel/protocol";
 import { hasDetail, stableStringify, type V3 } from "../kernel/recipe";
@@ -580,7 +581,7 @@ async function refine(rev: number, byHash: Map<string, EvalPart>, restoring: Pro
   const item = (p: EvalPart) => ({ hash: p.hash, recipe: p.recipe, label: p.label });
   const detailed = todo.filter((p) => hasDetail(p.recipe));
   const plain = todo.filter((p) => !hasDetail(p.recipe));
-  const run = (job: ReturnType<typeof kernel.build>) => {
+  const run = (job: BuildHandle) => {
     activeJobs.push(job);
     return job.done;
   };
@@ -604,7 +605,7 @@ async function refine(rev: number, byHash: Map<string, EvalPart>, restoring: Pro
     if (get().rev !== rev) return result(true, async () => false);
   }
   // what the view shows first (drawn threads, exact-tolerance plain parts), then the real threads
-  const steps: [EvalPart[], MeshQuality, (hash: string, message: string) => void][] = [
+  const steps: [EvalPart[], "display" | "final", (hash: string, message: string) => void][] = [
     [needDisplay, "display", onDisplayError],
     [plain, "final", onError],
     [detailed, "final", onError],
@@ -644,10 +645,10 @@ let ahead: { stop: () => void; done: Promise<void>; over: boolean } | null = nul
 const EARLY_PROBES = 6;
 
 /**
- * Start a design's manufacturing-process checks in the detail worker, which has nothing to do until the parts are
- * built: it builds each part they are of and checks it while the kernel builds and checks the design, instead of
- * in line after the kernel's checks (where they were half the wait on a large assembly). What it gets through is
- * kept by geometry and rules; the pipeline asks the kernel for whatever is still missing when it gets there.
+ * Start a design's manufacturing-process checks in the detail kernels (pool.ts): each part is checked as soon as it is
+ * built, while the main kernel gets on with the design, instead of in line after that one's checks (where they were
+ * half the wait on a large assembly). What they get through is kept by geometry and rules; the pipeline asks the main
+ * kernel for whatever is still missing when it gets there.
  */
 function processAhead(model: Model, byHash: Map<string, EvalPart>, machines: MachineContext) {
   ahead?.stop();
@@ -665,12 +666,11 @@ function processAhead(model: Model, byHash: Map<string, EvalPart>, machines: Mac
     else groups.set(probe.hash, new Map([[key, probe]]));
   }
   if (!groups.size) return;
-  detailKernel.start();
-  // one request a part, all asked now: the worker takes them in turn, ahead of the detailed builds asked for later
+  // one request a part, all asked now: the detail kernels take them in turn, ahead of the detailed builds asked later
   const asked = [...groups].map(([hash, byKey]) => {
     const part = byHash.get(hash)!;
     const keys = [...byKey.keys()];
-    const job = detailKernel.processParts([...byKey.values()], [{ hash, recipe: part.recipe, label: part.label }]);
+    const job = detailKernel.processPart([...byKey.values()], { hash, recipe: part.recipe, label: part.label });
     return {
       cancel: job.cancel,
       done: job.promise.then(
@@ -716,9 +716,7 @@ async function runPipeline(rev: number, src: string, model: Model, parsed: Retur
   let done = total - todo.length;
   const reused = done;
   set({ stage: todo.length ? "building" : "checking", progress: { done, total } });
-  // the manufacturing-process checks start now, in the detail worker
   const machines = userMachines();
-  processAhead(model, byHash, machines);
 
   const tBuild = performance.now();
   // The fit check and a good part of the report read the design, not its geometry: where there is a build to wait
@@ -734,36 +732,40 @@ async function runPipeline(rev: number, src: string, model: Model, parsed: Retur
       void inSlices(reportAhead(model), wanted);
     });
   }
+  let build: BuildHandle | null = null;
   if (todo.length) {
-    const job = kernel.build(
-      todo.map((p) => ({ hash: p.hash, recipe: p.recipe, label: p.label })),
-      "preview",
-      (r: PartResult) => {
-        const prev = meshes.get(r.hash);
-        const rebuilt = lost.delete(r.hash) && !!prev;
-        // a part built again after a kernel restart is the shape already shown: keep its mesh objects, so the
-        // 3D view and anything holding them sees no change
-        if (!rebuilt) {
-          meshes.set(r.hash, { ...prev, preview: r.mesh, volume: r.volume, bbox: r.bbox, rev: prev?.rev ?? rev });
-          // the finished look kept from an earlier session, if there is one
-          adopt(r.hash);
-        }
-        done++;
-        if (get().rev === rev) set({ progress: { done, total } });
-        if (!rebuilt) bumpMeshes();
-      },
-      (hash, message) => {
-        // a part the new worker can't build again is not on screen as if it were fine
-        if (lost.delete(hash) && meshes.delete(hash)) bumpMeshes();
-        const next = new Map(get().buildErrors);
-        next.set(hash, message);
-        done++;
-        set({ buildErrors: next, progress: { done, total } });
-      },
-    );
-    activeJobs.push(job);
+    const items = todo.map((p) => ({ hash: p.hash, recipe: p.recipe, label: p.label }));
+    const onPart = (r: PartResult) => {
+      const prev = meshes.get(r.hash);
+      const rebuilt = lost.delete(r.hash) && !!prev;
+      // a part built again after a kernel restart is the shape already shown: keep its mesh objects, so the
+      // 3D view and anything holding them sees no change
+      if (!rebuilt) {
+        meshes.set(r.hash, { ...prev, preview: r.mesh, volume: r.volume, bbox: r.bbox, rev: prev?.rev ?? rev });
+        // the finished look kept from an earlier session, if there is one
+        adopt(r.hash);
+      }
+      done++;
+      if (get().rev === rev) set({ progress: { done, total } });
+      if (!rebuilt) bumpMeshes();
+    };
+    const onError = (hash: string, message: string) => {
+      // a part the new worker can't build again is not on screen as if it were fine
+      if (lost.delete(hash) && meshes.delete(hash)) bumpMeshes();
+      const next = new Map(get().buildErrors);
+      next.set(hash, message);
+      done++;
+      set({ buildErrors: next, progress: { done, total } });
+    };
+    // an edit's few parts go to the main kernel; a design's worth is shared out among them all
+    build = items.length < SHARED_FROM ? kernel.build(items, "preview", onPart, onError) : detailKernel.make(items, onPart, onError);
+    activeJobs.push(build);
+  }
+  // the manufacturing-process checks start now, each as its part is built
+  processAhead(model, byHash, machines);
+  if (build) {
     // (the page goes on from the build's answer: while that is a moment away, it leaves what can wait)
-    const r = await awaiting(job.done);
+    const r = await awaiting(build.done);
     if (r.cancelled || get().rev !== rev) return;
   }
   const buildMs = performance.now() - tBuild;

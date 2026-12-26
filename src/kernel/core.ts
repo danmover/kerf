@@ -54,6 +54,8 @@ interface CacheEntry {
   readonly made: boolean;
   /** the solid written out as it was built, until its record is taken */
   text?: string;
+  /** the record it was taken from (see adopt) */
+  readonly from?: SolidRecord;
   /** what the kernel knows exactly of its faces, by triangle of the preview mesh; null when the mesh does not say which face is which */
   exact?: ExactFaces | null;
   /** the solid in the geometry core (its preview mesh with the kernel's exact faces), made on the first check; null when it cannot be */
@@ -75,6 +77,9 @@ export interface SolidRecord {
   /** the solid, in the kernel's own text form (without triangles) */
   text: string;
 }
+
+/** A detailed solid (real threads, knurls, cosmetic steps) written out: what a STEP export needs of it. */
+export type DetailRecord = Pick<SolidRecord, "volume" | "bbox" | "warnings" | "text">;
 
 /** A solid placed in the world for the checks. */
 interface World {
@@ -140,7 +145,7 @@ export class KernelCore {
   private tick = 0;
   private processes = new ProcessAnalyzer();
   maxEntries = 400;
-  /** write each fast build out as it is made, for `record` */
+  /** write each fast and each fully detailed build out as it is made, for `record` and `recordDetail` */
   keepText = false;
   /** solids read back or built again for one known from its record alone */
   remade = 0;
@@ -158,6 +163,10 @@ export class KernelCore {
 
   has(hash: string) {
     return this.cache.has(hash);
+  }
+
+  hasDetailed(hash: string) {
+    return this.detailCache.has(hash);
   }
 
   get(hash: string): CacheEntry | undefined {
@@ -203,7 +212,7 @@ export class KernelCore {
     const threads = detail === true ? [] : threadMarks(item.recipe, detail === "display");
     const entry: CacheEntry = { shape, volume, bbox: bboxOf(shape), meshes: {}, threads, faceColors: importFaceColors(item.recipe), faceted: importFaceted(item.recipe), used: ++this.tick, features, warnings, made: true };
     // (written before it is meshed: a meshed solid is written with its triangles, nearly three times the size)
-    if (this.keepText && !detail) {
+    if (this.keepText && detail !== "display") {
       try {
         entry.text = shape.serialize();
       } catch {
@@ -221,19 +230,37 @@ export class KernelCore {
   adopt(item: BuildItem, rec: SolidRecord): CacheEntry {
     const hit = this.get(item.hash);
     if (hit) return hit;
+    const entry = this.fromRecord(item, rec, false);
+    this.cache.set(item.hash, entry);
+    this.trim();
+    return entry;
+  }
+
+  /** The same for a part's detailed solid. */
+  adoptDetail(item: BuildItem, rec: DetailRecord): CacheEntry {
+    const hit = this.detailCache.get(item.hash);
+    if (hit) return hit;
+    const entry = this.fromRecord(item, rec, true);
+    this.detailCache.set(item.hash, entry);
+    this.trim();
+    return entry;
+  }
+
+  private fromRecord(item: BuildItem, rec: SolidRecord | DetailRecord, detail: boolean): CacheEntry {
+    const whole = "mesh" in rec ? rec : undefined;
     const count = () => void this.remade++;
     let shape: Shape3D | null = null;
     let built: { shape: Shape3D; features: Map<string, FeatureTools> } | null = null;
     const build = () => {
       if (!built) {
         count();
-        const b = buildPartFull(item.recipe, { detail: false, threads: false });
+        const b = buildPartFull(item.recipe, { detail, threads: detail });
         built = { shape: b.shape, features: b.features };
         shape ??= b.shape;
       }
       return built;
     };
-    const entry: CacheEntry = {
+    return {
       get shape() {
         if (!shape) {
           try {
@@ -254,28 +281,40 @@ export class KernelCore {
       },
       volume: rec.volume,
       bbox: rec.bbox,
-      meshes: { preview: rec.mesh },
-      threads: threadMarks(item.recipe, false),
+      meshes: whole ? { preview: whole.mesh } : {},
+      threads: detail ? [] : threadMarks(item.recipe, false),
       faceColors: importFaceColors(item.recipe),
       faceted: importFaceted(item.recipe),
       used: ++this.tick,
       warnings: rec.warnings,
-      exact: rec.exact,
-      pieces: rec.pieces,
+      exact: whole?.exact,
+      pieces: whole?.pieces,
+      from: whole,
     };
-    this.cache.set(item.hash, entry);
-    this.trim();
-    return entry;
   }
 
-  /** The record of a part built here (with keepText on), once: null when there is none to give, or it was adopted. */
-  record(hash: string): SolidRecord | null {
+  /**
+   * The record of a part built here (with keepText on), once: null when there is none to give, or it was adopted.
+   * `again`: whether or not it was given before, for another kernel that is to go on from it.
+   */
+  record(hash: string, again = false): SolidRecord | null {
     const e = this.cache.get(hash);
+    if (again && e?.from) return e.from;
+    if (again && e && !e.text) e.text = e.shape.serialize();
     if (!e?.text) return null;
     const { text } = e;
     e.text = undefined;
     const mesh = this.mesh(hash, "preview");
     return { volume: e.volume, bbox: e.bbox, warnings: e.warnings, mesh, exact: this.exactOf(e, mesh), pieces: this.piecesOf(e), text };
+  }
+
+  /** The record of a part's detailed solid built here (with keepText on), once. */
+  recordDetail(hash: string): DetailRecord | null {
+    const e = this.detailCache.get(hash);
+    if (!e?.text) return null;
+    const { text } = e;
+    e.text = undefined;
+    return { volume: e.volume, bbox: e.bbox, warnings: e.warnings, text };
   }
 
   private exactOf(e: CacheEntry, mesh: MeshData): ExactFaces | null {
@@ -366,7 +405,7 @@ export class KernelCore {
     }
     for (const [h, e] of this.detailCache) {
       if (!k.has(h)) {
-        safeDelete(e.shape);
+        if (e.made) safeDelete(e.shape);
         this.detailCache.delete(h);
       }
     }

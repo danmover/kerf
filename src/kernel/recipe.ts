@@ -197,6 +197,28 @@ export interface PartRecipe {
   ops: PartOp[];
 }
 
+function shapeUsesImport(r: ShapeRecipe): boolean {
+  switch (r.t) {
+    case "import":
+      return true;
+    case "xform":
+      return shapeUsesImport(r.shape);
+    case "union":
+      return r.shapes.some(shapeUsesImport);
+    case "diff":
+      return shapeUsesImport(r.a) || r.b.some(shapeUsesImport);
+    case "part":
+      return recipeUsesImport(r.part);
+    default:
+      return false;
+  }
+}
+
+/** Whether a part places a body of an imported file. */
+export function recipeUsesImport(p: PartRecipe): boolean {
+  return (!!p.base && shapeUsesImport(p.base)) || p.ops.some((o) => "shape" in o && shapeUsesImport(o.shape));
+}
+
 /** True when a fast build and a detailed build of this recipe differ. */
 export function hasDetail(p: PartRecipe): boolean {
   if (p.base && shapeHasDetail(p.base)) return true;
