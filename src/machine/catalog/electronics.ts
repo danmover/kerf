@@ -789,7 +789,9 @@ export const ELECTRONICS: CatalogPart[] = [
     ],
     // sizes from Adafruit's board (product 815), which the assembled ones copy: 2.45 x 1.0 in, holes 2.2 x 0.75 in apart.
     // The channels are four blocks of four with one pin's gap between blocks; the 6-pin control header is a
-    // right-angle one at the -X end (GND, OE, SCL, SDA, VCC, V+ from +Y), the 2-way power terminal at the middle of +Y
+    // right-angle one at the -X end (GND, OE, SCL, SDA, VCC, V+ from +Y). The rest as on the common blue assembled
+    // board (silkscreen "PCA9685 V1246"): the green 2-way power terminal just right of the middle of +Y, the chip
+    // standing across the board under it, the 1000 µF capacitor by the control header's corner
     geom: {
       g: "board",
       dims: { w: 62.5, d: 25.4, t: 1.6 },
@@ -801,8 +803,8 @@ export const ELECTRONICS: CatalogPart[] = [
       ],
       hole_d: 3,
       features: [
-        { kind: "chip", x: -3, y: 2.6, w: 9.7, d: 6.4, h: 1.1 },
-        { kind: "terminal", x: 0, y: 8.9, w: 10.16, d: 7.6, h: 10 },
+        { kind: "chip", x: 0.7, y: 0.75, w: 6.4, d: 9, h: 1.1 },
+        { kind: "terminal", x: 2.2, y: 8.75, w: 10.16, d: 7, h: 10 },
         { kind: "header", x: -19.05, y: -7.62, w: 10.16, d: 7.62, h: 8.5 },
         { kind: "header", x: -6.35, y: -7.62, w: 10.16, d: 7.62, h: 8.5 },
         { kind: "header", x: 6.35, y: -7.62, w: 10.16, d: 7.62, h: 8.5 },
@@ -1141,6 +1143,60 @@ export const ELECTRONICS: CatalogPart[] = [
     geom: { g: "box", style: "xt", dims: { w: 16, d: 8, h: 16, r: 1 }, color: "#e8b423" },
     price_usd: 2.5,
     buy: [{ vendor: "Phaser FPV (AU)", url: "https://phaserfpv.com.au/products/xt60-male-with-sheath-connector-pigtail-10cm-12awg-silicon-wire" }],
+  },
+  {
+    id: "xt60_male_solder",
+    kind: "connector",
+    name: "XT60 male plug with solder cups (bare)",
+    generic: true,
+    summary: "The mate of a battery's XT60 with nothing on it: a 12 AWG wire is soldered into each of its two gold cups and the joints are covered with heat-shrink. 30 A continuous (60 A bursts). Sold in male and female pairs; the male goes on what the battery plugs into.",
+    specs: { rating_a: 30, rating_burst_a: 60, mass_g: 5, wire_awg_max: 12 },
+    pins: [{ id: "POS_A", type: "passive", through: "POS_B" }, { id: "POS_B", type: "passive", through: "POS_A" }, { id: "NEG_A", type: "passive", through: "NEG_B" }, { id: "NEG_B", type: "passive", through: "NEG_A" }],
+    conns: [{ id: "PLUG", name: "XT60 plug", pins: ["POS_A", "NEG_A"], keyed: true, how: "It only fits one way round. Push until the two halves meet." }],
+    // drawn mated with the battery's plug, as the xt style draws a pair, with the male's two solder cups out of its back
+    geom: { g: "box", style: "xt", dims: { w: 16, d: 8, h: 21, r: 1, cups: 5 }, color: "#e8b423" },
+    price_usd: 3.7,
+    buy: [{ vendor: "Core Electronics (AU)", url: "https://core-electronics.com.au/xt60-connector-male-female-pair-yellow.html" }],
+    notes: [
+      "Tin each cup and each wire end first, then hold the wire in the cup and heat both until the solder flows round it. Slide a 25 mm piece of 6 mm heat-shrink onto each wire before soldering and shrink it over the cup.",
+      "Plug the female half onto it while soldering: it holds the pins straight if the plastic softens.",
+    ],
+  },
+  {
+    id: "fuse_holder_atc_inline_wp",
+    kind: "fuse",
+    name: "Waterproof inline blade fuse holder (ATO/ATC), 12 AWG leads, 30 A",
+    generic: true,
+    summary: "A sealed black holder for one standard (ATO/ATC) blade fuse, with a red 12 AWG lead out of each side and a cap on a strap over the fuse. 30 A at 32 V DC at most. Sold without a fuse: set rating: to the blade you fit.",
+    specs: { rating_a: 30, rating_max_a: 30, v_max: 32, wire_awg: 12, mass_g: 24 },
+    pins: [{ id: "IN", type: "passive", through: "OUT", required: true }, { id: "OUT", type: "passive", through: "IN", required: true }],
+    // its two leads (about 150 mm each, so about 350 mm end to end with the holder: measure yours)
+    conns: [
+      { id: "LEAD_IN", name: "input lead", pins: ["IN"], lead: { mm: 150, gauge: 12, colors: ["red"], insulation: "silicone", end: "bare end" } },
+      { id: "LEAD_OUT", name: "output lead", pins: ["OUT"], lead: { mm: 150, gauge: 12, colors: ["red"], insulation: "silicone", end: "bare end" } },
+    ],
+    // standing on its cap: the body is 30 x 35 mm (Zaitronics), the cap 19 mm, 17 mm thick, the lead stems 5 mm out of each side
+    geom: { g: "box", style: "fuse_inline", dims: { w: 46, d: 17, h: 54, r: 2.5, body_w: 30, cap_h: 19, stem_d: 8.4, stem_z: 41 }, color: "#141518" },
+    price_usd: 3.2,
+    buy: [{ vendor: "Zaitronics (AU)", url: "https://zaitronics.com.au/products/inline-standard-fuse-holder" }],
+    source: "https://zaitronics.com.au/products/inline-standard-fuse-holder",
+    notes: [
+      "Its body is 30 x 35 mm; the cap, the thickness and the lead lengths are read off a photo: measure yours before printing what it sits in.",
+      "Pull the cap off its socket to change the fuse; the strap keeps it with the holder.",
+    ],
+  },
+  {
+    id: "splice_heatshrink_12awg",
+    kind: "connector",
+    name: "Soldered splice under heat-shrink, up to 12 AWG",
+    generic: true,
+    summary: "Two wires joined end to end: slide a 35 mm piece of 6.4 mm heat-shrink onto one, strip 10 mm off each, lay the two bare ends side by side (or twist them), solder them, then shrink the tube over the joint. Carries what the wires carry.",
+    specs: { rating_a: 40, wire_awg_max: 12, strip_mm: 10, mass_g: 1 },
+    pins: [{ id: "A", type: "passive", through: "B", required: true }, { id: "B", type: "passive", through: "A", required: true }],
+    geom: { g: "box", style: "splice", dims: { w: 32, d: 6.5, h: 6.5, r: 3 }, color: "#17181b" },
+    price_usd: 0.3,
+    buy: [{ vendor: "Jaycar (AU)", url: "https://www.jaycar.com.au/search?text=heatshrink%20tubing%206.4mm" }],
+    notes: ["Shrink it only once the solder has cooled and the joint holds when pulled. Stagger two splices side by side so the joints do not sit against each other."],
   },
   {
     id: "wago_221_412",
