@@ -519,15 +519,16 @@ const GUIDE_FRAG = /* glsl */ `
 #include <packing>
 uniform sampler2D tDepth;
 uniform vec2 uTexel;
-// the kept depth's projection: P[0], P[5], P[10], P[14]
+// the kept depth's projection: P[0], P[5], P[10], P[14], and P[8], P[9] (a view drawn off centre)
 uniform vec4 uProj;
+uniform vec2 uSkew;
 varying vec2 vUv;
 vec3 viewPos(vec2 uv, out bool empty) {
   float d = unpackRGBAToDepth(texture2D(tDepth, uv));
   empty = d >= 0.999999;
   float dist = uProj.w / (d * 2.0 - 1.0 + uProj.z);
   vec2 ndc = uv * 2.0 - 1.0;
-  return vec3(ndc.x * dist / uProj.x, ndc.y * dist / uProj.y, -dist);
+  return vec3((ndc.x + uSkew.x) * dist / uProj.x, (ndc.y + uSkew.y) * dist / uProj.y, -dist);
 }
 void main() {
   bool e0, el, er, ed, eu;
@@ -743,6 +744,7 @@ export class RenderPipeline {
   private viewDepthZ = new THREE.Vector2();
   /** and its P[0], P[5], P[10], P[14], to find where each kept depth is in the view (the photoreal denoiser's guide) */
   private viewDepthP = new THREE.Vector4();
+  private viewDepthSkew = new THREE.Vector2();
   /** where the floor is (world z): a pixel with nothing drawn on it is found on it in the view before */
   floorZ = 0;
   private tmpInv = new THREE.Matrix4();
@@ -811,7 +813,7 @@ export class RenderPipeline {
   private depthPackMat = mat(DEPTH_PACK_FRAG, { tDepth: { value: null } });
   private depthWriteMat = mat(DEPTH_WRITE_FRAG, { tDepth: { value: null } }, { depthTest: true, depthWrite: true, depthFunc: THREE.AlwaysDepth, colorWrite: false });
   private denoiseMat = mat(DENOISE_FRAG, { tSrc: { value: null }, tDepth: { value: null }, uTexel: { value: new THREE.Vector2() }, uStep: { value: 1 }, uSigma: { value: 0.2 }, uNear: { value: 1 }, uFar: { value: 1000 } });
-  private guideMat = mat(GUIDE_FRAG, { tDepth: { value: null }, uTexel: { value: new THREE.Vector2() }, uProj: { value: new THREE.Vector4() } });
+  private guideMat = mat(GUIDE_FRAG, { tDepth: { value: null }, uTexel: { value: new THREE.Vector2() }, uProj: { value: new THREE.Vector4() }, uSkew: { value: new THREE.Vector2() } });
   private noiseMat = mat(NOISE_FRAG, { tSrc: { value: null }, tGuide: { value: null }, uTexel: { value: new THREE.Vector2() } });
   private atrousMat = mat(ATROUS_FRAG, { tSrc: { value: null }, tGuide: { value: null }, tNoise: { value: null }, uTexel: { value: new THREE.Vector2() }, uStep: { value: 1 }, uSigma: { value: 4 } });
   /** which denoiser the photoreal view's first samples get: 2 guided by surface direction and noise, 1 the first one (colour and depth), 0 none */
@@ -1089,6 +1091,7 @@ export class RenderPipeline {
       this.viewDepthZ.set(camera.projectionMatrix.elements[10], camera.projectionMatrix.elements[14]);
       const pe = camera.projectionMatrix.elements;
       this.viewDepthP.set(pe[0], pe[5], pe[10], pe[14]);
+      this.viewDepthSkew.set(pe[8], pe[9]);
     }
     this.cur = 1 - this.cur;
     this.samples++;
@@ -1347,6 +1350,7 @@ export class RenderPipeline {
         g.tDepth.value = this.viewDepthRT.texture;
         g.uTexel.value.copy(texel);
         g.uProj.value.copy(this.viewDepthP);
+        g.uSkew.value.copy(this.viewDepthSkew);
         this.pass(this.guideMat, guide);
         this.guideFor.copy(this.viewDepthPV);
         this.guideOk = true;

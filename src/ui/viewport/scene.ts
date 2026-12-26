@@ -592,6 +592,18 @@ export interface AppearanceOverride {
 
 const easeInOut = (k: number) => (k <= 0 ? 0 : k >= 1 ? 1 : k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2);
 
+/** What of the view the panels over it cover, px from each side (setInsets). */
+export interface Insets {
+  l: number;
+  r: number;
+  t: number;
+  b: number;
+}
+/** a view with nothing over it, framed as it always was */
+const NO_INSETS: Insets = { l: 0, r: 0, t: 0, b: 0 };
+/** how much of the room the panels leave a framed model fills */
+const FREE_FILL = 0.88;
+
 export class SceneController {
   readonly renderer: THREE.WebGLRenderer;
   readonly scene = new THREE.Scene();
@@ -991,6 +1003,11 @@ export class SceneController {
   private renderListeners = new Set<() => void>();
   /** until the user moves the camera, the first complete build re-frames the model */
   private autoFit = true;
+  /** the camera is where the app put it (a fit, a preset), not where the person took it */
+  private framedByApp = true;
+  /** what the panels over the view cover, px from each side (setInsets), and their move from the sides before */
+  private insets: Insets = NO_INSETS;
+  private insetMove: { t0: number; dur: number; from: Insets; to: Insets } | null = null;
 
   constructor(private container: HTMLElement) {
     // (named for the list of shader builds, which says what each was asked for)
@@ -2332,7 +2349,7 @@ export class SceneController {
    */
   private growView() {
     if (this.camAnim) return;
-    const { pos, target } = this.framing("current", this.camera.aspect);
+    const { pos, target } = this.framing("current", this.camera.aspect, undefined, undefined, true);
     const off = this.camera.position.distanceTo(this.controls.target);
     const goal = this.growTo ?? { pos: this.camera.position, target: this.controls.target };
     // not for a nudge
@@ -4172,10 +4189,62 @@ export class SceneController {
     this.fit("current", true, box);
   }
 
-  private framing(p: ViewPreset | "current", aspect: number, box: THREE.Box3 = this.bounds, viewDir?: THREE.Vector3) {
+  /**
+   * What the panels over the view cover, px from each side. The model is framed in what is left and drawn centred on
+   * it (the picture itself fills the view, behind the panels), and glides there when the panels change. A view the
+   * person has not moved is framed again for the room it now has.
+   */
+  setInsets(to: Insets, animate = true) {
+    const now = this.insetMove?.to ?? this.insets;
+    if (now.l === to.l && now.r === to.r && now.t === to.t && now.b === to.b) return;
+    if (!animate || this.display.reduceMotion || !this.hasFitted) {
+      this.insetMove = null;
+      this.insets = to;
+      this.offCentre();
+    } else this.insetMove = { t0: performance.now(), dur: 620, from: this.insets, to };
+    if (this.framedByApp && this.hasFitted) this.fit("current", animate);
+    this.changed = true;
+    this.wake();
+  }
+
+  /** Puts the middle of what the panels leave free at the camera's axis, by skewing the picture (nothing is drawn twice, and rays and projections follow). */
+  private offCentre() {
+    const { l, r, t, b } = this.insets;
+    const { w, h } = this.sizeSeen;
+    if (l === r && t === b) {
+      if (this.camera.view) this.camera.clearViewOffset();
+    } else this.camera.setViewOffset(w, h, (r - l) / 2, (b - t) / 2, w, h);
+  }
+
+  /** How far back the camera stands so the box's corners fill what the panels leave free of the view, looking along `dir` (from the target toward the camera) at `target`. */
+  private freeDistance(box: THREE.Box3, target: THREE.Vector3, dir: THREE.Vector3): number {
+    const { l, r, t, b } = this.insetMove?.to ?? this.insets;
+    const { w, h } = this.sizeSeen;
+    const half = Math.tan((this.camera.fov * Math.PI) / 360);
+    const kx = (half * Math.max(w - l - r, w * 0.2)) / h;
+    const ky = (half * Math.max(h - t - b, h * 0.2)) / h;
+    const right = new THREE.Vector3().crossVectors(this.camera.up, dir);
+    if (right.lengthSq() < 1e-9) right.set(1, 0, 0);
+    right.normalize();
+    const up = new THREE.Vector3().crossVectors(dir, right);
+    const c = new THREE.Vector3();
+    let d = 0;
+    for (let i = 0; i < 8; i++) {
+      c.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z).sub(target);
+      d = Math.max(d, c.dot(dir) + Math.max(Math.abs(c.dot(right)) / kx, Math.abs(c.dot(up)) / ky) / FREE_FILL);
+    }
+    return d;
+  }
+
+  private framing(p: ViewPreset | "current", aspect: number, box: THREE.Box3 = this.bounds, viewDir?: THREE.Vector3, free = false) {
     const sphere = box.getBoundingSphere(new THREE.Sphere());
     const r = Math.max(sphere.radius, box === this.bounds ? 5 : 2);
     const dir = viewDir ? viewDir.clone().normalize() : p === "current" ? this.camera.position.clone().sub(this.controls.target).normalize() : this.presetDir(p);
+    // under panels: in the room they leave, filled by the model as it looks from there
+    if (free && (this.insetMove?.to ?? this.insets) !== NO_INSETS && !box.isEmpty()) {
+      const dist = Math.max(this.freeDistance(box, sphere.center, dir), r * 1.15);
+      return { pos: sphere.center.clone().add(dir.multiplyScalar(dist)), target: sphere.center.clone() };
+    }
     const fov = (this.camera.fov * Math.PI) / 180;
     const fit = r / Math.sin(Math.min(fov, fov * aspect) / 2);
     return { pos: sphere.center.clone().add(dir.multiplyScalar(fit * 1.08)), target: sphere.center.clone() };
@@ -4183,7 +4252,8 @@ export class SceneController {
 
   fit(p: ViewPreset | "current" = "current", animate = true, box?: THREE.Box3, dir?: THREE.Vector3) {
     this.growTo = null;
-    const { pos, target } = this.framing(p, this.camera.aspect, box, dir);
+    this.framedByApp = !box;
+    const { pos, target } = this.framing(p, this.camera.aspect, box, dir, true);
     if (!animate || this.display.reduceMotion) {
       this.camera.position.copy(pos);
       this.controls.target.copy(target);
@@ -4261,6 +4331,7 @@ export class SceneController {
     this.growTo = null;
     this.visit = null;
     this.autoFit = false;
+    this.framedByApp = false;
     if (this.turntable) {
       this.turntable = false;
       this.controls.autoRotate = false;
@@ -4437,6 +4508,7 @@ export class SceneController {
     this.pipe.setSize(w, h, this.renderer.getPixelRatio());
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.offCentre();
     this.changed = true;
   }
 
@@ -4492,6 +4564,18 @@ export class SceneController {
         const px = (d.zoom * t * 100) / (-Math.log(0.95) * (this.controls.zoomSpeed || 1));
         (this.controls as unknown as { _handleMouseWheel(e: { deltaY: number; clientX: number; clientY: number }): void })._handleMouseWheel({ deltaY: -px, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 });
       }
+      moving = true;
+    }
+
+    // the panels over the view came, went or changed size: the model glides to the middle of what they leave
+    if (this.insetMove) {
+      const a = this.insetMove;
+      const k = Math.min(1, (now - a.t0) / a.dur);
+      const e = easeInOut(k);
+      const at = (key: keyof Insets) => THREE.MathUtils.lerp(a.from[key], a.to[key], e);
+      this.insets = k >= 1 ? a.to : { l: at("l"), r: at("r"), t: at("t"), b: at("b") };
+      if (k >= 1) this.insetMove = null;
+      this.offCentre();
       moving = true;
     }
 
@@ -5580,8 +5664,11 @@ export class SceneController {
     const px = new Uint8Array(opts.width * opts.height * 4);
     // the image is read back after the view is put back as it was: the page is not held while the card draws it
     let read: Promise<void>;
+    const offCentre = !!this.camera.view?.enabled;
     try {
       this.camera.aspect = opts.width / opts.height;
+      // a picture is of the model alone, centred, whatever covers the view
+      if (offCentre) this.camera.clearViewOffset();
       let box: THREE.Box3 | undefined = opts.box ? new THREE.Box3(new THREE.Vector3(...opts.box[0]), new THREE.Vector3(...opts.box[1])) : undefined;
       // only some parts drawn (a group on its own): the rest hidden, those framed
       if (opts.only?.length) {
@@ -5651,6 +5738,7 @@ export class SceneController {
       this.controls.target.copy(prev.target);
       this.camera.aspect = prev.aspect;
       this.camera.updateProjectionMatrix();
+      if (offCentre) this.offCentre();
       this.section = prev.section;
       this.sectionAnim = prev.sectionAnim;
       this.placeSection();
@@ -5828,9 +5916,10 @@ export class SceneController {
   /** A camera of its own that frames `box` (the whole model when none) as capture() frames it for that view. The view's camera is left as it was. */
   private cameraFor(view: ViewPreset | "current", aspect: number, box?: THREE.Box3, dir?: THREE.Vector3): THREE.PerspectiveCamera {
     const live = this.camera;
-    const was = { pos: live.position.clone(), quat: live.quaternion.clone(), aspect: live.aspect };
+    const was = { pos: live.position.clone(), quat: live.quaternion.clone(), aspect: live.aspect, offCentre: !!live.view?.enabled };
     try {
       live.aspect = aspect;
+      if (was.offCentre) live.clearViewOffset();
       const { pos, target } = this.framing(view, aspect, box, dir);
       live.position.copy(this.tighten(pos, target, box ?? this.bounds));
       live.lookAt(target);
@@ -5842,6 +5931,7 @@ export class SceneController {
       live.quaternion.copy(was.quat);
       live.aspect = was.aspect;
       live.updateProjectionMatrix();
+      if (was.offCentre) this.offCentre();
       live.updateMatrixWorld();
     }
   }

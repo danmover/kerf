@@ -6,6 +6,12 @@ import type { Drive } from "./spaceMouse";
 import type { ViewPreset } from "./view";
 
 export type Vec3 = [number, number, number];
+export interface Insets {
+  l: number;
+  r: number;
+  t: number;
+  b: number;
+}
 export type Box = [Vec3, Vec3];
 
 export interface CaptureOptions {
@@ -121,6 +127,8 @@ export interface ViewportApi {
   photoSnapshot(): string | null;
   /** frame these parts from the current direction */
   focus(ids: string[]): void;
+  /** what the panels over the view cover, px from each side: the model is framed in, and centred on, what is left */
+  insets(i: Insets, animate?: boolean): void;
   /** the section that best shows the inside at a spot on a face: its axis, where along it (0 to 1) and which side is cut away */
   sectionThrough(point: Vec3, normal: Vec3): { axis: "x" | "y" | "z"; t: number; flip: boolean };
   /** hand the view to the film maker, drawing at this size in this lighting (a LIGHTING id) */

@@ -113,7 +113,11 @@ function butHover(s: ViewState): Omit<ViewState, "hovered"> {
   return rest;
 }
 
-export function Viewport() {
+/**
+ * `light`: the view fills Kerf Light's window, with only what belongs on the model over it. What the classic screen
+ * lays over its view (the toolbar, the selection's card, the counts, the groups' key) has a place of its own there.
+ */
+export function Viewport({ light = false }: { light?: boolean }) {
   const mount = useRef<HTMLDivElement>(null);
   const ctl = useRef<SceneController | null>(null);
   const mfgOverlay = useRef<ProcessOverlay | null>(null);
@@ -320,6 +324,7 @@ export function Viewport() {
       photoFloor: (q) => c.setPhotoFloor(q),
       photoSnapshot: () => c.photoSnapshot(),
       focus: (ids) => c.focusOn(ids),
+      insets: (i, animate) => c.setInsets(i, animate),
       sectionThrough: (point, normal) => c.sectionThrough(point, normal),
       film: (o) => c.beginFilm(o),
       skipEffects: () => c.skipEffects(),
@@ -569,9 +574,11 @@ export function Viewport() {
       {scene && <ViewCube scene={scene} />}
 
       {/* the bar: modes and their tools, each named with its key (toolbar/ToolBar.tsx) */}
-      <LayerBoundary label="Tools" retry={model}>
-        <ToolBar photoLook={photoLook} />
-      </LayerBoundary>
+      {!light && (
+        <LayerBoundary label="Tools" retry={model}>
+          <ToolBar photoLook={photoLook} />
+        </LayerBoundary>
+      )}
 
       <AnimatePresence>
         {(view.section.on || view.explode > 0 || view.playing) && (
@@ -624,7 +631,7 @@ export function Viewport() {
       {/* the "How it goes on" card sits where this line is; the status bar still shows the same counts */}
       {/* each layer over the view fails on its own: the 3D view under it carries on (see LayerBoundary) */}
       <LayerBoundary label="Build status" retry={model}>
-        {!fitting && <Hud stage={stage} parts={visibleParts} />}
+        {!fitting && !light && <Hud stage={stage} parts={visibleParts} />}
       </LayerBoundary>
       <LayerBoundary label="Measuring" retry={model}>
         <MeasureTool host={measureHost} />
@@ -691,12 +698,12 @@ export function Viewport() {
         {!inSketch && <SheetLayer />}
       </LayerBoundary>
       <LayerBoundary label="Groups" retry={model}>
-        {!inSketch && <GroupsKey />}
+        {!inSketch && !light && <GroupsKey />}
       </LayerBoundary>
 
       <LayerBoundary label="Selection" retry={model}>
         {/* a modelling tool's panel says what it works on, and its handles want the view clear */}
-        <AnimatePresence>{selectedParts.length > 0 && !spotOpen && !sketching && !picking && !toolOpen && <SelectionCard key="sel" ids={view.selected} gap={gap} />}</AnimatePresence>
+        <AnimatePresence>{selectedParts.length > 0 && !spotOpen && !sketching && !picking && !toolOpen && !light && <SelectionCard key="sel" ids={view.selected} gap={gap} />}</AnimatePresence>
       </LayerBoundary>
 
       <LayerBoundary label="Modelling tools" retry={model}>
@@ -711,7 +718,7 @@ export function Viewport() {
         {scene && <SketchLayer ctl={scene} />}
       </LayerBoundary>
 
-      {empty && !sketching && (
+      {empty && !sketching && !light && (
         <div className="vp-empty">
           <motion.div className="card" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }}>
             <div style={{ display: "grid", placeItems: "center", marginBottom: 12, color: "var(--accent-2)" }}>
