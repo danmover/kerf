@@ -5,8 +5,10 @@ import opencascade from "replicad-opencascadejs";
 import wasmUrl from "replicad-opencascadejs/wasm?url";
 import geomUrl from "../geom/kerf_geom.wasm?url";
 import * as R from "replicad";
-import { KernelCore } from "./core";
+import { KernelCore, type SolidRecord } from "./core";
 import { keepAnswers, keptAnswers } from "./checkMemory";
+import { keepProcess, keepSolids, keptProcess, keptSolids } from "./solidStore";
+import { probeKey } from "../mfg/analyzer";
 import { startGeomCore } from "../geom/core";
 import { measure as measurePick, projectView } from "./drawing";
 import { dropImport, errMsg, isTrap, registerImport } from "./build";
@@ -36,6 +38,7 @@ async function ensureFonts(names: FontName[]) {
 
 const post = (m: FromWorker, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(m, transfer);
 const core = new KernelCore();
+core.keepText = true;
 const cancelled = new Set<number>();
 let ready: Promise<void> | null = null;
 /** what the exact kernel answered in earlier sessions, read while the kernel starts and handed to it before the first check */
@@ -89,6 +92,34 @@ async function pump() {
     await yieldToEvents();
   }
   pumping = false;
+}
+
+/** Parts built here whose records are still to be kept for later sessions (solidStore.ts). */
+const toKeep = new Set<string>();
+let keeping = false;
+/** Writes the records of the parts built, a few at a time, when nothing else is waiting. */
+function keepBuilt() {
+  if (keeping || !toKeep.size) return;
+  keeping = true;
+  enqueue(async () => {
+    keeping = false;
+    if (broken) return;
+    const t = performance.now();
+    const records: Parameters<typeof keepSolids>[0] = [];
+    for (const hash of toKeep) {
+      if (performance.now() - t > 30) break;
+      toKeep.delete(hash);
+      try {
+        const rec = core.record(hash);
+        if (rec) records.push([hash, rec]);
+      } catch (e) {
+        // (nobody asked for this job: its number is no job's, and the worker is replaced all the same)
+        if (isTrap(e)) return fatal(0, e);
+      }
+    }
+    await keepSolids(records);
+    keepBuilt();
+  }, true);
 }
 
 /** After a WebAssembly trap OpenCASCADE's memory can be corrupt: report it, do nothing more, and wait to be replaced. */
@@ -154,7 +185,8 @@ async function run(msg: ToWorker) {
           // a stage before that is a whole part built here already is taken from the cache (a fillet tried on a part)
           const result = buildStage(msg.req, (key) => {
             const e = core.get(key);
-            return e ? { so: { shape: e.shape, features: e.features, warnings: e.warnings }, mesh: core.mesh(key, "preview") } : null;
+            // (its features first: for a part taken from its record that builds it, and the solid with it)
+            return e ? { so: { features: e.features, shape: e.shape, warnings: e.warnings }, mesh: core.mesh(key, "preview") } : null;
           });
           const m = result.mesh;
           const transfer: Transferable[] = [m.positions.buffer, m.normals.buffer, m.indices.buffer, m.edges.buffer];
@@ -183,15 +215,24 @@ async function run(msg: ToWorker) {
         let built = 0;
         let cached = 0;
         const seen = new Set<string>();
+        // parts built in an earlier session are taken as they were
+        const fast = msg.quality === "preview";
+        const kept = fast ? await keptSolids([...new Set(msg.items.map((i) => i.hash))].filter((h) => !core.has(h))) : new Map<string, SolidRecord>();
+        let tYield = performance.now();
         for (const item of msg.items) {
           if (cancelled.has(msg.jobId)) break;
           if (seen.has(item.hash)) continue;
           seen.add(item.hash);
           const t = performance.now();
           try {
-            if (core.has(item.hash)) cached++;
-            else built++;
             await ensureFonts(fontsIn(item.recipe));
+            const rec = kept.get(item.hash);
+            if (rec) core.adopt(item, rec);
+            if (core.has(item.hash)) cached++;
+            else {
+              built++;
+              if (fast) toKeep.add(item.hash);
+            }
             const entry = core.build(item, msg.quality);
             const mesh = core.mesh(item.hash, msg.quality);
             // copy so the cached mesh stays usable for later requests
@@ -218,10 +259,15 @@ async function run(msg: ToWorker) {
             if (isTrap(e)) return fatal(msg.jobId, e, item.hash);
             post({ type: "part-error", jobId: msg.jobId, hash: item.hash, message: errMsg(e) });
           }
-          await yieldToEvents();
+          // (a turn of the event loop costs 4 ms, as much as a part that is read back: not after each of those)
+          if (performance.now() - tYield > 10) {
+            await yieldToEvents();
+            tYield = performance.now();
+          }
         }
         post({ type: "built", jobId: msg.jobId, ms: performance.now() - t0, built, cached });
         cancelled.delete(msg.jobId);
+        keepBuilt();
         return;
       }
       case "checks": {
@@ -267,7 +313,12 @@ async function run(msg: ToWorker) {
           return;
         }
         try {
-          post({ type: "process", jobId: msg.jobId, results: core.process(msg.probes, msg.parts) });
+          const fresh = msg.probes.filter((p) => !core.processKnown(p));
+          if (fresh.length) core.knowProcess(await keptProcess(fresh.map(probeKey)));
+          const mine = new Set(fresh.filter((p) => !core.processKnown(p)).map(probeKey));
+          const results = core.process(msg.probes, msg.parts);
+          post({ type: "process", jobId: msg.jobId, results });
+          if (mine.size) void keepProcess(results.filter((r) => mine.has(r.key)));
         } catch (e) {
           if (isTrap(e)) return fatal(msg.jobId, e);
           post({ type: "process-error", jobId: msg.jobId, message: errMsg(e) });

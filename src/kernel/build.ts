@@ -876,9 +876,10 @@ export interface MeshData {
 
 /**
  * preview: coarse, fast. display: what the 3D view shows once refined, exact tolerance with threads drawn rather than
- * built. final: exact tolerance with every detail (threads included), for export and close-ups.
+ * built. final: exact tolerance with every detail (threads included), for export and close-ups. solve: exact tolerance
+ * of the simple shape the checks use, for the strength and heat studies.
  */
-export type MeshQuality = "preview" | "display" | "final";
+export type MeshQuality = "preview" | "display" | "final" | "solve";
 
 type RawMesh = ReturnType<Shape3D["mesh"]>;
 
@@ -911,12 +912,19 @@ function meshMiss(m: RawMesh, volume: number, tolerance: number): number {
 }
 
 /**
+ * The studies' mesh: 10° at most from one triangle to the next, however small the round (the tessellator takes the
+ * angle in radians, so the 25 and 10 of the other qualities leave it to the tolerance alone: a 0.5 mm fillet is drawn
+ * in steps of 22° to 45° then). The tolerance is under the display's, or the tessellator would keep its triangles.
+ */
+const SOLVE_MESH = { tolerance: 0.02, angularTolerance: Math.PI / 18 };
+
+/**
  * Triangles for a solid. With the solid's volume, the mesh is checked against it: now and then the tessellator lays a
  * small face's triangles across far more than the face (a sliver beside a spline face, at one particular deflection),
  * which leaves an STL that is not the part, so it meshes finer until the volume agrees.
  */
 export function meshShape(shape: Shape3D, quality: MeshQuality, faceColors?: string[] | null, volume?: number, faceted = false, threads?: ThreadMark[]): MeshData {
-  const base = quality === "preview" ? { tolerance: 0.25, angularTolerance: 25 } : { tolerance: 0.03, angularTolerance: 10 };
+  const base = quality === "preview" ? { tolerance: 0.25, angularTolerance: 25 } : quality === "solve" ? SOLVE_MESH : { tolerance: 0.03, angularTolerance: 10 };
   let opts = base;
   let m = shape.mesh(opts);
   // (the solid keeps only the triangles it was last asked for)

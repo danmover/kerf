@@ -12,6 +12,7 @@ import { registerReportPass, type ReportContext } from "../core/reportPasses";
 import type { EvalPart, Model } from "../core/model";
 import { xformMatrix } from "../kernel/recipe";
 import type { MeshData } from "../kernel/build";
+import { makeSolverMeshes, solverMesh, solverMeshesMissing, solverMeshFailed } from "./solverMesh";
 import { fmtNum } from "../lang/values";
 import { mechMaterial, type MechMaterial } from "./materials";
 import { thermalMaterial, type ThermalMaterial } from "./thermalMaterials";
@@ -393,6 +394,8 @@ export function structuralInput(
   buildErrors: Map<string, string>,
   meshOf: (hash: string) => MeshData | undefined = shownMesh,
   air?: AirSource,
+  /** the fine mesh of a part solved as a solid, off its exact faces; without one its shown mesh does */
+  fineOf: (hash: string) => MeshData | undefined = solverMesh,
 ): { input?: StructuralInput; error?: string; wait?: string } | null {
   if (!parts.length) return { error: `None of ${spec.parts.join(", ")} has geometry to analyse.` };
   const broken = parts.find((p) => buildErrors.has(p.hash));
@@ -490,9 +493,15 @@ export function structuralInput(
   const currents = !!th?.currents?.length;
   const finishes: Finish[] = [];
   const matIndex = new Map<string, number>();
+  const rough: string[] = [];
   for (const p of parts) {
-    const data = meshOf(p.hash);
-    if (!data) return null;
+    const shown = meshOf(p.hash);
+    if (!shown) return null;
+    const beam = (beams || membersAuto) && p.beam ? { a: p.beam.a, b: p.beam.b, u: p.beam.u, v: p.beam.v, section: p.beam.section, ...(p.beam.span ? { span: p.beam.span } : {}) } : undefined;
+    const sh = shells ? wallOf(p) : undefined;
+    // (beams and shells are drawn on the shown mesh: they solve on the member's line, or a wall mesh of their own)
+    const data = (beam || sh ? undefined : fineOf(p.hash)) ?? shown;
+    if (data === shown && !beam && !sh && solverMeshFailed(p.hash)) rough.push(p.label);
     const name = spec.material ?? p.material;
     // with heat, a bought component of an unknown material is its own insides (copper, board and plastic), not a plastic
     const component = p.kind === "component";
@@ -540,8 +549,6 @@ export function structuralInput(
     const headH = fi?.head && ts ? headDims(fi.head as HeadType, ts)?.h : undefined;
     const bolt = fi && fi.head !== "set" ? { headTop: fi.headTop, outward: fi.outward, size: fi.size, headD: fi.headD, ...(headH !== undefined ? { headH } : {}), ...(fi.grade ? { grade: fi.grade } : {}) } : undefined;
     const threads = p.libKind === "nut" || p.libKind === "standoff" ? ("nut" as const) : p.libKind === "insert" ? ("insert" as const) : undefined;
-    const beam = (beams || membersAuto) && p.beam ? { a: p.beam.a, b: p.beam.b, u: p.beam.u, v: p.beam.v, section: p.beam.section, ...(p.beam.span ? { span: p.beam.span } : {}) } : undefined;
-    const sh = shells ? wallOf(p) : undefined;
     const plies = plied.get(p.name);
     const shell = sh && plies ? { ...sh, plies } : sh;
     // face(frame, ...), face(bar, ...) and face(mount, ...) take every member of the frame, piece of the part made in
@@ -559,6 +566,9 @@ export function structuralInput(
     preload = [...want.values()];
   }
   const res = fine ? "fine" : spec.resolution;
+  const inputWarnings = layupWarning ? [layupWarning] : [];
+  if (rough.length)
+    inputWarnings.push(`${[...new Set(rough)].join(", ")} could not be meshed finely, so ${rough.length > 1 ? "they are" : "it is"} solved on the coarse shape drawn first: stresses in rounded corners are rough.`);
   const input: StructuralInput = {
     label: spec.label,
     parts: fea,
@@ -615,7 +625,7 @@ export function structuralInput(
     ...(spec.large !== undefined ? { large: spec.large } : {}),
     ...(beams || membersAuto ? { elements: "beams" as const, ...(membersAuto ? { elementsAuto: true } : {}) } : {}),
     ...(shells ? { elements: "shells" as const, ...(shellsAuto ? { elementsAuto: true } : {}) } : {}),
-    ...(layupWarning ? { inputWarnings: [layupWarning] } : {}),
+    ...(inputWarnings.length ? { inputWarnings } : {}),
     ...(spec.topology ? { topology: spec.topology } : {}),
     ...(spec.touching ? { touching: spec.touching } : {}),
     ...(preload ? { preload } : {}),
@@ -649,8 +659,23 @@ const baseKey = (key: string) => key.replace(/"fine":(true|false)/, "").replace(
 
 let scheduledRev = -1;
 
-/** Queue runs for the analyses whose inputs changed in this revision. */
-function schedule(state: Pick<ReportContext, "model" | "rev" | "buildErrors">) {
+/** analyses waiting for their parts' fine meshes: label -> the key they wait under */
+const shaping = new Map<string, string>();
+
+/** Has an analysis's parts meshed for solving, and schedules it once they are. */
+function shapeFor(label: string, key: string, parts: EvalPart[]) {
+  shaping.set(label, key);
+  const then = () => {
+    if (shaping.get(label) !== key) return;
+    shaping.delete(label);
+    const d = useDesign.getState();
+    if (d.model && aGet().runs.get(label)?.key === key) schedule({ model: d.model, rev: d.reportRev, buildErrors: d.buildErrors }, label);
+  };
+  makeSolverMeshes(parts).then(then, then);
+}
+
+/** Queue runs for the analyses whose inputs changed in this revision (and `shaped`, whose parts' meshes have come). */
+function schedule(state: Pick<ReportContext, "model" | "rev" | "buildErrors">, shaped?: string) {
   const model = state.model;
   scheduledRev = state.rev;
   const specs = model.analyses.filter((a): a is StructuralSpec => a.kind === "structural");
@@ -664,6 +689,7 @@ function schedule(state: Pick<ReportContext, "model" | "rev" | "buildErrors">) {
     if (shown === label) shown = null;
   }
   const air = liveAirSource(model);
+  const later: (() => void)[] = [];
   for (const written of specs) {
     // heat: "auto" and the ambient come from the model, so a change to the wiring or the brief re-runs a heat analysis
     const spec = resolveThermal(written, model);
@@ -679,7 +705,8 @@ function schedule(state: Pick<ReportContext, "model" | "rev" | "buildErrors">) {
     if (!check) checkWanted.delete(spec.label);
     const key = fine || check ? inputKey(spec, parts, fine, check) + airK : plainKey;
     const run = runs.get(spec.label);
-    if (run && run.key === key) continue;
+    if (run && run.key === key && spec.label !== shaped) continue;
+    if (shaping.has(spec.label) && shaping.get(spec.label) !== key) shaping.delete(spec.label);
     // a topology run takes many solves, so it runs only when asked; a change to the design leaves the last shape
     // found as it was, marked out of date, until it is asked for again
     if (spec.topology && topoWanted.get(spec.label) !== baseKey(plainKey)) {
@@ -689,6 +716,7 @@ function schedule(state: Pick<ReportContext, "model" | "rev" | "buildErrors">) {
       runs.set(spec.label, { label: spec.label, key, fine, status: "idle", stage: "Ready to run", frac: 0, trace: [], stale: !!run?.result, result: run?.result, resolution, startedAt: performance.now() });
       continue;
     }
+    const unshaped = solverMeshesMissing(parts);
     const prep = structuralInput(spec, parts, fine, state.buildErrors, shownMesh, air);
     if (!prep) continue;
     if (prep.input && check) prep.input.converge = true;
@@ -696,6 +724,11 @@ function schedule(state: Pick<ReportContext, "model" | "rev" | "buildErrors">) {
     const resolution = (fine ? "fine" : typeof spec.resolution === "string" ? spec.resolution : `${fmtNum(spec.resolution.h)} mm`) + (check ? ", accuracy check" : "");
     const base: StructuralRun = { label: spec.label, key, fine, check, status: "waiting", stage: "Waiting", frac: 0, trace: [], stale: !!run?.result, result: run?.result, resolution, startedAt: performance.now() };
     if (prep.error) runs.set(spec.label, { ...base, status: "error", error: prep.error, setup: true, result: undefined, stale: false });
+    // its parts' fine meshes are still to come: it runs once they are made
+    else if (unshaped.length) {
+      runs.set(spec.label, { ...base, stage: "Reading the exact shape" });
+      later.push(() => shapeFor(spec.label, key, unshaped));
+    }
     // its air is still to come: it runs when the airflow run it takes its pressures from is done
     else if (prep.wait) runs.set(spec.label, { ...base, stage: prep.wait });
     else {
@@ -705,6 +738,7 @@ function schedule(state: Pick<ReportContext, "model" | "rev" | "buildErrors">) {
   }
   aSet({ runs, shown });
   pump();
+  later.forEach((f) => f());
 }
 
 /** Solve one analysis twice, the second time with smaller elements, to see how far the answers move. */

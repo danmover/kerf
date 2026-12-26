@@ -17,7 +17,7 @@ import { faceCatalogue } from "./faces";
 import type { FaceCatalogue } from "../core/mates";
 import { CONTACT_GAP, apart, closedSurface, placeSurface, touching, type PlacedSurface, type Touch } from "./apart";
 import { geomCore, poseKey, type GeomCore } from "../geom/core";
-import { exactFaces } from "./exactFaces";
+import { exactFaces, type ExactFaces } from "./exactFaces";
 import { overlapDepth } from "./overlapDepth";
 import type { Learnt } from "./checkMemory";
 
@@ -50,8 +50,30 @@ interface CacheEntry {
   features: Map<string, FeatureTools>;
   /** cosmetic steps that could not be built */
   warnings: string[];
+  /** false: the solid is known from its record alone, and is made when something first asks for it (see adopt) */
+  readonly made: boolean;
+  /** the solid written out as it was built, until its record is taken */
+  text?: string;
+  /** what the kernel knows exactly of its faces, by triangle of the preview mesh; null when the mesh does not say which face is which */
+  exact?: ExactFaces | null;
   /** the solid in the geometry core (its preview mesh with the kernel's exact faces), made on the first check; null when it cannot be */
   geom?: { handle: number; closed: boolean } | null;
+}
+
+/**
+ * All the view and the checks need of a built solid, and the solid itself written out: enough to go on from without
+ * building it again, in another session (solidStore.ts) or another kernel.
+ */
+export interface SolidRecord {
+  volume: number;
+  bbox: [V3, V3];
+  warnings: string[];
+  /** the preview mesh, with how far its triangles stray from the faces that are neither flat nor round */
+  mesh: MeshData;
+  exact: ExactFaces | null;
+  pieces: PartInspection["pieces"] | null;
+  /** the solid, in the kernel's own text form (without triangles) */
+  text: string;
 }
 
 /** A solid placed in the world for the checks. */
@@ -118,6 +140,10 @@ export class KernelCore {
   private tick = 0;
   private processes = new ProcessAnalyzer();
   maxEntries = 400;
+  /** write each fast build out as it is made, for `record` */
+  keepText = false;
+  /** solids read back or built again for one known from its record alone */
+  remade = 0;
   /** false: settle every close pair with the kernel's exact test, as before there was a geometry core (for comparing the two) */
   useGeomCore = true;
   /**
@@ -175,7 +201,105 @@ export class KernelCore {
       volume = 0;
     }
     const threads = detail === true ? [] : threadMarks(item.recipe, detail === "display");
-    return { shape, volume, bbox: bboxOf(shape), meshes: {}, threads, faceColors: importFaceColors(item.recipe), faceted: importFaceted(item.recipe), used: ++this.tick, features, warnings };
+    const entry: CacheEntry = { shape, volume, bbox: bboxOf(shape), meshes: {}, threads, faceColors: importFaceColors(item.recipe), faceted: importFaceted(item.recipe), used: ++this.tick, features, warnings, made: true };
+    // (written before it is meshed: a meshed solid is written with its triangles, nearly three times the size)
+    if (this.keepText && !detail) {
+      try {
+        entry.text = shape.serialize();
+      } catch {
+        /* a solid that cannot be written is built again next time */
+      }
+    }
+    return entry;
+  }
+
+  /**
+   * Take a part as built from its record, unless it is here already. The solid stays unmade until something asks for
+   * it (most checks are settled on the mesh and the exact faces): then it is read back from the record's text, and its
+   * named features, which the text does not hold, come from building it.
+   */
+  adopt(item: BuildItem, rec: SolidRecord): CacheEntry {
+    const hit = this.get(item.hash);
+    if (hit) return hit;
+    const count = () => void this.remade++;
+    let shape: Shape3D | null = null;
+    let built: { shape: Shape3D; features: Map<string, FeatureTools> } | null = null;
+    const build = () => {
+      if (!built) {
+        count();
+        const b = buildPartFull(item.recipe, { detail: false, threads: false });
+        built = { shape: b.shape, features: b.features };
+        shape ??= b.shape;
+      }
+      return built;
+    };
+    const entry: CacheEntry = {
+      get shape() {
+        if (!shape) {
+          try {
+            shape = R.deserializeShape(rec.text) as Shape3D;
+            count();
+          } catch (e) {
+            if (isTrap(e)) throw e;
+            shape = build().shape;
+          }
+        }
+        return shape;
+      },
+      get features() {
+        return build().features;
+      },
+      get made() {
+        return !!shape;
+      },
+      volume: rec.volume,
+      bbox: rec.bbox,
+      meshes: { preview: rec.mesh },
+      threads: threadMarks(item.recipe, false),
+      faceColors: importFaceColors(item.recipe),
+      faceted: importFaceted(item.recipe),
+      used: ++this.tick,
+      warnings: rec.warnings,
+      exact: rec.exact,
+      pieces: rec.pieces,
+    };
+    this.cache.set(item.hash, entry);
+    this.trim();
+    return entry;
+  }
+
+  /** The record of a part built here (with keepText on), once: null when there is none to give, or it was adopted. */
+  record(hash: string): SolidRecord | null {
+    const e = this.cache.get(hash);
+    if (!e?.text) return null;
+    const { text } = e;
+    e.text = undefined;
+    const mesh = this.mesh(hash, "preview");
+    return { volume: e.volume, bbox: e.bbox, warnings: e.warnings, mesh, exact: this.exactOf(e, mesh), pieces: this.piecesOf(e), text };
+  }
+
+  private exactOf(e: CacheEntry, mesh: MeshData): ExactFaces | null {
+    if (e.exact === undefined) {
+      try {
+        e.exact = exactFaces(e.shape, mesh);
+      } catch (err) {
+        if (isTrap(err)) throw err;
+        e.exact = null;
+      }
+    }
+    return e.exact;
+  }
+
+  private piecesOf(e: CacheEntry): PartInspection["pieces"] | null {
+    if (e.pieces === undefined) {
+      try {
+        e.pieces = solidPieces(e.shape) ?? null;
+      } catch (err) {
+        if (isTrap(err)) throw err;
+        e.pieces = null;
+      }
+    }
+    return e.pieces;
   }
 
   mesh(hash: string, quality: MeshQuality): MeshData {
@@ -226,7 +350,9 @@ export class KernelCore {
   /** Describe a built part for inspect_part: named features, sharp edges, and what a selector picks. */
   inspectPart(req: InspectRequest): InspectResult {
     const e = this.build({ hash: req.hash, recipe: req.recipe, label: req.label });
-    return inspectShape(e.shape, e.features, req, e.volume);
+    // (its features first: for a part taken from its record that builds it, and the solid with it)
+    const features = e.features;
+    return inspectShape(e.shape, features, req, e.volume);
   }
 
   evict(keep: string[]) {
@@ -265,7 +391,7 @@ export class KernelCore {
 
   /** Let go of a built solid, in the kernel and in the geometry core. */
   private free(e: CacheEntry) {
-    safeDelete(e.shape);
+    if (e.made) safeDelete(e.shape);
     if (e.geom) geomCore()?.drop(e.geom.handle);
     e.geom = null;
   }
@@ -278,7 +404,7 @@ export class KernelCore {
       e.geom = null;
       try {
         const mesh = this.mesh(hash, "preview");
-        const exact = exactFaces(e.shape, mesh);
+        const exact = this.exactOf(e, mesh);
         if (exact) {
           const handle = core.add(mesh.positions, mesh.indices, exact.triFace, exact.faces, STRAY);
           e.geom = { handle, closed: core.info(handle)?.closed === true };
@@ -519,15 +645,8 @@ export class KernelCore {
     // parts made of solids that do not touch: usually a feature added where it misses the body
     const pieces: NonNullable<ChecksResult["pieces"]> = {};
     for (const p of placed) {
-      const e = this.cache.get(p.hash)!;
-      if (e.pieces === undefined) {
-        try {
-          e.pieces = solidPieces(e.shape) ?? null;
-        } catch {
-          e.pieces = null;
-        }
-      }
-      if (e.pieces && e.pieces.count > 1) pieces[p.hash] = e.pieces;
+      const n = this.piecesOf(this.cache.get(p.hash)!);
+      if (n && n.count > 1) pieces[p.hash] = n;
     }
 
     step("pieces");
@@ -739,7 +858,9 @@ export class KernelCore {
    * then check its parts alongside the one that did. A part that does not build is reported as not built.
    */
   process(probes: ProcessProbe[], parts: BuildItem[] = []): ProcessResult[] {
+    const asked = new Set(probes.filter((p) => !this.processes.knows(p)).map((p) => p.hash));
     for (const item of parts) {
+      if (!asked.has(item.hash)) continue;
       try {
         this.build(item, "preview");
       } catch (e) {
@@ -749,6 +870,16 @@ export class KernelCore {
       }
     }
     return probes.map((p) => this.processes.run(p, this.get(p.hash)));
+  }
+
+  /** Whether a manufacturing check has been answered already (here, or in an earlier session: knowProcess). */
+  processKnown(probe: ProcessProbe): boolean {
+    return this.processes.knows(probe);
+  }
+
+  /** Answers to manufacturing checks from an earlier session, used in place of working them out again. */
+  knowProcess(results: ProcessResult[]) {
+    for (const r of results) this.processes.know(r);
   }
 
   /** Smallest distance between two groups of placed solids, with the closest points. */

@@ -827,7 +827,7 @@ impl Tet10 {
     /// Zienkiewicz and Zhu): at each corner node, a quadratic in space fitted by least squares to the stresses at the
     /// middles of the elements round it and round its neighbours, each weighted by its volume, and read at the node;
     /// at each middle node, its edge's two ends' fits read there and averaged. A patch too small or too flat for a
-    /// quadratic takes a linear fit, and one too small for that the elements' own stresses at the node averaged by
+    /// quadratic (one that would magnify the stresses it is fitted to: MOST_GAIN) takes a linear fit, and one too small for that the elements' own stresses at the node averaged by
     /// volume (nodal_mean). Nearer the true stresses than each element's own, most of all at the surface and at
     /// corners, where an element's own stress swings most; the same on any number of threads.
     pub fn nodal_stress(&self, u: &[f64]) -> Vec<[f64; 6]> {
@@ -1102,12 +1102,41 @@ fn fit_patch(at: [f64; 3], patch: &[u32], mid: &[[f64; 10]], terms: &mut Vec<Ter
         }
         let (mut a, mut r) = if nb == 10 { moments::<10>(terms) } else { moments::<4>(terms) };
         if let Some(c) = cholesky_solve(&mut a, &mut r, nb) {
+            if gain(&a, terms, nb) > MOST_GAIN {
+                continue;
+            }
             let mut f = Fit { scale, c: [[0.0; 6]; 10] };
             f.c[..nb].copy_from_slice(&c[..nb]);
             return Some(f);
         }
     }
     None
+}
+
+/// A fit whose value at its node may magnify the stresses it is fitted to by more than this is not used. Fits magnify
+/// them 2.3 times on the usual node and up to 10 on all but one in a couple of hundred (the foot hub of a robot's leg,
+/// 3,688 corner nodes); at the end of a thin rim, where the middles all but lie on one quadratic surface, 18,000 times:
+/// the stresses of 26 MPa round it read 56,000.
+const MOST_GAIN: f64 = 20.0;
+
+/// How much a fit's value at its node may magnify the stresses it is fitted to: the sum of the sizes of the weights it
+/// gives them. It depends on where the patch's middles lie, not on the stresses. l: the fit's Cholesky factor (n × n).
+fn gain(l: &[[f64; 10]; 10], terms: &[Term], n: usize) -> f64 {
+    let mut x = [0.0; 10];
+    x[0] = 1.0;
+    for i in 0..n {
+        for k in 0..i {
+            x[i] -= l[i][k] * x[k];
+        }
+        x[i] /= l[i][i];
+    }
+    for i in (0..n).rev() {
+        for k in i + 1..n {
+            x[i] -= l[k][i] * x[k];
+        }
+        x[i] /= l[i][i];
+    }
+    terms.iter().map(|t| (0..n).map(|i| t.wb[i] * x[i]).sum::<f64>().abs()).sum()
 }
 
 /// A patch middle's terms in a fit: its basis about the node, those times its element's volume, and its stress.
@@ -1405,4 +1434,47 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 pub fn mises(s: &[f64; 6]) -> f64 {
     let (a, b, c) = (s[0] - s[1], s[1] - s[2], s[2] - s[0]);
     (0.5 * (a * a + b * b + c * c) + 3.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])).sqrt()
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    /// Middles spread through a box beside the node, all but on one plane (`thick`: how far off it), with stresses of
+    /// 10 give or take 1.
+    fn patch(thick: f64) -> Vec<[f64; 10]> {
+        let mut out = Vec::new();
+        let mut q = 7u32;
+        let mut next = || {
+            q = q.wrapping_mul(1103515245).wrapping_add(12345);
+            f64::from((q >> 16) & 0x7fff) / 32768.0
+        };
+        for _ in 0..40 {
+            let (x, y, z) = (0.3 + next(), next() - 0.5, thick * (next() - 0.5));
+            let s = 10.0 + 2.0 * (next() - 0.5);
+            out.push([x, y, z, s, s, s, 0.0, 0.0, 0.0, 1.0]);
+        }
+        out
+    }
+
+    #[test]
+    fn a_flat_patch_never_magnifies_its_stresses() {
+        let all: Vec<u32> = (0..40).collect();
+        for thick in [1.0, 0.1, 0.01, 1e-3, 1e-4] {
+            let mid = patch(thick);
+            // (beside the plane the middles lie on, where a fit has next to nothing to go by)
+            let at = [0.0, 0.0, 0.3];
+            let mut terms = Vec::new();
+            if let Some(f) = fit_patch(at, &all, &mid, &mut terms) {
+                assert!((f.c[0][0] - 10.0).abs() < 2.0 * MOST_GAIN, "thick {thick}: {}", f.c[0][0]);
+            }
+        }
+        // and a sound patch keeps its quadratic: one given exactly comes back
+        let mut mid = patch(1.0);
+        for m in &mut mid {
+            m[3] = 5.0 + 2.0 * m[0] - m[1] * m[2] + 3.0 * m[0] * m[0];
+        }
+        let f = fit_patch([0.0, 0.0, 0.0], &all, &mid, &mut Vec::new()).expect("a fit");
+        assert!((f.c[0][0] - 5.0).abs() < 1e-9, "{}", f.c[0][0]);
+    }
 }

@@ -8,15 +8,30 @@ import { analyzeSolid, prepareSolid, type Ctx } from "./analyze";
 import { stableStringify, type V3 } from "../kernel/recipe";
 import type { ProcessProbe, ProcessResult } from "./types";
 
+/** What a probe's answer is kept under: the part's geometry and the rules it is checked against. */
+export const probeKey = (p: ProcessProbe): string => `${p.hash}|${stableStringify(p.rules)}`;
+
 export class ProcessAnalyzer {
   private solids = new Map<string, { ctx: Ctx; used: number }>();
   private results = new Map<string, { result: ProcessResult; used: number }>();
   private tick = 0;
   maxSolids = 40;
-  maxResults = 300;
+  maxResults = 2000;
+
+  /** Whether a probe's answer is here already. */
+  knows(probe: ProcessProbe): boolean {
+    return this.results.has(probeKey(probe));
+  }
+
+  /** Take an answer worked out before. */
+  know(result: ProcessResult) {
+    if (!result.key || result.error || this.results.has(result.key)) return;
+    this.results.set(result.key, { result, used: ++this.tick });
+    trim(this.results, this.maxResults);
+  }
 
   run(probe: ProcessProbe, built: { shape: Shape3D; bbox: [V3, V3] } | undefined): ProcessResult {
-    const key = `${probe.hash}|${stableStringify(probe.rules)}`;
+    const key = probeKey(probe);
     const hit = this.results.get(key);
     if (hit) {
       hit.used = ++this.tick;
