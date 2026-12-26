@@ -9,6 +9,7 @@ import { kernel } from "../kernel/client";
 import { meshesFor } from "../app/exports";
 import { exportFilesOf } from "./files";
 import { liveAirSource, resolveThermal, solveOnce, structuralInput } from "../analysis/runtime";
+import { makeSolverMeshes } from "../analysis/solverMesh";
 import { summarise as analysisSummary } from "../analysis/study";
 import type { StructuralSpec } from "../analysis/spec";
 import type { AnalysisSummary, DesignRead, ExportFormat, ExportOptions, ScriptHost } from "./session";
@@ -68,6 +69,7 @@ export function appScriptHost(author: "you" | "claude", project = useProject.get
       }
       if (read.model.diagnostics.some((d) => d.severity === "error")) throw new Error(`The design has errors, so "${spec.label}" was not run.`);
       const parts = read.model.parts.filter((q) => spec.parts.includes(q.name));
+      await makeSolverMeshes(parts);
       const prep = structuralInput(resolveThermal(spec, read.model), parts, false, new Map(), read.mesh, liveAirSource(read.model));
       if (!prep) throw new Error(`The parts of "${spec.label}" did not build.`);
       if (prep.error) throw new Error(prep.error);

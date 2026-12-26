@@ -32,6 +32,7 @@ export interface PartResult {
  */
 export const STALL_MS = {
   preview: 60_000,
+  solve: 60_000,
   /** a display mesh is a fast build (usually cached) or a detailed one without threads */
   display: 120_000,
   final: 180_000,

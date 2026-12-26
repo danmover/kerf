@@ -10,6 +10,7 @@
 // as contacts (touching:) are solved here too, exactly on the meshes where they touch (settleTouch), and so are
 // tightened bolts (preload:), each one's free length made shorter than its grip (shrinkBolts) before the loads.
 
+import { notchFactor, SharpEdges, type Notch } from "./sharp";
 import { principalPeak, vonMises } from "./element";
 import { allowableStress } from "../materials";
 import { strengthAt as warmStrength, tempLimit, type ThermalMaterial } from "../thermalMaterials";
@@ -402,7 +403,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const warmLeast = wm?.strength ? warmSafety(sfN, wm.strength, nearBC) : null;
   const { iE, strainPeak } = largestStrain(after.size, after.big, (nodes) => m.stressRows(nodes), hooke, wm?.soft ?? null);
   const { iD, dMax } = largestMove(uShow, after.moved, after.movedFirst, nn);
-  const [iS, iF, iA, iFA] = [after.top, warmLeast ? warmLeast.least : after.least, after.topAway, warmLeast ? warmLeast.leastAway : after.leastAway];
+  let [iS, iF, iA, iFA] = [after.top, warmLeast ? warmLeast.least : after.least, after.topAway, warmLeast ? warmLeast.leastAway : after.leastAway];
   // hot spots: the highest-stress surface nodes, spread apart
   const cand = hotCandidates(F, nf, vm, 0.3 * vm[iS], nn);
   const spots: number[] = [];
@@ -503,11 +504,21 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   const tBands = now();
   const bcAt = new Float64Array(3 * from.length);
   from.forEach((n, i) => bcAt.set(pos(n), 3 * i));
-  const look: Look = { m, u, h, diag, bcAt, part, P, E: mat.E, nu: mat.nu, allow: allow.value, hooke, tol, supports: subSupports, loads: subLoads, body, warm: wm };
+  const look: Look = { m, u, h, diag, bcAt, part, P, E: mat.E, nu: mat.nu, allow: allow.value, hooke, tol, supports: subSupports, loads: subLoads, body, warm: wm, sharp: SharpEdges.of(part) };
   // the peak that decides: the lowest safety factor, or where that sits at a support or load, the lowest a short way off
   const spot = nearBC[iF] ? iFA : iF;
   // (shaking's stresses are each node's own peak, not a field of the loads a finer look could solve again)
-  const peak = spot >= 0 && inp.band !== false && !still && !vib ? settle(look, pos(spot), [vm[spot]], false) : null;
+  const peak =
+    spot >= 0 && inp.band !== false && !still && !vib
+      ? deciding(
+          spot,
+          vm,
+          (n) => allow.value * strengthOf(n),
+          (least) => look.sharp.notches(X, surfaceNodes(F, nf, nn), (n) => vm[n] / strengthOf(n), (n) => !!nearBC[n], h, least * allow.value, pos(spot)),
+          (n, enough) => settle(look, pos(n), [vm[n]], false, enough),
+        )
+      : null;
+  if (peak && peak.n !== spot) [iS, iF, iA, iFA] = moveTo(peak.n, spot, [iS, iF, iA, iFA], peak.last[0], vm, (n) => allow.value * strengthOf(n));
   probes?.forEach((pr, k) => {
     if (!pr || inp.band === false || still || vib) return;
     const s = settle(look, probeAt[k], pr.stress, true);
@@ -515,7 +526,7 @@ function solveOn(m: TetModel, inp: StructuralInput, t0: number, h: number, lo: V
   });
   // the refined peak and its band where it is the one reported (one material: the highest stress is the lowest safety);
   // at a sharp inside corner, where it has no true value, the study's own value stays, at the corner the looks found
-  const refined = (n: number) => (!peak || n !== spot ? null : { value: peak.band.singular ? vm[n] : peak.last[0], at: peak.at, band: peak.band });
+  const refined = (n: number) => (!peak || n !== peak.n ? null : { value: peak.band.singular ? vm[n] : peak.last[0], at: peak.at, band: peak.band });
   const stressAt = (n: number): Located => refined(n) ?? { value: vm[n], at: pos(n) };
   const safetyOf = (n: number) => {
     const r = refined(n);
@@ -2045,7 +2056,7 @@ function* solveJoined(
     : null;
   // (each look's bolts shrunk as the study's: where along them is by their places, the same on any mesh of them)
   const lookBolts: JLook["bolts"] = bolts.filter((bt) => bt.delta !== 0).map((bt) => ({ i: bt.piece, c: bt.c, axis: bt.axis, span: shrinkSpan(bt), delta: bt.delta }));
-  const look: JLook = { core, pieces, us, diag, bcAt, tol, supports: subSupports, loads: subLoads, accel, all: inp.parts, touching: lookTouching, bolts: lookBolts, warm: warmed };
+  const look: JLook = { core, pieces, us, diag, bcAt, tol, supports: subSupports, loads: subLoads, accel, all: inp.parts, touching: lookTouching, bolts: lookBolts, warm: warmed, sharp: pieces.map((p) => SharpEdges.of(p.part)) };
   const spot = nearBC[iF] ? iFA : iF;
   // (mixed: a look round where the walls rest on the solids would miss what they put on them there)
   const nearRest = (p: V3, hp: number) => {
@@ -2055,13 +2066,32 @@ function* solveJoined(
   };
   const atRest = spot >= 0 && nearRest(pos(spot), pieceOf(spot).h);
   // (shaking's stresses are each node's own peak, not a field of the loads a finer look could solve again)
-  const peak = spot >= 0 && inp.band !== false && !atRest && !still && !vib ? settleJoined(look, pos(spot), [vm[spot]], false, pieceOf(spot).h) : null;
+  const allowOf = (n: number) => pieceOf(n).allow * strengthOf(n);
+  const peak =
+    spot >= 0 && inp.band !== false && !atRest && !still && !vib
+      ? deciding(
+          spot,
+          vm,
+          allowOf,
+          (least) =>
+            pieces
+              .flatMap((p, i) => {
+                const on = surfaceNodes(p.F, p.m.info.faces, p.m.info.nodes);
+                return look.sharp[i]
+                  .notches(p.X, on, (n) => vm[p.node0 + n] / strengthOf(p.node0 + n), (n) => !!nearBC[p.node0 + n] || nearRest(pos(p.node0 + n), p.h), p.h, least * p.allow, pos(spot))
+                  .map((c) => ({ ...c, n: p.node0 + c.n }));
+              })
+              .sort((a, b) => b.may / pieceOf(b.n).allow - a.may / pieceOf(a.n).allow),
+          (n, enough) => settleJoined(look, pos(n), [vm[n]], false, pieceOf(n).h, null, enough),
+        )
+      : null;
+  if (peak && peak.n !== spot) [iS, iF, iA, iFA] = moveTo(peak.n, spot, [iS, iF, iA, iFA], peak.last[0], vm, allowOf);
   probes?.forEach((pr, k) => {
     if (!pr || inp.band === false || still || vib || nearRest(probeAt[k], pieces[probeOwner[k]].h)) return;
     const s = settleJoined(look, probeAt[k], pr.stress, true, pieces[probeOwner[k]].h);
     if (s) probes[k] = { stress: s.last, disp: pr.disp, band: s.band };
   });
-  const refined = (n: number) => (!peak || n !== spot ? null : { value: peak.band.singular ? vm[n] : peak.last[0], at: peak.at, band: peak.band });
+  const refined = (n: number) => (!peak || n !== peak.n ? null : { value: peak.band.singular ? vm[n] : peak.last[0], at: peak.at, band: peak.band });
   const stressAt = (n: number): Located => refined(n) ?? { value: vm[n], at: pos(n) };
   const safetyOf = (n: number) => {
     const r = refined(n);
@@ -2945,6 +2975,8 @@ interface JLook {
   bolts: { i: number; c: V3; axis: V3; span: [number, number]; delta: number }[];
   /** each part as warmed (thermal stress), or none */
   warm?: Warmed[] | null;
+  /** each part's sharp inside edges and rounds */
+  sharp: SharpEdges[];
 }
 
 /** A part's region in a look (or the whole part in the study): which of the study's parts it is of, its model and its movements. */
@@ -2962,15 +2994,21 @@ interface LookPart {
  * pressed, up to PRESS_MORE looks more; its rounds from the first look on (the study's elements are coarser than where
  * the faces press: what they read says nothing of the pressure there).
  */
-function settleJoined(L: JLook, at: V3, first: number[], probe: boolean, h: number, press: Press | null = null): { last: number[]; at: V3; band: Band; vals: number[][] } | null {
+function settleJoined(L: JLook, at: V3, first: number[], probe: boolean, h: number, press: Press | null = null, enough?: Enough): (Settled & { vals: number[][] }) | null {
   const vals = press ? [] : [first];
   const of = (v: number[]) => (probe ? vonMises(v, 0) : v[0]);
   let c = at;
   let parents: LookPart[] = L.pieces.map((p, i) => ({ i, m: p.m, u: L.us[i] }));
   const own: TetModel[] = [];
+  /** a stress peak that grows at every look, on a sharp inside corner of the part it is in */
+  let corner = false;
+  const stress = !probe && !press;
+  /** the part the peak was last in */
+  let inPart = L.pieces.findIndex((p) => p.h === h);
   const near = probe ? null : new NearSet(L.bcAt, c, (LOOK_REACH + 2) * h, 2 * h);
   try {
-    for (let k = 1; k <= LOOKS + (press ? PRESS_MORE : 0); k++) {
+    for (let k = 1; k <= (stress ? LOOKS_MOST : LOOKS + (press ? PRESS_MORE : 0)); k++) {
+      if (stress && k > 2 && inPart >= 0 && L.pieces[inPart].h / 2 ** k < L.sharp[inPart].tightest(c).finest) break;
       let R = (LOOK_REACH * h) / 2 ** (k - 1);
       if (press) for (let i = 0; i < press.zone.length; i += 3) R = Math.max(R, (1.25 * Math.hypot(press.zone[i] - c[0], press.zone[i + 1] - c[1], press.zone[i + 2] - c[2])) / 0.99);
       const r = lookJoined(L, parents, c, R, 2 ** k, h, probe ? at : null, near, press);
@@ -2978,10 +3016,16 @@ function settleJoined(L: JLook, at: V3, first: number[], probe: boolean, h: numb
       for (const q of r.parts) own.push(q.m);
       vals.push(r.value);
       if (!probe) c = r.at;
+      if (r.i !== undefined) inPart = r.i;
       parents = r.parts;
       const n = vals.length;
       const rounds = vals.map(of);
-      if (n >= 3 && (Math.abs(rounds[n - 1] - rounds[n - 2]) < SETTLED * Math.abs(rounds[n - 1]) || (!probe && singular(rounds)))) break;
+      if (stress && inPart >= 0) {
+        const hs = L.pieces[inPart].h / 2 ** k;
+        corner = onCorner(rounds, L.sharp[inPart], c, hs) || (singular(rounds) && atSeam(r.parts, c, hs));
+        if (enough?.(r.value[0], hs)) return null;
+      } else corner = !probe && singular(rounds);
+      if (n >= 3 && (Math.abs(rounds[n - 1] - rounds[n - 2]) < SETTLED * Math.abs(rounds[n - 1]) || corner)) break;
     }
   } finally {
     for (const mm of own) mm.drop();
@@ -2990,8 +3034,26 @@ function settleJoined(L: JLook, at: V3, first: number[], probe: boolean, h: numb
   const last = vals[vals.length - 1];
   const rounds = vals.map(of);
   const stresses = probe ? { stresses: vals } : {};
-  if (!probe && singular(rounds)) return { last, at: c, band: { rel: Infinity, rounds, singular: true }, vals };
-  return { last, at: c, band: { rel: bandOf(rounds), rounds, ...stresses }, vals };
+  if (corner) return { last, at: c, band: { rel: Infinity, rounds, singular: true }, vals };
+  const more = stress && inPart >= 0 ? unseen(L.sharp[inPart], c, L.pieces[inPart].h) : 0;
+  return { last, at: c, band: { rel: bandOf(rounds) + more, rounds, ...stresses }, vals };
+}
+
+/**
+ * Whether two parts meet within a couple of elements (hs) of p in a look: where they are glued, the edge of one on the
+ * other is as sharp an inside corner as one in a single part.
+ */
+function atSeam(parts: LookPart[], p: V3, hs: number): boolean {
+  let n = 0;
+  for (const q of parts) {
+    const X = q.m.nodes();
+    for (let i = 0; i < X.length; i += 3)
+      if (Math.hypot(X[i] - p[0], X[i + 1] - p[1], X[i + 2] - p[2]) <= SHARP_NEAR * hs) {
+        n++;
+        break;
+      }
+  }
+  return n > 1;
 }
 
 /**
@@ -3014,7 +3076,7 @@ interface Press {
  * touches, within half the reach (a face's average: facePeaks), the pair pressed with the study's force (pressedWith;
  * none where it pressed in the parents is not all within four fifths of the reach, or other parts are in the look).
  */
-function lookJoined(L: JLook, parents: LookPart[], c: V3, R: number, scale: number, h: number, probe: V3 | null, near: NearSet | null, press: Press | null = null): { parts: LookPart[]; value: number[]; at: V3 } | null {
+function lookJoined(L: JLook, parents: LookPart[], c: V3, R: number, scale: number, h: number, probe: V3 | null, near: NearSet | null, press: Press | null = null): { parts: LookPart[]; value: number[]; at: V3; i?: number } | null {
   const lo: V3 = [c[0] - R, c[1] - R, c[2] - R];
   const hi: V3 = [c[0] + R, c[1] + R, c[2] + R];
   const subs: { par: LookPart; m: TetModel }[] = [];
@@ -3176,6 +3238,8 @@ function lookJoined(L: JLook, parents: LookPart[], c: V3, R: number, scale: numb
     const rr = 2 * h;
     let value: number[] | null = null;
     let where: V3 = c;
+    /** the part it is in */
+    let inPart: number | undefined;
     let flag = Infinity;
     if (press && j && T && pk >= 0) {
       const n = T.nodes.n;
@@ -3205,12 +3269,13 @@ function lookJoined(L: JLook, parents: LookPart[], c: V3, R: number, scale: numb
         if (n >= 0 && (!value || after.vm[n] > value[0])) {
           value = [after.vm[n]];
           where = [o.X[3 * n], o.X[3 * n + 1], o.X[3 * n + 2]];
+          inPart = s.par.i;
         }
       }
     }
     if (!value) return null;
     kept = true;
-    return { parts: looked, value, at: where };
+    return { parts: looked, value, at: where, ...(inPart !== undefined ? { i: inPart } : {}) };
   } finally {
     j?.drop();
     if (!kept) for (const s of subs) s.m.drop();
@@ -3337,13 +3402,16 @@ export function selectRegion(ctx: RegionCtx, r: RegionSpec): Sel {
 // with elements half the size (TetModel.sub), its cut faces held where the study's solve moves them, its supports and
 // loads as in the study, and solved; then again round the new peak with elements a quarter the size, held where the
 // first look moves them, and (where the peak still changes by 2% or more) an eighth. The value from the finest look is
-// the one reported, and its band is Roache's grid convergence index from the last three values; a peak that grows at
-// every look is at a sharp inside corner or edge (a singularity of the idealised shape), where it has no true value.
+// the one reported, and its band is Roache's grid convergence index from the last three values. A peak that grows at
+// every look on a sharp inside corner or edge of the part (sharpInside, by the angle between its faces) is a singularity
+// of the idealised shape and has no true value; one that grows on a rounded corner is only not fine enough yet, so the
+// looks go on, up to LOOKS_MOST, until it settles.
 
 /** a look's box reaches this many of the study's lattice spacings each way (halved at each look) */
 const LOOK_REACH = 3;
 /** looks at most, and how much the peak may still change between the last two (a share of it) to stop there */
 const LOOKS = 3;
+const LOOKS_MOST = 6;
 const SETTLED = 0.02;
 /**
  * the least band given: what the looks cannot see, chiefly the coarser solve's movements on their cut faces (round a
@@ -3359,8 +3427,53 @@ const BAND_FLOOR = 0.01;
  */
 const DISP_SAFETY = 2;
 const DISP_FLOOR = 0.002;
+/**
+ * what the looks at a round smaller than the study's own elements miss of its stress, as they start from movements that
+ * do not know of it: this share for each time the elements' size goes into the radius (shafts with a radius of 0.8 and
+ * 0.4 elements read 2.3% and 6% low)
+ */
+const UNSEEN = 0.025;
 /** elements a look may have (a box of 12 lattice spacings each way is about 21,000 when all of it is in the part) */
 const LOOK_MAX = 120_000;
+
+/** a peak within this many of a look's lattice spacings of a sharp inside edge is on it */
+const SHARP_NEAR = 1.5;
+/** Whether a peak at c, in looks down to elements hs, sits on a sharp inside edge and has grown there by 3% or more. */
+const onCorner = (rounds: number[], sharp: SharpEdges, c: V3, hs: number) =>
+  rounds.length >= 3 && rounds[rounds.length - 1] - rounds[0] >= 0.03 * rounds[rounds.length - 1] && sharp.near(c, SHARP_NEAR * hs);
+
+/** A peak (or a probe) once its looks settle: the finest look's value, where, and its band. */
+interface Settled {
+  last: number[];
+  at: V3;
+  band: Band;
+}
+/** Whether a look's stress with elements hs already says the place does not decide. */
+type Enough = (stress: number, hs: number) => boolean;
+/** the small rounds looked at past the study's own peak, at most */
+const NOTCHES_MOST = 5;
+/** how far a round's stress may come out over notchFactor's estimate of it */
+const NOTCH_OVER = 1.15;
+
+/**
+ * The place that decides a study, with its band: the study's own peak (node `spot`) looked at closely, or a round too
+ * small for the study's elements that turns out to be worked harder. allow: what a node may take; vm: its stress;
+ * notches: the rounds that may come to a share `least` of what they may take, or more; settleAt: the looks at a node.
+ */
+function deciding(spot: number, vm: ArrayLike<number>, allow: (n: number) => number, notches: (least: number) => Notch[], settleAt: (n: number, enough?: Enough) => Settled | null): (Settled & { n: number }) | null {
+  const first = settleAt(spot);
+  const share = (n: number, s: Settled | null) => (s && !s.band.singular ? s.last[0] : vm[n]) / allow(n);
+  let best = first && { ...first, n: spot };
+  let most = share(spot, first);
+  for (const c of notches(most / NOTCH_OVER).slice(0, NOTCHES_MOST)) {
+    if (vm[c.n] * notchFactor(c.h, c.r) * NOTCH_OVER < most * allow(c.n)) continue;
+    const s = settleAt(c.n, (v, hs) => v * notchFactor(hs, c.r) * NOTCH_OVER < most * allow(c.n));
+    // (a sharp corner's own value is the study's, which its peak already tops)
+    if (!s || s.band.singular || share(c.n, s) <= most) continue;
+    [best, most] = [{ ...s, n: c.n }, share(c.n, s)];
+  }
+  return best;
+}
 
 /** A support as a look takes it: its region, the movements it holds (0..2) and what it holds them at. */
 interface SubSupport {
@@ -3401,6 +3514,8 @@ interface Look {
   body: V3 | null;
   /** the part as warmed (thermal stress), or none */
   warm?: Warmed | null;
+  /** the part's sharp inside edges */
+  sharp: SharpEdges;
 }
 
 /** The body force g on each unit of volume of the elements into f (−V/20 at each corner, V/5 at each middle), with the mass's middle and the mass (density rho). */
@@ -3425,17 +3540,21 @@ function bodyForce(X: Float64Array, E: Uint32Array, ne: number, g: V3, rho: numb
  * where it is, and its band (on the von Mises stress); null where no look could be made (the region's mesh or solve
  * failed). first: the value from the study's own mesh.
  */
-function settle(L: Look, at: V3, first: number[], probe: boolean): { last: number[]; at: V3; band: Band } | null {
+function settle(L: Look, at: V3, first: number[], probe: boolean, enough?: Enough): Settled | null {
   const vals = [first];
   const of = (v: number[]) => (probe ? vonMises(v, 0) : v[0]);
   let c = at;
   let parent = L.m,
     pu = L.u;
   const own: TetModel[] = [];
+  /** the peak grows at every look, on a sharp inside corner of the part */
+  let corner = false;
   // the study's supports and loads near enough to matter: a peak is not looked for within 2h of them, as in the study
   const near = probe ? null : new NearSet(L.bcAt, c, (LOOK_REACH + 2) * L.h, 2 * L.h);
   try {
-    for (let k = 1; k <= LOOKS; k++) {
+    for (let k = 1; k <= (probe ? LOOKS : LOOKS_MOST); k++) {
+      // (no finer than the part's rounds are drawn)
+      if (k > 2 && L.h / 2 ** k < L.sharp.tightest(c).finest) break;
       const r = lookAt(L, parent, pu, c, (LOOK_REACH * L.h) / 2 ** (k - 1), L.h / 2 ** k, probe ? at : null, near);
       if (!r) break;
       own.push(r.model);
@@ -3444,7 +3563,9 @@ function settle(L: Look, at: V3, first: number[], probe: boolean): { last: numbe
       [parent, pu] = [r.model, r.u];
       const n = vals.length;
       const rounds = vals.map(of);
-      if (n >= 3 && (Math.abs(rounds[n - 1] - rounds[n - 2]) < SETTLED * Math.abs(rounds[n - 1]) || (!probe && singular(rounds)))) break;
+      corner = !probe && onCorner(rounds, L.sharp, c, L.h / 2 ** k);
+      if (enough?.(r.value[0], L.h / 2 ** k)) return null;
+      if (n >= 3 && (Math.abs(rounds[n - 1] - rounds[n - 2]) < SETTLED * Math.abs(rounds[n - 1]) || corner)) break;
     }
   } finally {
     for (const mm of own) mm.drop();
@@ -3453,8 +3574,14 @@ function settle(L: Look, at: V3, first: number[], probe: boolean): { last: numbe
   const last = vals[vals.length - 1];
   const rounds = vals.map(of);
   const stresses = probe ? { stresses: vals } : {};
-  if (!probe && singular(rounds)) return { last, at: c, band: { rel: Infinity, rounds, singular: true } };
-  return { last, at: c, band: { rel: bandOf(rounds), rounds, ...stresses } };
+  if (corner) return { last, at: c, band: { rel: Infinity, rounds, singular: true } };
+  return { last, at: c, band: { rel: bandOf(rounds) + (probe ? 0 : unseen(L.sharp, c, L.h)), rounds, ...stresses } };
+}
+
+/** UNSEEN's share for a peak at c, on a hollow round or not, in a study of elements of size h. */
+function unseen(sharp: SharpEdges, c: V3, h: number): number {
+  const r = sharp.tightest(c).hollow;
+  return r > 0 && r < h ? (UNSEEN * h) / r : 0;
 }
 
 /** A peak that grows at each of the last two looks, by no less than over √2 of the one before, and by 3% or more of it over them all: a singularity. */
@@ -3483,6 +3610,25 @@ export function bandOf(v: number[]): number {
   if (a21 >= Math.SQRT1_2 * a10) rel = 3 * a21;
   else rel = (1.25 * a21) / (2 ** Math.min(d10 * d21 < 0 ? 2 : 3, Math.log2(a10 / a21)) - 1);
   return Math.max(BAND_FLOOR, rel / s);
+}
+
+/** The nodes on a mesh's boundary faces, corners and middles. */
+function surfaceNodes(F: Uint32Array, nf: number, nn: number): Uint32Array {
+  const seen = new Uint8Array(nn);
+  for (let k = 0; k < nf; k++) for (let q = 0; q < 6; q++) seen[F[8 * k + q]] = 1;
+  const out: number[] = [];
+  for (let n = 0; n < nn; n++) if (seen[n]) out.push(n);
+  return Uint32Array.from(out);
+}
+
+/**
+ * The nodes a study reports (the highest stress, the lowest safety, and the same a short way off the supports and
+ * loads) once the place that decides turns out to be node n, at a stress of `value`, and not node `spot`: n in place of
+ * spot, and of any it passes.
+ */
+function moveTo(n: number, spot: number, [iS, iF, iA]: number[], value: number, vm: ArrayLike<number>, allow: (n: number) => number): [number, number, number, number] {
+  const stress = (i: number) => (i < 0 || i === spot || value > vm[i] ? n : i);
+  return [stress(iS), iF === spot || value / allow(n) > vm[iF] / allow(iF) ? n : iF, stress(iA), n];
 }
 
 /** Points (3 numbers each) within reach of c along every axis, by cells r across, to ask whether a point is within r of any. */

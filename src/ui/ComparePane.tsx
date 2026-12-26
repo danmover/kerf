@@ -9,6 +9,7 @@ import { ResultsOverlay, sharedRange } from "./viewport/resultsOverlay";
 import { compareLink } from "./viewport/compareLink";
 import { besideWords, compareWith, sameWith, setSplit, stopComparing, useCompare, versionWith, type CompareWith } from "../app/compare";
 import { resolveThermal, solveOnce, structuralInput, useAnalysis } from "../analysis/runtime";
+import { makeSolverMeshes } from "../analysis/solverMesh";
 import type { StructuralResult } from "../analysis/fe/structural";
 import type { StructuralSpec } from "../analysis/spec";
 import { followers } from "../analysis/carried";
@@ -306,16 +307,24 @@ function CompareView({ scene, w }: { scene: SceneController; w: CompareWith }) {
     const spec = built.model.analyses.find((a): a is StructuralSpec => a.kind === "structural" && a.label === shownA);
     if (!spec) return setSolved({ key: solveKey, status: "error", error: `This version has no study called “${shownA}”.` });
     const bm = built.meshes!;
-    const prep = structuralInput(resolveThermal(spec, built.model), built.model.parts.filter((q) => spec.parts.includes(q.name)), !!runA?.fine, new Map(), (h) => bm.get(h)?.preview);
-    if (!prep?.input) return setSolved({ key: solveKey, status: "error", error: prep?.error ?? prep?.wait ?? "Its parts did not build." });
+    const model = built.model;
+    const parts = model.parts.filter((q) => spec.parts.includes(q.name));
     const ac = new AbortController();
     setSolved({ key: solveKey, status: "solving" });
-    solveOnce(prep.input, undefined, ac.signal).then(
-      (result) => setSolved({ key: solveKey, status: "done", result }),
-      (e) => {
-        if (!ac.signal.aborted) setSolved({ key: solveKey, status: "error", error: e instanceof Error ? e.message : String(e) });
-      },
-    );
+    makeSolverMeshes(parts)
+      .then(() => {
+        const prep = structuralInput(resolveThermal(spec, model), parts, !!runA?.fine, new Map(), (h) => bm.get(h)?.preview);
+        if (!prep?.input) throw new Error(prep?.error ?? prep?.wait ?? "Its parts did not build.");
+        return solveOnce(prep.input, undefined, ac.signal);
+      })
+      .then(
+        (result) => {
+          if (!ac.signal.aborted) setSolved({ key: solveKey, status: "done", result });
+        },
+        (e) => {
+          if (!ac.signal.aborted) setSolved({ key: solveKey, status: "error", error: e instanceof Error ? e.message : String(e) });
+        },
+      );
     return () => ac.abort();
   }, [solveKey]);
   const resultB = w.kind === "study" ? (runB?.status === "running" && runB.preview ? undefined : runB?.result) : solved?.key === solveKey && solved.status === "done" ? solved.result : undefined;
