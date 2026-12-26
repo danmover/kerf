@@ -943,16 +943,12 @@
   border: 0;
   background: none;
   cursor: pointer;
-  transform: translateX(-50%);
   transition: color 0.2s;
-  padding: 0 2px;
+  padding: 0;
   white-space: nowrap;
 }
 .kl .kl-marks button.on {
   color: var(--text);
-}
-.kl-marks button:first-child {
-  transform: none;
 }
 .kl-marks button:last-child {
   transform: translateX(-100%);

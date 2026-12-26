@@ -8,7 +8,8 @@ import { isFastener } from "../core/holds";
 export interface Story {
   /** the solids in the order they go on */
   order: string[];
-  marks: { name: string; at: number }[];
+  /** the steps, each from this one of `order` on */
+  steps: { name: string; from: number }[];
 }
 
 /** Several legs are one step of the story: "Leg front left" and "Leg rear left", or "Left leg" and "Right leg", are "Legs". */
@@ -25,31 +26,74 @@ function shared(name: string, all: readonly string[]): string {
 
 export function storyOf(model: Pick<Model, "parts">): Story {
   const shown = model.parts.filter((p) => !p.hidden);
-  const names = [...new Set(shown.map((p) => p.group || "Parts"))];
+  // (the evaluator's name for parts in no group is "Parts")
+  const loose = (p: EvalPart) => !p.group || p.group === "Parts";
+  const groupOf = (p: EvalPart) => (loose(p) ? (loose(shown[0]) ? "Start" : "Other parts") : p.group);
+  const names = [...new Set(shown.map(groupOf))];
   const steps = new Map<string, EvalPart[]>();
   for (const p of shown) {
-    const s = shared(p.group || "Parts", names);
+    const s = shared(groupOf(p), names);
     const list = steps.get(s);
     if (list) list.push(p);
     else steps.set(s, [p]);
   }
   const order: string[] = [];
-  const marks: Story["marks"] = [];
-  const total = Math.max(1, shown.length);
+  const out: Story["steps"] = [];
   for (const [name, parts] of steps) {
-    marks.push({ name, at: order.length / total });
+    out.push({ name, from: order.length });
     // a group's parts first, then the screws that hold them
     for (const p of parts) if (!isFastener(p)) order.push(p.id);
     for (const p of parts) if (isFastener(p)) order.push(p.id);
   }
-  return { order, marks };
+  return { order, steps: out };
 }
 
-/** Marks far enough apart to read (`gap` as a share of the strip); the last is always "Now". */
-export function readableMarks(marks: Story["marks"], gap = 0.13): Story["marks"] {
-  const out: Story["marks"] = [];
-  for (const m of marks) if ((!out.length || m.at - out[out.length - 1].at >= gap) && m.at <= 1 - gap) out.push(m);
-  return [...out, { name: "Now", at: 1 }];
+/** Where a step starts on the strip, 0 to 1. */
+export interface Mark {
+  name: string;
+  at: number;
+  /** its name fits on the strip */
+  named: boolean;
 }
 
-export const hiddenAt = (s: Story, f: number): string[] => (f >= 1 ? [] : s.order.slice(Math.max(1, Math.round(s.order.length * f))));
+/** the name at the strip's end, for the finished design */
+export const NOW = "Now";
+
+/**
+ * Lay the steps along the strip: each as wide as its name needs, and the rest shared by how many parts it has, so a
+ * leg of ninety parts does not leave the head's four no room. `room` is how many letters the strip is wide. Where the
+ * names do not all fit, the smallest steps lose theirs first.
+ */
+export function layMarks(s: Story, room: number): Mark[] {
+  const count = (i: number) => (s.steps[i + 1]?.from ?? s.order.length) - s.steps[i].from;
+  const total = Math.max(1, s.order.length);
+  const last = (NOW.length + 2) / room;
+  const need = s.steps.map((x) => (x.name.length + 2) / room);
+  const named = s.steps.map(() => true);
+  const bySize = s.steps.map((_, i) => i).sort((a, b) => count(a) - count(b));
+  const sum = () => last + need.reduce((t, w, i) => t + (named[i] ? w : 0), 0);
+  for (const i of bySize) {
+    if (sum() <= 1) break;
+    named[i] = false;
+  }
+  const spare = Math.max(0, 1 - sum());
+  let at = 0;
+  return s.steps.map((x, i) => {
+    const m = { name: x.name, at, named: named[i] };
+    at += (named[i] ? need[i] : 0) + (count(i) / total) * spare;
+    return m;
+  });
+}
+
+/** The parts not on yet with the strip at `f`: at least one is on. */
+export function hiddenAt(s: Story, marks: readonly Mark[], f: number): string[] {
+  if (f >= 1 || !s.steps.length) return [];
+  let i = 0;
+  while (i + 1 < marks.length && marks[i + 1].at <= f + 1e-6) i++;
+  const from = s.steps[i].from;
+  const to = s.steps[i + 1]?.from ?? s.order.length;
+  const a = marks[i].at;
+  const b = marks[i + 1]?.at ?? 1;
+  const n = from + Math.round((to - from) * (b > a ? Math.max(0, Math.min(1, (f - a) / (b - a))) : 0));
+  return s.order.slice(Math.max(1, n));
+}

@@ -14,10 +14,10 @@ import { useParamEdit, previewParts } from "../ui/left/ParamsTab";
 import { autoRange, clampParam, displayUnit, paramImpacts, roundTo, stepFor, type ParamImpact } from "../ui/left/insights";
 import { fmtNum } from "../lang/values";
 import { Li } from "./icons";
-import { asWords, lineFor, lineOfAll, type PartLine } from "./parts";
+import { asWords, countThings, lineFor, lineOfAll, type PartLine } from "./parts";
 import { factsFor, findingsOn } from "./facts";
 import { sizeOrigins, type Origin } from "./origins";
-import { hiddenAt, readableMarks, storyOf } from "./story";
+import { NOW, hiddenAt, layMarks, storyOf } from "./story";
 import { useLight } from "./state";
 import { useWorking } from "./Top";
 
@@ -61,7 +61,7 @@ export function Parts({ lines }: { lines: PartLine[] }) {
     <button key={l.id} className={`kl-item ${here?.id === l.id ? "on" : ""} ${open === l.id ? "open" : ""}`} style={n(i)} aria-expanded={l.kids.length ? open === l.id : undefined} onClick={() => pick(l)} onMouseEnter={() => hoverParts(l.ids)} onMouseLeave={() => hoverParts([])}>
       <Li n={l.icon} size={17} />
       <span title={l.note || undefined}>{l.name}</span>
-      {l.kind === "part" && l.ids.length > 1 && <small>× {l.ids.length}</small>}
+      {l.kind === "part" && countThings(l.ids) > 1 && <small>× {countThings(l.ids)}</small>}
       {l.kids.length > 0 && <Li n="chevron-right" size={15} className="chev" />}
     </button>
   );
@@ -137,11 +137,13 @@ export function Card({ lines, model }: { lines: PartLine[]; model: Model }) {
   const names = useMemo(() => new Set(model.parts.filter((p) => picked.includes(p.id)).map((p) => p.name)), [model, picked]);
   const impacts = useMemo(() => paramImpacts(model), [model.graph]); // eslint-disable-line react-hooks/exhaustive-deps
   const sizes = useMemo(() => {
-    const direct = model.params.filter((p) => impacts.get(p.name)?.direct.some((x) => names.has(x)));
-    return (direct.length ? direct : model.params.filter((p) => impacts.get(p.name)?.parts.some((x) => names.has(x)))).slice(0, 5);
+    const open = model.params.filter((p) => !p.locked);
+    const direct = open.filter((p) => impacts.get(p.name)?.direct.some((x) => names.has(x)));
+    return (direct.length ? direct : open.filter((p) => impacts.get(p.name)?.parts.some((x) => names.has(x)))).slice(0, 5);
   }, [model.params, impacts, names]);
-  const title = line?.name ?? `${picked.length} parts`;
-  const note = line?.note || (line && at?.group && line.id !== at.group.id ? `In ${at.group.name}` : line?.kind === "group" ? `${line.ids.length} parts` : "");
+  const things = countThings(picked);
+  const title = line?.name ?? `${things} parts`;
+  const note = line?.note || (line && at?.group && line.id !== at.group.id ? `In ${at.group.name}` : line?.kind === "group" ? `${things} part${things === 1 ? "" : "s"}` : "");
   return (
     <section key={line?.id ?? picked.join()} className="kl-p r kl-panel kl-glass kl-card" aria-label={title}>
       <h3>{title}</h3>
@@ -185,7 +187,9 @@ export function SizesPanel({ model }: { model: Model }) {
   const impacts = useMemo(() => paramImpacts(model), [model.graph]); // eslint-disable-line react-hooks/exhaustive-deps
   const FEW = 7;
   const [all, setAll] = useState(false);
-  const list = all ? model.params : model.params.slice(0, FEW);
+  // the ones that can be changed first
+  const sorted = useMemo(() => [...model.params].sort((a, b) => Number(!!a.locked) - Number(!!b.locked)), [model.params]);
+  const list = all ? sorted : sorted.slice(0, FEW);
   return (
     <section className="kl-p r kl-panel kl-glass" aria-label="Sizes">
       <h2>
@@ -281,32 +285,33 @@ function Size({ p, i, origin, drives }: { p: EvalParam; i: number; origin: Origi
           {p.locked ? "locked" : from.text || more}
         </em>
       )}
-      <input
-        type="range"
-        className="kl-range"
-        style={{ "--v": `${pct}%` } as CSSProperties}
-        min={lo}
-        max={hi}
-        step={step}
-        value={v}
-        disabled={p.locked}
-        aria-label={name}
-        aria-valuetext={`${shown} ${unit.suffix}`}
-        onPointerDown={() => {
-          edit.begin();
-          setDrag(p.value as number);
-        }}
-        onChange={(e) => {
-          const x = clampParam(p, roundTo(Number(e.target.value), step));
-          if (drag !== null) {
-            setDrag(x);
-            edit.preview(x);
-          } else edit.commit(x);
-        }}
-        onPointerUp={end}
-        onPointerCancel={end}
-        onBlur={end}
-      />
+      {!p.locked && (
+        <input
+          type="range"
+          className="kl-range"
+          style={{ "--v": `${pct}%` } as CSSProperties}
+          min={lo}
+          max={hi}
+          step={step}
+          value={v}
+          aria-label={name}
+          aria-valuetext={`${shown} ${unit.suffix}`}
+          onPointerDown={() => {
+            edit.begin();
+            setDrag(p.value as number);
+          }}
+          onChange={(e) => {
+            const x = clampParam(p, roundTo(Number(e.target.value), step));
+            if (drag !== null) {
+              setDrag(x);
+              edit.preview(x);
+            } else edit.commit(x);
+          }}
+          onPointerUp={end}
+          onPointerCancel={end}
+          onBlur={end}
+        />
+      )}
     </div>
   );
 }
@@ -315,14 +320,24 @@ function Size({ p, i, origin, drives }: { p: EvalParam; i: number; origin: Origi
 
 export function Story({ model }: { model: Model }) {
   const story = useMemo(() => storyOf(model), [model]);
-  const marks = useMemo(() => readableMarks(story.marks), [story]);
+  const track = useRef<HTMLDivElement>(null);
+  const [room, setRoom] = useState(74);
+  useEffect(() => {
+    if (!track.current) return;
+    // letters are about 7 px wide here
+    const see = new ResizeObserver(([e]) => setRoom(Math.max(20, Math.round(e.contentRect.width / 7))));
+    see.observe(track.current);
+    return () => see.disconnect();
+  }, []);
+  const marks = useMemo(() => layMarks(story, room), [story, room]);
+  const names = [...marks.filter((m) => m.named), { name: NOW, at: 1 }];
   const at = useLight((s) => s.story);
   const playing = useLight((s) => s.storyPlaying);
   const seen = useRef(1);
   const show = useCallback(
     (f: number) => {
-      const was = new Set(hiddenAt(story, seen.current));
-      const hidden = hiddenAt(story, f);
+      const was = new Set(hiddenAt(story, marks, seen.current));
+      const hidden = hiddenAt(story, marks, f);
       seen.current = f;
       // going forwards, the parts that come on arrive as new ones do
       const still = new Set(hidden);
@@ -331,7 +346,7 @@ export function Story({ model }: { model: Model }) {
       useLight.setState({ story: f });
       useView.setState({ hiddenIds: hidden });
     },
-    [story],
+    [story, marks],
   );
   // the design changing under it brings every part back
   useEffect(() => {
@@ -373,10 +388,11 @@ export function Story({ model }: { model: Model }) {
       >
         <Li n={playing ? "pause" : "play"} size={17} />
       </button>
-      <div className="kl-track">
+      <div className="kl-track" ref={track}>
         <div className="kl-marks">
-          {marks.map((m, i) => (
-            <button key={m.name} className={at >= m.at - 0.001 && (i === marks.length - 1 || at < marks[i + 1].at - 0.001) ? "on" : ""} style={{ left: `${m.at * 100}%` }} onClick={() => (useLight.setState({ storyPlaying: false }), show(m.at === 0 ? 0.001 : m.at))}>
+          {names.map((m, i) => (
+            // a step's name brings its parts on: up to where the next one starts
+            <button key={m.name} className={(m.at >= 1 ? at >= 1 : at > m.at + 0.0005 && at <= (names[i + 1]?.at ?? 1) && at < 1) ? "on" : ""} style={{ left: `${m.at * 100}%` }} onClick={() => (useLight.setState({ storyPlaying: false }), show(m.at >= 1 ? 1 : Math.min(0.999, names[i + 1].at)))}>
               {m.name}
             </button>
           ))}

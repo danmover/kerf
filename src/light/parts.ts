@@ -88,23 +88,72 @@ function groupIcon(name: string, first: EvalPart): LightIcon {
   return isFastener(first) ? "bolt" : "box";
 }
 
-/** The lines of a list of parts, one for each block of the source, with the fasteners gathered at the end. */
+/** The thing a solid belongs to: a bought motor is one thing, whatever number of solids it is drawn with. */
+export const thingOf = (id: string) => id.split(".")[0];
+/** How many things these solids are. */
+export const countThings = (ids: readonly string[]) => new Set(ids.map(thingOf)).size;
+
+const HARDWARE: [string, string][] = [
+  ["screw", "screws"],
+  ["nut", "nuts"],
+  ["washer", "washers"],
+  ["insert", "inserts"],
+  ["standoff", "standoffs"],
+];
+
+/** "4 screws", "12 screws and nuts": fasteners by what they are, not all listed as if each kind were there. */
+export function hardwareName(parts: readonly EvalPart[]): string {
+  const n = parts.length;
+  const kinds = HARDWARE.filter(([k]) => parts.some((p) => (p.libKind ?? "screw") === k));
+  if (!kinds.length) return `${n} fastener${n === 1 ? "" : "s"}`;
+  if (n === 1) return `1 ${kinds[0][0]}`;
+  const words = kinds.map(([, many]) => many);
+  if (words.length > 3) return `${n} screws and other fixings`;
+  return `${n} ${words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}` : words[0]}`;
+}
+
+const NUMBER = /\s+#?(\d{1,2})(?=$|[,\s(])/;
+/** Parts alike but for a number in their names ("Spacer post 1, front left" and "Spacer post 2, front left") share this. */
+const unnumbered = (s: string) => s.replace(NUMBER, "");
+
+/** The lines of a list of parts, one for each thing that is different, with the fasteners gathered at the end. */
 function lines(parts: EvalPart[], group: string): PartLine[] {
-  const out = new Map<string, PartLine>();
-  const screws: string[] = [];
+  const out: (PartLine & { names: string[] })[] = [];
+  const screws: EvalPart[] = [];
+  // a thing's line, by the thing, by what it is called, and by its shape and what it is called but for its number
+  const at = new Map<string, PartLine & { names: string[] }>();
   for (const p of parts) {
     if (isFastener(p)) {
-      screws.push(p.id);
+      screws.push(p);
       continue;
     }
-    let l = out.get(p.name);
-    if (!l) out.set(p.name, (l = { id: `${group}/${p.name}`, ...nameOf(p), ids: [], icon: iconFor(p), kind: "part", kids: [] }));
+    const thing = `thing ${thingOf(p.id)}`;
+    let l = at.get(thing);
+    if (!l) {
+      const { name, note } = nameOf(p);
+      const called = `name ${name}|${note}`;
+      const alike = `like ${unnumbered(name)}|${note}|${p.hash}`;
+      l = at.get(called) ?? at.get(alike);
+      if (!l) out.push((l = { id: `${group}/${p.name}`, name, note, ids: [], icon: iconFor(p), kind: "part", kids: [], names: [] }));
+      if (!l.names.includes(name)) l.names.push(name);
+      for (const k of [thing, called, alike]) if (!at.has(k)) at.set(k, l);
+    }
     l.ids.push(p.id);
   }
-  const list = [...out.values()];
-  if (screws.length) list.push({ id: `${group}/screws`, name: screws.length === 1 ? "1 screw" : `${screws.length} screws, nuts and washers`, note: "", ids: screws, icon: "bolt", kind: "screws", kids: [] });
+  const list: PartLine[] = out.map(({ names, ...l }) => {
+    if (names.length < 2) return l;
+    // several under one line lose the number that told them apart, unless another line would then read the same
+    const plain = unnumbered(names[0]);
+    const taken = out.some((o) => o.names !== names && o.names.some((n) => unnumbered(n) === plain));
+    const nums = names.map((n) => NUMBER.exec(n)?.[1]).filter(Boolean);
+    return { ...l, name: taken ? names[0].replace(NUMBER, ` ${nums.slice(0, -1).join(", ")} and ${nums[nums.length - 1]}`) : plain };
+  });
+  if (screws.length) list.push({ id: `${group}/screws`, name: hardwareName(screws), note: "", ids: screws.map((p) => p.id), icon: "bolt", kind: "screws", kids: [] });
   return list;
 }
+
+/** up to this many parts outside any group are lines of their own beside the groups */
+const LOOSE_FEW = 3;
 
 export function partLines(model: Pick<Model, "parts">): PartLine[] {
   const shown = model.parts.filter((p) => !p.hidden);
@@ -117,10 +166,13 @@ export function partLines(model: Pick<Model, "parts">): PartLine[] {
   }
   // one group is no grouping: its parts are the list
   if (groups.size === 1) return lines(shown, "all");
-  return [...groups].map(([name, parts]) => {
-    const kids = lines(parts, name);
+  return [...groups].flatMap(([key, parts]) => {
+    const kids = lines(parts, key);
+    const loose = !parts[0].group || parts[0].group === "Parts";
+    if (loose && kids.length <= LOOSE_FEW) return kids;
+    const name = loose ? "Other parts" : key;
     // (a group of one part is that part, under the group's name)
-    return { id: name, name: cap(name), note: kids.length === 1 ? kids[0].note || (kids[0].kind === "part" ? kids[0].name : "") : "", ids: parts.map((p) => p.id), icon: kids.length === 1 ? kids[0].icon : groupIcon(name, parts[0]), kind: "group" as const, kids: kids.length === 1 ? [] : kids };
+    return [{ id: key, name: cap(name), note: kids.length === 1 ? kids[0].note || (kids[0].kind === "part" ? kids[0].name : "") : "", ids: parts.map((p) => p.id), icon: kids.length === 1 ? kids[0].icon : groupIcon(name, parts[0]), kind: "group" as const, kids: kids.length === 1 ? [] : kids }];
   });
 }
 

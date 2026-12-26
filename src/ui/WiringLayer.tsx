@@ -15,7 +15,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { SceneController } from "./viewport/scene";
 import { WiringOverlay, type WireHit, type WiringMode } from "./viewport/wiring/overlay";
 import { meshes, useDesign } from "../core/engine";
-import { revealSpan, select } from "../app/view";
+import { revealSpan, select, useView } from "../app/view";
+import { soloHidden } from "../app/partGroups";
 import { usePanelVisible } from "../app/panels";
 import { useHarness, updateHarness, wireRun } from "../machine/harness/runtime";
 import type { Harness, HarnessWire, PlugEnd } from "../machine/harness/harness";
@@ -32,6 +33,9 @@ import { CableCard } from "./wiring/CableCard";
 import { kindColor, loadColor } from "./wiring/colours";
 import { harnessShown, useCableLoads } from "./wiring/filter";
 import "../styles/wiring.css";
+
+/** the thing a solid belongs to: a cable plugs into the board, whichever of its solids that is */
+const thingOf = (id: string) => id.split(".")[0];
 
 export function WiringLayer({ scene }: { scene: SceneController }) {
   const on = useWiringView((s) => s.on);
@@ -134,16 +138,33 @@ export function WiringLayer({ scene }: { scene: SceneController }) {
   // the circuit lit, or the build so far: the cables fitted before this one stay lit with it
   const order = harness?.wires ?? [];
   const stepWire = step !== null ? order[Math.min(step, order.length - 1)]?.id : undefined;
-  const lit = useMemo(() => (trace ? new Set(trace.wires) : null), [trace]);
+  // In the model view the cables go with their parts: faded unless they plug into a part that is not, and not drawn
+  // while a part at either end is hidden.
+  const hiddenIds = useView((s) => s.hiddenIds);
+  const soloGroups = useView((s) => s.soloGroups);
+  const withParts = useView((s) => (s.focusParts.length ? s.focusParts : s.isolate && s.selected.length ? s.selected : null));
+  const things = useMemo(() => new Map(order.map((w) => [w.id, [w.ends[0].partId, w.ends[1].partId].map(thingOf)])), [harness]); // eslint-disable-line react-hooks/exhaustive-deps
+  const lit = useMemo(() => {
+    if (trace) return new Set(trace.wires);
+    if (on || !withParts) return null;
+    const at = new Set(withParts.map(thingOf));
+    const ids = [...things].filter(([, ends]) => ends.some((e) => at.has(e))).map(([id]) => id);
+    // (none of them: all faded, where an empty set would light them all)
+    return new Set(ids.length ? ids : [""]);
+  }, [trace, on, withParts, things]);
   useEffect(() => ov.current?.setFocus(stepWire ?? picked, hovered, link), [picked, hovered, link, stepWire, drawn]);
   useEffect(() => ov.current?.setLit(lit), [lit, drawn]);
 
   // filters and the build order apply in the wiring view
   const shown = useMemo(() => {
-    if (!on || !harness) return null;
+    if (!harness) return null;
+    if (!on) {
+      const off = new Set([...hiddenIds, ...(model ? soloHidden(model.parts, soloGroups) : [])].map(thingOf));
+      return off.size ? new Set([...things].filter(([, ends]) => !ends.some((e) => off.has(e))).map(([id]) => id)) : null;
+    }
     if (step !== null) return new Set(order.slice(0, step + 1).map((w) => w.id));
     return harnessShown(harness, filter, model?.machine);
-  }, [on, harness, filter, step, order, model]);
+  }, [on, harness, filter, step, order, model, hiddenIds, soloGroups, things]);
   useEffect(() => ov.current?.setShown(shown), [shown, drawn]);
 
   // a cable fitted in the build order goes in with its plugs

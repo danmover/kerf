@@ -26,6 +26,14 @@ export function sizeOrigins(source: string, versions: readonly Pick<VersionRecor
   const open = new Map(now);
   if (!newer) return new Map([...now.keys()].map((k) => [k, "start" as const]));
   const first = writtenSizes(newer.source);
+  // a value back at what the design began with (undone, or put back by hand) is that one again, not a new choice
+  const oldest = versions.reduce((a, b) => (b.ts < a.ts ? b : a));
+  const began = writtenSizes(oldest.source);
+  for (const [k, v] of open)
+    if (began.get(k) === v) {
+      out.set(k, oldest.author === "claude" ? "claude" : "start");
+      open.delete(k);
+    }
   for (const [k, v] of open)
     if (first.get(k) !== v) {
       out.set(k, "you");

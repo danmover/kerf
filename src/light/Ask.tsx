@@ -20,7 +20,7 @@ import { QuickCard } from "../ui/QuickCard";
 import { Markdown } from "../ui/Markdown";
 import { toggleMarkup, useMarkup } from "../ui/Markup";
 import { Li } from "./icons";
-import { lineFor, lineOfAll, type PartLine } from "./parts";
+import { countThings, lineFor, lineOfAll, type PartLine } from "./parts";
 import { openSide, useLight } from "./state";
 import { talkOf } from "./talk";
 import { useWorking } from "./Top";
@@ -32,7 +32,9 @@ export function pickedName(lines: PartLine[], ids: readonly string[]): string {
   if (all) return all.name;
   const one = lineFor(lines, ids[0]);
   if (ids.length === 1 && one) return one.line.name;
-  return `${ids.length} parts`;
+  const n = countThings(ids);
+  if (n === 1 && one) return one.line.name;
+  return `${n} parts`;
 }
 
 export function Ask({ lines, empty }: { lines: PartLine[]; empty: boolean }) {
@@ -91,7 +93,9 @@ export function Ask({ lines, empty }: { lines: PartLine[]; empty: boolean }) {
     : working
       ? "Say something while it works"
       : name
-        ? `Change ${picked.length > 1 && !/^\d/.test(name) ? "these" : /^\d/.test(name) ? "these parts" : "this part"}`
+        ? countThings(picked) > 1
+          ? "Change these"
+          : "Change this part"
         : empty
           ? "Describe what you want to make"
           : room === "test"

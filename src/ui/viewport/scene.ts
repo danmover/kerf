@@ -4237,24 +4237,55 @@ export class SceneController {
     } else this.camera.setViewOffset(w, h, (r - l) / 2, (b - t) / 2, w, h);
   }
 
-  /** How far back the camera stands so the box's corners fill what the panels leave free of the view, looking along `dir` (from the target toward the camera) at `target`. */
-  private freeDistance(box: THREE.Box3, target: THREE.Vector3, dir: THREE.Vector3): number {
+  /**
+   * Where to look, and from how far back, so that a box fills what the panels leave free of the view, looking along
+   * `dir` (from the target toward the camera). The whole model is measured by its parts' own boxes: the one box round
+   * all of them has corners with nothing in them, and framed by those a flat, wide model came out small.
+   */
+  private freeFrame(box: THREE.Box3, dir: THREE.Vector3): { target: THREE.Vector3; dist: number } {
     const { l, r, t, b } = this.insetMove?.to ?? this.insets;
     const { w, h } = this.sizeSeen;
     const half = Math.tan((this.camera.fov * Math.PI) / 360);
-    const kx = (half * Math.max(w - l - r, w * 0.2)) / h;
-    const ky = (half * Math.max(h - t - b, h * 0.2)) / h;
+    const kx = ((half * Math.max(w - l - r, w * 0.2)) / h) * FREE_FILL;
+    const ky = ((half * Math.max(h - t - b, h * 0.2)) / h) * FREE_FILL;
     const right = new THREE.Vector3().crossVectors(this.camera.up, dir);
     if (right.lengthSq() < 1e-9) right.set(1, 0, 0);
     right.normalize();
     const up = new THREE.Vector3().crossVectors(dir, right);
+    const target = box.getCenter(new THREE.Vector3());
+    // each corner as (across, up, toward the camera) of the target
+    const pts: number[] = [];
     const c = new THREE.Vector3();
-    let d = 0;
-    for (let i = 0; i < 8; i++) {
-      c.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z).sub(target);
-      d = Math.max(d, c.dot(dir) + Math.max(Math.abs(c.dot(right)) / kx, Math.abs(c.dot(up)) / ky) / FREE_FILL);
-    }
-    return d;
+    const add = (bx: THREE.Box3, m?: THREE.Matrix4) => {
+      for (let i = 0; i < 8; i++) {
+        c.set(i & 1 ? bx.max.x : bx.min.x, i & 2 ? bx.max.y : bx.min.y, i & 4 ? bx.max.z : bx.min.z);
+        if (m) c.applyMatrix4(m);
+        c.sub(target);
+        pts.push(c.dot(right), c.dot(up), c.dot(dir));
+      }
+    };
+    if (box === this.bounds)
+      for (const o of this.parts.values()) {
+        const g = o.mesh.geometry.boundingBox;
+        if (g && !o.removing && (o.group.visible || this.replaced.has(o.id))) add(g, o.placement);
+      }
+    if (!pts.length) add(box);
+    // The sides of the picture are planes through the camera: each says how far back it has to be for a given place
+    // across (and up). The two sides that need the most meet where the camera goes, a little closer in for the other pair.
+    const side = (k: number, i: number) => {
+      let lo = -Infinity;
+      let hi = -Infinity;
+      for (let j = 0; j < pts.length; j += 3) {
+        const z = pts[j + 2];
+        lo = Math.max(lo, z - pts[j + i] / k);
+        hi = Math.max(hi, z + pts[j + i] / k);
+      }
+      return { dist: (lo + hi) / 2, off: ((hi - lo) / 2) * k };
+    };
+    const x = side(kx, 0);
+    const y = side(ky, 1);
+    target.addScaledVector(right, x.off).addScaledVector(up, y.off);
+    return { target, dist: Math.max(x.dist, y.dist) };
   }
 
   private framing(p: ViewPreset | "current", aspect: number, box: THREE.Box3 = this.bounds, viewDir?: THREE.Vector3, free = false) {
@@ -4263,8 +4294,8 @@ export class SceneController {
     const dir = viewDir ? viewDir.clone().normalize() : p === "current" ? this.camera.position.clone().sub(this.controls.target).normalize() : this.presetDir(p);
     // under panels: in the room they leave, filled by the model as it looks from there
     if (free && (this.insetMove?.to ?? this.insets) !== NO_INSETS && !box.isEmpty()) {
-      const dist = Math.max(this.freeDistance(box, sphere.center, dir), r * 1.15);
-      return { pos: sphere.center.clone().add(dir.multiplyScalar(dist)), target: sphere.center.clone() };
+      const { target, dist } = this.freeFrame(box, dir);
+      return { pos: target.clone().add(dir.multiplyScalar(Math.max(dist, r * 1.15))), target };
     }
     const fov = (this.camera.fov * Math.PI) / 180;
     const fit = r / Math.sin(Math.min(fov, fov * aspect) / 2);

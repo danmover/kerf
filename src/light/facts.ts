@@ -12,6 +12,7 @@ import type { ProcessId } from "../mfg/types";
 import { massText, type MeshLookup } from "../app/designStats";
 import { fmtNum } from "../lang/values";
 import type { LightIcon } from "./icons";
+import { hardwareName } from "./parts";
 
 export interface Fact {
   icon: LightIcon;
@@ -43,7 +44,8 @@ function common(words: string[], most = 2): string {
   const n = new Map<string, number>();
   for (const w of words) if (w) n.set(w, (n.get(w) ?? 0) + 1);
   const list = [...n].sort((a, b) => b[1] - a[1]).map(([w]) => w);
-  return list.length > most ? `${list.slice(0, most).join(", ")} and ${list.length - most} more` : list.join(" and ");
+  if (list.length > most) return `${list.slice(0, most).join(", ")} and ${list.length - most} more`;
+  return list.length > 2 ? `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}` : list.join(" and ");
 }
 
 /** "PETG", "6061-T6 aluminium": a material by the name people use */
@@ -108,7 +110,8 @@ export function factsFor(model: Pick<Model, "parts">, ids: readonly string[], me
   const out: Fact[] = [];
   const bolts = parts.filter(isFastener);
   if (bolts.length === parts.length) {
-    const sizes = common(bolts.map((p) => p.bom?.description ?? p.label.replace(/\s*#\d+$/, "")), 3);
+    // ("Button head screw M3 × 8 mm, steel 10.9, black": what it is and its size come first)
+    const sizes = common(bolts.map((p) => (p.bom?.description ?? p.label.replace(/\s*#\d+$/, "")).split(", ")[0]), 3);
     out.push({ icon: "bolt", label: plural(bolts.length, "piece"), text: sizes });
     const tools = common(bolts.map((p) => p.fastener?.tool ?? ""), 3);
     if (tools) out.push({ icon: "wrench", label: "Tool", text: tools });
@@ -136,7 +139,7 @@ export function factsFor(model: Pick<Model, "parts">, ids: readonly string[], me
   if (known && g > 0) out.push({ icon: "weight", label: "Weighs", text: massText(g) });
   const move = moving(parts);
   if (move) out.push({ icon: "repeat", label: "Moves", text: move });
-  if (bolts.length && bolts.length < parts.length) out.push({ icon: "bolt", label: "With", text: `${bolts.length} screws, nuts and washers` });
+  if (bolts.length && bolts.length < parts.length) out.push({ icon: "bolt", label: "With", text: hardwareName(bolts) });
   return out;
 }
 

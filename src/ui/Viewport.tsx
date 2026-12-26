@@ -107,6 +107,12 @@ const RESTARTS_ALLOWED = 3;
 /** long enough that a view which takes a while to break each time (a slow shader compile) still counts as a loop */
 const RESTART_WINDOW_MS = 10 * 60_000;
 
+/** Every solid of the thing this one belongs to: a bought part's shaft, case and plugs with it. */
+function wholeThing(id: string): string[] {
+  const thing = id.split(".")[0];
+  return (useDesign.getState().model?.parts ?? []).filter((p) => !p.hidden && p.id.split(".")[0] === thing).map((p) => p.id);
+}
+
 /** The view's state without the part hovered (see Viewport). */
 function butHover(s: ViewState): Omit<ViewState, "hovered"> {
   const { hovered: _hovered, ...rest } = s;
@@ -119,6 +125,8 @@ function butHover(s: ViewState): Omit<ViewState, "hovered"> {
  */
 export function Viewport({ light = false }: { light?: boolean }) {
   const mount = useRef<HTMLDivElement>(null);
+  const whole = useRef(light);
+  whole.current = light;
   const ctl = useRef<SceneController | null>(null);
   const mfgOverlay = useRef<ProcessOverlay | null>(null);
   const boardDecor = useRef<BoardDecorator | null>(null);
@@ -279,7 +287,8 @@ export function Viewport({ light = false }: { light?: boolean }) {
       // picked here: the camera stays (a pick from a list brings the part into view)
       pickedInView.current = true;
       if (additive) select(s.selected.includes(id) ? s.selected.filter((x) => x !== id) : [...s.selected, id]);
-      else select([id]);
+      // (Kerf Light picks the whole of a bought part, not the one solid of it under the pointer)
+      else select(whole.current ? wholeThing(id) : [id]);
       const part = useDesign.getState().model?.parts.find((p) => p.id === id);
       if (part) revealSpan(part.span);
     };
@@ -582,7 +591,7 @@ export function Viewport({ light = false }: { light?: boolean }) {
       )}
 
       <AnimatePresence>
-        {(view.section.on || view.explode > 0 || view.playing) && (
+        {(view.section.on || (view.explode > 0 && !light) || view.playing) && (
           <motion.div className="vp-float" style={{ left: "50%", top: "var(--kb-bottom, 56px)", x: "-50%", width: 300 }} initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}>
             <div className="col" style={{ gap: 10 }}>
               {view.section.on && (
@@ -605,7 +614,7 @@ export function Viewport({ light = false }: { light?: boolean }) {
                   <Range value={view.section.t} onChange={(t) => useView.setState({ section: { ...view.section, t } })} label="Section position" />
                 </div>
               )}
-              {view.explode > 0 && (
+              {view.explode > 0 && !light && (
                 <div>
                   <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
                     <span className="field-label" style={{ margin: 0 }} data-tip="Screws back out along their axes, then each part comes off the way it is fastened or fitted, after what is on it. Drag to step through.">
