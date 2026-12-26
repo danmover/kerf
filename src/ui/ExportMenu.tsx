@@ -41,7 +41,7 @@ export function ExportMenu({ trigger }: { trigger?: (open: boolean, toggle: () =
   );
 }
 
-function ExportPanel({ close }: { close: () => void }) {
+export function ExportPanel({ close }: { close: () => void }) {
   const selected = useView((s) => s.selected.length);
   const hasParts = useDesign((s) => !!s.model?.parts.length);
   const last = exportFormat(useExports((s) => s.last));

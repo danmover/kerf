@@ -52,7 +52,7 @@ export type QuickCommand =
 
 /** What the parser needs to know about the design: its parameter and part names. */
 export interface QuickVocab {
-  params: Pick<EvalParam, "name" | "value">[];
+  params: (Pick<EvalParam, "name" | "value"> & { desc?: string })[];
   parts: { name: string; label: string }[];
 }
 
@@ -576,12 +576,27 @@ function parseNew(verb: string, rest: string[], target: string | undefined): Qui
   return { k: "new", shape, size, join };
 }
 
-/** A parameter named in the message: "wall", "wall_t", "wall thickness" for wall_thickness. */
+/** What a size is called where people read it: "camera uptilt" for `cam_tilt "Camera uptilt (degrees)"`. */
+const readName = (desc: string | undefined) => /^[^:(,]{2,34}(?=$|[:(,])/.exec(desc ?? "")?.[0].trim().toLowerCase().replace(/\s+/g, "_") ?? "";
+
+/** A parameter named in the message: "wall", "wall_t", "wall thickness" for wall_thickness, or by the words that describe it. */
 function findParam(tokens: string[], vocab: QuickVocab): { name: string; at: number; len: number; bool: boolean } | null {
   const byName = new Map(vocab.params.map((p) => [p.name.toLowerCase(), p]));
   for (let len = 3; len >= 1; len--) {
     for (let i = 0; i + len <= tokens.length; i++) {
       const p = byName.get(tokens.slice(i, i + len).join("_"));
+      if (p) return { name: p.name, at: i, len, bool: typeof p.value === "boolean" };
+    }
+  }
+  const said = new Map<string, (typeof vocab.params)[number] | null>();
+  // (words two sizes share name neither)
+  for (const p of vocab.params) {
+    const w = readName(p.desc);
+    if (w) said.set(w, said.has(w) ? null : p);
+  }
+  for (let len = 4; len >= 1; len--) {
+    for (let i = 0; i + len <= tokens.length; i++) {
+      const p = said.get(tokens.slice(i, i + len).join("_"));
       if (p) return { name: p.name, at: i, len, bool: typeof p.value === "boolean" };
     }
   }

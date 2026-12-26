@@ -5,10 +5,10 @@ import { useEffect, useMemo, type CSSProperties } from "react";
 import { useDesign } from "../core/engine";
 import type { CheckItem } from "../core/checks";
 import { useView } from "../app/view";
-import { viewport } from "../app/viewportApi";
 import { askClaude } from "../ui/chatDraft";
 import { Li } from "./icons";
-import { openSide, useLight } from "./state";
+import { lookAt, lookBack, openSide, useLight } from "./state";
+import { inWords } from "./parts";
 import type { TestRow } from "./questions";
 import { useTestRows } from "./Top";
 
@@ -17,6 +17,8 @@ const icon = { no: "octagon-x", open: "circle-dashed", warn: "triangle-alert", o
 
 export function TestRoom() {
   const rows = useTestRows();
+  const model = useDesign((s) => s.model);
+  const say = useMemo(() => inWords(model?.parts ?? []), [model]);
   const open = useLight((s) => s.question);
   const side = useLight((s) => s.side);
   // the question that most needs an answer is open when the room is entered
@@ -27,6 +29,7 @@ export function TestRoom() {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const look = (r: TestRow) => {
     useLight.setState({ question: r.id });
+    lookBack();
     useView.setState({ focusCheck: null, focusParts: [], selected: [] });
   };
   return (
@@ -40,7 +43,7 @@ export function TestRoom() {
             <button key={r.id} className={`kl-item kl-q ${tone(r)} ${row.id === r.id ? "on" : ""}`} style={{ "--n": i } as CSSProperties} onClick={() => look(r)}>
               {r.running ? <i className="kl-spin" /> : <Li key={tone(r)} n={icon[tone(r)]} size={17} />}
               <b>{r.question}</b>
-              <small>{r.answer === "not-tested" ? `Not tested. ${r.why}` : r.why}</small>
+              <small>{r.answer === "not-tested" ? `Not tested. ${say(r.why)}` : say(r.why)}</small>
             </button>
           ))}
         </div>
@@ -61,8 +64,10 @@ function Answer({ row }: { row: TestRow }) {
   const see = (i: CheckItem) => {
     const off = focus === i.id;
     useView.setState({ focusCheck: off ? null : i.id, focusParts: off ? [] : (i.parts ?? []) });
-    if (!off && i.parts?.length) viewport()?.focus(i.parts);
+    if (off) lookBack();
+    else if (i.parts?.length) lookAt(i.parts);
   };
+  const say = useMemo(() => inWords(model?.parts ?? []), [model]);
   const open = show.find((i) => i.id === focus);
   return (
     <section className={`kl-p r kl-panel kl-glass kl-answer ${tone(row)}`} aria-label={row.question}>
@@ -73,12 +78,12 @@ function Answer({ row }: { row: TestRow }) {
       <div className="kl-stag kl-finds">
         {show.map((i, k) => (
           <button key={i.id} className={`kl-find ${i.status} ${focus === i.id ? "on" : ""}`} style={{ "--n": k } as CSSProperties} aria-pressed={focus === i.id} onClick={() => see(i)}>
-            <b>{i.title}</b>
+            <b>{say(i.title)}</b>
             {i.figure && <u>{i.figure}</u>}
             {focus === i.id && (
               <small>
-                {i.detail}
-                {i.fix ? ` ${i.fix}` : ""}
+                {say(i.detail)}
+                {i.fix ? ` ${say(i.fix)}` : ""}
               </small>
             )}
             {focus !== i.id && !!i.parts?.length && <small>{[...new Set(i.parts.map((p) => names.get(p) ?? p))].slice(0, 2).join(", ")}</small>}

@@ -3,7 +3,8 @@
 
 import { create } from "zustand";
 import { onProjectOpen } from "../app/project";
-import { useView } from "../app/view";
+import { requestCamera, useView } from "../app/view";
+import { viewport } from "../app/viewportApi";
 
 export type Room = "design" | "test" | "build";
 export const ROOMS: readonly Room[] = ["design", "test", "build"];
@@ -27,11 +28,26 @@ export const useLight = create<LightState>(() => ({ ...START }));
 export const openSide = (id: string | null) => useLight.setState({ side: id });
 export const toggleSide = (id: string) => useLight.setState((s) => ({ side: s.side === id ? null : id }));
 
+/** the camera went to a finding's parts: it comes back once that is let go */
+let away = false;
+export function lookAt(parts: string[]) {
+  away = true;
+  viewport()?.focus(parts);
+}
+export function lookBack() {
+  if (away) requestCamera("fit");
+  away = false;
+}
+
 /** Go to a room. What one room lays over the model (parts taken apart, a finding pinned) stays behind with it. */
 export function enterRoom(room: Room) {
   if (useLight.getState().room === room) return;
   useLight.setState({ room, side: null, question: null, story: 1, storyPlaying: false });
+  lookBack();
   useView.setState({ explode: 0, focusCheck: null, focusParts: [], hiddenIds: [], isolate: false });
 }
 
-onProjectOpen(() => useLight.setState({ ...START }));
+onProjectOpen(() => {
+  away = false;
+  useLight.setState({ ...START });
+});

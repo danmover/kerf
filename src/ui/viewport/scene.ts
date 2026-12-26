@@ -4561,6 +4561,8 @@ export class SceneController {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.offCentre();
+    // under panels the room left for the model changes shape with the window: framed again, if nobody has moved the view
+    if (this.framedByApp && this.hasFitted && this.insets !== NO_INSETS && !this.filming) this.fit("current", false);
     this.changed = true;
   }
 

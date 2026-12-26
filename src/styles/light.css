@@ -1241,6 +1241,9 @@
 }
 
 /* ---------- a panel at the side ---------- */
+.kl .kl-side {
+  background: rgb(var(--bg-1-rgb) / 0.95);
+}
 .kl-side {
   position: absolute;
   z-index: 12;
@@ -1391,4 +1394,68 @@
     animation-delay: 0s !important;
     transition-duration: 0.001s !important;
   }
+}
+
+/* ---------- the Export menu (drawn at the end of the page, outside .kl) ---------- */
+.kl-ways {
+  display: grid;
+  gap: 1px;
+}
+.kl-way {
+  display: grid;
+  grid-template-columns: 18px 1fr auto;
+  gap: 13px;
+  align-items: center;
+  width: 100%;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text);
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.16s;
+}
+.kl-way .li {
+  color: var(--accent-2);
+}
+.kl-way small {
+  display: block;
+  margin-top: 1px;
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+.kl-way u {
+  text-decoration: none;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-3);
+}
+.kl-way:hover,
+.kl-way:focus-visible {
+  background: rgb(var(--accent-rgb) / 0.13);
+}
+.kl-ways .kl-link {
+  border: 0;
+  background: none;
+  padding: 10px 11px 8px;
+  color: var(--accent-2);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.kl-only {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 5px 11px 0;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--text-2);
+}
+.kl-every .xp-grid {
+  grid-template-columns: 1fr;
 }

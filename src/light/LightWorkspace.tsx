@@ -16,13 +16,14 @@ import { StepDropOverlay, useStepDrop } from "../ui/ImportsPanel";
 import { panelDefs } from "../ui/panelDefs";
 import { PreviewBanner } from "../ui/PreviewBanner";
 import { RefViewer } from "../ui/RefViewer";
+import { useMarkup } from "../ui/Markup";
 import { SketchPad } from "../ui/SketchPad";
 import { Viewport } from "../ui/Viewport";
 import { useWindowSize } from "../app/layout";
 import { setOnlyPanel } from "../app/panels";
 import { Ask } from "./Ask";
 import { BuildRoom } from "./Build";
-import { DesignRoom } from "./Design";
+import { DesignRoom, useMaking } from "./Design";
 import { partLines } from "./parts";
 import { Side, sideWidth } from "./Side";
 import { openSide, useLight } from "./state";
@@ -70,6 +71,24 @@ function useTabsAtTheSide() {
   }, []);
 }
 
+/**
+ * Escape puts the panel at the side away, once nothing else wants the key: a menu or a window open, something typed
+ * in, a part picked (let go of first), the pen.
+ */
+function useEscapeSide() {
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !useLight.getState().side || useView.getState().selected.length || useMarkup.getState().on) return;
+      const at = e.target as HTMLElement | null;
+      if (at?.closest?.("input, textarea, select, .cm-editor, [role=dialog], [role=menu]") || document.querySelector("[role=dialog], [role=menu]")) return;
+      openSide(null);
+    };
+    // (before the keys the rest of Kerf hears, while what is picked is still picked)
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  }, []);
+}
+
 export function LightWorkspace() {
   const project = useProject((s) => s.current);
   const model = useDesign((s) => s.model);
@@ -83,6 +102,7 @@ export function LightWorkspace() {
   const app = useApps((s) => !!s.open);
   panelDefs();
   useTabsAtTheSide();
+  useEscapeSide();
 
   const lines = useMemo(() => (model ? partLines(model) : []), [model]);
   const empty = !model?.parts.length;
@@ -91,7 +111,8 @@ export function LightWorkspace() {
   const L = left ? EDGE + (narrow ? 236 : 268) : 0;
   const wide = sideWidth(side, win.w);
   const R = side ? wide + EDGE : right ? EDGE + (narrow ? 290 : 324) : 0;
-  const story = room === "design" && lines.length > 1;
+  const making = useMaking();
+  const story = room === "design" && lines.length > 1 && !making;
 
   // the model sits in what the panels leave free
   useEffect(() => {
@@ -135,7 +156,8 @@ export function LightWorkspace() {
         </div>
       )}
       {side && !sheet && !app && <Side id={side} width={wide} />}
-      {!sheet && !app && (
+      {/* (the whole conversation has a line to write on of its own) */}
+      {!sheet && !app && side !== "chat" && (
         <ErrorBoundary label="Ask">
           <Ask lines={lines} empty={empty} />
         </ErrorBoundary>

@@ -1,7 +1,7 @@
 // The parts list of Kerf Light: a design's solids as a person would name them. Groups first, the parts of a group
 // inside it, and its screws, nuts and washers on one line at the end.
 
-import type { EvalPart, Model } from "../core/model";
+import type { EvalParam, EvalPart, Model } from "../core/model";
 import { isFastener } from "../core/holds";
 import { catalogPart } from "../machine/catalog";
 import type { LightIcon } from "./icons";
@@ -31,6 +31,33 @@ export function nameOf(p: EvalPart): { name: string; note: string } {
   const m = /^([^:]{2,48}):\s+(.+)$/.exec(label);
   if (m) return { name: cap(m[1].trim()), note: m[2].trim() };
   return { name: asWords(label), note: "" };
+}
+
+/**
+ * The checks name parts as the design's text does ("prop_1 hits rear_pod"); a person reads "Prop 1 hits Rear pod".
+ * Only names that are plainly names are changed: ones with an underscore or a number. One that is also an ordinary
+ * word ("base", "arm") is left as it stands.
+ */
+export function inWords(parts: readonly EvalPart[]): (text: string) => string {
+  const names = new Map<string, string>();
+  for (const p of parts) if (!names.has(p.name) && /[_\d]/.test(p.name)) names.set(p.name, nameOf(p).name);
+  return (text) => text.replace(/\b[a-z]\w*[_\d]\w*\b(?!\.\w|\()/gi, (w) => names.get(w) ?? w);
+}
+
+/** "Reach: axle to wall, mm" is a name and an explanation; the unit is beside the value already. */
+export function sizeName(p: Pick<EvalParam, "name" | "desc">): { name: string; more: string; unit: string } {
+  const tail = /,?\s*\(?\b(mm|N|N·mm|A|V|W|g|kg|rpm|%)\)?\.?$/.exec(p.desc ?? "");
+  const desc = (tail ? p.desc!.slice(0, tail.index) : (p.desc ?? "").replace(/,?\s*\(?\bdeg(?:rees)?\)?\.?$/i, "")).trim();
+  const unit = tail?.[1] ?? "";
+  if (!desc) return { name: asWords(p.name), more: "", unit };
+  const m = /^([^:(]{2,34})(?::\s+|\s+\()(.+?)\)?$/.exec(desc);
+  return m ? { name: m[1].trim(), more: m[2].trim(), unit } : { name: desc, more: "", unit };
+}
+
+/** The same for sizes: "Set cam_tilt to 35" reads "Set Camera uptilt to 35". */
+export function sizesInWords(params: readonly Pick<EvalParam, "name" | "desc">[]): (text: string) => string {
+  const names = new Map(params.map((p) => [p.name, sizeName(p).name]));
+  return (text) => text.replace(/\b[a-z]\w*\b/gi, (w) => (/_|\d/.test(w) ? (names.get(w) ?? w) : w));
 }
 
 const KIND_ICON: Record<string, LightIcon> = {

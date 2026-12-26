@@ -20,7 +20,7 @@ import { QuickCard } from "../ui/QuickCard";
 import { Markdown } from "../ui/Markdown";
 import { toggleMarkup, useMarkup } from "../ui/Markup";
 import { Li } from "./icons";
-import { countThings, lineFor, lineOfAll, type PartLine } from "./parts";
+import { countThings, lineFor, lineOfAll, sizesInWords, type PartLine } from "./parts";
 import { openSide, useLight } from "./state";
 import { talkOf } from "./talk";
 import { useWorking } from "./Top";
@@ -112,7 +112,7 @@ export function Ask({ lines, empty }: { lines: PartLine[]; empty: boolean }) {
           <AnimatePresence>
             {command && (
               <motion.span key="cmd" className="kl-cmd" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
-                <Li n="zap" size={13} /> {describeQuick(command)}, straight away
+                <Li n="zap" size={13} /> {sizesInWords(model?.params ?? [])(describeQuick(command))}, straight away
               </motion.span>
             )}
           </AnimatePresence>
@@ -168,9 +168,12 @@ export function Ask({ lines, empty }: { lines: PartLine[]; empty: boolean }) {
   );
 }
 
+const NONE: never[] = [];
+
 /** What Claude is doing, then what it said, with the change to keep or undo and what to do next. */
 function Talking() {
   const items = useChat((s) => s.items);
+  const params = useDesign((s) => s.model?.params) ?? NONE;
   const busy = useWorking();
   const quiet = useLight((s) => s.quiet);
   const side = useLight((s) => s.side);
@@ -214,7 +217,7 @@ function Talking() {
                 {talk.streaming && <span className="kl-caret" />}
               </div>
             )}
-            {talk.quick && <QuickCard it={talk.quick} />}
+            {talk.quick && <QuickCard it={{ ...talk.quick, title: sizesInWords(params)(talk.quick.title) }} />}
             {talk.notice && !busy && (
               <div className={`kl-notice ${talk.notice.level}`}>
                 <b>{talk.notice.title}</b>
@@ -254,9 +257,11 @@ function Talking() {
                     {o.label}
                   </button>
                 ))}
-                <button className="kl-link" onClick={() => openSide("chat")}>
-                  Whole conversation
-                </button>
+                {!(talk.quick && !talk.text) && (
+                  <button className="kl-link" onClick={() => openSide("chat")}>
+                    Whole conversation
+                  </button>
+                )}
               </div>
             )}
             {!busy && !talk.choice && (

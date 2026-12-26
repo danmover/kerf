@@ -9,9 +9,9 @@ import { toggleTheme, useTheme } from "../app/theme";
 import { useChat } from "../ai/chat";
 import { useOutside } from "../ai/outside";
 import { LogoMark } from "../ui/Logo";
-import { ExportMenu } from "../ui/ExportMenu";
 import { Icon } from "../ui/icons";
 import { Menu, MenuItem, mod } from "../ui/common";
+import { Export } from "./Export";
 import { Li } from "./icons";
 import { ROOMS, enterRoom, openSide, useLight, type Room } from "./state";
 import { testRows, verdict } from "./questions";
@@ -50,15 +50,7 @@ export function Top() {
       <div className="kl-right">
         <History />
         <Verdict />
-        <div className="kl-send-menu">
-          <ExportMenu
-            trigger={(open, toggle) => (
-              <button className={`kl-b pri ${open ? "on" : ""}`} onClick={toggle} aria-haspopup="menu" aria-expanded={open}>
-                Export
-              </button>
-            )}
-          />
-        </div>
+        <Export />
         <More />
       </div>
     </header>

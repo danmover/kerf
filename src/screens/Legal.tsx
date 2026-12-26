@@ -268,6 +268,7 @@ const LICENCES: { name: string; use: string; licence: string; url: string }[] = 
   { name: "Framer Motion 11", use: "Animation", licence: "MIT", url: "https://github.com/motiondivision/motion" },
   { name: "Zod 4", use: "Validating imported files and tool input", licence: "MIT", url: "https://github.com/colinhacks/zod" },
   { name: "IBM Plex Sans and Mono", use: "Typefaces", licence: "SIL Open Font License 1.1", url: "https://github.com/IBM/plex" },
+  { name: "Lucide", use: "Line icons", licence: "ISC (shapes from Feather: MIT)", url: "https://github.com/lucide-icons/lucide" },
   { name: "Hono 4 and @hono/node-server", use: "Kerf server: web framework", licence: "MIT", url: "https://github.com/honojs/hono" },
   { name: "Nodemailer", use: "Kerf server: account emails", licence: "MIT-0", url: "https://github.com/nodemailer/nodemailer" },
   { name: "SQLite (built into Node.js)", use: "Kerf server: database", licence: "Public domain", url: "https://sqlite.org/copyright.html" },

@@ -14,7 +14,7 @@ import { useParamEdit, previewParts } from "../ui/left/ParamsTab";
 import { autoRange, clampParam, displayUnit, paramImpacts, roundTo, stepFor, type ParamImpact } from "../ui/left/insights";
 import { fmtNum } from "../lang/values";
 import { Li } from "./icons";
-import { asWords, countThings, lineFor, lineOfAll, type PartLine } from "./parts";
+import { countThings, inWords, lineFor, lineOfAll, sizeName, type PartLine } from "./parts";
 import { factsFor, findingsOn } from "./facts";
 import { sizeOrigins, type Origin } from "./origins";
 import { NOW, hiddenAt, layMarks, storyOf } from "./story";
@@ -142,6 +142,7 @@ export function Card({ lines, model }: { lines: PartLine[]; model: Model }) {
     return (direct.length ? direct : open.filter((p) => impacts.get(p.name)?.parts.some((x) => names.has(x)))).slice(0, 5);
   }, [model.params, impacts, names]);
   const things = countThings(picked);
+  const say = useMemo(() => inWords(model.parts), [model.parts]);
   const title = line?.name ?? `${things} parts`;
   const note = line?.note || (line && at?.group && line.id !== at.group.id ? `In ${at.group.name}` : line?.kind === "group" ? `${things} part${things === 1 ? "" : "s"}` : "");
   return (
@@ -163,7 +164,7 @@ export function Card({ lines, model }: { lines: PartLine[]; model: Model }) {
         <button className={`kl-found ${found[0].status}`} onClick={() => useView.setState({ focusCheck: found[0].id, focusParts: found[0].parts ?? [] })}>
           <Li n="triangle-alert" size={16} />
           <span>
-            {found[0].title}
+            {say(found[0].title)}
             {found.length > 1 && <small>and {found.length - 1} more</small>}
           </span>
         </button>
@@ -221,16 +222,6 @@ function Sizes({ params, impacts }: { params: EvalParam[]; impacts: Map<string, 
       ))}
     </div>
   );
-}
-
-/** "Reach: axle to wall, mm" is a name and an explanation; the unit is beside the value already. */
-function sizeName(p: EvalParam): { name: string; more: string; unit: string } {
-  const tail = /,?\s*\(?\b(mm|N|N·mm|A|V|W|g|kg|rpm|%)\)?\.?$/.exec(p.desc ?? "");
-  const desc = (tail ? p.desc!.slice(0, tail.index) : (p.desc ?? "").replace(/,?\s*\(?\bdeg(?:rees)?\)?\.?$/i, "")).trim();
-  const unit = tail?.[1] ?? "";
-  if (!desc) return { name: asWords(p.name), more: "", unit };
-  const m = /^([^:(]{2,34})(?::\s+|\s+\()(.+?)\)?$/.exec(desc);
-  return m ? { name: m[1].trim(), more: m[2].trim(), unit } : { name: desc, more: "", unit };
 }
 
 function Size({ p, i, origin, drives }: { p: EvalParam; i: number; origin: Origin; drives: string[] }) {

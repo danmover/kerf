@@ -16,7 +16,9 @@ const speedLabel = (s: number) => (s === 0.5 ? "½×" : `${s}×`);
 
 export function BuildFilmBar() {
   const film = useBuildFilm((s) => s.film);
-  const busy = useChat((s) => s.busy) || useOutside((s) => !!s.client);
+  const chatting = useChat((s) => s.busy);
+  const outside = useOutside((s) => !!s.client);
+  const busy = chatting || outside;
   // Claude starting another reply, or Claude Code starting work, ends the replay: the view shows the live build
   useEffect(() => {
     if (busy && useBuildFilm.getState().film) closeBuildFilm();
