@@ -78,7 +78,7 @@ export function ParamsTab({ filter }: { filter: string }) {
 /** Last edit made from this panel, so its own changes do not flash as outside changes. */
 const local = { name: "", t: 0 };
 
-function useParamEdit(name: string) {
+export function useParamEdit(name: string) {
   const base = useRef<string | null>(null);
   const find = () => {
     // a "before" comparison is for looking; editing a value goes back to the real design first
@@ -163,7 +163,7 @@ useDesign.subscribe((s, prev) => {
 // Emphasise the parts a parameter drives while the pointer rests on it.
 let previewTimer: ReturnType<typeof setTimeout> | undefined;
 let previewing = false;
-function previewParts(ids: string[] | null) {
+export function previewParts(ids: string[] | null) {
   clearTimeout(previewTimer);
   if (useView.getState().focusCheck) return; // a focused check owns the emphasis
   if (ids && ids.length) {

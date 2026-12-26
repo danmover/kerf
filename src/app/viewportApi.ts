@@ -129,6 +129,8 @@ export interface ViewportApi {
   focus(ids: string[]): void;
   /** what the panels over the view cover, px from each side: the model is framed in, and centred on, what is left */
   insets(i: Insets, animate?: boolean): void;
+  /** hidden parts that arrive as new ones do when they are next shown (a design going together) */
+  arriveWhenShown(ids: string[]): void;
   /** the section that best shows the inside at a spot on a face: its axis, where along it (0 to 1) and which side is cut away */
   sectionThrough(point: Vec3, normal: Vec3): { axis: "x" | "y" | "z"; t: number; flip: boolean };
   /** hand the view to the film maker, drawing at this size in this lighting (a LIGHTING id) */

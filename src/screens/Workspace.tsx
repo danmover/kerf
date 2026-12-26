@@ -245,7 +245,7 @@ function StatusBar() {
  * nothing: it follows the build's stage, which changes four times at every edit, and as a hook of the workspace it
  * had the whole screen rendered again each time.
  */
-function Thumbnails() {
+export function Thumbnails() {
   const stage = useDesign((s) => s.stage);
   const rev = useDesign((s) => s.rev);
   const last = useRef(-1);

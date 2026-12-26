@@ -27,6 +27,8 @@ import { loadChat, useChat } from "./ai/chat";
 import { Onboarding } from "./screens/Onboarding";
 import { Home } from "./screens/Home";
 import { Workspace } from "./screens/Workspace";
+import { LightWorkspace } from "./light/LightWorkspace";
+import { usePhoneLayout } from "./screens/PhoneWorkspace";
 import { Legal } from "./screens/Legal";
 import { SettingsModal } from "./ui/Settings";
 import { OptionsModal } from "./ui/OptionsModal";
@@ -58,6 +60,9 @@ export function App() {
   const screen = useUi((s) => s.screen);
   const hasProject = useProject((s) => !!s.current);
   const reduceMotion = useSettings((s) => s.reduceMotion);
+  // a phone keeps the screen made for it until Kerf Light's rooms fit one
+  const phone = usePhoneLayout();
+  const light = useSettings((s) => s.screen === "light") && !phone;
   useThemeSync();
   useShortcuts();
   useUnloadGuard();
@@ -73,7 +78,7 @@ export function App() {
   return (
     <MotionConfig reducedMotion={reduceMotion ? "always" : "user"}>
       <ErrorBoundary label="Kerf" full>
-        {workspaceMounted && <Workspace />}
+        {workspaceMounted && (light ? <LightWorkspace /> : <Workspace />)}
         {!workspaceMounted && screen.name !== "legal" && (
           // fade in only: a screen never waits on the previous one's exit
           <motion.div key={screen.name} style={{ height: "100%" }} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.2 }}>

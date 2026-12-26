@@ -525,7 +525,7 @@ export function thinkingTail(text: string, max = 280): string {
 }
 
 /** Whole seconds since `from`, counting while `on`. */
-function useElapsed(from: number | undefined, on: boolean) {
+export function useElapsed(from: number | undefined, on: boolean) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!on) return;

@@ -156,6 +156,8 @@ export interface Settings {
   machineFor: Record<string, string>;
   /** your own hole sizes, tolerances, screw preferences and check limits, by option id (core/options.ts): every design reads them under its own options block */
   options: OptionValues;
+  /** Kerf Light's screen (src/light), or the one before it with everything in its old place */
+  screen: "light" | "classic";
   /** what the user said they make with Kerf ("maker", "engineer", "student", "manufacturer"; empty: not asked yet), which orders the starting points */
   audience: string;
   /** how the mouse turns, pans and zooms the 3D view (see app/mouse) */
@@ -235,6 +237,7 @@ const DEFAULTS: Settings = {
   machines: [],
   machineFor: {},
   options: {},
+  screen: "light",
   audience: "",
   mouseScheme: "kerf",
   wheelReverse: false,
@@ -290,6 +293,7 @@ function load(): Settings {
     if (!/^([a-z]{2,3}(-[A-Za-z0-9]{2,8})*)?$/.test(out.voiceLang)) out.voiceLang = DEFAULTS.voiceLang;
     if (!LIGHTING_IDS.includes(out.lighting)) out.lighting = DEFAULTS.lighting;
     if (!["", "maker", "engineer", "student", "manufacturer"].includes(out.audience)) out.audience = DEFAULTS.audience;
+    if (out.screen !== "light" && out.screen !== "classic") out.screen = DEFAULTS.screen;
     if (!["draft", "balanced", "high"].includes(out.quality)) out.quality = DEFAULTS.quality;
     out.lightAngle = Number.isFinite(out.lightAngle) ? ((Math.round(out.lightAngle) % 360) + 360) % 360 : 0;
     out.look = cleanLook(out.look);

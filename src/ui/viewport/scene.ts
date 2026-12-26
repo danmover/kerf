@@ -872,6 +872,8 @@ export class SceneController {
   private explodePlanner: (() => ExplodePlan | null) | null = null;
   private plan: ExplodePlan | null = null;
   private planStale = true;
+  /** parts to arrive when they are next shown (arriveWhenShown) */
+  private coming = new Set<string>();
   private assembly: { t0: number; order: string[]; at: Map<string, number> } | null = null;
   private playing = false;
   private speed = 1;
@@ -3262,6 +3264,24 @@ export class SceneController {
     this.ghosts = this.ghosts.filter((x) => x !== g);
   }
 
+  /** Hidden parts that are to arrive as new ones do when they are next shown (the story strip: a design going together). */
+  arriveWhenShown(ids: string[]) {
+    this.coming = new Set(ids);
+  }
+
+  private bringOn(d: DisplayState) {
+    if (!this.coming.size) return;
+    const now = performance.now();
+    let i = 0;
+    for (const id of this.coming) {
+      const o = this.parts.get(id);
+      if (!o || d.reduceMotion || o.removing || !o.group.visible) continue;
+      this.startReveal(o, now + Math.min(i++ * 14, 240));
+    }
+    this.coming.clear();
+    if (i) this.wake();
+  }
+
   /** A new part arrives: made in place (its outline traces, then it fills the way it is made), dropped in, or screwed in. */
   private startReveal(obj: PartObj, t0: number) {
     const kind = arrivalKind(obj.part);
@@ -3493,6 +3513,7 @@ export class SceneController {
     } else {
       for (const obj of this.parts.values()) this.applyMaterial(obj);
       this.shownEpoch = this.lookEpoch;
+      this.bringOn(d);
     }
     const grid = d.grid && !this.photoLookOn;
     if (this.grid.visible !== grid) this.changed = true;

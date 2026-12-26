@@ -325,6 +325,7 @@ export function Viewport({ light = false }: { light?: boolean }) {
       photoSnapshot: () => c.photoSnapshot(),
       focus: (ids) => c.focusOn(ids),
       insets: (i, animate) => c.setInsets(i, animate),
+      arriveWhenShown: (ids) => c.arriveWhenShown(ids),
       sectionThrough: (point, normal) => c.sectionThrough(point, normal),
       film: (o) => c.beginFilm(o),
       skipEffects: () => c.skipEffects(),

@@ -298,8 +298,17 @@ export function resetTask(task: TaskId = usePanels.getState().task) {
   save();
 }
 
+/**
+ * A screen without the panel areas (Kerf Light) shows one panel at a time, or none (null). Undefined: the areas are up
+ * and the layouts say.
+ */
+const useOnly = create<{ id: string | null | undefined }>(() => ({ id: undefined }));
+export const setOnlyPanel = (id: string | null | undefined) => useOnly.setState({ id });
+
 /** Whether a panel can be seen now: the shown tab of an open area, floating, or in its own window. */
 export function panelVisible(id: string): boolean {
+  const only = useOnly.getState().id;
+  if (only !== undefined) return only === id;
   const l = layoutNow();
   const v = useView.getState();
   switch (placeOf(l, id)) {
@@ -319,9 +328,11 @@ export function panelVisible(id: string): boolean {
 
 /** The same, kept current for a component. */
 export function usePanelVisible(id: string): boolean {
+  const only = useOnly((s) => (s.id === undefined ? undefined : s.id === id));
   const place = usePanels((s) => placeOf(s.layouts[s.task], id));
   const right = usePanels((s) => s.layouts[s.task].shown.right === id);
   const shown = useView((s) => (place === "left" ? s.leftTab === id : place === "bottom" ? s.dockOpen && s.dockTab === id : false));
+  if (only !== undefined) return only;
   return place === "float" || place === "window" ? true : place === "right" ? right : shown;
 }
 
