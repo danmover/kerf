@@ -1,0 +1,6 @@
+# The version the committed WebAssembly is built with: Rust 1.100's own C library has no __wasi_init_tp, which the build
+# with threads starts from (crates/kerf-wasm/src/lib.rs, kerf_init).
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"
+targets = ["wasm32-unknown-unknown", "wasm32-wasip1-threads"]
