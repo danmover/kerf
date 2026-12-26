@@ -53,7 +53,8 @@ export function runQuick(text: string, spot?: SpotRef | null): QuickOutcome | nu
   return cmd ? runQuickCommand(cmd, spot) : null;
 }
 
-export function runQuickCommand(cmd: QuickCommand, spot?: SpotRef | null): QuickOutcome {
+/** `ids`: the parts it is for, in place of the selection. */
+export function runQuickCommand(cmd: QuickCommand, spot?: SpotRef | null, ids?: readonly string[]): QuickOutcome {
   if (cmd.k === "undo" || cmd.k === "redo") {
     const src = realSource();
     const did = cmd.k === "undo" ? undo() : redo();
@@ -61,7 +62,7 @@ export function runQuickCommand(cmd: QuickCommand, spot?: SpotRef | null): Quick
     if (!did) return { ok: false, why: cmd.k === "undo" ? "There is nothing to undo." : "There is nothing to redo.", ai: false };
     return { ok: true, kind: cmd.k, title: cmd.k === "undo" ? "Undid the last change" : "Redid the change", before: src, after, targets: [], built: Promise.resolve(null) };
   }
-  const p = planQuickCommand(cmd, spot);
+  const p = planQuickCommand(cmd, spot, ids);
   if (!p.ok) return p;
   commitSource(p.after, "you", p.title);
   return { ok: true, kind: cmd.k, title: p.title, detail: p.detail, before: p.before, after: p.after, targets: p.targets, built: buildError(p.targets) };
@@ -75,11 +76,11 @@ export type QuickPlan =
   | { ok: true; title: string; detail?: string; before: string; after: string; targets: string[]; model: Model; nextModel: Model }
   | { ok: false; why: string; ai: boolean };
 
-export function planQuickCommand(cmd: QuickCommand, spot?: SpotRef | null): QuickPlan {
+export function planQuickCommand(cmd: QuickCommand, spot?: SpotRef | null, ids: readonly string[] = useView.getState().selected): QuickPlan {
   const { src, model } = current();
   if (cmd.k === "undo" || cmd.k === "redo") return { ok: false, why: "Done by the app", ai: false };
   const spotPart = spot ? model.parts.find((p) => p.id === spot.partId) : undefined;
-  const targets = targetsFor(cmd, model, spotPart?.name);
+  const targets = targetsFor(cmd, model, spotPart?.name, ids);
   const qspot = spot && spotPart ? spotFor(spot, spotPart) : undefined;
   const bounds = viewport()?.bounds();
   const box = (block: string) => {
@@ -171,10 +172,9 @@ export function directPicked(ask: DirectAsk, groups: DirectGroup[]): { ok: true;
 }
 
 /** Which parts a command means: the one it names, the one pointed at, the selected ones, or the only part. */
-function targetsFor(cmd: QuickCommand, model: Model, spotBlock: string | undefined): string[] {
+function targetsFor(cmd: QuickCommand, model: Model, spotBlock: string | undefined, selected: readonly string[]): string[] {
   if ("target" in cmd && cmd.target) return [cmd.target];
   if (spotBlock) return [spotBlock];
-  const selected = useView.getState().selected;
   const blocks = [...new Set(selected.map((id) => model.parts.find((p) => p.id === id)?.name).filter((n): n is string => !!n))];
   if (blocks.length) return blocks;
   const own = [...new Set(model.parts.filter((p) => p.kind === "part").map((p) => p.name))];
